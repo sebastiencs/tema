@@ -1,0 +1,705 @@
+# Curated Unicode CLDR emoji + symbol/Nerd-Font seed table
+# Format: category<TAB>flags<TAB>glyph<TAB>name<TAB>shortcodes<TAB>keywords
+# Categories: 0=Smileys, 1=People, 2=Animals, 3=Food, 4=Travel, 5=Activities, 6=Objects, 7=Symbols, 8=Flags, 9=NerdSymbols
+# Flags: bit 0 (1) = supports Fitzpatrick skin tone modifier
+
+# 0: Smileys
+0	0	😀	grinning face	grinning	face smile happy joy
+0	0	😃	grinning face with big eyes	smiley	face happy joy haha
+0	0	😄	grinning face with smiling eyes	smile	face happy joy laugh
+0	0	😁	beaming face with smiling eyes	grin	face happy smile teeth
+0	0	😆	grinning squinting face	laughing satisfied	happy joy lol haha
+0	0	😅	grinning face with sweat	sweat_smile	hot happy laugh relief
+0	0	🤣	rolling on the floor laughing	rofl	lol laughing haha tears
+0	0	😂	face with tears of joy	joy	laughing cry tears haha lol
+0	0	🙂	slightly smiling face	slightly_smiling_face	smile polite ok
+0	0	🙃	upside-down face	upside_down_face	silly sarcasm ironical
+0	0	😉	winking face	wink	flirt joke cheeky
+0	0	😊	smiling face with smiling eyes	blush	smile happy warm shy
+0	0	😇	smiling face with halo	innocent	angel halo good
+0	0	🥰	smiling face with hearts	smiling_face_with_three_hearts	love adore crush
+0	0	😍	smiling face with heart-eyes	heart_eyes	love crush adore
+0	0	🤩	star-struck	star_struck	eyes starry wow excited
+0	0	😘	face blowing a kiss	kissing_heart	love flirt kiss
+0	0	😗	kissing face	kissing	love kiss
+0	0	😚	kissing face with closed eyes	kissing_closed_eyes	love kiss blush
+0	0	😙	kissing face with smiling eyes	kissing_smiling_eyes	love kiss smile
+0	0	🥲	smiling face with tear	smiling_face_with_tear	grateful proud touched sad
+0	0	😋	face savoring food	yum	happy tongue delicious tasty
+0	0	😛	face with tongue	stuck_out_tongue	prank silly playful
+0	0	😜	winking face with tongue	stuck_out_tongue_winking_eye	prank silly crazy
+0	0	🤪	zany face	zany_face	crazy goofy wild silly
+0	0	😝	squinting face with tongue	stuck_out_tongue_closed_eyes	prank playful
+0	0	🤑	money-mouth face	money_mouth_face	rich dollar wealth money
+0	0	🤗	smiling face with open hands	hugs	hug warm embrace
+0	0	🤭	face with hand over mouth	hand_over_mouth	whoops giggle secret
+0	0	🤫	shushing face	shushing_face	quiet silence shh secret
+0	0	🤔	thinking face	thinking	hmm wonder ponder question
+0	0	🤐	zipper-mouth face	zipper_mouth_face	secret quiet sealed
+0	0	🤨	face with raised eyebrow	raised_eyebrow	skeptic suspicious doubt
+0	0	😐	neutral face	neutral_face	meh blank deadpan
+0	0	😑	expressionless face	expressionless	meh blank indifferent
+0	0	😶	face without mouth	no_mouth	silent speechless
+0	0	😏	smirking face	smirk	smug cheeky sly
+0	0	😒	unamused face	unamused	bored annoyed meh
+0	0	🙄	face with rolling eyes	roll_eyes	eyeroll annoyed whatever
+0	0	😬	grimacing face	grimace	awkward cringe nervous
+0	0	🤥	lying face	lying_face	pinocchio lie fib
+0	0	😌	relieved face	relieved	calm peace relaxed
+0	0	😔	pensive face	pensive	sad thoughtful down
+0	0	😪	sleepy face	sleepy	tired snot nap
+0	0	🤤	drooling face	drooling_face	hungry yum drool
+0	0	😴	sleeping face	sleeping	zzz tired sleep nap
+0	0	😷	face with medical mask	mask	sick ill covid doctor
+0	0	🤒	face with thermometer	face_with_thermometer	sick fever ill
+0	0	🤕	face with head-bandage	face_with_head_bandage	injured hurt bandage
+0	0	🤢	nauseated face	nauseated_face	sick vomit gross
+0	0	🤮	face vomiting	vomiting_face	sick puke gross
+0	0	🤧	sneezing face	sneezing_face	achoo sick cold tissue
+0	0	🥵	hot face	hot_face	heat sweat spicy
+0	0	🥶	cold face	cold_face	freezing ice chill
+0	0	🥴	woozy face	woozy_face	dizzy drunk wavy
+0	0	😵	face with crossed-out eyes	dizzy_face	stunned knockout shocked
+0	0	🤯	exploding head	exploding_head	mindblown shocked amazed
+0	0	🤠	cowboy hat face	cowboy_hat_face	yeehaw western hat
+0	0	🥳	partying face	partying_face	party celebrate birthday confetti
+0	0	🥸	disguised face	disguised_face	glasses mustache incognito
+0	0	😎	smiling face with sunglasses	sunglasses	cool chill shades
+0	0	🤓	nerd face	nerd_face	geek glasses smart
+0	0	🧐	face with monocle	monocle_face	inspect fancy class
+0	0	😕	confused face	confused	puzzled unsure hmm
+0	0	😟	worried face	worried	anxious concern nervous
+0	0	🙁	slightly frowning face	slightly_frowning_face	sad frown disappointed
+0	0	☹️	frowning face	frowning_face	sad frown unhappy
+0	0	😮	face with open mouth	open_mouth	surprised wow gasp
+0	0	😯	hushed face	hushed	surprised quiet woo
+0	0	😲	astonished face	astonished	amazed shocked gasp
+0	0	😳	flushed face	flushed	embarrassed blush shy
+0	0	🥺	pleading face	pleading_face	puppy eyes please beg
+0	0	😨	fearful face	fearful	scared afraid terrified
+0	0	😰	anxious face with sweat	cold_sweat	nervous worried stressed
+0	0	😥	sad but relieved face	disappointed_relieved	phew sweat sad
+0	0	😢	crying face	cry	sad tear upset
+0	0	😭	loudly crying face	sob	cry sad tears wail
+0	0	😱	face screaming in fear	scream	horror omg shocked
+0	0	😖	confounded face	confounded	frustrated cringe
+0	0	😣	persevering face	persevere	struggle endure
+0	0	😞	disappointed face	disappointed	sad letdown
+0	0	😓	downcast face with sweat	sweat	tired stressed hard
+0	0	😩	weary face	weary	tired frustrated exhausted
+0	0	😫	tired face	tired_face	exhausted frustrated
+0	0	🥱	yawning face	yawning_face	bored sleepy tired
+0	0	😤	face with steam from nose	triumph	proud angry huff
+0	0	😡	enraged face	rage pout	angry mad furious
+0	0	😠	angry face	angry	mad annoyed grumpy
+0	0	🤬	face with symbols on mouth	cursing_face	swearing mad angry
+0	0	😈	smiling face with horns	smiling_imp	devil mischievous evil
+0	0	👿	angry face with horns	imp	devil angry goblin
+0	0	💀	skull	skull	dead skeleton rip
+0	0	☠️	skull and crossbones	skull_and_crossbones	danger poison pirate
+0	0	💩	pile of poo	poop hankey	shit crap funny
+0	0	🤡	clown face	clown_face	circus silly joke
+0	0	👻	ghost	ghost	spooky halloween boo
+0	0	👽	alien	alien	ufo space et
+0	0	👾	alien monster	space_invader	game retro arcade
+0	0	🤖	robot	robot	ai bot machine tech
+0	0	❤️	red heart	heart	love like affection
+0	0	🧡	orange heart	orange_heart	love heart orange
+0	0	💛	yellow heart	yellow_heart	love heart gold
+0	0	💚	green heart	green_heart	love heart green
+0	0	💙	blue heart	blue_heart	love heart blue
+0	0	💜	purple heart	purple_heart	love heart purple
+0	0	🖤	black heart	black_heart	love heart dark
+0	0	🤍	white heart	white_heart	love heart pure
+0	0	🤎	brown heart	brown_heart	love heart brown
+0	0	💔	broken heart	broken_heart	sad heartbreak split
+0	0	❤️‍🔥	heart on fire	heart_on_fire	passion love burn
+0	0	💕	two hearts	two_hearts	love affection
+0	0	💖	sparkling heart	sparkling_heart	love sparkle affection
+0	0	💘	heart with arrow	cupid	love valentine arrow
+0	0	💝	heart with ribbon	gift_heart	love gift valentine
+0	0	💯	hundred points	100	score perfect keepitreal
+0	0	💢	anger symbol	anger	angry comic mad
+0	0	💥	collision	boom collision	explosion bang impact
+0	0	💫	dizzy	dizzy	star sparkle spin
+0	0	💦	sweat droplets	sweat_drops	water splash drops
+0	0	💨	dashing away	dash	fast wind fart smoke
+0	0	💬	speech balloon	speech_balloon	chat talk message comment
+0	0	💭	thought balloon	thought_balloon	think idea dream
+0	0	💤	zzz	zzz	sleep tired snore
+
+# 1: People & Body
+1	1	👋	waving hand	wave	hello bye hi hand
+1	1	🤚	raised back of hand	raised_back_of_hand	hand stop backhand
+1	1	🖐️	hand with fingers splayed	raised_hand_with_fingers_splayed	hand five palm
+1	1	✋	raised hand	hand raised_hand	stop highfive palm
+1	1	🖖	vulcan salute	vulcan_salute	spock trek live long
+1	1	👌	OK hand	ok_hand	ok nice perfect
+1	1	🤌	pinched fingers	pinched_fingers	italian gesture chef
+1	1	🤏	pinching hand	pinching_hand	small tiny bit
+1	1	✌️	victory hand	v	peace victory two
+1	1	🤞	crossed fingers	crossed_fingers	luck hope wish
+1	1	🤟	love-you gesture	love_you_gesture	ily hand rock
+1	1	🤘	sign of the horns	metal	rock metal horns
+1	1	🤙	call me hand	call_me_hand	shaka hang loose phone
+1	1	👈	backhand index pointing left	point_left	left arrow finger
+1	1	👉	backhand index pointing right	point_right	right arrow finger
+1	1	👆	backhand index pointing up	point_up_2	up arrow finger
+1	1	🖕	middle finger	middle_finger	rude flip off
+1	1	👇	backhand index pointing down	point_down	down arrow finger
+1	1	☝️	index pointing up	point_up	one idea finger up
+1	1	👍	thumbs up	+1 thumbsup	yes ok good approve like
+1	1	👎	thumbs down	-1 thumbsdown	no bad dislike reject
+1	1	✊	raised fist	fist	power solid punch
+1	1	👊	oncoming fist	facepunch punch	fistbump bro hit
+1	1	🤛	left-facing fist	fist_left	fistbump punch
+1	1	🤜	right-facing fist	fist_right	fistbump punch
+1	1	👏	clapping hands	clap	applause bravo congrats
+1	1	🙌	raising hands	raised_hands	hooray celebrate praise
+1	1	👐	open hands	open_hands	hug jazz hands
+1	1	🤲	palms up together	palms_up_together	prayer cup hands
+1	0	🤝	handshake	handshake	deal agree welcome meet
+1	1	🙏	folded hands	pray	please thanks hope namaste
+1	1	✍️	writing hand	writing_hand	write pen note sign
+1	1	💅	nail polish	nail_care	beauty manicure sass
+1	1	🤳	selfie	selfie	camera phone photo
+1	1	💪	flexed biceps	muscle	strong gym flex power
+1	1	🦵	leg	leg	kick limb
+1	1	🦶	foot	foot	kick stomp
+1	1	👂	ear	ear	hear listen sound
+1	1	👃	nose	nose	smell sniff
+1	0	🧠	brain	brain	think smart mind
+1	0	👀	eyes	eyes	look watch see peek
+1	0	👁️	eye	eye	see look vision
+1	0	👅	tongue	tongue	taste lick
+1	0	👄	mouth	lips	kiss speak
+1	1	👶	baby	baby	child infant newborn
+1	1	👧	girl	girl	child kid female
+1	1	🧒	child	child	kid young
+1	1	👦	boy	boy	child kid male
+1	1	👩	woman	woman	female lady adult
+1	1	🧑	person	adult	person human neutral
+1	1	👨	man	man	male guy adult
+1	1	👵	older woman	older_woman	grandma elderly
+1	1	🧓	older person	older_adult	elderly senior
+1	1	👴	older man	older_man	grandpa elderly
+1	1	🙋	person raising hand	raising_hand	question me volunteer
+1	1	💁	person tipping hand	information_desk_person	help sassy info
+1	1	🙆	person gesturing OK	ok_woman	ok agree yes
+1	1	🙅	person gesturing NO	no_good	no stop reject
+1	1	🙇	person bowing	bow	sorry thanks respect
+1	1	🤦	person facepalming	facepalm	doh cringe sigh
+1	1	🤦‍♀️	woman facepalming	woman_facepalming	doh cringe sigh
+1	1	🤦‍♂️	man facepalming	man_facepalming	doh cringe sigh
+1	1	🤷	person shrugging	shrug	idk dunno whatever
+1	1	🤷‍♀️	woman shrugging	woman_shrugging	idk dunno whatever
+1	1	🤷‍♂️	man shrugging	man_shrugging	idk dunno whatever
+1	1	👮	police officer	cop	police law officer
+1	1	👷	construction worker	construction_worker	build helmet work
+1	1	🕵️	detective	detective	spy investigate clue
+1	1	👩‍💻	woman technologist	woman_technologist	dev coder engineer laptop
+1	1	👨‍💻	man technologist	man_technologist	dev coder engineer laptop
+1	1	👩‍🔬	woman scientist	woman_scientist	lab research science
+1	1	👨‍🔬	man scientist	man_scientist	lab research science
+1	1	👩‍🎨	woman artist	woman_artist	paint draw art
+1	1	👨‍🎨	man artist	man_artist	paint draw art
+1	1	👩‍🚀	woman astronaut	woman_astronaut	space rocket nasa
+1	1	👨‍🚀	man astronaut	man_astronaut	space rocket nasa
+1	1	🧙	mage	mage	wizard magic sorcery
+1	1	🦸	superhero	superhero	hero cape power
+1	1	💃	woman dancing	dancer	dance party salsa
+1	1	🕺	man dancing	man_dancing	dance party disco
+1	1	🏃	person running	runner	run jog sprint fast
+1	1	🚶	person walking	walking	walk stroll step
+1	1	🧘	person in lotus position	lotus_position	yoga meditate zen
+1	1	🏋️	person lifting weights	weight_lifter	gym workout strong
+1	1	🚴	person biking	bicyclist	bike cycle sport
+1	1	🏊	person swimming	swimmer	swim pool water
+1	1	🧗	person climbing	climbing	climb boulder rock
+1	0	🫂	people hugging	people_hugging	hug comfort care
+1	0	👥	busts in silhouette	busts_in_silhouette	users group team
+1	0	👤	bust in silhouette	bust_in_silhouette	user profile account
+
+# 2: Animals & Nature
+2	0	🐶	dog face	dog	puppy pet woof
+2	0	🐱	cat face	cat	kitty pet meow
+2	0	🐭	mouse face	mouse	rat rodent
+2	0	🐹	hamster	hamster	pet rodent cute
+2	0	🐰	rabbit face	rabbit	bunny pet ears
+2	0	🦊	fox	fox_face	clever wild animal
+2	0	🐻	bear	bear	grizzly wild animal
+2	0	🐼	panda	panda_face	bamboo bear cute
+2	0	🐨	koala	koala	australia cute bear
+2	0	🐯	tiger face	tiger	cat wild stripes
+2	0	🦁	lion	lion	king cat wild
+2	0	🐮	cow face	cow	moo farm milk
+2	0	🐷	pig face	pig	oink farm pork
+2	0	🐸	frog	frog	ribbit toad green
+2	0	🐵	monkey face	monkey_face	banana ape primate
+2	0	🙈	see-no-evil monkey	see_no_evil	hide shy oops
+2	0	🙉	hear-no-evil monkey	hear_no_evil	ignore deaf
+2	0	🙊	speak-no-evil monkey	speak_no_evil	secret oops quiet
+2	0	🐔	chicken	chicken	hen farm bird
+2	0	🐧	penguin	penguin	linux tux bird cold
+2	0	🐦	bird	bird	tweet fly feather
+2	0	🐤	baby chick	baby_chick	bird cute yellow
+2	0	🦆	duck	duck	quack bird pond
+2	0	🦅	eagle	eagle	bird fly freedom
+2	0	🦉	owl	owl	wise night bird
+2	0	🦇	bat	bat	night vampire cave
+2	0	🐺	wolf	wolf	howl pack wild
+2	0	🐴	horse face	horse	pony ride farm
+2	0	🦄	unicorn	unicorn	magic rainbow horn
+2	0	🐝	honeybee	bee honeybee	buzz honey insect
+2	0	🐛	bug	bug	insect caterpillar software
+2	0	🦋	butterfly	butterfly	insect wings pretty
+2	0	🐌	snail	snail	slow shell slime
+2	0	🐞	lady beetle	beetle ladybug	bug insect spot
+2	0	🐜	ant	ant	insect colony
+2	0	🐢	turtle	turtle	slow shell tortoise
+2	0	🐍	snake	snake	python reptile hiss
+2	0	🦖	T-Rex	t-rex	dinosaur dino extinct
+2	0	🐙	octopus	octopus	tentacles sea ocean
+2	0	🦀	crab	crab	rust ferris sea beach
+2	0	🐠	tropical fish	tropical_fish	ocean swim aquarium
+2	0	🐟	fish	fish	ocean swim food
+2	0	🐬	dolphin	dolphin	ocean smart swim
+2	0	🐳	spouting whale	whale	ocean big docker
+2	0	🦈	shark	shark	ocean fin jaws
+2	0	🐘	elephant	elephant	trunk big memory
+2	0	🦒	giraffe	giraffe	tall spots safari
+2	0	🦘	kangaroo	kangaroo	australia jump pouch
+2	0	🐕	dog	dog2	pet bark animal
+2	0	🐈	cat	cat2	pet meow animal
+2	0	🐇	rabbit	rabbit2	bunny hop
+2	0	🦝	raccoon	raccoon	trash panda mask
+2	0	🦥	sloth	sloth	slow lazy chill
+2	0	🦔	hedgehog	hedgehog	spiky sonic cute
+2	0	🌵	cactus	cactus	desert plant spiky
+2	0	🌲	evergreen tree	evergreen_tree	pine forest nature
+2	0	🌳	deciduous tree	deciduous_tree	tree park forest
+2	0	🌴	palm tree	palm_tree	beach tropical island
+2	0	🌱	seedling	seedling	sprout plant grow
+2	0	🌿	herb	herb	leaf plant green
+2	0	🍀	four leaf clover	four_leaf_clover	luck irish green
+2	0	🍁	maple leaf	maple_leaf	autumn canada fall
+2	0	🍂	fallen leaf	fallen_leaf	autumn fall leaves
+2	0	🌸	cherry blossom	cherry_blossom	flower spring pink sakura
+2	0	🌺	hibiscus	hibiscus	flower tropical
+2	0	🌻	sunflower	sunflower	flower yellow sun
+2	0	🌹	rose	rose	flower love red
+2	0	🌷	tulip	tulip	flower spring
+2	0	🍄	mushroom	mushroom	fungus toadstool
+2	0	🌍	globe showing Europe-Africa	earth_africa	world planet earth
+2	0	🌎	globe showing Americas	earth_americas	world planet earth
+2	0	🌏	globe showing Asia-Australia	earth_asia	world planet earth
+2	0	🌕	full moon	full_moon	night space moon
+2	0	🌙	crescent moon	crescent_moon	night sleep moon
+2	0	⭐	star	star	favorite rating night
+2	0	🌟	glowing star	star2	sparkle shine bright
+2	0	✨	sparkles	sparkles	magic shine clean new
+2	0	☀️	sun	sunny	bright hot weather
+2	0	⛅	sun behind cloud	partly_sunny	weather cloudy
+2	0	☁️	cloud	cloud	weather sky rain
+2	0	🌧️	cloud with rain	rain_cloud	weather rain wet
+2	0	⛈️	cloud with lightning and rain	thunder_cloud_and_rain	storm weather thunder
+2	0	❄️	snowflake	snowflake	cold winter ice snow
+2	0	🔥	fire	fire	hot lit flame burn
+2	0	💧	droplet	droplet	water tear drop
+2	0	🌊	water wave	ocean	sea surf beach wave
+
+# 3: Food & Drink
+3	0	🍏	green apple	green_apple	fruit healthy sour
+3	0	🍎	red apple	apple	fruit healthy mac
+3	0	🍐	pear	pear	fruit green
+3	0	🍊	tangerine	tangerine orange	fruit citrus
+3	0	🍋	lemon	lemon	fruit sour citrus
+3	0	🍌	banana	banana	fruit yellow peel
+3	0	🍉	watermelon	watermelon	fruit summer melon
+3	0	🍇	grapes	grapes	fruit wine purple
+3	0	🍓	strawberry	strawberry	fruit berry red
+3	0	🫐	blueberries	blueberries	fruit berry blue
+3	0	🍒	cherries	cherries	fruit red pair
+3	0	🍑	peach	peach	fruit juicy
+3	0	🥭	mango	mango	fruit tropical
+3	0	🍍	pineapple	pineapple	fruit tropical
+3	0	🥥	coconut	coconut	fruit tropical palm
+3	0	🥝	kiwi fruit	kiwi_fruit	fruit green
+3	0	🍅	tomato	tomato	vegetable red sauce
+3	0	🥑	avocado	avocado	guac green healthy
+3	0	🥦	broccoli	broccoli	vegetable green
+3	0	🌶️	hot pepper	hot_pepper	spicy chili jalapeno
+3	0	🌽	ear of corn	corn	maize vegetable yellow
+3	0	🥕	carrot	carrot	vegetable orange
+3	0	🥔	potato	potato	vegetable starch
+3	0	🥐	croissant	croissant	bread french pastry
+3	0	🍞	bread	bread	loaf toast carbs
+3	0	🧀	cheese wedge	cheese	dairy cheddar
+3	0	🥚	egg	egg	breakfast protein
+3	0	🍳	cooking	fried_egg	breakfast pan egg
+3	0	🥞	pancakes	pancakes	breakfast syrup stack
+3	0	🥓	bacon	bacon	breakfast meat crispy
+3	0	🍔	hamburger	hamburger	burger fastfood meat
+3	0	🍟	french fries	fries	chips fastfood potato
+3	0	🍕	pizza	pizza	slice cheese pepperoni
+3	0	🌮	taco	taco	mexican food shell
+3	0	🌯	burrito	burrito	mexican wrap food
+3	0	🥗	green salad	green_salad	healthy lettuce bowl
+3	0	🍝	spaghetti	spaghetti	pasta italian noodles
+3	0	🍜	steaming bowl	ramen	noodles soup asian
+3	0	🍣	sushi	sushi	japanese fish rice
+3	0	🍱	bento box	bento	japanese lunch box
+3	0	🥟	dumpling	dumpling	gyoza dimsum
+3	0	🍚	cooked rice	rice	bowl grain asian
+3	0	🍰	shortcake	cake	dessert sweet slice
+3	0	🎂	birthday cake	birthday	party celebrate dessert
+3	0	🧁	cupcake	cupcake	dessert sweet muffin
+3	0	🍫	chocolate bar	chocolate_bar	sweet candy cocoa
+3	0	🍩	doughnut	donut doughnut	sweet breakfast pastry
+3	0	🍪	cookie	cookie	sweet snack browser
+3	0	☕	hot beverage	coffee	tea cafe espresso morning
+3	0	🍵	teacup without handle	tea	green matcha hot
+3	0	🥤	cup with straw	cup_with_straw	soda drink juice
+3	0	🍺	beer mug	beer	drink pub ale lager
+3	0	🍻	clinking beer mugs	beers	cheers pub toast
+3	0	🥂	clinking glasses	champagne_glass	cheers toast celebrate
+3	0	🍷	wine glass	wine_glass	drink red alcohol
+3	0	🍸	cocktail glass	cocktail	martini drink bar
+3	0	🍾	bottle with popping cork	champagne	celebrate party drink
+
+# 4: Travel & Places
+4	0	🚗	automobile	car red_car	drive vehicle auto
+4	0	🚕	taxi	taxi	cab ride yellow
+4	0	🚌	bus	bus	transit public commute
+4	0	🏎️	racing car	racing_car	fast f1 speed
+4	0	🚓	police car	police_car	cop siren patrol
+4	0	🚑	ambulance	ambulance	emergency medical hospital
+4	0	🚒	fire engine	fire_engine	firetruck emergency
+4	0	🚚	delivery truck	truck	shipping cargo box
+4	0	🏍️	motorcycle	motorcycle	bike speed moto
+4	0	🚲	bicycle	bike	cycle ride pedal
+4	0	🚨	police car light	rotating_light	alert siren alarm
+4	0	🚄	high-speed train	bullettrain_side	rail transit fast
+4	0	🚇	metro	metro	subway underground train
+4	0	✈️	airplane	airplane	flight travel fly
+4	0	🛫	airplane departure	airplane_departure	takeoff flight travel
+4	0	🛬	airplane arrival	airplane_arriving	landing flight travel
+4	0	🚀	rocket	rocket	launch space ship deploy
+4	0	🛸	flying saucer	flying_saucer	ufo alien space
+4	0	🚁	helicopter	helicopter	chopper fly
+4	0	⛵	sailboat	boat sailboat	sea wind yacht
+4	0	🚢	ship	ship	cruise ocean boat
+4	0	⚓	anchor	anchor	sea harbor dock
+4	0	⛽	fuel pump	fuelpump	gas station petrol
+4	0	🚦	vertical traffic light	vertical_traffic_light	signal stop go
+4	0	🚧	construction	construction	wip roadwork barrier
+4	0	🗺️	world map	world_map	travel geography atlas
+4	0	🧭	compass	compass	navigate direction north
+4	0	🏔️	snow-capped mountain	mountain_snow	peak hike alps
+4	0	🌋	volcano	volcano	lava eruption mountain
+4	0	🏕️	camping	camping	tent outdoor nature
+4	0	🏖️	beach with umbrella	beach_umbrella	vacation sand sea
+4	0	🏝️	desert island	desert_island	tropical vacation
+4	0	🏟️	stadium	stadium	sports concert arena
+4	0	🏛️	classical building	classical_building	museum bank court
+4	0	🏠	house	house	home building
+4	0	🏡	house with garden	house_with_garden	home yard
+4	0	🏢	office building	office	work city tower
+4	0	🏥	hospital	hospital	medical health doctor
+4	0	🏦	bank	bank	money finance building
+4	0	🏨	hotel	hotel	travel stay sleep
+4	0	🏫	school	school	education learn
+4	0	🏭	factory	factory	industry manufacture
+4	0	🏰	castle	european_castle	medieval fortress
+4	0	🌅	sunrise	sunrise	morning sun dawn
+4	0	🌠	shooting star	stars	wish night space
+4	0	🎆	fireworks	fireworks	celebrate newyear spark
+4	0	🌃	night with stars	night_with_stars	city evening
+4	0	🌉	bridge at night	bridge_at_night	city river
+
+# 5: Activities & Events
+5	0	⚽	soccer ball	soccer	football sport goal
+5	0	🏀	basketball	basketball	sport hoop ball
+5	0	🏈	american football	football	sport nfl ball
+5	0	⚾	baseball	baseball	sport ball bat
+5	0	🎾	tennis	tennis	sport racket ball
+5	0	🏐	volleyball	volleyball	sport beach ball
+5	0	🎱	pool 8 ball	8ball	billiards game pool
+5	0	🏓	ping pong	ping_pong	table tennis paddle
+5	0	⛳	flag in hole	golf	sport course tee
+5	0	🥊	boxing glove	boxing_glove	fight punch sport
+5	0	🎿	skis	ski	snow winter sport
+5	0	🎯	bullseye	dart	target goal aim hit
+5	0	🎳	bowling	bowling	strike pins game
+5	0	🎮	video game	video_game	controller gaming play
+5	0	🕹️	joystick	joystick	arcade game retro
+5	0	🎲	game die	game_die	dice random boardgame
+5	0	🧩	puzzle piece	jigsaw	puzzle fit jigsaw
+5	0	♟️	chess pawn	chess_pawn	boardgame strategy
+5	0	🎭	performing arts	performing_arts	theater drama masks
+5	0	🎨	artist palette	art	paint draw design color
+5	0	🎼	musical score	musical_score	music notes sheet
+5	0	🎵	musical note	musical_note	music song sound
+5	0	🎶	musical notes	notes	music song melody
+5	0	🎤	microphone	microphone	sing karaoke audio
+5	0	🎧	headphone	headphones	music audio listen
+5	0	🎸	guitar	guitar	rock music band
+5	0	🎹	musical keyboard	musical_keyboard	piano synth music
+5	0	🥁	drum	drum	beat percussion music
+5	0	🎬	clapper board	clapper	movie film action
+5	0	🏆	trophy	trophy	win award prize champion
+5	0	🥇	1st place medal	1st_place_medal	gold win first
+5	0	🥈	2nd place medal	2nd_place_medal	silver second
+5	0	🥉	3rd place medal	3rd_place_medal	bronze third
+5	0	🏅	sports medal	medal_sports	award win
+5	0	🎉	party popper	tada	celebrate congrats party
+5	0	🎊	confetti ball	confetti_ball	celebrate party
+5	0	🎈	balloon	balloon	party birthday float
+5	0	🎁	wrapped gift	gift	present birthday surprise
+5	0	🎄	Christmas tree	christmas_tree	holiday xmas pine
+
+# 6: Objects & Tools
+6	0	⌚	watch	watch	time clock wrist
+6	0	📱	mobile phone	iphone	smartphone cell device
+6	0	💻	laptop	computer	pc macbook dev code
+6	0	⌨️	keyboard	keyboard	type keys input
+6	0	🖥️	desktop computer	desktop_computer	monitor screen pc
+6	0	🖨️	printer	printer	paper print office
+6	0	🖱️	computer mouse	computer_mouse	click pointer
+6	0	💾	floppy disk	floppy_disk	save storage retro
+6	0	💿	optical disk	cd	disc media audio
+6	0	📷	camera	camera	photo picture lens
+6	0	📹	video camera	video_camera	record film
+6	0	📞	telephone receiver	telephone_receiver	call phone contact
+6	0	📺	television	tv	screen broadcast video
+6	0	🎙️	studio microphone	studio_microphone	podcast record audio
+6	0	⏰	alarm clock	alarm_clock	time wake morning
+6	0	⏱️	stopwatch	stopwatch	timer speed benchmark
+6	0	⏳	hourglass not done	hourglass_flowing_sand	wait loading time
+6	0	🔋	battery	battery	power charge energy
+6	0	🔌	electric plug	electric_plug	power cable outlet
+6	0	💡	light bulb	bulb	idea bright lamp tip
+6	0	🔦	flashlight	flashlight	light torch search
+6	0	🕯️	candle	candle	light wax flame
+6	0	💰	money bag	moneybag	rich cash dollar
+6	0	💵	dollar banknote	dollar	cash money bill
+6	0	💳	credit card	credit_card	pay bank purchase
+6	0	💎	gem stone	gem	diamond jewel crystal
+6	0	⚖️	balance scale	balance_scale	justice law weight
+6	0	🔧	wrench	wrench	tool fix config settings
+6	0	🔨	hammer	hammer	tool build hit
+6	0	🛠️	hammer and wrench	hammer_and_wrench	tools build repair dev
+6	0	⚙️	gear	gear	settings config cog options
+6	0	🔗	link	link	url chain hyperlink
+6	0	⛓️	chains	chains	lock link bind
+6	0	🧲	magnet	magnet	attract physics
+6	0	💣	bomb	bomb	boom explode danger
+6	0	🛡️	shield	shield	security protect defense
+6	0	🔑	key	key	password unlock access
+6	0	🗝️	old key	old_key	unlock secret vintage
+6	0	🔒	locked	lock	security private closed
+6	0	🔓	unlocked	unlock	open security access
+6	0	🔐	locked with key	closed_lock_with_key	security encrypted auth
+6	0	📦	package	package	box shipping cargo build
+6	0	📝	memo	memo	note write edit docs
+6	0	📁	file folder	file_folder	directory files
+6	0	📂	open file folder	open_file_folder	directory files
+6	0	📅	calendar	date	schedule event day
+6	0	📈	chart increasing	chart_with_upwards_trend	graph stonks stats up
+6	0	📉	chart decreasing	chart_with_downwards_trend	graph stats down
+6	0	📊	bar chart	bar_chart	graph metrics analytics
+6	0	📋	clipboard	clipboard	paste copy list notes
+6	0	📌	pushpin	pushpin	pin tack location
+6	0	📎	paperclip	paperclip	attach file
+6	0	✂️	scissors	scissors	cut trim edit
+6	0	🗑️	wastebasket	wastebasket	trash delete bin remove
+6	0	📖	open book	book	read docs manual
+6	0	📚	books	books	library study read
+6	0	🔖	bookmark	bookmark	save tag mark
+6	0	🏷️	label	label	tag price badge
+6	0	✉️	envelope	envelope	mail email letter
+6	0	📧	e-mail	e-mail	mail message inbox
+6	0	🔍	magnifying glass tilted left	mag	search find zoom inspect
+6	0	🔎	magnifying glass tilted right	mag_right	search find zoom
+6	0	🧪	test tube	test_tube	lab experiment science test
+6	0	🔬	microscope	microscope	science lab inspect
+6	0	📡	satellite antenna	satellite	signal network radio
+6	0	🔔	bell	bell	notification alert ring
+6	0	🔕	bell with slash	no_bell	mute silent dnd
+
+# 7: Symbols
+7	0	✅	check mark button	white_check_mark	yes done ok pass
+7	0	❌	cross mark	x	no wrong fail error
+7	0	❎	cross mark button	negative_squared_cross_mark	no close cancel
+7	0	✔️	check mark	heavy_check_mark	yes ok done tick
+7	0	❓	red question mark	question	help what unknown
+7	0	❗	red exclamation mark	exclamation	alert warn important
+7	0	⚠️	warning	warning	caution alert hazard
+7	0	⛔	no entry	no_entry	stop block forbidden
+7	0	🚫	prohibited	no_entry_sign	ban forbid block
+7	0	♻️	recycling symbol	recycle	green eco reuse
+7	0	✳️	eight-spoked asterisk	eight_spoked_asterisk	star note
+7	0	❇️	sparkle	sparkle	star green shine
+7	0	🌐	globe with meridians	globe_with_meridians	web internet i18n
+7	0	ℹ️	information	information_source	info help details
+7	0	🆕	NEW button	new	fresh update release
+7	0	🆙	UP! button	up	upgrade level
+7	0	🔴	red circle	red_circle	dot stop record
+7	0	🟠	orange circle	orange_circle	dot warn
+7	0	🟡	yellow circle	yellow_circle	dot warn wait
+7	0	🟢	green circle	green_circle	dot ok online pass
+7	0	🔵	blue circle	blue_circle	dot info
+7	0	🟣	purple circle	purple_circle	dot
+7	0	⚫	black circle	black_circle	dot bullet
+7	0	⚪	white circle	white_circle	dot bullet
+7	0	🔺	red triangle pointed up	small_red_triangle	up arrow
+7	0	🔻	red triangle pointed down	small_red_triangle_down	down arrow
+7	0	🔸	small orange diamond	small_orange_diamond	diamond bullet
+7	0	🔹	small blue diamond	small_blue_diamond	diamond bullet
+7	0	➕	plus	heavy_plus_sign	add math positive
+7	0	➖	minus	heavy_minus_sign	subtract math negative
+7	0	✖️	multiply	heavy_multiplication_x	times math cross
+7	0	➗	divide	heavy_division_sign	math slash
+7	0	♾️	infinity	infinity	forever loop math
+7	0	💲	heavy dollar sign	heavy_dollar_sign	money currency usd
+7	0	€	euro sign	euro	currency money eur
+7	0	£	pound sign	pound	currency money gbp
+7	0	¥	yen sign	yen	currency money jpy
+7	0	₿	bitcoin sign	bitcoin	crypto currency btc
+7	0	±	plus-minus sign	plusminus	math approx
+7	0	≠	not equal to	neq	math logic compare
+7	0	≈	almost equal to	approx	math roughly
+7	0	≤	less-than or equal to	leq	math compare
+7	0	≥	greater-than or equal to	geq	math compare
+7	0	←	leftwards arrow	arrow_left	back prev direction
+7	0	→	rightwards arrow	arrow_right	next forward direction
+7	0	↑	upwards arrow	arrow_up	north direction
+7	0	↓	downwards arrow	arrow_down	south direction
+7	0	↔	left right arrow	left_right_arrow	horizontal resize
+7	0	↕	up down arrow	arrow_up_down	vertical resize
+7	0	↖	north west arrow	arrow_upper_left	direction
+7	0	↗	north east arrow	arrow_upper_right	external link
+7	0	↘	south east arrow	arrow_lower_right	direction
+7	0	↙	south west arrow	arrow_lower_left	direction
+7	0	🔁	repeat button	repeat	loop cycle
+7	0	🔂	repeat single button	repeat_one	loop single
+7	0	🔀	shuffle tracks button	twisted_rightwards_arrows	random mix
+7	0	▶️	play button	arrow_forward	start media video
+7	0	◀️	reverse button	arrow_backward	prev back media
+7	0	⏸️	pause button	pause_button	hold media
+7	0	⏹️	stop button	stop_button	halt media
+7	0	⏺️	record button	record_button	rec media
+7	0	©️	copyright	copyright	legal license
+7	0	®️	registered	registered	trademark legal
+7	0	™️	trade mark	tm	brand legal
+7	0	§	section sign	section	law paragraph
+7	0	•	bullet	bullet	dot list item
+7	0	★	black star	black_star	favorite rating
+7	0	☆	white star	white_star	unstarred rating
+7	0	♠️	spade suit	spades	cards poker
+7	0	♣️	club suit	clubs	cards poker
+7	0	♥️	heart suit	hearts	cards poker
+7	0	♦️	diamond suit	diamonds	cards poker
+7	0	°	degree sign	degree	angle temp temperature
+7	0	‰	per mille sign	permille	percent ratio
+
+# 8: Flags
+8	0	🏁	chequered flag	checkered_flag	finish race goal
+8	0	🚩	triangular flag	triangular_flag_on_post	redflag alert mark
+8	0	🎌	crossed flags	crossed_flags	japan festival
+8	0	🏴	black flag	black_flag	flag pirate
+8	0	🏳️	white flag	white_flag	surrender truce
+8	0	🏳️‍🌈	rainbow flag	rainbow_flag	pride lgbtq
+8	0	🏳️‍⚧️	transgender flag	transgender_flag	pride trans
+8	0	🏴‍☠️	pirate flag	pirate_flag	jolly roger ahoy
+8	0	🇺🇸	flag: United States	us	usa america
+8	0	🇬🇧	flag: United Kingdom	gb uk	britain england
+8	0	🇫🇷	flag: France	fr	france french
+8	0	🇩🇪	flag: Germany	de	germany deutsch
+8	0	🇯🇵	flag: Japan	jp	japan tokyo
+8	0	🇨🇦	flag: Canada	ca	canada maple
+8	0	🇦🇺	flag: Australia	au	australia aussie
+8	0	🇮🇹	flag: Italy	it	italy rome
+8	0	🇪🇸	flag: Spain	es	spain madrid
+8	0	🇵🇹	flag: Portugal	pt	portugal lisbon
+8	0	🇳🇱	flag: Netherlands	nl	holland dutch
+8	0	🇧🇪	flag: Belgium	be	belgium brussels
+8	0	🇨🇭	flag: Switzerland	ch	swiss zurich
+8	0	🇸🇪	flag: Sweden	se	sweden stockholm
+8	0	🇳🇴	flag: Norway	no	norway oslo
+8	0	🇩🇰	flag: Denmark	dk	denmark copenhagen
+8	0	🇫🇮	flag: Finland	fi	finland helsinki
+8	0	🇵🇱	flag: Poland	pl	poland warsaw
+8	0	🇺🇦	flag: Ukraine	ua	ukraine kyiv
+8	0	🇧🇷	flag: Brazil	br	brazil rio
+8	0	🇲🇽	flag: Mexico	mx	mexico
+8	0	🇦🇷	flag: Argentina	ar	argentina
+8	0	🇮🇳	flag: India	in	india delhi
+8	0	🇨🇳	flag: China	cn	china beijing
+8	0	🇰🇷	flag: South Korea	kr	korea seoul
+8	0	🇸🇬	flag: Singapore	sg	singapore
+8	0	🇪🇺	flag: European Union	eu	europe union
+
+# 9: Nerd & Dev Symbols
+9	0	⌘	place of interest sign	cmd command	mac apple super key
+9	0	⌥	option key	opt option	mac alt key
+9	0	⌃	up arrowhead	ctrl control	modifier key
+9	0	⇧	upwards white arrow	shift	modifier key capslock
+9	0	⏎	return symbol	enter return	newline key
+9	0	⌫	erase to the left	backspace	delete key
+9	0	⇥	rightwards arrow to bar	tab	indent key
+9	0	⎋	broken circle with northwest arrow	esc escape	cancel key
+9	0	␣	open box	space	whitespace key
+9	0	⏻	power symbol	power	shutdown button on off
+9	0	⚙	gear	nf_gear	cog settings config
+9	0	⚠	warning sign	nf_warn	caution alert
+9	0	✓	check mark	check	tick pass ok
+9	0	✗	ballot x	cross	fail close error
+9	0	λ	greek small letter lambda	lambda	functional lisp closure
+9	0	Σ	greek capital letter sigma	sigma	sum math
+9	0	Δ	greek capital letter delta	delta	diff change triangle
+9	0	Ω	greek capital letter omega	omega	ohm resistance
+9	0	π	greek small letter pi	pi	math circle ratio
+9	0	μ	greek small letter mu	mu	micro unit
+9	0	α	greek small letter alpha	alpha	greek math
+9	0	β	greek small letter beta	beta	greek math
+9	0	γ	greek small letter gamma	gamma	greek math
+9	0	θ	greek small letter theta	theta	angle math
+9	0	❯	heavy right-pointing angle quotation mark	prompt	shell chevron zsh starship
+9	0	❮	heavy left-pointing angle quotation mark	prompt_left	chevron back
+9	0	➜	heavy round-tipped rightwards arrow	arrow_prompt	ohmyzsh prompt
+9	0	⇒	rightwards double arrow	implies	fat arrow logic map
+9	0	⇐	leftwards double arrow	implied_by	arrow logic
+9	0	⇔	left right double arrow	iff	equivalent logic
+9	0	↳	downwards arrow with tip rightwards	reply	indent branch
+9	0	↵	downwards arrow with corner leftwards	carriage_return	enter newline
+9	0	↻	clockwise open circle arrow	refresh	reload sync
+9	0	↺	anticlockwise open circle arrow	undo	revert reset
+9	0	│	box drawings light vertical	box_v	tree pipe line
+9	0	├	box drawings light vertical and right	box_vr	tree branch
+9	0	└	box drawings light up and right	box_ur	tree end
+9	0	─	box drawings light horizontal	box_h	line rule divider
+9	0	╭	box drawings light arc down and right	box_tl	rounded corner
+9	0	╮	box drawings light arc down and left	box_tr	rounded corner
+9	0	╯	box drawings light arc up and left	box_br	rounded corner
+9	0	╰	box drawings light arc up and right	box_bl	rounded corner
+9	0	█	full block	block_full	progress bar solid
+9	0	▓	dark shade	block_dark	shade fill
+9	0	▒	medium shade	block_med	shade fill
+9	0	░	light shade	block_light	shade empty
+9	0		nerd font git branch	git_branch	vcs powerline branch
+9	0		powerline right hard divider	pl_right	powerline prompt separator
+9	0		powerline left hard divider	pl_left	powerline prompt separator
+9	0		powerline right soft divider	pl_right_soft	powerline separator
+9	0		powerline left soft divider	pl_left_soft	powerline separator
+9	0		nerd font terminal	nf_terminal	shell console bash cli
+9	0		nerd font code	nf_code	dev source brackets
+9	0		nerd font cog	nf_cog	settings gear config
+9	0		nerd font lock	nf_lock	security encrypted
+9	0		nerd font folder	nf_folder	directory files
+9	0		nerd font warning	nf_warning	alert caution
+9	0		nerd font check	nf_check	done pass ok
+9	0		nerd font close	nf_close	times error cancel
+9	0		nerd font bug	nf_bug	debug issue
+9	0		octicons git branch	oct_git_branch	git vcs branch
+9	0		octicons dot	oct_dot	status indicator
