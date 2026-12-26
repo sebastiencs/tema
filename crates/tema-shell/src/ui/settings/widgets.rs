@@ -20,6 +20,7 @@ use super::{
     DropdownId, DropdownOption, DropdownRegistry, HoverTarget, SettingsAction, SettingsSlider,
     FIRST_DROPDOWN_HIT_ID, FIRST_DROPDOWN_ICON_HIT_ID, FIRST_MODAL_HIT_ID, HIT_DROPDOWN_BACKDROP,
     HIT_DROPDOWN_CARD, HIT_DROPDOWN_LIST_SLOT, HIT_MODAL_BACKDROP, HIT_MODAL_CARD,
+    HIT_MODAL_TEXT_INPUT,
 };
 
 pub(super) fn alloc_hit(
@@ -52,6 +53,182 @@ pub(super) fn uniform_padding(v: f32) -> taffy::Rect<LengthPercentage> {
 
 pub(super) fn zero_rgba() -> Rgba {
     Rgba::new(0, 0, 0, 0)
+}
+
+pub(super) fn recessed_input_fill(bg: Rgba) -> Rgba {
+    Rgba::new(
+        (f32::from(bg.r) * 0.72).round().clamp(0.0, 255.0) as u8,
+        (f32::from(bg.g) * 0.72).round().clamp(0.0, 255.0) as u8,
+        (f32::from(bg.b) * 0.72).round().clamp(0.0, 255.0) as u8,
+        245,
+    )
+}
+
+/// Build the inner text + static accent caret bar container for a modal [`TextInput`].
+pub(super) fn modal_input_content(
+    theme: &ThemeConfig,
+    input: &TextInput,
+    placeholder: &str,
+    focused: bool,
+    masked: bool,
+    s: f32,
+) -> UiNode {
+    let caret_w = (1.5 * s).max(1.5);
+    let mut caret_bar = UiNode {
+        style: Style {
+            flex_shrink: 0.0,
+            size: Size {
+                width: Dimension::length(caret_w),
+                height: Dimension::length(15.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.highlight,
+            0.75 * s,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: None,
+        content: UiContent::Container(Vec::new()),
+    };
+
+    let children = if focused && input.is_empty() {
+        caret_bar.style.margin.right = LengthPercentageAuto::length(2.0 * s);
+        let mut nodes = vec![caret_bar];
+        if !placeholder.is_empty() {
+            nodes.push(text_node(placeholder, theme, 12.5 * s, false, theme.muted));
+        }
+        nodes
+    } else if focused {
+        let (before, after): (String, String) = if masked {
+            let total = input.text().chars().count();
+            let cur = input.cursor().min(total);
+            ("•".repeat(cur), "•".repeat(total - cur))
+        } else {
+            let (b, a) = input.split_at_cursor();
+            (b.to_string(), a.to_string())
+        };
+        let mut nodes = Vec::with_capacity(3);
+        if !before.is_empty() {
+            nodes.push(text_node(before, theme, 12.5 * s, false, theme.text));
+        }
+        nodes.push(caret_bar);
+        if !after.is_empty() {
+            nodes.push(text_node(after, theme, 12.5 * s, false, theme.text));
+        }
+        nodes
+    } else if input.is_empty() {
+        if placeholder.is_empty() {
+            Vec::new()
+        } else {
+            vec![text_node(placeholder, theme, 12.5 * s, false, theme.muted)]
+        }
+    } else {
+        let display = if masked {
+            "•".repeat(input.text().chars().count())
+        } else {
+            input.text().to_string()
+        };
+        vec![text_node(display, theme, 12.5 * s, false, theme.text)]
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            flex_shrink: 1.0,
+            min_size: Size {
+                width: LengthPercentageAuto::length(0.0),
+                height: LengthPercentageAuto::auto(),
+            },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(children),
+    }
+}
+
+/// Build a single-field focused modal text input box with recessed fill and `HIT_MODAL_TEXT_INPUT`.
+pub(super) fn modal_single_input_box(
+    theme: &ThemeConfig,
+    input: &TextInput,
+    placeholder: &str,
+    masked: bool,
+    flex_row_fill: bool,
+    s: f32,
+) -> UiNode {
+    let input_border_w = (1.5 * s).max(1.5);
+    let style = if flex_row_fill {
+        Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            flex_basis: Dimension::length(0.0),
+            min_size: Size {
+                width: LengthPercentageAuto::length(0.0),
+                height: LengthPercentageAuto::auto(),
+            },
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(38.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(12.0 * s),
+                right: LengthPercentage::length(12.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(input_border_w),
+            ..Default::default()
+        }
+    } else {
+        Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(38.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(12.0 * s),
+                right: LengthPercentage::length(12.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(input_border_w),
+            ..Default::default()
+        }
+    };
+    UiNode {
+        style,
+        background: UiBackground::RoundedRect(rounded_style(
+            recessed_input_fill(theme.background),
+            8.0 * s,
+            input_border_w,
+            theme.highlight,
+        )),
+        hit_id: Some(HIT_MODAL_TEXT_INPUT),
+        content: UiContent::Container(vec![modal_input_content(
+            theme,
+            input,
+            placeholder,
+            true,
+            masked,
+            s,
+        )]),
+    }
 }
 
 pub(super) fn rounded_style(
@@ -1617,55 +1794,7 @@ pub(super) fn build_wifi_password_modal(
     hits.insert(HIT_MODAL_BACKDROP, SettingsAction::CancelModal);
     let mut next_hit_id = FIRST_MODAL_HIT_ID;
 
-    let display_text = if show_password {
-        let (before, after) = input.split_at_cursor();
-        format!("{before}|{after}")
-    } else {
-        let total = input.text().chars().count();
-        let cur = input.cursor().min(total);
-        format!("{}|{}", "•".repeat(cur), "•".repeat(total - cur))
-    };
-
-    let input_box = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            flex_grow: 1.0,
-            flex_basis: Dimension::length(0.0),
-            min_size: Size {
-                width: LengthPercentageAuto::length(0.0),
-                height: LengthPercentageAuto::auto(),
-            },
-            box_sizing: BoxSizing::BorderBox,
-            size: Size {
-                width: Dimension::auto(),
-                height: Dimension::length(38.0 * s),
-            },
-            padding: taffy::Rect {
-                left: LengthPercentage::length(12.0 * s),
-                right: LengthPercentage::length(12.0 * s),
-                top: LengthPercentage::ZERO,
-                bottom: LengthPercentage::ZERO,
-            },
-            border: uniform_padding(border_w),
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            theme.background,
-            8.0 * s,
-            border_w,
-            theme.highlight,
-        )),
-        hit_id: None,
-        content: UiContent::Container(vec![text_node(
-            display_text,
-            theme,
-            12.5 * s,
-            false,
-            theme.text,
-        )]),
-    };
+    let input_box = modal_single_input_box(theme, input, "", !show_password, true, s);
 
     let toggle_btn = pill_button(
         theme,
@@ -1918,42 +2047,7 @@ pub(super) fn build_bluetooth_pairing_modal(
             };
             card_children.push(text_node(hint, theme, 12.0 * s, false, theme.secondary_text));
 
-            let (before, after) = input.split_at_cursor();
-            let display_text = format!("{before}|{after}");
-            let input_box = UiNode {
-                style: Style {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::CENTER,
-                    box_sizing: BoxSizing::BorderBox,
-                    size: Size {
-                        width: Dimension::percent(1.0),
-                        height: Dimension::length(38.0 * s),
-                    },
-                    padding: taffy::Rect {
-                        left: LengthPercentage::length(12.0 * s),
-                        right: LengthPercentage::length(12.0 * s),
-                        top: LengthPercentage::ZERO,
-                        bottom: LengthPercentage::ZERO,
-                    },
-                    border: uniform_padding(border_w),
-                    ..Default::default()
-                },
-                background: UiBackground::RoundedRect(rounded_style(
-                    theme.background,
-                    8.0 * s,
-                    border_w,
-                    theme.highlight,
-                )),
-                hit_id: None,
-                content: UiContent::Container(vec![text_node(
-                    display_text,
-                    theme,
-                    12.5 * s,
-                    false,
-                    theme.text,
-                )]),
-            };
+            let input_box = modal_single_input_box(theme, input, "", false, false, s);
             card_children.push(input_box);
 
             let trimmed = input.text().trim();
@@ -2275,47 +2369,8 @@ pub(super) fn build_add_notification_app_modal(
     hits.insert(HIT_MODAL_BACKDROP, SettingsAction::CancelModal);
     let mut next_hit_id = FIRST_MODAL_HIT_ID;
 
-    let (display_text, text_color) = if input.is_empty() {
-        ("Application name (e.g. Firefox)".to_string(), theme.muted)
-    } else {
-        let (before, after) = input.split_at_cursor();
-        (format!("{before}|{after}"), theme.text)
-    };
-
-    let input_box = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            box_sizing: BoxSizing::BorderBox,
-            size: Size {
-                width: Dimension::percent(1.0),
-                height: Dimension::length(38.0 * s),
-            },
-            padding: taffy::Rect {
-                left: LengthPercentage::length(12.0 * s),
-                right: LengthPercentage::length(12.0 * s),
-                top: LengthPercentage::ZERO,
-                bottom: LengthPercentage::ZERO,
-            },
-            border: uniform_padding(border_w),
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            theme.background,
-            8.0 * s,
-            border_w,
-            theme.highlight,
-        )),
-        hit_id: None,
-        content: UiContent::Container(vec![text_node(
-            display_text,
-            theme,
-            12.5 * s,
-            false,
-            text_color,
-        )]),
-    };
+    let input_box =
+        modal_single_input_box(theme, input, "Application name (e.g. Firefox)", false, false, s);
 
     let cancel_btn = pill_button(
         theme,
@@ -2433,47 +2488,7 @@ pub(super) fn build_notification_sound_file_modal(
     hits.insert(HIT_MODAL_BACKDROP, SettingsAction::CancelModal);
     let mut next_hit_id = FIRST_MODAL_HIT_ID;
 
-    let (display_text, text_color) = if input.is_empty() {
-        ("/path/to/sound.ogg".to_string(), theme.muted)
-    } else {
-        let (before, after) = input.split_at_cursor();
-        (format!("{before}|{after}"), theme.text)
-    };
-
-    let input_box = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            box_sizing: BoxSizing::BorderBox,
-            size: Size {
-                width: Dimension::percent(1.0),
-                height: Dimension::length(38.0 * s),
-            },
-            padding: taffy::Rect {
-                left: LengthPercentage::length(12.0 * s),
-                right: LengthPercentage::length(12.0 * s),
-                top: LengthPercentage::ZERO,
-                bottom: LengthPercentage::ZERO,
-            },
-            border: uniform_padding(border_w),
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            theme.background,
-            8.0 * s,
-            border_w,
-            theme.highlight,
-        )),
-        hit_id: None,
-        content: UiContent::Container(vec![text_node(
-            display_text,
-            theme,
-            12.5 * s,
-            false,
-            text_color,
-        )]),
-    };
+    let input_box = modal_single_input_box(theme, input, "/path/to/sound.ogg", false, false, s);
 
     let cancel_btn = pill_button(
         theme,
@@ -2592,47 +2607,8 @@ pub(super) fn build_import_vpn_modal(
     hits.insert(HIT_MODAL_BACKDROP, SettingsAction::CancelModal);
     let mut next_hit_id = FIRST_MODAL_HIT_ID;
 
-    let (display_text, text_color) = if input.is_empty() {
-        ("/path/to/profile.conf or .ovpn".to_string(), theme.muted)
-    } else {
-        let (before, after) = input.split_at_cursor();
-        (format!("{before}|{after}"), theme.text)
-    };
-
-    let input_box = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::CENTER,
-            box_sizing: BoxSizing::BorderBox,
-            size: Size {
-                width: Dimension::percent(1.0),
-                height: Dimension::length(38.0 * s),
-            },
-            padding: taffy::Rect {
-                left: LengthPercentage::length(12.0 * s),
-                right: LengthPercentage::length(12.0 * s),
-                top: LengthPercentage::ZERO,
-                bottom: LengthPercentage::ZERO,
-            },
-            border: uniform_padding(border_w),
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            theme.background,
-            8.0 * s,
-            border_w,
-            theme.highlight,
-        )),
-        hit_id: None,
-        content: UiContent::Container(vec![text_node(
-            display_text,
-            theme,
-            12.5 * s,
-            false,
-            text_color,
-        )]),
-    };
+    let input_box =
+        modal_single_input_box(theme, input, "/path/to/profile.conf or .ovpn", false, false, s);
 
     let kind_pills = segmented_pills(
         theme,

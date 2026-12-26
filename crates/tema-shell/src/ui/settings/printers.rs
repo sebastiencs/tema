@@ -20,9 +20,9 @@ use crate::{
 use super::{
     widgets::{
         alloc_hit, card_row, grouped_card, growing_column, icon_badge, icon_leading,
-        is_action_hovered, pill_button, rounded_style, row_with_control, section_group,
-        section_header_row, setting_header, status_pill, text_node, toggle_switch, uniform_padding,
-        zero_rgba,
+        is_action_hovered, modal_input_content, pill_button, recessed_input_fill, rounded_style,
+        row_with_control, section_group, section_header_row, setting_header, status_pill,
+        text_node, toggle_switch, uniform_padding, zero_rgba,
     },
     AddPrinterField, HoverTarget, PrinterDetailsField, SettingsAction, FIRST_MODAL_BODY_HIT_ID,
     FIRST_MODAL_HIT_ID, HIT_MODAL_BACKDROP, HIT_MODAL_BODY_SLOT, HIT_MODAL_CARD,
@@ -1993,15 +1993,7 @@ fn build_labeled_text_input(
     } else {
         theme.accent
     };
-
-    let (display_text, text_color) = if is_focused {
-        let (before, after) = input.split_at_cursor();
-        (format!("{before}|{after}"), theme.text)
-    } else if input.is_empty() {
-        (placeholder.to_string(), theme.muted)
-    } else {
-        (input.text().to_string(), theme.text)
-    };
+    let input_border_w = if is_focused { (1.5 * s).max(1.5) } else { border_w };
 
     let label_node = text_node(
         label,
@@ -2027,22 +2019,23 @@ fn build_labeled_text_input(
                 top: LengthPercentage::ZERO,
                 bottom: LengthPercentage::ZERO,
             },
-            border: uniform_padding(border_w),
+            border: uniform_padding(input_border_w),
             ..Default::default()
         },
         background: UiBackground::RoundedRect(rounded_style(
-            theme.background,
+            recessed_input_fill(theme.background),
             8.0 * s,
-            border_w,
+            input_border_w,
             border_color,
         )),
         hit_id: Some(hit_id),
-        content: UiContent::Container(vec![text_node(
-            display_text,
+        content: UiContent::Container(vec![modal_input_content(
             theme,
-            12.5 * s,
+            input,
+            placeholder,
+            is_focused,
             false,
-            text_color,
+            s,
         )]),
     };
 

@@ -258,6 +258,8 @@ struct WindowState {
     view: SettingsView,
     status: SettingsStatus,
     pointer_pos: Option<(f64, f64)>,
+    pointer_enter_serial: Option<u32>,
+    last_cursor_shape: Option<u32>,
     dragging_slider: Option<SettingsSlider>,
     shm_buffers: Vec<ShmBuffer>,
     // `targets` must be declared before `swapchain` so EGLImage targets drop before GBM BOs.
@@ -282,11 +284,40 @@ impl WindowState {
             view: SettingsView::new(),
             status: SettingsStatus::default(),
             pointer_pos: None,
+            pointer_enter_serial: None,
+            last_cursor_shape: None,
             dragging_slider: None,
             shm_buffers: Vec::new(),
             targets: Vec::new(),
             swapchain,
             swapchain_generation,
+        }
+    }
+}
+
+fn settings_cursor_shape(view: &SettingsView, phys_x: f32, phys_y: f32) -> u32 {
+    if view.is_dragging_scrollbar() {
+        wp_cursor_shape_device_v1::SHAPE_GRABBING
+    } else if view.is_over_text_input(phys_x, phys_y) {
+        wp_cursor_shape_device_v1::SHAPE_TEXT
+    } else if view.is_over_interactive(phys_x, phys_y) {
+        wp_cursor_shape_device_v1::SHAPE_POINTER
+    } else {
+        wp_cursor_shape_device_v1::SHAPE_DEFAULT
+    }
+}
+
+fn update_settings_cursor_shape(
+    client: &mut WaylandClient,
+    window: &mut WindowState,
+    phys_x: f32,
+    phys_y: f32,
+) {
+    if let Some(serial) = window.pointer_enter_serial {
+        let shape = settings_cursor_shape(&window.view, phys_x, phys_y);
+        if window.last_cursor_shape != Some(shape) {
+            client.set_cursor_shape(serial, shape);
+            window.last_cursor_shape = Some(shape);
         }
     }
 }
@@ -3349,7 +3380,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                     if surface_id == ids.surface_id =>
                 {
                     window.pointer_pos = Some((x, y));
-                    client.set_cursor_shape(serial, wp_cursor_shape_device_v1::SHAPE_DEFAULT);
+                    window.pointer_enter_serial = Some(serial);
+                    window.last_cursor_shape = None;
                     let scale = effective_scale(ids.viewport_id.is_some(), window.scale_120);
                     let phys_x = x as f32 * scale;
                     let phys_y = y as f32 * scale;
@@ -3357,9 +3389,12 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                         window.dirty = true;
                         window.layout_dirty = true;
                     }
+                    update_settings_cursor_shape(&mut client, &mut window, phys_x, phys_y);
                 }
                 ShellEvent::PointerLeave { surface_id } if surface_id == ids.surface_id => {
                     window.pointer_pos = None;
+                    window.pointer_enter_serial = None;
+                    window.last_cursor_shape = None;
                     window.dragging_slider = None;
                     if window.view.end_scrollbar_drag() {
                         window.dirty = true;
@@ -3414,6 +3449,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                         window.dirty = true;
                         window.layout_dirty = true;
                     }
+                    update_settings_cursor_shape(&mut client, &mut window, phys_x, phys_y);
                 }
                 ShellEvent::PointerButton { surface_id, button, pressed } => {
                     if !pressed {
@@ -3421,6 +3457,16 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                         if window.view.end_scrollbar_drag() {
                             window.dirty = true;
                             window.layout_dirty = true;
+                            if let Some((x, y)) = window.pointer_pos {
+                                let scale =
+                                    effective_scale(ids.viewport_id.is_some(), window.scale_120);
+                                update_settings_cursor_shape(
+                                    &mut client,
+                                    &mut window,
+                                    x as f32 * scale,
+                                    y as f32 * scale,
+                                );
+                            }
                         }
                     } else if surface_id == ids.surface_id && button == wl_pointer::BTN_LEFT {
                         let Some((x, y)) = window.pointer_pos else {
@@ -3433,6 +3479,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                             window.dragging_slider = None;
                             window.dirty = true;
                             window.layout_dirty = true;
+                            update_settings_cursor_shape(&mut client, &mut window, phys_x, phys_y);
                         } else if let Some((slider, act)) = window.view.slider_at(phys_x, phys_y) {
                             window.dragging_slider = Some(slider);
                             let changed = match act {
@@ -5642,5 +5689,55 @@ mod tests {
             tema_shell::config::TemperatureUnit::Fahrenheit
         );
         assert_eq!(reloaded.weather.wind_unit, tema_shell::config::WindSpeedUnit::Mph);
+    }
+
+    #[test]
+    fn settings_cursor_shape_prioritizes_text_input_and_interactive_controls() {
+        let mut view = SettingsView::new();
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let dbus = DbusSnapshot::default();
+        let status = SettingsStatus::default();
+
+        view.open_weather_location_modal();
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+
+        let input_pt = (260..660)
+            .step_by(8)
+            .flat_map(|x| (180..460).step_by(4).map(move |y| (x as f32, y as f32)))
+            .find(|&(x, y)| view.is_over_text_input(x, y))
+            .expect("expected a point over modal text input");
+        assert_eq!(
+            settings_cursor_shape(&view, input_pt.0, input_pt.1),
+            wp_cursor_shape_device_v1::SHAPE_TEXT
+        );
+
+        let interactive_pt = (260..660)
+            .step_by(8)
+            .flat_map(|x| (180..460).step_by(4).map(move |y| (x as f32, y as f32)))
+            .find(|&(x, y)| !view.is_over_text_input(x, y) && view.is_over_interactive(x, y))
+            .expect("expected an interactive point on modal buttons");
+        assert_eq!(
+            settings_cursor_shape(&view, interactive_pt.0, interactive_pt.1),
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        );
+
+        assert_eq!(
+            settings_cursor_shape(&view, 10.0, 10.0),
+            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+        );
     }
 }

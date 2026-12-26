@@ -93,6 +93,7 @@ const HIT_MODAL_CARD: HitId = HitId(91);
 const HIT_WIFI_LIST_SLOT: HitId = HitId(95);
 const HIT_SIDEBAR_NAV_SLOT: HitId = HitId(96);
 const HIT_MODAL_BODY_SLOT: HitId = HitId(97);
+pub(super) const HIT_MODAL_TEXT_INPUT: HitId = HitId(u64::MAX - 20);
 pub(super) const HIT_AUTOSTART_INFO: HitId = HitId(98);
 pub(super) const HIT_DROPDOWN_BACKDROP: HitId = HitId(92);
 pub(super) const HIT_DROPDOWN_CARD: HitId = HitId(93);
@@ -803,6 +804,7 @@ pub struct SettingsView {
     modal: Option<SettingsModal>,
     modal_layout: LayoutOutput,
     modal_hits: HashMap<HitId, SettingsAction>,
+    modal_input_rects: Vec<RectF>,
     modal_body_rect: Option<RectF>,
     modal_body_drag_grab_y: Option<f32>,
     modal_body_layout: LayoutOutput,
@@ -880,6 +882,7 @@ impl SettingsView {
             modal: None,
             modal_layout: LayoutOutput::default(),
             modal_hits: HashMap::new(),
+            modal_input_rects: Vec::new(),
             modal_body_rect: None,
             modal_body_drag_grab_y: None,
             modal_body_layout: LayoutOutput::default(),
@@ -1470,6 +1473,7 @@ impl SettingsView {
     /// Close any open modal and clear active hover state.
     pub fn close_modal(&mut self) {
         self.modal = None;
+        self.modal_input_rects.clear();
         self.modal_scroll = 0.0;
         self.modal_body_drag_grab_y = None;
         self.hovered = None;
@@ -2537,6 +2541,7 @@ impl SettingsView {
         self.sidebar_nav_hits.clear();
         self.sidebar_max_scroll = 0.0;
         self.modal_hits.clear();
+        self.modal_input_rects.clear();
         self.modal_layout = LayoutOutput::default();
         self.modal_body_rect = None;
         self.modal_body_layout = LayoutOutput::default();
@@ -3128,6 +3133,14 @@ impl SettingsView {
                 ),
             };
             self.modal_layout = compute_layout(&modal_root, w, h, text);
+            self.modal_layout.hit_rects.retain(|hr| {
+                if hr.id == HIT_MODAL_TEXT_INPUT {
+                    self.modal_input_rects.push(hr.rect);
+                    false
+                } else {
+                    true
+                }
+            });
             if let Some(pos) = self
                 .modal_layout
                 .hit_rects
@@ -3401,6 +3414,33 @@ impl SettingsView {
         } else if !self.tooltip_layout.draw_ops.is_empty() {
             self.tooltip_layout.paint(renderer, text);
         }
+    }
+
+    /// Return `true` when `(phys_x, phys_y)` lies inside an open modal's text input box.
+    pub fn is_over_text_input(&self, phys_x: f32, phys_y: f32) -> bool {
+        if self.modal.is_none() {
+            return false;
+        }
+        if self
+            .modal_input_rects
+            .iter()
+            .any(|r| rect_contains(*r, phys_x, phys_y))
+        {
+            return true;
+        }
+        matches!(
+            self.hover_target_at(phys_x, phys_y),
+            Some(HoverTarget::Action(
+                SettingsAction::FocusAddAutostartField(_)
+                    | SettingsAction::FocusAddPrinterField(_)
+                    | SettingsAction::FocusPrinterDetailsField(_)
+            ))
+        )
+    }
+
+    /// Return `true` when `(phys_x, phys_y)` lies over an interactive control (excluding backdrops).
+    pub fn is_over_interactive(&self, phys_x: f32, phys_y: f32) -> bool {
+        self.hover_target_at(phys_x, phys_y).is_some()
     }
 
     fn hover_target_at(&self, phys_x: f32, phys_y: f32) -> Option<HoverTarget> {
@@ -11042,5 +11082,146 @@ mod tests {
         // Escape closes modal.
         assert_eq!(view.handle_key(keysyms::KEY_Escape, "", no_mods), SettingsKeyOutcome::Redraw);
         assert!(view.modal().is_none());
+    }
+
+    #[test]
+    fn modal_text_input_hit_rect_is_ibeam_only_and_excluded_from_hit_test() {
+        let mut view = SettingsView::new();
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let dbus = DbusSnapshot::default();
+        let status = SettingsStatus::default();
+
+        // WeatherLocation single-field modal uses HIT_MODAL_TEXT_INPUT.
+        view.open_weather_location_modal();
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+
+        assert_eq!(view.modal_input_rects.len(), 1);
+        assert!(
+            !view
+                .modal_layout
+                .hit_rects
+                .iter()
+                .any(|hr| hr.id == HIT_MODAL_TEXT_INPUT),
+            "HIT_MODAL_TEXT_INPUT must be extracted from modal_layout.hit_rects"
+        );
+
+        let input_rect = view.modal_input_rects[0];
+        let ix = input_rect.x + input_rect.width * 0.5;
+        let iy = input_rect.y + input_rect.height * 0.5;
+        assert!(view.is_over_text_input(ix, iy));
+        assert!(!view.is_over_interactive(ix, iy));
+
+        // Backdrop is neither text input nor interactive.
+        assert!(!view.is_over_text_input(10.0, 10.0));
+        assert!(!view.is_over_interactive(10.0, 10.0));
+
+        // Cancel button is interactive, not a text input.
+        let cancel_id = view
+            .modal_hits
+            .iter()
+            .find_map(|(id, act)| {
+                (*id != HIT_MODAL_BACKDROP && *act == SettingsAction::CancelModal).then_some(*id)
+            })
+            .expect("missing Cancel button hit");
+        let cancel_rect = view
+            .modal_layout
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == cancel_id)
+            .expect("missing Cancel button rect")
+            .rect;
+        let cx = cancel_rect.x + cancel_rect.width * 0.5;
+        let cy = cancel_rect.y + cancel_rect.height * 0.5;
+        assert!(!view.is_over_text_input(cx, cy));
+        assert!(view.is_over_interactive(cx, cy));
+
+        // Closing modal clears modal_input_rects and returns false.
+        view.close_modal();
+        assert!(view.modal_input_rects.is_empty());
+        assert!(!view.is_over_text_input(ix, iy));
+
+        // Multi-field AddAutostart modal routes via FocusAddAutostartField(_).
+        view.open_add_autostart_modal();
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        assert!(view.modal_input_rects.is_empty());
+        let field_id = view
+            .modal_hits
+            .iter()
+            .find_map(|(id, act)| {
+                (*act == SettingsAction::FocusAddAutostartField(1)).then_some(*id)
+            })
+            .expect("missing FocusAddAutostartField(1) hit");
+        let field_rect = view
+            .modal_layout
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == field_id)
+            .expect("missing FocusAddAutostartField(1) rect")
+            .rect;
+        let fx = field_rect.x + field_rect.width * 0.5;
+        let fy = field_rect.y + field_rect.height * 0.5;
+        assert!(view.is_over_text_input(fx, fy));
+        assert!(view.is_over_interactive(fx, fy));
+
+        // Multi-field scrollable AddPrinter modal routes via modal_body_layout and FocusAddPrinterField(_).
+        view.open_add_printer_modal();
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        assert!(view.modal_input_rects.is_empty());
+        let uri_id = view
+            .modal_body_hits
+            .iter()
+            .find_map(|(id, act)| {
+                (*act == SettingsAction::FocusAddPrinterField(AddPrinterField::Uri)).then_some(*id)
+            })
+            .expect("missing FocusAddPrinterField(Uri) hit");
+        let uri_rect = view
+            .modal_body_layout
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == uri_id)
+            .expect("missing FocusAddPrinterField(Uri) rect")
+            .rect;
+        let ux = uri_rect.x + uri_rect.width * 0.5;
+        let uy = uri_rect.y + uri_rect.height * 0.5;
+        assert!(view.is_over_text_input(ux, uy));
+        assert!(view.is_over_interactive(ux, uy));
     }
 }
