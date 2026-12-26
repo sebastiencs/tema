@@ -2582,6 +2582,7 @@ mod tests {
                     volume_pct: 60,
                     muted: false,
                     channels: 2,
+                    ..Default::default()
                 },
                 AudioDevice {
                     id: 11,
@@ -2591,6 +2592,7 @@ mod tests {
                     volume_pct: 80,
                     muted: false,
                     channels: 2,
+                    ..Default::default()
                 },
             ],
             sources: vec![
@@ -2602,6 +2604,7 @@ mod tests {
                     volume_pct: 100,
                     muted: false,
                     channels: 1,
+                    ..Default::default()
                 },
                 AudioDevice {
                     id: 21,
@@ -2611,9 +2614,10 @@ mod tests {
                     volume_pct: 90,
                     muted: false,
                     channels: 1,
+                    ..Default::default()
                 },
             ],
-            streams: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -2870,6 +2874,7 @@ mod tests {
             volume_pct: 70,
             muted: false,
             channels: 2,
+            ..Default::default()
         });
         audio.sources.push(AudioDevice {
             id: 22,
@@ -2879,6 +2884,7 @@ mod tests {
             volume_pct: 80,
             muted: false,
             channels: 1,
+            ..Default::default()
         });
 
         let mut dbus = sample_dbus(true, false);

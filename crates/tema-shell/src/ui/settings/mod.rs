@@ -2754,6 +2754,7 @@ mod tests {
                     volume_pct: 75,
                     muted: false,
                     channels: 2,
+                    ..Default::default()
                 },
                 AudioDevice {
                     id: 11,
@@ -2763,6 +2764,7 @@ mod tests {
                     volume_pct: 100,
                     muted: false,
                     channels: 2,
+                    ..Default::default()
                 },
             ],
             sources: vec![AudioDevice {
@@ -2773,6 +2775,7 @@ mod tests {
                 volume_pct: 80,
                 muted: true,
                 channels: 1,
+                ..Default::default()
             }],
             streams: vec![AudioDevice {
                 id: 30,
@@ -2782,7 +2785,9 @@ mod tests {
                 volume_pct: 60,
                 muted: false,
                 channels: 2,
+                ..Default::default()
             }],
+            ..Default::default()
         };
 
         view.layout(

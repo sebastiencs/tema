@@ -1540,7 +1540,6 @@ mod tests {
         let unmuted_state = AudioState {
             available: true,
             default_sink_name: Some("sink-1".to_string()),
-            default_source_name: None,
             sinks: vec![AudioDevice {
                 id: 42,
                 name: "sink-1".to_string(),
@@ -1549,9 +1548,9 @@ mod tests {
                 volume_pct: 68,
                 muted: false,
                 channels: 2,
+                ..Default::default()
             }],
-            sources: Vec::new(),
-            streams: Vec::new(),
+            ..Default::default()
         };
         assert_eq!(
             module_text_spec(
