@@ -325,6 +325,17 @@ impl IpcConnection {
             };
             return self.enqueue_or_close(&proto::encode_line(&reply));
         }
+        if let Ok(Request::SetOutputEnabled { output, enabled }) =
+            serde_json::from_str::<Request>(line)
+        {
+            let reply = match crate::output_management::set_output_enabled_transient(
+                state, dispatcher, &output, enabled,
+            ) {
+                Ok(()) => Reply::Ok(Response::Done),
+                Err(msg) => Reply::Error(msg),
+            };
+            return self.enqueue_or_close(&proto::encode_line(&reply));
+        }
         self.enqueue_or_close(&handle_line(state, line))
     }
 
@@ -480,6 +491,9 @@ pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
         Ok(Request::SetOutputMirror { .. }) => {
             Reply::Error("set_output_mirror needs a connection".to_string())
         }
+        Ok(Request::SetOutputEnabled { .. }) => {
+            Reply::Error("set_output_enabled needs a connection".to_string())
+        }
         Err(_) => Reply::Error(request_error(line)),
     };
     proto::encode_line(&reply)
@@ -532,7 +546,8 @@ fn request_error(line: &str) -> String {
         | "config_errors"
         | "create_virtual_output"
         | "remove_virtual_output"
-        | "set_output_mirror" => "malformed request".to_string(),
+        | "set_output_mirror"
+        | "set_output_enabled" => "malformed request".to_string(),
         other => format!("unknown request `{other}`"),
     }
 }
@@ -1365,5 +1380,132 @@ mod tests {
             [IpcServerAction::Refresh]
         ));
         assert_eq!(state.outputs[hdmi].mirror_of, None);
+    }
+
+    #[test]
+    fn set_output_enabled_ipc_request_disables_enables_and_rejects_last_output() {
+        let mut state = state_for_tests();
+        assert_eq!(
+            text(&handle_line(
+                &state,
+                r#"{"request":"set_output_enabled","output":"HEADLESS-1","enabled":false}"#,
+            )),
+            "{\"error\":\"set_output_enabled needs a connection\"}\n",
+        );
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"set_output_enabled"}"#)),
+            "{\"error\":\"malformed request\"}\n",
+        );
+
+        let mut dispatcher = Dispatcher::default();
+        let (out1, _) = crate::virtual_output::create_virtual_output(
+            &mut state,
+            &mut dispatcher,
+            Some("HEADLESS-1".to_string()),
+            1920,
+            1080,
+            60_000,
+            None,
+            None,
+        )
+        .unwrap();
+        let (out2, _) = crate::virtual_output::create_virtual_output(
+            &mut state,
+            &mut dispatcher,
+            Some("HEADLESS-2".to_string()),
+            1280,
+            720,
+            60_000,
+            None,
+            None,
+        )
+        .unwrap();
+        let _ = dispatcher.test_take_queued_actions::<IpcServerAction>();
+        let _ = dispatcher.test_take_queued_actions::<crate::clients::ClientManagerAction>();
+
+        let mut connection = open_connection();
+
+        // Unknown output returns an error without refreshing.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"set_output_enabled\",\"output\":\"NOPE\",\"enabled\":false}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"error\":\"unknown output `NOPE`\"}\n");
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        // Disable HEADLESS-1 transiently.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"set_output_enabled\",\"output\":\"HEADLESS-1\",\"enabled\":false}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(!state.outputs[out1].enabled);
+        assert!(state.outputs[out1].management.disabled);
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::Refresh]
+        ));
+        assert!(dispatcher
+            .test_take_queued_actions::<crate::clients::ClientManagerAction>()
+            .iter()
+            .any(|action| matches!(
+                action,
+                crate::clients::ClientManagerAction::OutputHeadsChanged
+            )));
+
+        // Disabling an already-disabled output is an idempotent no-op.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"set_output_enabled\",\"output\":\"HEADLESS-1\",\"enabled\":false}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        // Disabling the last enabled output is rejected.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"set_output_enabled\",\"output\":\"HEADLESS-2\",\"enabled\":false}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(
+            text(&connection.take_queued()),
+            "{\"error\":\"cannot disable the last enabled output\"}\n",
+        );
+        assert!(state.outputs[out2].enabled);
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        // Re-enabling HEADLESS-1 succeeds and dispatches Refresh + OutputHeadsChanged.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"set_output_enabled\",\"output\":\"HEADLESS-1\",\"enabled\":true}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(state.outputs[out1].enabled);
+        assert!(!state.outputs[out1].management.disabled);
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::Refresh]
+        ));
+        assert!(dispatcher
+            .test_take_queued_actions::<crate::clients::ClientManagerAction>()
+            .iter()
+            .any(|action| matches!(
+                action,
+                crate::clients::ClientManagerAction::OutputHeadsChanged
+            )));
     }
 }
