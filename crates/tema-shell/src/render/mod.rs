@@ -1,3 +1,4 @@
+pub mod colrv1;
 pub mod egl;
 pub mod gbm;
 pub mod scene;
