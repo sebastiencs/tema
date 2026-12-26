@@ -17,6 +17,7 @@ pub mod media_art;
 pub mod mpris;
 pub mod network;
 pub mod notifications;
+pub mod overlay_host;
 pub mod pam;
 pub mod pinentry;
 pub mod polkit;
