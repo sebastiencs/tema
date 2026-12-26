@@ -38,6 +38,7 @@ pub mod locale;
 mod mpris;
 mod network;
 mod notifications;
+pub mod permissions;
 mod polkit;
 mod printers;
 mod storage;
@@ -47,6 +48,10 @@ mod vpn;
 
 pub use {
     locale::{ImeFramework, ImeStatus, LocaleCommand, LocaleState},
+    permissions::{
+        AppPermissionEntry, PermissionCategory, PermissionCommand, PermissionDecision,
+        PermissionsState,
+    },
     polkit::{
         PolkitError, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_IFACE, POLKIT_AUTHORITY_PATH, POLKIT_DEST,
     },
@@ -90,6 +95,7 @@ pub struct DbusSnapshot {
     pub printers: PrintersState,
     pub vpn: VpnServicesState,
     pub locale: LocaleState,
+    pub permissions: PermissionsState,
 }
 
 enum RuntimeCommand {
@@ -104,6 +110,7 @@ enum RuntimeCommand {
     Printers(PrinterCommand),
     Vpn(VpnCommand),
     Locale(LocaleCommand),
+    Permissions(PermissionCommand),
     Shutdown,
 }
 
@@ -122,6 +129,7 @@ enum LoopEvent {
     UpowerDevices(Option<Result<zbus::Message, zbus::Error>>),
     PowerProfiles(Option<zbus::fdo::PropertiesChanged>),
     Storage(Option<storage::StorageLoopEvent>),
+    PermissionChanged(Option<Result<zbus::Message, zbus::Error>>),
 }
 
 /// Operating mode for [`DbusRuntime`].
@@ -154,6 +162,11 @@ impl DbusMode {
 
     /// Returns `true` when this mode runs the lazy locale & IME backend (`SettingsClient` only).
     pub fn supports_locale(self) -> bool {
+        matches!(self, Self::SettingsClient)
+    }
+
+    /// Returns `true` when this mode runs the lazy portal permission store client (`SettingsClient` only).
+    pub fn supports_permissions(self) -> bool {
         matches!(self, Self::SettingsClient)
     }
 }
@@ -382,6 +395,11 @@ impl DbusRuntime {
     pub fn send_locale(&self, cmd: LocaleCommand) {
         let _ = self.cmd_tx.try_send(RuntimeCommand::Locale(cmd));
     }
+
+    /// Queue a lazy portal permission store command (handled in `SettingsClient` mode).
+    pub fn send_permission(&self, cmd: PermissionCommand) {
+        let _ = self.cmd_tx.try_send(RuntimeCommand::Permissions(cmd));
+    }
 }
 
 impl Drop for DbusRuntime {
@@ -471,7 +489,7 @@ async fn run_dbus_loop(
             None
         }
     };
-    let session_conn = if daemon {
+    let mut session_conn = if daemon {
         match Connection::session().await {
             Ok(conn) => Some(conn),
             Err(err) => {
@@ -661,6 +679,7 @@ async fn run_dbus_loop(
         (None, None)
     };
     let mut storage_feedback_seq: u64 = 0;
+    let mut permission_stream: Option<zbus::MessageStream> = None;
 
     'main: loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -791,6 +810,17 @@ async fn run_dbus_loop(
                         locale_cmd,
                     );
                 }
+                RuntimeCommand::Permissions(perm_cmd) => {
+                    handle_permission_runtime_command(
+                        mode,
+                        &mut session_conn,
+                        &mut permission_stream,
+                        &snapshot,
+                        wakeup_write_fd.as_deref(),
+                        perm_cmd,
+                    )
+                    .await;
+                }
             }
         }
         if let Some(rx) = sni_reg_rx.as_ref() {
@@ -875,11 +905,21 @@ async fn run_dbus_loop(
                                                                     next_opt(&mut ppd_stream).await,
                                                                 )
                                                             },
-                                                            async {
-                                                                LoopEvent::Storage(
-                                                                    recv_opt(&storage_rx).await,
-                                                                )
-                                                            },
+                                                            future::or(
+                                                                async {
+                                                                    LoopEvent::Storage(
+                                                                        recv_opt(&storage_rx).await,
+                                                                    )
+                                                                },
+                                                                async {
+                                                                    LoopEvent::PermissionChanged(
+                                                                        next_opt(
+                                                                            &mut permission_stream,
+                                                                        )
+                                                                        .await,
+                                                                    )
+                                                                },
+                                                            ),
                                                         ),
                                                     ),
                                                 ),
@@ -1033,6 +1073,26 @@ async fn run_dbus_loop(
                     wakeup_write_fd.as_ref(),
                     locale_cmd,
                 );
+            }
+            LoopEvent::Cmd(Ok(RuntimeCommand::Permissions(perm_cmd))) => {
+                handle_permission_runtime_command(
+                    mode,
+                    &mut session_conn,
+                    &mut permission_stream,
+                    &snapshot,
+                    wakeup_write_fd.as_deref(),
+                    perm_cmd,
+                )
+                .await;
+            }
+            LoopEvent::PermissionChanged(None) => {
+                permission_stream = None;
+            }
+            LoopEvent::PermissionChanged(Some(Err(err))) => {
+                log::debug!("permission store signal error: {err}");
+            }
+            LoopEvent::PermissionChanged(Some(Ok(msg))) => {
+                permissions::apply_changed_signal(msg, &snapshot, wakeup_write_fd.as_deref());
             }
             LoopEvent::PolkitHelper(Ok((cookie, session_id, event))) => {
                 polkit::handle_polkit_helper_event(
@@ -1398,6 +1458,43 @@ fn dispatch_locale_command(
     }
 }
 
+async fn handle_permission_runtime_command(
+    mode: DbusMode,
+    session_conn: &mut Option<Connection>,
+    permission_stream: &mut Option<zbus::MessageStream>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    cmd: PermissionCommand,
+) {
+    if !mode.supports_permissions() {
+        log::debug!("ignoring permission command in daemon mode");
+        return;
+    }
+    if session_conn.is_none() {
+        match Connection::session().await {
+            Ok(conn) => *session_conn = Some(conn),
+            Err(err) => {
+                log::debug!("session D-Bus unavailable for permission store: {err}");
+            }
+        }
+    }
+    let Some(conn) = session_conn.as_ref() else {
+        update_snapshot(snapshot, wakeup_write_fd, |snap| {
+            let prev = snap.permissions.clone();
+            snap.permissions.initialized = true;
+            snap.permissions.available = false;
+            snap.permissions.busy = false;
+            snap.permissions.last_error = None;
+            snap.permissions != prev
+        });
+        return;
+    };
+    if permission_stream.is_none() {
+        *permission_stream = permissions::setup_changed_stream(conn).await;
+    }
+    permissions::handle_command(conn, snapshot, wakeup_write_fd, cmd).await;
+}
+
 fn unwrap_variant<'a, 'b>(mut v: &'a Variant<'b>) -> &'a Variant<'b> {
     while let Variant::Variant(inner) = v {
         v = inner.as_ref();
@@ -1499,6 +1596,7 @@ mod tests {
         assert!(snap.storage.volumes.is_empty());
         assert!(snap.storage.recent_feedback.is_empty());
         assert!(snap.gaming_batteries.is_empty());
+        assert_eq!(snap.permissions, PermissionsState::default());
     }
 
     #[test]
@@ -1963,6 +2061,13 @@ mod tests {
         assert!(DbusMode::SettingsClient.supports_locale());
         assert!(!DbusMode::Daemon.supports_locale());
         assert_eq!(DbusSnapshot::default().locale, LocaleState::default());
+    }
+
+    #[test]
+    fn dbus_mode_supports_permissions_only_in_settings_client() {
+        assert!(DbusMode::SettingsClient.supports_permissions());
+        assert!(!DbusMode::Daemon.supports_permissions());
+        assert_eq!(DbusSnapshot::default().permissions, PermissionsState::default());
     }
 
     #[test]
