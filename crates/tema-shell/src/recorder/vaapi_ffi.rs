@@ -34,6 +34,43 @@ pub const VA_ENTRYPOINT_ENC_SLICE_LP: VaEntrypoint = 8;
 pub const VA_ENTRYPOINT_VIDEO_PROC: VaEntrypoint = 10;
 
 pub const VA_CONFIG_ATTRIB_RT_FORMAT: libc::c_int = 0;
+pub const VA_CONFIG_ATTRIB_RATE_CONTROL: libc::c_int = 5;
+pub const VA_CONFIG_ATTRIB_ENC_PACKED_HEADERS: libc::c_int = 10;
+pub const VA_CONFIG_ATTRIB_ENC_MAX_REF_FRAMES: libc::c_int = 13;
+pub const VA_ATTRIB_NOT_SUPPORTED: u32 = 0x8000_0000;
+
+pub const VA_RC_NONE: u32 = 0x0000_0001;
+pub const VA_RC_CBR: u32 = 0x0000_0002;
+pub const VA_RC_VBR: u32 = 0x0000_0004;
+pub const VA_RC_CQP: u32 = 0x0000_0010;
+pub const VA_RC_ICQ: u32 = 0x0000_0040;
+
+pub const VA_ENC_PACKED_HEADER_NONE: u32 = 0x0000_0000;
+pub const VA_ENC_PACKED_HEADER_SEQUENCE: u32 = 0x0000_0001;
+pub const VA_ENC_PACKED_HEADER_PICTURE: u32 = 0x0000_0002;
+pub const VA_ENC_PACKED_HEADER_SLICE: u32 = 0x0000_0004;
+pub const VA_ENC_PACKED_HEADER_RAW_DATA: u32 = 0x0000_0010;
+
+pub const VA_ENC_PACKED_HEADER_PARAM_SEQUENCE: u32 = 1;
+pub const VA_ENC_PACKED_HEADER_PARAM_PICTURE: u32 = 2;
+pub const VA_ENC_PACKED_HEADER_PARAM_SLICE: u32 = 3;
+
+pub const VA_BUFFER_TYPE_ENC_CODED: libc::c_int = 21;
+pub const VA_BUFFER_TYPE_ENC_SEQUENCE_PARAM: libc::c_int = 22;
+pub const VA_BUFFER_TYPE_ENC_PICTURE_PARAM: libc::c_int = 23;
+pub const VA_BUFFER_TYPE_ENC_SLICE_PARAM: libc::c_int = 24;
+pub const VA_BUFFER_TYPE_ENC_PACKED_HEADER_PARAM: libc::c_int = 25;
+pub const VA_BUFFER_TYPE_ENC_PACKED_HEADER_DATA: libc::c_int = 26;
+pub const VA_BUFFER_TYPE_ENC_MISC_PARAM: libc::c_int = 27;
+
+pub const VA_ENC_MISC_PARAM_TYPE_FRAME_RATE: libc::c_int = 0;
+pub const VA_ENC_MISC_PARAM_TYPE_RATE_CONTROL: libc::c_int = 1;
+pub const VA_ENC_MISC_PARAM_TYPE_HRD: libc::c_int = 5;
+
+pub const VA_PICTURE_H264_INVALID: u32 = 0x0000_0001;
+pub const VA_PICTURE_H264_SHORT_TERM_REFERENCE: u32 = 0x0000_0008;
+
+pub const VA_CODED_BUF_STATUS_BAD_BITSTREAM: u32 = 0x0000_8000;
 
 pub const VA_RT_FORMAT_YUV420: u32 = 0x0000_0001;
 pub const VA_RT_FORMAT_RGB32: u32 = 0x0002_0000;
@@ -253,6 +290,225 @@ pub struct VaImage {
     pub num_palette_entries: i32,
     pub entry_bytes: i32,
     pub component_order: [i8; 4],
+    pub va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VaCodedBufferSegment {
+    pub size: u32,
+    pub bit_offset: u32,
+    pub status: u32,
+    pub reserved: u32,
+    pub buf: *mut libc::c_void,
+    pub next: *mut VaCodedBufferSegment,
+    pub va_reserved: [u32; 4],
+}
+
+impl Default for VaCodedBufferSegment {
+    fn default() -> Self {
+        Self {
+            size: 0,
+            bit_offset: 0,
+            status: 0,
+            reserved: 0,
+            buf: ptr::null_mut(),
+            next: ptr::null_mut(),
+            va_reserved: [0; 4],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VaEncPackedHeaderParameterBuffer {
+    pub type_: u32,
+    pub bit_length: u32,
+    pub has_emulation_bytes: u8,
+    pub va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VaEncMiscParam<T> {
+    pub type_: libc::c_int,
+    pub data: T,
+}
+
+#[allow(non_snake_case)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VaEncMiscParameterRateControl {
+    pub bits_per_second: u32,
+    pub target_percentage: u32,
+    pub window_size: u32,
+    pub initial_qp: u32,
+    pub min_qp: u32,
+    pub basic_unit_size: u32,
+    pub rc_flags: u32,
+    pub ICQ_quality_factor: u32,
+    pub max_qp: u32,
+    pub quality_factor: u32,
+    pub target_frame_size: u32,
+    pub va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VaEncMiscParameterFrameRate {
+    pub framerate: u32,
+    pub framerate_flags: u32,
+    pub va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VaEncMiscParameterHrd {
+    pub initial_buffer_fullness: u32,
+    pub buffer_size: u32,
+    pub va_reserved: [u32; 4],
+}
+
+#[allow(non_snake_case)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VaPictureH264 {
+    pub picture_id: VaSurfaceId,
+    pub frame_idx: u32,
+    pub flags: u32,
+    pub TopFieldOrderCnt: i32,
+    pub BottomFieldOrderCnt: i32,
+    pub va_reserved: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VaEncSequenceParameterBufferH264 {
+    pub seq_parameter_set_id: u8,
+    pub level_idc: u8,
+    pub intra_period: u32,
+    pub intra_idr_period: u32,
+    pub ip_period: u32,
+    pub bits_per_second: u32,
+    pub max_num_ref_frames: u32,
+    pub picture_width_in_mbs: u16,
+    pub picture_height_in_mbs: u16,
+    pub seq_fields: u32,
+    pub bit_depth_luma_minus8: u8,
+    pub bit_depth_chroma_minus8: u8,
+    pub num_ref_frames_in_pic_order_cnt_cycle: u8,
+    pub offset_for_non_ref_pic: i32,
+    pub offset_for_top_to_bottom_field: i32,
+    pub offset_for_ref_frame: [i32; 256],
+    pub frame_cropping_flag: u8,
+    pub frame_crop_left_offset: u32,
+    pub frame_crop_right_offset: u32,
+    pub frame_crop_top_offset: u32,
+    pub frame_crop_bottom_offset: u32,
+    pub vui_parameters_present_flag: u8,
+    pub vui_fields: u32,
+    pub aspect_ratio_idc: u8,
+    pub sar_width: u32,
+    pub sar_height: u32,
+    pub num_units_in_tick: u32,
+    pub time_scale: u32,
+    pub va_reserved: [u32; 4],
+}
+
+impl Default for VaEncSequenceParameterBufferH264 {
+    fn default() -> Self {
+        Self {
+            seq_parameter_set_id: 0,
+            level_idc: 0,
+            intra_period: 0,
+            intra_idr_period: 0,
+            ip_period: 0,
+            bits_per_second: 0,
+            max_num_ref_frames: 0,
+            picture_width_in_mbs: 0,
+            picture_height_in_mbs: 0,
+            seq_fields: 0,
+            bit_depth_luma_minus8: 0,
+            bit_depth_chroma_minus8: 0,
+            num_ref_frames_in_pic_order_cnt_cycle: 0,
+            offset_for_non_ref_pic: 0,
+            offset_for_top_to_bottom_field: 0,
+            offset_for_ref_frame: [0; 256],
+            frame_cropping_flag: 0,
+            frame_crop_left_offset: 0,
+            frame_crop_right_offset: 0,
+            frame_crop_top_offset: 0,
+            frame_crop_bottom_offset: 0,
+            vui_parameters_present_flag: 0,
+            vui_fields: 0,
+            aspect_ratio_idc: 0,
+            sar_width: 0,
+            sar_height: 0,
+            num_units_in_tick: 0,
+            time_scale: 0,
+            va_reserved: [0; 4],
+        }
+    }
+}
+
+#[allow(non_snake_case)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VaEncPictureParameterBufferH264 {
+    pub CurrPic: VaPictureH264,
+    pub ReferenceFrames: [VaPictureH264; 16],
+    pub coded_buf: VaBufferId,
+    pub pic_parameter_set_id: u8,
+    pub seq_parameter_set_id: u8,
+    pub last_picture: u8,
+    pub frame_num: u16,
+    pub pic_init_qp: u8,
+    pub num_ref_idx_l0_active_minus1: u8,
+    pub num_ref_idx_l1_active_minus1: u8,
+    pub chroma_qp_index_offset: i8,
+    pub second_chroma_qp_index_offset: i8,
+    pub pic_fields: u32,
+    pub va_reserved: [u32; 4],
+}
+
+#[allow(non_snake_case)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VaEncSliceParameterBufferH264 {
+    pub macroblock_address: u32,
+    pub num_macroblocks: u32,
+    pub macroblock_info: VaBufferId,
+    pub slice_type: u8,
+    pub pic_parameter_set_id: u8,
+    pub idr_pic_id: u16,
+    pub pic_order_cnt_lsb: u16,
+    pub delta_pic_order_cnt_bottom: i32,
+    pub delta_pic_order_cnt: [i32; 2],
+    pub direct_spatial_mv_pred_flag: u8,
+    pub num_ref_idx_active_override_flag: u8,
+    pub num_ref_idx_l0_active_minus1: u8,
+    pub num_ref_idx_l1_active_minus1: u8,
+    pub RefPicList0: [VaPictureH264; 32],
+    pub RefPicList1: [VaPictureH264; 32],
+    pub luma_log2_weight_denom: u8,
+    pub chroma_log2_weight_denom: u8,
+    pub luma_weight_l0_flag: u8,
+    pub luma_weight_l0: [i16; 32],
+    pub luma_offset_l0: [i16; 32],
+    pub chroma_weight_l0_flag: u8,
+    pub chroma_weight_l0: [[i16; 2]; 32],
+    pub chroma_offset_l0: [[i16; 2]; 32],
+    pub luma_weight_l1_flag: u8,
+    pub luma_weight_l1: [i16; 32],
+    pub luma_offset_l1: [i16; 32],
+    pub chroma_weight_l1_flag: u8,
+    pub chroma_weight_l1: [[i16; 2]; 32],
+    pub chroma_offset_l1: [[i16; 2]; 32],
+    pub cabac_init_idc: u8,
+    pub slice_qp_delta: i8,
+    pub disable_deblocking_filter_idc: u8,
+    pub slice_alpha_c0_offset_div2: i8,
+    pub slice_beta_offset_div2: i8,
     pub va_reserved: [u32; 4],
 }
 
@@ -596,6 +852,15 @@ mod tests {
             assert_eq!(size_of::<VaProcPipelineParameterBuffer>(), 224);
             assert_eq!(size_of::<VaImageFormat>(), 48);
             assert_eq!(size_of::<VaImage>(), 120);
+            assert_eq!(size_of::<VaCodedBufferSegment>(), 48);
+            assert_eq!(size_of::<VaEncPackedHeaderParameterBuffer>(), 28);
+            assert_eq!(size_of::<VaEncMiscParameterRateControl>(), 60);
+            assert_eq!(size_of::<VaEncMiscParameterFrameRate>(), 24);
+            assert_eq!(size_of::<VaEncMiscParameterHrd>(), 24);
+            assert_eq!(size_of::<VaPictureH264>(), 36);
+            assert_eq!(size_of::<VaEncSequenceParameterBufferH264>(), 1132);
+            assert_eq!(size_of::<VaEncPictureParameterBufferH264>(), 648);
+            assert_eq!(size_of::<VaEncSliceParameterBufferH264>(), 3140);
         }
     }
 

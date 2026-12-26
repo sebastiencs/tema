@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod capture;
+pub mod h264_bitstream;
 pub mod mux;
 pub mod pipeline;
 pub mod vaapi_ffi;

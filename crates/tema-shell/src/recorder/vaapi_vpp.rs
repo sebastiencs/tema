@@ -44,6 +44,7 @@ pub struct VaapiCapabilities {
     pub minor_version: i32,
     pub has_vpp: bool,
     pub has_h264_encode: bool,
+    pub h264_profile: Option<VaProfile>,
     pub h264_entrypoint: Option<VaEntrypoint>,
     pub supported_modifiers: Vec<u64>,
 }
@@ -74,9 +75,9 @@ impl VaapiCapabilities {
 /// Shared RAII owner keeping `VADisplay` and `_drm_fd` alive across `VaapiContext`,
 /// `VaapiSurface`, and `VaapiVpp` regardless of drop order!
 /// `Drop` calls `vaTerminate(self.display)` before `_drm_fd` is closed.
-struct VaapiDisplayInner {
-    lib: &'static VaapiLib,
-    display: VaDisplay,
+pub(crate) struct VaapiDisplayInner {
+    pub(crate) lib: &'static VaapiLib,
+    pub(crate) display: VaDisplay,
     _drm_fd: OwnedFd,
 }
 
@@ -120,6 +121,10 @@ impl VaapiSurface {
     pub fn va_fourcc(&self) -> u32 {
         self.va_fourcc
     }
+
+    pub(crate) fn display_inner(&self) -> &Arc<VaapiDisplayInner> {
+        &self.inner
+    }
 }
 
 impl Drop for VaapiSurface {
@@ -133,13 +138,13 @@ impl Drop for VaapiSurface {
     }
 }
 
-struct ConfigGuard<'a> {
-    inner: &'a VaapiDisplayInner,
-    id: VaConfigId,
+pub(crate) struct ConfigGuard<'a> {
+    pub(crate) inner: &'a VaapiDisplayInner,
+    pub(crate) id: VaConfigId,
 }
 
 impl ConfigGuard<'_> {
-    fn take(&mut self) -> VaConfigId {
+    pub(crate) fn take(&mut self) -> VaConfigId {
         std::mem::replace(&mut self.id, VA_INVALID_ID)
     }
 }
@@ -155,9 +160,9 @@ impl Drop for ConfigGuard<'_> {
     }
 }
 
-struct BufferGuard<'a> {
-    inner: &'a VaapiDisplayInner,
-    id: VaBufferId,
+pub(crate) struct BufferGuard<'a> {
+    pub(crate) inner: &'a VaapiDisplayInner,
+    pub(crate) id: VaBufferId,
 }
 
 impl Drop for BufferGuard<'_> {
@@ -187,9 +192,9 @@ impl Drop for ImageGuard<'_> {
     }
 }
 
-struct MappedBufferGuard<'a> {
-    inner: &'a VaapiDisplayInner,
-    buf_id: VaBufferId,
+pub(crate) struct MappedBufferGuard<'a> {
+    pub(crate) inner: &'a VaapiDisplayInner,
+    pub(crate) buf_id: VaBufferId,
 }
 
 impl Drop for MappedBufferGuard<'_> {
@@ -383,28 +388,28 @@ impl VaapiContext {
             query_entrypoints(lib, inner.display, max_entrypoints, VA_PROFILE_NONE);
         let has_vpp = vpp_entrypoints.contains(&VA_ENTRYPOINT_VIDEO_PROC);
 
-        let mut found_enc_slice = false;
-        let mut found_enc_slice_lp = false;
-        for h264_profile in
+        let mut enc_slice_profile: Option<VaProfile> = None;
+        let mut enc_slice_lp_profile: Option<VaProfile> = None;
+        for profile in
             [VA_PROFILE_H264_MAIN, VA_PROFILE_H264_HIGH, VA_PROFILE_H264_CONSTRAINED_BASELINE]
         {
-            if !profiles.contains(&h264_profile) {
+            if !profiles.contains(&profile) {
                 continue;
             }
-            let eps = query_entrypoints(lib, inner.display, max_entrypoints, h264_profile);
-            if eps.contains(&VA_ENTRYPOINT_ENC_SLICE) {
-                found_enc_slice = true;
+            let eps = query_entrypoints(lib, inner.display, max_entrypoints, profile);
+            if enc_slice_profile.is_none() && eps.contains(&VA_ENTRYPOINT_ENC_SLICE) {
+                enc_slice_profile = Some(profile);
             }
-            if eps.contains(&VA_ENTRYPOINT_ENC_SLICE_LP) {
-                found_enc_slice_lp = true;
+            if enc_slice_lp_profile.is_none() && eps.contains(&VA_ENTRYPOINT_ENC_SLICE_LP) {
+                enc_slice_lp_profile = Some(profile);
             }
         }
-        let h264_entrypoint = if found_enc_slice {
-            Some(VA_ENTRYPOINT_ENC_SLICE)
-        } else if found_enc_slice_lp {
-            Some(VA_ENTRYPOINT_ENC_SLICE_LP)
+        let (h264_profile, h264_entrypoint) = if let Some(profile) = enc_slice_profile {
+            (Some(profile), Some(VA_ENTRYPOINT_ENC_SLICE))
+        } else if let Some(profile) = enc_slice_lp_profile {
+            (Some(profile), Some(VA_ENTRYPOINT_ENC_SLICE_LP))
         } else {
-            None
+            (None, None)
         };
         let has_h264_encode = h264_entrypoint.is_some();
 
@@ -416,6 +421,7 @@ impl VaapiContext {
             minor_version: minor,
             has_vpp,
             has_h264_encode,
+            h264_profile,
             h264_entrypoint,
             supported_modifiers,
         };
@@ -440,6 +446,10 @@ impl VaapiContext {
 
     pub fn capabilities(&self) -> &VaapiCapabilities {
         &self.capabilities
+    }
+
+    pub(crate) fn display_inner(&self) -> &Arc<VaapiDisplayInner> {
+        &self.inner
     }
 
     pub fn capture_allowed_modifiers(&self) -> Option<Vec<u64>> {
@@ -1114,6 +1124,7 @@ mod tests {
             minor_version: 20,
             has_vpp: true,
             has_h264_encode: true,
+            h264_profile: Some(VA_PROFILE_H264_MAIN),
             h264_entrypoint: Some(VA_ENTRYPOINT_ENC_SLICE),
             supported_modifiers: vec![0x22, 0x44],
         };
