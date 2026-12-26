@@ -287,6 +287,26 @@ pub(super) struct ShadowProgram {
     pub(super) shadow_power_location: gl::Int,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DownsampleProgram {
+    pub(super) program: gl::Uint,
+    pub(super) position_location: gl::Uint,
+    pub(super) tex_location: gl::Int,
+    pub(super) src_size_location: gl::Int,
+    pub(super) dst_size_location: gl::Int,
+    pub(super) axis_location: gl::Int,
+    pub(super) filter_location: gl::Int,
+    pub(super) encode_tf_location: gl::Int,
+    pub(super) dst_bt1886_lb_over_lw: gl::Int,
+    pub(super) dst_power_exponent: gl::Int,
+}
+
+#[derive(Debug)]
+pub(super) struct SupersampleTargets {
+    pub(super) full: LinearBlendTarget,
+    pub(super) horiz: LinearBlendTarget,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(super) struct GlesTextureProgramKey {
     pub(super) pipeline: TexturePipelineKey,
@@ -316,6 +336,8 @@ pub(super) struct GlesPrograms {
     pub(super) blur: RefCell<Option<Result<BlurProgram, String>>>,
     pub(super) border: RefCell<Option<Result<BorderProgram, String>>>,
     pub(super) shadow: RefCell<Option<Result<ShadowProgram, String>>>,
+    pub(super) downsample_programs: RefCell<HashMap<u32, Result<DownsampleProgram, String>>>,
+    pub(super) supersample_targets: RefCell<Option<SupersampleTargets>>,
     pub(super) dim: RefCell<Option<Rc<GlTexture>>>,
     pub(super) blur_targets:
         RefCell<crate::render::BoundedLruCache<BlurScratchKey, BlurScratchTriple>>,
@@ -328,6 +350,8 @@ impl GlesPrograms {
             blur: RefCell::new(None),
             border: RefCell::new(None),
             shadow: RefCell::new(None),
+            downsample_programs: RefCell::new(HashMap::new()),
+            supersample_targets: RefCell::new(None),
             dim: RefCell::new(None),
             blur_targets: RefCell::new(crate::render::BoundedLruCache::new(
                 MAX_GLES_BLUR_POOL_ENTRIES,
@@ -363,6 +387,12 @@ impl GlesPrograms {
         if let Some(Ok(program)) = self.shadow.borrow_mut().take() {
             unsafe { gl::DeleteProgram(program.program) };
         }
+        for (_, program) in self.downsample_programs.borrow_mut().drain() {
+            if let Ok(program) = program {
+                unsafe { gl::DeleteProgram(program.program) };
+            }
+        }
+        self.supersample_targets.borrow_mut().take();
         self.dim.borrow_mut().take();
         self.clear_blur_targets();
     }
