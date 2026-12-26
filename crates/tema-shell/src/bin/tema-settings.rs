@@ -20,7 +20,7 @@ use tema_shell::{
     about::SystemAboutInfo,
     audio::{AudioBackend, AudioCommand, AudioState},
     bluetooth::BluetoothCommand,
-    config::{self, ConfigWatcher, ShellConfig},
+    config::{self, ConfigWatcher, NotificationAppMode, NotificationAppRule, ShellConfig},
     ctl::{default_ctl_socket_path, send_ctl_request, CtlReply, CtlRequest},
     dbus::{DbusRuntime, DbusSnapshot},
     ipc::TemaIpcClient,
@@ -529,6 +529,29 @@ fn apply_shell_action(
                 ..Default::default()
             }
         }
+        SettingsAction::SetNotificationAppRule(rule) => {
+            if config.notifications.app_rules.iter().any(|r| r == &rule) {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_app_rule_upsert: Some(rule),
+                ..Default::default()
+            }
+        }
+        SettingsAction::RemoveNotificationAppRule(name) => {
+            if !config
+                .notifications
+                .app_rules
+                .iter()
+                .any(|r| r.app_name.eq_ignore_ascii_case(name.trim()))
+            {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_app_rule_remove: Some(name),
+                ..Default::default()
+            }
+        }
         SettingsAction::SelectPage(_)
         | SettingsAction::CloseWindow
         | SettingsAction::DragWindow
@@ -596,6 +619,8 @@ fn apply_shell_action(
         | SettingsAction::SetIdleSuspend(_)
         | SettingsAction::SetDnd(_)
         | SettingsAction::SendTestNotification
+        | SettingsAction::OpenAddNotificationAppModal
+        | SettingsAction::SubmitAddNotificationApp
         | SettingsAction::SetDefaultApp { .. }
         | SettingsAction::SetNtp(_)
         | SettingsAction::SetTimezone(_) => return false,
@@ -1028,6 +1053,10 @@ fn apply_compositor_action(
         | SettingsAction::SetNotificationsShowCountdown(_)
         | SettingsAction::SetNotificationsHideBody(_)
         | SettingsAction::SetNotificationsPauseOnHover(_)
+        | SettingsAction::SetNotificationAppRule(_)
+        | SettingsAction::RemoveNotificationAppRule(_)
+        | SettingsAction::OpenAddNotificationAppModal
+        | SettingsAction::SubmitAddNotificationApp
         | SettingsAction::SetDefaultApp { .. }
         | SettingsAction::SetNtp(_)
         | SettingsAction::SetTimezone(_)
@@ -1209,6 +1238,45 @@ fn apply_setting_action(
             status,
         ),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_submit_add_notification_app(
+    window: &mut WindowState,
+    config: &mut ShellConfig,
+    compositor_ui: &mut CompositorUiData,
+    config_path: &Path,
+    tema_config_path: &Path,
+    tema_ipc: Option<&TemaIpcClient>,
+) {
+    let name = window
+        .view
+        .add_notification_app_input()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        window
+            .view
+            .set_modal_error(Some("Enter an application name".into()));
+    } else {
+        window.view.close_modal();
+        apply_setting_action(
+            SettingsAction::SetNotificationAppRule(NotificationAppRule {
+                app_name: name,
+                mode: NotificationAppMode::Silent,
+                bypass_dnd: false,
+            }),
+            config,
+            config_path,
+            compositor_ui,
+            tema_config_path,
+            tema_ipc,
+            &mut window.status,
+        );
+    }
+    window.dirty = true;
+    window.layout_dirty = true;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1421,6 +1489,13 @@ fn query_shell_dnd() -> Option<bool> {
     }
 }
 
+fn query_shell_notification_apps() -> Vec<String> {
+    match send_ctl_request(&default_ctl_socket_path(), &CtlRequest::ListNotificationApps) {
+        Ok(CtlReply::NotificationApps { apps }) => apps,
+        _ => Vec::new(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn present_window(
     client: &mut WaylandClient,
@@ -1627,6 +1702,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     let mut desktop_ui = DesktopUiData {
         dnd: query_shell_dnd(),
         default_apps: default_apps::read_default_apps(),
+        notification_apps: query_shell_notification_apps(),
     };
 
     let mut last_scroll_tick = Instant::now();
@@ -1850,6 +1926,16 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         &mut window,
                                     );
                                 }
+                                SettingsAction::SubmitAddNotificationApp => {
+                                    handle_submit_add_notification_app(
+                                        &mut window,
+                                        &mut config,
+                                        &mut compositor_ui,
+                                        &opts.config_path,
+                                        &opts.tema_config_path,
+                                        Some(&tema_ipc),
+                                    );
+                                }
                                 act => handle_wifi_action(act, &dbus, &mut window),
                             }
                             window.dirty = true;
@@ -1981,6 +2067,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         dbus.send_system(SystemCommand::RefreshDateTime);
                                     } else if page == SettingsPage::Notifications {
                                         desktop_ui.dnd = query_shell_dnd();
+                                        desktop_ui.notification_apps =
+                                            query_shell_notification_apps();
                                     } else if page == SettingsPage::DefaultApps {
                                         desktop_ui.default_apps = default_apps::read_default_apps();
                                     }
@@ -2132,6 +2220,22 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     }
                                     window.dirty = true;
                                     window.layout_dirty = true;
+                                }
+                                SettingsAction::OpenAddNotificationAppModal => {
+                                    window.view.open_add_notification_app_modal();
+                                    window.dragging_slider = None;
+                                    window.dirty = true;
+                                    window.layout_dirty = true;
+                                }
+                                SettingsAction::SubmitAddNotificationApp => {
+                                    handle_submit_add_notification_app(
+                                        &mut window,
+                                        &mut config,
+                                        &mut compositor_ui,
+                                        &opts.config_path,
+                                        &opts.tema_config_path,
+                                        Some(&tema_ipc),
+                                    );
                                 }
                                 SettingsAction::SetDefaultApp { category, desktop_id } => {
                                     match default_apps::set_default_app(category, &desktop_id) {

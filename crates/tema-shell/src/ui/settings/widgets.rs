@@ -1834,3 +1834,161 @@ pub(super) fn build_shortcut_capture_modal(
         content: UiContent::Container(vec![card]),
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_add_notification_app_modal(
+    theme: &ThemeConfig,
+    input: &TextInput,
+    error: Option<&str>,
+    hovered: Option<&HoverTarget>,
+    w: f32,
+    h: f32,
+    s: f32,
+    border_w: f32,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    hits.insert(HIT_MODAL_BACKDROP, SettingsAction::CancelModal);
+    let mut next_hit_id = FIRST_MODAL_HIT_ID;
+
+    let (display_text, text_color) = if input.is_empty() {
+        ("Application name (e.g. Firefox)".to_string(), theme.muted)
+    } else {
+        let (before, after) = input.split_at_cursor();
+        (format!("{before}|{after}"), theme.text)
+    };
+
+    let input_box = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(38.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(12.0 * s),
+                right: LengthPercentage::length(12.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.background,
+            8.0 * s,
+            border_w,
+            theme.highlight,
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(
+            display_text,
+            theme,
+            12.5 * s,
+            false,
+            text_color,
+        )]),
+    };
+
+    let cancel_btn = pill_button(
+        theme,
+        "Cancel",
+        false,
+        Some(SettingsAction::CancelModal),
+        hovered,
+        s,
+        border_w,
+        &mut next_hit_id,
+        hits,
+    );
+    let add_btn = pill_button(
+        theme,
+        "Add",
+        true,
+        Some(SettingsAction::SubmitAddNotificationApp),
+        hovered,
+        s,
+        border_w,
+        &mut next_hit_id,
+        hits,
+    );
+    let footer_row = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::FLEX_END,
+            size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+            gap: Size {
+                width: LengthPercentage::length(8.0 * s),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![cancel_btn, add_btn]),
+    };
+
+    let mut card_children = vec![
+        setting_header(
+            theme,
+            "Add Application Rule",
+            Some("Enter the notification application name"),
+            s,
+        ),
+        input_box,
+    ];
+    if let Some(err) = error {
+        card_children.push(text_node(err, theme, 11.5 * s, false, theme.danger));
+    }
+    card_children.push(footer_row);
+
+    let card = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::length(420.0 * s),
+                height: Dimension::auto(),
+            },
+            padding: uniform_padding(20.0 * s),
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(12.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            theme.surface,
+            14.0 * s,
+            border_w,
+            theme.accent,
+        )),
+        hit_id: Some(HIT_MODAL_CARD),
+        content: UiContent::Container(card_children),
+    };
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            fade_rgba(Rgba::rgb(0x07, 0x0A, 0x10), 0.62),
+            0.0,
+            0.0,
+            zero_rgba(),
+        )),
+        hit_id: Some(HIT_MODAL_BACKDROP),
+        content: UiContent::Container(vec![card]),
+    }
+}

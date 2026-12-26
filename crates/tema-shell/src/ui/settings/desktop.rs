@@ -1,12 +1,15 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, BoxSizing, Dimension, Display, FlexDirection, FlexWrap, LengthPercentage,
-    Size, Style,
+    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
+    LengthPercentage, LengthPercentageAuto, Size, Style,
 };
 
 use crate::{
-    config::{NotificationMonitor, NotificationPosition, ShellConfig, ThemeConfig},
+    config::{
+        NotificationAppMode, NotificationAppRule, NotificationMonitor, NotificationPosition,
+        ShellConfig, ThemeConfig,
+    },
     ui::layout::{HitId, UiBackground, UiContent, UiNode},
 };
 
@@ -435,7 +438,172 @@ pub(super) fn build_notifications_page(
         s,
     );
 
-    vec![interruption_section, placement_section, timing_section]
+    // Section 4 — Per-Application Rules
+    let mut app_entries: Vec<(String, Option<&NotificationAppRule>)> = Vec::new();
+    for rule in &notif.app_rules {
+        if let Some(existing) = app_entries
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case(&rule.app_name))
+        {
+            *existing = (rule.app_name.clone(), Some(rule));
+        } else {
+            app_entries.push((rule.app_name.clone(), Some(rule)));
+        }
+    }
+    for seen in &desktop.notification_apps {
+        let trimmed = seen.trim();
+        if trimmed.is_empty()
+            || app_entries
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(trimmed))
+        {
+            continue;
+        }
+        app_entries.push((trimmed.to_string(), None));
+    }
+    app_entries.sort_by(|a, b| {
+        a.0.to_ascii_lowercase()
+            .cmp(&b.0.to_ascii_lowercase())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let app_rows = if app_entries.is_empty() {
+        vec![card_row(
+            vec![text_node(
+                "No applications seen yet. Click \"+ Add App\" to add a rule.",
+                theme,
+                12.0 * s,
+                false,
+                theme.muted,
+            )],
+            s,
+        )]
+    } else {
+        app_entries
+            .into_iter()
+            .map(|(app_name, configured_rule)| {
+                let mode = configured_rule
+                    .map(|r| r.mode)
+                    .unwrap_or(NotificationAppMode::Default);
+                let bypass_dnd = configured_rule.is_some_and(|r| r.bypass_dnd);
+
+                let name_col = UiNode {
+                    style: Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        flex_grow: 1.0,
+                        flex_basis: Dimension::length(0.0),
+                        min_size: Size {
+                            width: LengthPercentageAuto::length(0.0),
+                            height: LengthPercentageAuto::auto(),
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Container(vec![text_node(
+                        &app_name,
+                        theme,
+                        13.0 * s,
+                        true,
+                        theme.text,
+                    )]),
+                };
+
+                let mode_options = [
+                    ("Default", NotificationAppMode::Default),
+                    ("Silent", NotificationAppMode::Silent),
+                    ("Blocked", NotificationAppMode::Blocked),
+                ]
+                .map(|(label, target)| {
+                    (
+                        label,
+                        mode == target,
+                        SettingsAction::SetNotificationAppRule(NotificationAppRule {
+                            app_name: app_name.clone(),
+                            mode: target,
+                            bypass_dnd,
+                        }),
+                    )
+                });
+                let mut controls = vec![segmented_pills(
+                    theme,
+                    &mode_options,
+                    hovered,
+                    s,
+                    border_w,
+                    next_hit_id,
+                    hits,
+                )];
+                if mode == NotificationAppMode::Default {
+                    controls.push(pill_button(
+                        theme,
+                        "Bypass DND",
+                        bypass_dnd,
+                        Some(SettingsAction::SetNotificationAppRule(NotificationAppRule {
+                            app_name: app_name.clone(),
+                            mode,
+                            bypass_dnd: !bypass_dnd,
+                        })),
+                        hovered,
+                        s,
+                        border_w,
+                        next_hit_id,
+                        hits,
+                    ));
+                }
+                if configured_rule.is_some() {
+                    controls.push(ghost_button(
+                        theme,
+                        "Reset",
+                        false,
+                        Some(SettingsAction::RemoveNotificationAppRule(app_name)),
+                        hovered,
+                        s,
+                        next_hit_id,
+                        hits,
+                    ));
+                }
+
+                let controls_row = UiNode {
+                    style: Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::CENTER,
+                        flex_shrink: 0.0,
+                        gap: Size {
+                            width: LengthPercentage::length(8.0 * s),
+                            height: LengthPercentage::ZERO,
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Container(controls),
+                };
+
+                card_row(vec![name_col, controls_row], s)
+            })
+            .collect()
+    };
+
+    let add_app_btn = ghost_button(
+        theme,
+        "+ Add App",
+        false,
+        Some(SettingsAction::OpenAddNotificationAppModal),
+        hovered,
+        s,
+        next_hit_id,
+        hits,
+    );
+    let per_app_section = section_group(
+        section_header_row(theme, "Per-Application Rules", Some(add_app_btn), s),
+        grouped_card(theme, app_rows, s, border_w),
+        s,
+    );
+
+    vec![interruption_section, placement_section, timing_section, per_app_section]
 }
 
 #[allow(clippy::too_many_arguments)]
