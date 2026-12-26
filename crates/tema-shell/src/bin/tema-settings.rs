@@ -20,7 +20,7 @@ use tema_shell::{
     about::SystemAboutInfo,
     audio::{AudioBackend, AudioCommand, AudioState},
     bluetooth::BluetoothCommand,
-    config::{self, ConfigWatcher, ShellConfig},
+    config::{self, ConfigWatcher, NotificationAppMode, NotificationAppRule, ShellConfig},
     ctl::{default_ctl_socket_path, send_ctl_request, CtlReply, CtlRequest},
     dbus::{DbusRuntime, DbusSnapshot},
     ipc::TemaIpcClient,
@@ -485,6 +485,186 @@ fn apply_shell_action(
             }
             ShellSettingsPatch { devices_notify_gamepads: Some(v), ..Default::default() }
         }
+        SettingsAction::SetNotificationsEnabled(enabled) => {
+            if config.notifications.enabled == enabled {
+                return false;
+            }
+            ShellSettingsPatch { notifications_enabled: Some(enabled), ..Default::default() }
+        }
+        SettingsAction::SetNotificationsPosition(position) => {
+            if config.notifications.position == position {
+                return false;
+            }
+            ShellSettingsPatch { notifications_position: Some(position), ..Default::default() }
+        }
+        SettingsAction::SetNotificationsMonitor(monitor) => {
+            if config.notifications.monitor == monitor {
+                return false;
+            }
+            ShellSettingsPatch { notifications_monitor: Some(monitor), ..Default::default() }
+        }
+        SettingsAction::SetNotificationsWidth(width) => {
+            if config.notifications.width == width {
+                return false;
+            }
+            ShellSettingsPatch { notifications_width: Some(width), ..Default::default() }
+        }
+        SettingsAction::SetNotificationsMaxVisible(max_visible) => {
+            if config.notifications.max_visible == max_visible {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_max_visible: Some(max_visible),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsHistoryLimit(history_limit) => {
+            if config.notifications.history_limit == history_limit {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_history_limit: Some(history_limit),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsTimeoutLowMs(timeout_low_ms) => {
+            if config.notifications.timeout_low_ms == timeout_low_ms {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_timeout_low_ms: Some(timeout_low_ms),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsTimeoutNormalMs(timeout_normal_ms) => {
+            if config.notifications.timeout_normal_ms == timeout_normal_ms {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_timeout_normal_ms: Some(timeout_normal_ms),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsCriticalBypassDnd(critical_bypass_dnd) => {
+            if config.notifications.critical_bypass_dnd == critical_bypass_dnd {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_critical_bypass_dnd: Some(critical_bypass_dnd),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsSilenceInFullscreen(silence_in_fullscreen) => {
+            if config.notifications.silence_in_fullscreen == silence_in_fullscreen {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_silence_in_fullscreen: Some(silence_in_fullscreen),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsShowCountdown(show_countdown) => {
+            if config.notifications.show_countdown == show_countdown {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_show_countdown: Some(show_countdown),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsHideBody(hide_body) => {
+            if config.notifications.hide_body == hide_body {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_hide_body: Some(hide_body),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsLockScreen(mode) => {
+            if config.notifications.lock_screen == mode {
+                return false;
+            }
+            ShellSettingsPatch { notifications_lock_screen: Some(mode), ..Default::default() }
+        }
+        SettingsAction::SetNotificationsPauseOnHover(pause_on_hover) => {
+            if config.notifications.pause_on_hover == pause_on_hover {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_pause_on_hover: Some(pause_on_hover),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsSoundEnabled(sound_enabled) => {
+            if config.notifications.sound_enabled == sound_enabled {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_sound_enabled: Some(sound_enabled),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsSoundPreset(sound_preset) => {
+            if config.notifications.sound_preset == sound_preset {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_sound_preset: Some(sound_preset),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsSoundFile(sound_file) => {
+            let normalized = sound_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let current = config
+                .notifications
+                .sound_file
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            if current == normalized {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_sound_file: Some(normalized),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationsSoundVolume(sound_volume) => {
+            if config.notifications.sound_volume == sound_volume {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_sound_volume: Some(sound_volume),
+                ..Default::default()
+            }
+        }
+        SettingsAction::SetNotificationAppRule(rule) => {
+            if config.notifications.app_rules.iter().any(|r| r == &rule) {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_app_rule_upsert: Some(rule),
+                ..Default::default()
+            }
+        }
+        SettingsAction::RemoveNotificationAppRule(name) => {
+            if !config
+                .notifications
+                .app_rules
+                .iter()
+                .any(|r| r.app_name.eq_ignore_ascii_case(name.trim()))
+            {
+                return false;
+            }
+            ShellSettingsPatch {
+                notifications_app_rule_remove: Some(name),
+                ..Default::default()
+            }
+        }
         SettingsAction::SelectPage(_)
         | SettingsAction::CloseWindow
         | SettingsAction::DragWindow
@@ -551,6 +731,12 @@ fn apply_shell_action(
         | SettingsAction::SetIdleLock(_)
         | SettingsAction::SetIdleSuspend(_)
         | SettingsAction::SetDnd(_)
+        | SettingsAction::SendTestNotification
+        | SettingsAction::OpenAddNotificationAppModal
+        | SettingsAction::SubmitAddNotificationApp
+        | SettingsAction::OpenNotificationSoundFileModal
+        | SettingsAction::SubmitNotificationSoundFile
+        | SettingsAction::PreviewNotificationSound
         | SettingsAction::SetDefaultApp { .. }
         | SettingsAction::SetNtp(_)
         | SettingsAction::SetTimezone(_)
@@ -996,6 +1182,32 @@ fn apply_compositor_action(
         | SettingsAction::SetBrightnessPct(_)
         | SettingsAction::SetPowerProfile(_)
         | SettingsAction::SetDnd(_)
+        | SettingsAction::SendTestNotification
+        | SettingsAction::SetNotificationsEnabled(_)
+        | SettingsAction::SetNotificationsPosition(_)
+        | SettingsAction::SetNotificationsMonitor(_)
+        | SettingsAction::SetNotificationsWidth(_)
+        | SettingsAction::SetNotificationsMaxVisible(_)
+        | SettingsAction::SetNotificationsHistoryLimit(_)
+        | SettingsAction::SetNotificationsTimeoutLowMs(_)
+        | SettingsAction::SetNotificationsTimeoutNormalMs(_)
+        | SettingsAction::SetNotificationsCriticalBypassDnd(_)
+        | SettingsAction::SetNotificationsSilenceInFullscreen(_)
+        | SettingsAction::SetNotificationsShowCountdown(_)
+        | SettingsAction::SetNotificationsHideBody(_)
+        | SettingsAction::SetNotificationsLockScreen(_)
+        | SettingsAction::SetNotificationsPauseOnHover(_)
+        | SettingsAction::SetNotificationsSoundEnabled(_)
+        | SettingsAction::SetNotificationsSoundPreset(_)
+        | SettingsAction::SetNotificationsSoundFile(_)
+        | SettingsAction::SetNotificationsSoundVolume(_)
+        | SettingsAction::SetNotificationAppRule(_)
+        | SettingsAction::RemoveNotificationAppRule(_)
+        | SettingsAction::OpenAddNotificationAppModal
+        | SettingsAction::SubmitAddNotificationApp
+        | SettingsAction::OpenNotificationSoundFileModal
+        | SettingsAction::SubmitNotificationSoundFile
+        | SettingsAction::PreviewNotificationSound
         | SettingsAction::SetDefaultApp { .. }
         | SettingsAction::SetNtp(_)
         | SettingsAction::SetTimezone(_)
@@ -1212,6 +1424,111 @@ fn apply_setting_action(
             status,
         ),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_submit_add_notification_app(
+    window: &mut WindowState,
+    config: &mut ShellConfig,
+    compositor_ui: &mut CompositorUiData,
+    config_path: &Path,
+    tema_config_path: &Path,
+    tema_ipc: Option<&TemaIpcClient>,
+) {
+    let name = window
+        .view
+        .add_notification_app_input()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        window
+            .view
+            .set_modal_error(Some("Enter an application name".into()));
+    } else {
+        window.view.close_modal();
+        apply_setting_action(
+            SettingsAction::SetNotificationAppRule(NotificationAppRule {
+                app_name: name,
+                mode: NotificationAppMode::Silent,
+                bypass_dnd: false,
+                sound: None,
+            }),
+            config,
+            config_path,
+            compositor_ui,
+            tema_config_path,
+            tema_ipc,
+            &mut window.status,
+        );
+    }
+    window.dirty = true;
+    window.layout_dirty = true;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_submit_notification_sound_file(
+    window: &mut WindowState,
+    config: &mut ShellConfig,
+    compositor_ui: &mut CompositorUiData,
+    config_path: &Path,
+    tema_config_path: &Path,
+    tema_ipc: Option<&TemaIpcClient>,
+) {
+    let path = window
+        .view
+        .notification_sound_file_input()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if path.is_empty() {
+        window
+            .view
+            .set_modal_error(Some("Enter an audio file path".into()));
+    } else {
+        window.view.close_modal();
+        apply_setting_action(
+            SettingsAction::SetNotificationsSoundFile(Some(path)),
+            config,
+            config_path,
+            compositor_ui,
+            tema_config_path,
+            tema_ipc,
+            &mut window.status,
+        );
+    }
+    window.dirty = true;
+    window.layout_dirty = true;
+}
+
+fn send_ctl_ack_action(
+    req: &CtlRequest,
+    ok_message: &str,
+    desktop_ui: &mut DesktopUiData,
+    window: &mut WindowState,
+) {
+    match send_ctl_request(&default_ctl_socket_path(), req) {
+        Ok(CtlReply::Ok) => {
+            window.status = SettingsStatus { message: Some(ok_message.into()), is_error: false };
+        }
+        Ok(CtlReply::Error { message }) => {
+            desktop_ui.dnd = None;
+            window.status = SettingsStatus { message: Some(message), is_error: true };
+        }
+        Ok(_) => {
+            desktop_ui.dnd = None;
+            window.status = SettingsStatus {
+                message: Some("unexpected reply from tema-shell".into()),
+                is_error: true,
+            };
+        }
+        Err(err) => {
+            desktop_ui.dnd = None;
+            window.status = SettingsStatus { message: Some(err), is_error: true };
+        }
+    }
+    window.dirty = true;
+    window.layout_dirty = true;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1569,6 +1886,13 @@ fn query_shell_dnd() -> Option<bool> {
     }
 }
 
+fn query_shell_notification_apps() -> Vec<String> {
+    match send_ctl_request(&default_ctl_socket_path(), &CtlRequest::ListNotificationApps) {
+        Ok(CtlReply::NotificationApps { apps }) => apps,
+        _ => Vec::new(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn present_window(
     client: &mut WaylandClient,
@@ -1778,6 +2102,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     let mut desktop_ui = DesktopUiData {
         dnd: query_shell_dnd(),
         default_apps: default_apps::read_default_apps(),
+        notification_apps: query_shell_notification_apps(),
     };
 
     let mut last_scroll_tick = Instant::now();
@@ -2014,6 +2339,26 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         &mut window,
                                     );
                                 }
+                                SettingsAction::SubmitAddNotificationApp => {
+                                    handle_submit_add_notification_app(
+                                        &mut window,
+                                        &mut config,
+                                        &mut compositor_ui,
+                                        &opts.config_path,
+                                        &opts.tema_config_path,
+                                        Some(&tema_ipc),
+                                    );
+                                }
+                                SettingsAction::SubmitNotificationSoundFile => {
+                                    handle_submit_notification_sound_file(
+                                        &mut window,
+                                        &mut config,
+                                        &mut compositor_ui,
+                                        &opts.config_path,
+                                        &opts.tema_config_path,
+                                        Some(&tema_ipc),
+                                    );
+                                }
                                 act @ (SettingsAction::SubmitAddPrinter
                                 | SettingsAction::SubmitPrinterOptions
                                 | SettingsAction::SubmitPrinterDetails) => {
@@ -2151,8 +2496,11 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         dbus.send_system(SystemCommand::RefreshPowerProfile);
                                     } else if page == SettingsPage::DateTime {
                                         dbus.send_system(SystemCommand::RefreshDateTime);
-                                    } else if page == SettingsPage::NotificationsApps {
+                                    } else if page == SettingsPage::Notifications {
                                         desktop_ui.dnd = query_shell_dnd();
+                                        desktop_ui.notification_apps =
+                                            query_shell_notification_apps();
+                                    } else if page == SettingsPage::DefaultApps {
                                         desktop_ui.default_apps = default_apps::read_default_apps();
                                     }
                                     window.dirty = true;
@@ -2296,6 +2644,61 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     }
                                     window.dirty = true;
                                     window.layout_dirty = true;
+                                }
+                                SettingsAction::SendTestNotification => {
+                                    send_ctl_ack_action(
+                                        &CtlRequest::SendTestNotification,
+                                        "Test notification sent",
+                                        &mut desktop_ui,
+                                        &mut window,
+                                    );
+                                }
+                                SettingsAction::PreviewNotificationSound => {
+                                    send_ctl_ack_action(
+                                        &CtlRequest::PreviewNotificationSound,
+                                        "Notification sound previewed",
+                                        &mut desktop_ui,
+                                        &mut window,
+                                    );
+                                }
+                                SettingsAction::OpenAddNotificationAppModal => {
+                                    window.view.open_add_notification_app_modal();
+                                    window.dragging_slider = None;
+                                    window.dirty = true;
+                                    window.layout_dirty = true;
+                                }
+                                SettingsAction::SubmitAddNotificationApp => {
+                                    handle_submit_add_notification_app(
+                                        &mut window,
+                                        &mut config,
+                                        &mut compositor_ui,
+                                        &opts.config_path,
+                                        &opts.tema_config_path,
+                                        Some(&tema_ipc),
+                                    );
+                                }
+                                SettingsAction::OpenNotificationSoundFileModal => {
+                                    let current = config
+                                        .notifications
+                                        .sound_file
+                                        .as_ref()
+                                        .map(|p| p.to_string_lossy().into_owned());
+                                    window
+                                        .view
+                                        .open_notification_sound_file_modal(current.as_deref());
+                                    window.dragging_slider = None;
+                                    window.dirty = true;
+                                    window.layout_dirty = true;
+                                }
+                                SettingsAction::SubmitNotificationSoundFile => {
+                                    handle_submit_notification_sound_file(
+                                        &mut window,
+                                        &mut config,
+                                        &mut compositor_ui,
+                                        &opts.config_path,
+                                        &opts.tema_config_path,
+                                        Some(&tema_ipc),
+                                    );
                                 }
                                 SettingsAction::SetDefaultApp { category, desktop_id } => {
                                     match default_apps::set_default_app(category, &desktop_id) {

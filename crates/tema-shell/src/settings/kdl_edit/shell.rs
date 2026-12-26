@@ -3,13 +3,16 @@ use std::{fs, io::ErrorKind, path::Path};
 use kdl::{KdlDocument, KdlEntry, KdlIdentifier, KdlNode, KdlNodeFormat, KdlValue};
 
 use crate::config::{
-    AnimationStyle, BarPosition, LauncherLayout, SwitcherAnimation, SwitcherStyle, ThemePreset,
+    AnimationStyle, BarPosition, LauncherLayout, LockScreenNotificationMode, NotificationAppMode,
+    NotificationAppRule, NotificationMonitor, NotificationPosition, NotificationSoundPreset,
+    SwitcherAnimation, SwitcherStyle, ThemePreset,
 };
 
 use super::{
     ast::{
-        ensure_block_node, ensure_nested_block, find_or_append_top_node, normalize_shell_key,
-        parse_doc_v2, remove_property, upsert_property, write_atomic_preserving_symlink,
+        ensure_block_node, ensure_last_node_terminated, ensure_nested_block,
+        find_or_append_top_node, normalize_shell_key, parse_doc_v2, remove_property,
+        upsert_child_scalar, upsert_property, write_atomic_preserving_symlink,
     },
     SettingsEditError,
 };
@@ -39,6 +42,28 @@ pub struct ShellSettingsPatch {
     pub devices_auto_switch_usb_audio: Option<bool>,
     pub devices_notify_mtp: Option<bool>,
     pub devices_notify_gamepads: Option<bool>,
+    pub notifications_enabled: Option<bool>,
+    pub notifications_position: Option<NotificationPosition>,
+    pub notifications_monitor: Option<NotificationMonitor>,
+    pub notifications_width: Option<u32>,
+    pub notifications_max_visible: Option<u32>,
+    pub notifications_history_limit: Option<u32>,
+    pub notifications_timeout_low_ms: Option<u32>,
+    pub notifications_timeout_normal_ms: Option<u32>,
+    pub notifications_critical_bypass_dnd: Option<bool>,
+    pub notifications_silence_in_fullscreen: Option<bool>,
+    pub notifications_show_countdown: Option<bool>,
+    pub notifications_hide_body: Option<bool>,
+    pub notifications_pause_on_hover: Option<bool>,
+    pub notifications_lock_screen: Option<LockScreenNotificationMode>,
+    pub notifications_sound_enabled: Option<bool>,
+    pub notifications_sound_preset: Option<NotificationSoundPreset>,
+    /// `None` = leave untouched; `Some(None)` = remove `sound-file` child node;
+    /// `Some(Some(path))` = set `sound-file "<path>"`.
+    pub notifications_sound_file: Option<Option<String>>,
+    pub notifications_sound_volume: Option<u32>,
+    pub notifications_app_rule_upsert: Option<NotificationAppRule>,
+    pub notifications_app_rule_remove: Option<String>,
 }
 
 fn theme_preset_str(preset: ThemePreset) -> &'static str {
@@ -86,6 +111,57 @@ fn switcher_animation_str(animation: SwitcherAnimation) -> &'static str {
         SwitcherAnimation::Glide => "glide",
         SwitcherAnimation::Both => "both",
     }
+}
+
+fn notification_position_str(pos: NotificationPosition) -> &'static str {
+    match pos {
+        NotificationPosition::Auto => "auto",
+        NotificationPosition::TopRight => "top-right",
+        NotificationPosition::TopLeft => "top-left",
+        NotificationPosition::TopCenter => "top-center",
+        NotificationPosition::BottomRight => "bottom-right",
+        NotificationPosition::BottomLeft => "bottom-left",
+        NotificationPosition::BottomCenter => "bottom-center",
+    }
+}
+
+fn notification_monitor_str(monitor: NotificationMonitor) -> &'static str {
+    match monitor {
+        NotificationMonitor::Primary => "primary",
+        NotificationMonitor::Focused => "focused",
+    }
+}
+
+fn notification_app_mode_str(mode: NotificationAppMode) -> &'static str {
+    match mode {
+        NotificationAppMode::Default => "default",
+        NotificationAppMode::Silent => "silent",
+        NotificationAppMode::Blocked => "blocked",
+    }
+}
+
+fn notification_sound_preset_str(preset: NotificationSoundPreset) -> &'static str {
+    match preset {
+        NotificationSoundPreset::Subtle => "subtle",
+        NotificationSoundPreset::Chime => "chime",
+        NotificationSoundPreset::Pop => "pop",
+        NotificationSoundPreset::Custom => "custom",
+    }
+}
+
+fn lock_screen_mode_str(mode: LockScreenNotificationMode) -> &'static str {
+    match mode {
+        LockScreenNotificationMode::Off => "off",
+        LockScreenNotificationMode::Private => "private",
+        LockScreenNotificationMode::Full => "full",
+    }
+}
+
+fn first_positional_str(node: &KdlNode) -> Option<&str> {
+    node.entries()
+        .iter()
+        .find(|e| e.name().is_none())
+        .and_then(|e| e.value().as_string())
 }
 
 fn validate_shell_patch(patch: &ShellSettingsPatch) -> Result<(), SettingsEditError> {
@@ -137,7 +213,70 @@ fn validate_shell_patch(patch: &ShellSettingsPatch) -> Result<(), SettingsEditEr
             });
         }
     }
+    for (val, field, min, max) in [
+        (patch.notifications_width, "notifications.width", 240, 600),
+        (patch.notifications_max_visible, "notifications.max-visible", 1, 8),
+        (patch.notifications_history_limit, "notifications.history-limit", 0, 200),
+        (patch.notifications_timeout_low_ms, "notifications.timeout-low-ms", 0, 60_000),
+        (patch.notifications_timeout_normal_ms, "notifications.timeout-normal-ms", 0, 60_000),
+        (patch.notifications_sound_volume, "notifications.sound-volume", 0, 100),
+    ] {
+        if let Some(v) = val {
+            if !(min..=max).contains(&v) {
+                return Err(SettingsEditError::InvalidValue {
+                    field: field.into(),
+                    message: format!("expected integer in {min}..={max}, got {v}"),
+                });
+            }
+        }
+    }
+    if let Some(Some(path)) = &patch.notifications_sound_file {
+        if path.trim().is_empty() {
+            return Err(SettingsEditError::InvalidValue {
+                field: "notifications.sound-file".into(),
+                message: "sound file path must not be empty".into(),
+            });
+        }
+    }
+    if let Some(rule) = &patch.notifications_app_rule_upsert {
+        if rule.app_name.trim().is_empty() {
+            return Err(SettingsEditError::InvalidValue {
+                field: "notifications.app".into(),
+                message: "app name must not be empty".into(),
+            });
+        }
+    }
+    if let Some(name) = &patch.notifications_app_rule_remove {
+        if name.trim().is_empty() {
+            return Err(SettingsEditError::InvalidValue {
+                field: "notifications.app".into(),
+                message: "app name must not be empty".into(),
+            });
+        }
+    }
     Ok(())
+}
+
+fn shell_patch_has_notifications(patch: &ShellSettingsPatch) -> bool {
+    patch.notifications_enabled.is_some()
+        || patch.notifications_position.is_some()
+        || patch.notifications_monitor.is_some()
+        || patch.notifications_width.is_some()
+        || patch.notifications_max_visible.is_some()
+        || patch.notifications_history_limit.is_some()
+        || patch.notifications_timeout_low_ms.is_some()
+        || patch.notifications_timeout_normal_ms.is_some()
+        || patch.notifications_critical_bypass_dnd.is_some()
+        || patch.notifications_silence_in_fullscreen.is_some()
+        || patch.notifications_show_countdown.is_some()
+        || patch.notifications_hide_body.is_some()
+        || patch.notifications_pause_on_hover.is_some()
+        || patch.notifications_lock_screen.is_some()
+        || patch.notifications_sound_enabled.is_some()
+        || patch.notifications_sound_preset.is_some()
+        || matches!(patch.notifications_sound_file, Some(Some(_)))
+        || patch.notifications_sound_volume.is_some()
+        || patch.notifications_app_rule_upsert.is_some()
 }
 
 fn shell_patch_has_upserts(patch: &ShellSettingsPatch) -> bool {
@@ -162,6 +301,7 @@ fn shell_patch_has_upserts(patch: &ShellSettingsPatch) -> bool {
         || patch.devices_auto_switch_usb_audio.is_some()
         || patch.devices_notify_mtp.is_some()
         || patch.devices_notify_gamepads.is_some()
+        || shell_patch_has_notifications(patch)
 }
 
 fn build_plain_node(name: &str, indent: &str) -> KdlNode {
@@ -452,6 +592,143 @@ fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, i
             upsert_property(node, key, KdlValue::Bool(val));
         }
     }
+
+    if shell_patch_has_notifications(patch) {
+        let notif_block = ensure_nested_block(doc, "notifications", indent);
+        let child_indent = format!("{indent}    ");
+        if let Some(enabled) = patch.notifications_enabled {
+            upsert_child_scalar(notif_block, "enabled", KdlValue::Bool(enabled), &child_indent);
+        }
+        if let Some(pos) = patch.notifications_position {
+            upsert_child_scalar(
+                notif_block,
+                "position",
+                KdlValue::String(notification_position_str(pos).into()),
+                &child_indent,
+            );
+        }
+        if let Some(monitor) = patch.notifications_monitor {
+            upsert_child_scalar(
+                notif_block,
+                "monitor",
+                KdlValue::String(notification_monitor_str(monitor).into()),
+                &child_indent,
+            );
+        }
+        for (opt, key) in [
+            (patch.notifications_width, "width"),
+            (patch.notifications_max_visible, "max-visible"),
+            (patch.notifications_history_limit, "history-limit"),
+            (patch.notifications_timeout_low_ms, "timeout-low-ms"),
+            (patch.notifications_timeout_normal_ms, "timeout-normal-ms"),
+            (patch.notifications_sound_volume, "sound-volume"),
+        ] {
+            if let Some(val) = opt {
+                upsert_child_scalar(
+                    notif_block,
+                    key,
+                    KdlValue::Integer(i128::from(val)),
+                    &child_indent,
+                );
+            }
+        }
+        for (opt, key) in [
+            (patch.notifications_critical_bypass_dnd, "critical-bypass-dnd"),
+            (patch.notifications_silence_in_fullscreen, "silence-in-fullscreen"),
+            (patch.notifications_show_countdown, "show-countdown"),
+            (patch.notifications_hide_body, "hide-body"),
+            (patch.notifications_pause_on_hover, "pause-on-hover"),
+            (patch.notifications_sound_enabled, "sound-enabled"),
+        ] {
+            if let Some(val) = opt {
+                upsert_child_scalar(notif_block, key, KdlValue::Bool(val), &child_indent);
+            }
+        }
+        if let Some(lock_screen) = patch.notifications_lock_screen {
+            upsert_child_scalar(
+                notif_block,
+                "lock-screen",
+                KdlValue::String(lock_screen_mode_str(lock_screen).into()),
+                &child_indent,
+            );
+        }
+        if let Some(preset) = patch.notifications_sound_preset {
+            upsert_child_scalar(
+                notif_block,
+                "sound-preset",
+                KdlValue::String(notification_sound_preset_str(preset).into()),
+                &child_indent,
+            );
+        }
+        if let Some(Some(path)) = &patch.notifications_sound_file {
+            upsert_child_scalar(
+                notif_block,
+                "sound-file",
+                KdlValue::String(path.trim().to_string()),
+                &child_indent,
+            );
+        }
+        if let Some(rule) = &patch.notifications_app_rule_upsert {
+            let trimmed_name = rule.app_name.trim();
+            let mode_val = KdlValue::String(notification_app_mode_str(rule.mode).into());
+            let bypass_val = KdlValue::Bool(rule.bypass_dnd);
+            if let Some(existing) = notif_block.nodes_mut().iter_mut().rev().find(|n| {
+                n.name().value() == "app"
+                    && first_positional_str(n)
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case(trimmed_name))
+            }) {
+                upsert_property(existing, "mode", mode_val);
+                upsert_property(existing, "bypass-dnd", bypass_val);
+                match rule.sound {
+                    Some(sound) => upsert_property(existing, "sound", KdlValue::Bool(sound)),
+                    None => remove_property(existing, "sound"),
+                }
+            } else {
+                ensure_last_node_terminated(notif_block);
+                let mut node = build_plain_node("app", &child_indent);
+                node.entries_mut()
+                    .push(KdlEntry::new(KdlValue::String(trimmed_name.to_string())));
+                node.entries_mut()
+                    .push(KdlEntry::new_prop(KdlIdentifier::from("mode"), mode_val));
+                node.entries_mut()
+                    .push(KdlEntry::new_prop(KdlIdentifier::from("bypass-dnd"), bypass_val));
+                if let Some(sound) = rule.sound {
+                    node.entries_mut().push(KdlEntry::new_prop(
+                        KdlIdentifier::from("sound"),
+                        KdlValue::Bool(sound),
+                    ));
+                }
+                notif_block.nodes_mut().push(node);
+            }
+        }
+    }
+
+    if matches!(patch.notifications_sound_file, Some(None)) {
+        for node in doc.nodes_mut() {
+            if normalize_shell_key(node.name().value()) == "notifications" {
+                if let Some(children) = node.children_mut() {
+                    children
+                        .nodes_mut()
+                        .retain(|child| normalize_shell_key(child.name().value()) != "sound_file");
+                }
+            }
+        }
+    }
+
+    if let Some(remove_name) = &patch.notifications_app_rule_remove {
+        let trimmed_name = remove_name.trim();
+        for node in doc.nodes_mut() {
+            if normalize_shell_key(node.name().value()) == "notifications" {
+                if let Some(children) = node.children_mut() {
+                    children.nodes_mut().retain(|child| {
+                        !(child.name().value() == "app"
+                            && first_positional_str(child)
+                                .is_some_and(|s| s.trim().eq_ignore_ascii_case(trimmed_name)))
+                    });
+                }
+            }
+        }
+    }
 }
 
 pub fn apply_shell_patch_to_str(
@@ -497,7 +774,10 @@ pub fn apply_unified_shell_patch_to_str(
     if shell_patch_has_upserts(patch) {
         let shell_block = ensure_block_node(&mut doc, "shell");
         apply_shell_patch_to_doc(shell_block, patch, "    ");
-    } else if matches!(patch.launcher_terminal, Some(None)) {
+    } else if matches!(patch.launcher_terminal, Some(None))
+        || matches!(patch.notifications_sound_file, Some(None))
+        || patch.notifications_app_rule_remove.is_some()
+    {
         for node in doc.nodes_mut() {
             if node.name().value() == "shell" {
                 if let Some(children) = node.children_mut() {

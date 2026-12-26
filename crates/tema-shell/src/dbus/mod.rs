@@ -22,7 +22,9 @@ use crate::{
     bluetooth::{BluetoothCommand, BluetoothState},
     mpris::{apply_mpris_properties, MediaCommand, MediaState, PlaybackStatus, MPRIS_PREFIX},
     network::{NetworkCommand, WifiState},
-    notifications::{InternalNotificationSpec, NotificationCommand, NotificationState},
+    notifications::{
+        InternalNotificationSpec, NotificationCommand, NotificationPolicy, NotificationState,
+    },
     polkit::{PolkitCommand, PolkitState},
     printers::{PrinterCommand, PrintersState},
     storage::{StorageCommand, StorageOpFeedback, StorageState},
@@ -150,17 +152,26 @@ pub struct DbusRuntime {
 impl DbusRuntime {
     /// Start the background D-Bus runtime in full daemon mode (used by `tema-shell`).
     pub fn start() -> Self {
-        Self::start_with_mode(DbusMode::Daemon)
+        Self::start_with_notification_policy(NotificationPolicy::default())
+    }
+
+    /// Start the background D-Bus runtime in full daemon mode with an initial [`NotificationPolicy`].
+    pub fn start_with_notification_policy(policy: NotificationPolicy) -> Self {
+        Self::start_with_mode(DbusMode::Daemon, Some(policy))
     }
 
     /// Start the background D-Bus runtime in lightweight settings client mode
     /// (used by `tema-settings`, skipping Notifications/Tray/Polkit/MPRIS ownership).
     pub fn start_settings_client() -> Self {
-        Self::start_with_mode(DbusMode::SettingsClient)
+        Self::start_with_mode(DbusMode::SettingsClient, None)
     }
 
-    fn start_with_mode(mode: DbusMode) -> Self {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+    fn start_with_mode(mode: DbusMode, initial_policy: Option<NotificationPolicy>) -> Self {
+        let mut initial_snapshot = DbusSnapshot::default();
+        if let Some(policy) = initial_policy {
+            initial_snapshot.notifications.policy = policy;
+        }
+        let snapshot = Arc::new(Mutex::new(initial_snapshot));
         let (wakeup_read_fd, wakeup_write_fd) = match create_wakeup_pipe() {
             Ok((r, w)) => (Some(r), Some(Arc::new(w))),
             Err(err) => {

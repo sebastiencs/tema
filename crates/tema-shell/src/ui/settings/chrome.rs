@@ -520,8 +520,19 @@ pub(super) fn build_sidebar_nav_tree(
             nav_section_label("DESKTOP", theme, 8.0 * s, s),
             nav_pill(
                 "\u{f009a}",
-                "Notifications & Apps",
-                SettingsPage::NotificationsApps,
+                "Notifications",
+                SettingsPage::Notifications,
+                active_page,
+                hovered,
+                theme,
+                s,
+                &mut next_hit_id,
+                hits,
+            ),
+            nav_pill(
+                "\u{f003b}",
+                "Default Applications",
+                SettingsPage::DefaultApps,
                 active_page,
                 hovered,
                 theme,
@@ -706,7 +717,7 @@ fn nav_pill(
             box_sizing: BoxSizing::BorderBox,
             size: Size {
                 width: Dimension::percent(1.0),
-                height: Dimension::length(28.0 * s),
+                height: Dimension::length(26.0 * s),
             },
             padding: taffy::Rect {
                 left: LengthPercentage::length(8.0 * s),

@@ -10,8 +10,9 @@ use crate::{
     audio::AudioState,
     bluetooth::{BluetoothPairingKind, BluetoothPairingPrompt},
     config::{
-        AnimationStyle, BarPosition, LauncherLayout, Rgba, ShellConfig, SwitcherAnimation,
-        SwitcherStyle, ThemePreset,
+        AnimationStyle, BarPosition, LauncherLayout, LockScreenNotificationMode,
+        NotificationAppRule, NotificationMonitor, NotificationPosition, NotificationSoundPreset,
+        Rgba, ShellConfig, SwitcherAnimation, SwitcherStyle, ThemePreset,
     },
     dbus::DbusSnapshot,
     render::{GlesRenderer, RectF, TextEngine},
@@ -112,7 +113,8 @@ pub enum SettingsPage {
     Keyboard,
     Printers,
     Devices,
-    NotificationsApps,
+    Notifications,
+    DefaultApps,
     DateTime,
     UsersAbout,
 }
@@ -136,7 +138,8 @@ impl SettingsPage {
             "keyboard" => Some(Self::Keyboard),
             "printers" => Some(Self::Printers),
             "devices" => Some(Self::Devices),
-            "notifications" | "notifications_apps" => Some(Self::NotificationsApps),
+            "notifications" | "notifications_apps" => Some(Self::Notifications),
+            "default_apps" | "apps" => Some(Self::DefaultApps),
             "datetime" | "date_time" => Some(Self::DateTime),
             "about" | "users_about" => Some(Self::UsersAbout),
             _ => None,
@@ -159,7 +162,8 @@ impl SettingsPage {
             Self::Keyboard => "Keyboard & Shortcuts",
             Self::Printers => "Printers",
             Self::Devices => "Devices",
-            Self::NotificationsApps => "Notifications & Apps",
+            Self::Notifications => "Notifications",
+            Self::DefaultApps => "Default Applications",
             Self::DateTime => "Date & Time",
             Self::UsersAbout => "Users & About",
         }
@@ -184,6 +188,14 @@ pub enum SettingsModal {
         old_combo: String,
         action_label: String,
         captured: Option<String>,
+        error: Option<String>,
+    },
+    AddNotificationApp {
+        input: TextInput,
+        error: Option<String>,
+    },
+    SetNotificationSoundFile {
+        input: TextInput,
         error: Option<String>,
     },
     AddPrinter {
@@ -241,6 +253,7 @@ pub struct CompositorUiData {
 pub struct DesktopUiData {
     pub dnd: Option<bool>,
     pub default_apps: DefaultAppsState,
+    pub notification_apps: Vec<String>,
 }
 
 /// Interactive horizontal slider in [`SettingsView`].
@@ -381,6 +394,32 @@ pub enum SettingsAction {
     SetIdleLock(Option<u64>),
     SetIdleSuspend(Option<u64>),
     SetDnd(bool),
+    SendTestNotification,
+    SetNotificationsEnabled(bool),
+    SetNotificationsPosition(NotificationPosition),
+    SetNotificationsMonitor(NotificationMonitor),
+    SetNotificationsWidth(u32),
+    SetNotificationsMaxVisible(u32),
+    SetNotificationsHistoryLimit(u32),
+    SetNotificationsTimeoutLowMs(u32),
+    SetNotificationsTimeoutNormalMs(u32),
+    SetNotificationsCriticalBypassDnd(bool),
+    SetNotificationsSilenceInFullscreen(bool),
+    SetNotificationsShowCountdown(bool),
+    SetNotificationsHideBody(bool),
+    SetNotificationsLockScreen(LockScreenNotificationMode),
+    SetNotificationsPauseOnHover(bool),
+    SetNotificationsSoundEnabled(bool),
+    SetNotificationsSoundPreset(NotificationSoundPreset),
+    SetNotificationsSoundFile(Option<String>),
+    SetNotificationsSoundVolume(u32),
+    OpenNotificationSoundFileModal,
+    SubmitNotificationSoundFile,
+    PreviewNotificationSound,
+    SetNotificationAppRule(NotificationAppRule),
+    RemoveNotificationAppRule(String),
+    OpenAddNotificationAppModal,
+    SubmitAddNotificationApp,
     SetDefaultApp { category: DefaultAppCategory, desktop_id: String },
     SetNtp(bool),
     SetTimezone(String),
@@ -589,6 +628,43 @@ impl SettingsView {
         self.modal_scroll = 0.0;
         self.hovered = None;
         self.layout_valid = false;
+    }
+
+    /// Open the inline modal to add a per-application notification rule.
+    pub fn open_add_notification_app_modal(&mut self) {
+        self.modal =
+            Some(SettingsModal::AddNotificationApp { input: TextInput::new(128), error: None });
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
+    /// Return the current text input when the add-notification-app modal is open.
+    pub fn add_notification_app_input(&self) -> Option<&str> {
+        match &self.modal {
+            Some(SettingsModal::AddNotificationApp { input, .. }) => Some(input.text()),
+            _ => None,
+        }
+    }
+
+    /// Open the inline modal to set a custom notification sound file path.
+    pub fn open_notification_sound_file_modal(&mut self, current: Option<&str>) {
+        let mut input = TextInput::new(512);
+        if let Some(path) = current {
+            input.set_text(path);
+        }
+        self.modal = Some(SettingsModal::SetNotificationSoundFile { input, error: None });
+        self.modal_scroll = 0.0;
+        self.hovered = None;
+        self.layout_valid = false;
+    }
+
+    /// Return the current text input when the notification-sound-file modal is open.
+    pub fn notification_sound_file_input(&self) -> Option<&str> {
+        match &self.modal {
+            Some(SettingsModal::SetNotificationSoundFile { input, .. }) => Some(input.text()),
+            _ => None,
+        }
     }
 
     /// Open the Add Printer modal with discovery, manual URI inputs, and PPD driver picker.
@@ -867,7 +943,6 @@ impl SettingsView {
         self.layout_valid = false;
         Ok((name_val, info_val, location_val, uri_val, shared_val, ppd_val))
     }
-
     /// Close any open modal and clear active hover state.
     pub fn close_modal(&mut self) {
         self.modal = None;
@@ -889,6 +964,8 @@ impl SettingsView {
         match &mut self.modal {
             Some(SettingsModal::WifiPassword { error: slot, .. })
             | Some(SettingsModal::ShortcutCapture { error: slot, .. })
+            | Some(SettingsModal::AddNotificationApp { error: slot, .. })
+            | Some(SettingsModal::SetNotificationSoundFile { error: slot, .. })
             | Some(SettingsModal::AddPrinter { error: slot, .. })
             | Some(SettingsModal::PrinterOptions { error: slot, .. })
             | Some(SettingsModal::PrinterDetails { error: slot, .. }) => {
@@ -1060,6 +1137,36 @@ impl SettingsView {
                 }
                 if let Some(combo) = format_captured_shortcut(keysym, modifiers) {
                     *captured = Some(combo);
+                    *error = None;
+                }
+                SettingsKeyOutcome::Redraw
+            }
+            SettingsModal::AddNotificationApp { input, error } => {
+                if is_escape {
+                    self.modal = None;
+                    self.modal_scroll = 0.0;
+                    self.hovered = None;
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_enter {
+                    return SettingsKeyOutcome::Action(SettingsAction::SubmitAddNotificationApp);
+                }
+                if input.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
+                    *error = None;
+                }
+                SettingsKeyOutcome::Redraw
+            }
+            SettingsModal::SetNotificationSoundFile { input, error } => {
+                if is_escape {
+                    self.modal = None;
+                    self.modal_scroll = 0.0;
+                    self.hovered = None;
+                    return SettingsKeyOutcome::Redraw;
+                }
+                if is_enter {
+                    return SettingsKeyOutcome::Action(SettingsAction::SubmitNotificationSoundFile);
+                }
+                if input.handle_key(keysym, utf8, modifiers) == TextInputEvent::Changed {
                     *error = None;
                 }
                 SettingsKeyOutcome::Redraw
@@ -1951,6 +2058,34 @@ impl SettingsView {
                     );
                     (shell, Some(body))
                 }
+                SettingsModal::AddNotificationApp { input, error } => (
+                    widgets::build_add_notification_app_modal(
+                        &config.theme,
+                        input,
+                        error.as_deref(),
+                        self.hovered.as_ref(),
+                        w,
+                        h,
+                        s,
+                        border_w,
+                        &mut self.modal_hits,
+                    ),
+                    None,
+                ),
+                SettingsModal::SetNotificationSoundFile { input, error } => (
+                    widgets::build_notification_sound_file_modal(
+                        &config.theme,
+                        input,
+                        error.as_deref(),
+                        self.hovered.as_ref(),
+                        w,
+                        h,
+                        s,
+                        border_w,
+                        &mut self.modal_hits,
+                    ),
+                    None,
+                ),
             };
             self.modal_layout = compute_layout(&modal_root, w, h, text);
             if let Some(pos) = self
@@ -3110,8 +3245,12 @@ mod tests {
         assert!(labels.iter().any(|t| t == "Printers"), "missing Printers nav pill: {labels:?}");
         assert!(labels.iter().any(|t| t == "Devices"), "missing Devices nav pill: {labels:?}");
         assert!(
-            labels.iter().any(|t| t == "Notifications & Apps"),
-            "missing Notifications & Apps nav pill: {labels:?}"
+            labels.iter().any(|t| t == "Notifications"),
+            "missing Notifications nav pill: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|t| t == "Default Applications"),
+            "missing Default Applications nav pill: {labels:?}"
         );
         assert!(
             labels.iter().any(|t| t == "Date & Time"),
@@ -3135,7 +3274,8 @@ mod tests {
             SettingsPage::Keyboard,
             SettingsPage::Printers,
             SettingsPage::Devices,
-            SettingsPage::NotificationsApps,
+            SettingsPage::Notifications,
+            SettingsPage::DefaultApps,
             SettingsPage::DateTime,
             SettingsPage::UsersAbout,
             SettingsPage::Appearance,
@@ -4022,21 +4162,20 @@ mod tests {
     }
 
     #[test]
-    fn notifications_apps_page_emits_dnd_and_default_app_actions() {
+    fn notifications_page_emits_dnd_action_and_degrades_gracefully_offline() {
         let mut view = SettingsView::new();
-        view.set_active_page(SettingsPage::NotificationsApps);
+        view.set_active_page(SettingsPage::Notifications);
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let compositor = CompositorUiData::default();
         let dbus = DbusSnapshot::default();
         let status = SettingsStatus::default();
 
-        // Offline DND + empty candidate list renders gracefully without SetDnd hits.
+        // Offline DND renders gracefully without SetDnd hits.
         let offline = DesktopUiData {
             dnd: None,
-            default_apps: DefaultAppsState {
-                categories: vec![(DefaultAppCategory::FileManager, None, Vec::new())],
-            },
+            default_apps: DefaultAppsState::default(),
+            notification_apps: Vec::new(),
         };
         view.layout(
             &mut text,
@@ -4053,6 +4192,528 @@ mod tests {
         );
         assert!(hit_center(&view, &SettingsAction::SetDnd(true)).is_none());
         assert!(hit_center(&view, &SettingsAction::SetDnd(false)).is_none());
+
+        let online = DesktopUiData {
+            dnd: Some(false),
+            default_apps: DefaultAppsState::default(),
+            notification_apps: Vec::new(),
+        };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &online,
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        let (cx, cy) = hit_center(&view, &SettingsAction::SetDnd(true))
+            .expect("missing hit rect for SetDnd(true)");
+        assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for SetDnd(true): {cx}");
+        assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for SetDnd(true): {cy}");
+        assert_eq!(view.hit_test(cx, cy), Some(SettingsAction::SetDnd(true)));
+    }
+
+    #[test]
+    fn notifications_page_exposes_all_controls_online_and_keeps_persistent_controls_offline() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Notifications);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let dbus = DbusSnapshot::default();
+        let status = SettingsStatus::default();
+
+        let persistent_targets = vec![
+            SettingsAction::SetNotificationsEnabled(false),
+            SettingsAction::SetNotificationsSilenceInFullscreen(true),
+            SettingsAction::SetNotificationsCriticalBypassDnd(false),
+            SettingsAction::SetNotificationsPosition(NotificationPosition::Auto),
+            SettingsAction::SetNotificationsPosition(NotificationPosition::TopRight),
+            SettingsAction::SetNotificationsPosition(NotificationPosition::TopLeft),
+            SettingsAction::SetNotificationsPosition(NotificationPosition::TopCenter),
+            SettingsAction::SetNotificationsPosition(NotificationPosition::BottomRight),
+            SettingsAction::SetNotificationsPosition(NotificationPosition::BottomLeft),
+            SettingsAction::SetNotificationsPosition(NotificationPosition::BottomCenter),
+            SettingsAction::SetNotificationsMonitor(NotificationMonitor::Primary),
+            SettingsAction::SetNotificationsMonitor(NotificationMonitor::Focused),
+            SettingsAction::SetNotificationsWidth(300),
+            SettingsAction::SetNotificationsWidth(360),
+            SettingsAction::SetNotificationsWidth(420),
+            SettingsAction::SetNotificationsMaxVisible(2),
+            SettingsAction::SetNotificationsMaxVisible(4),
+            SettingsAction::SetNotificationsMaxVisible(6),
+            SettingsAction::SetNotificationsMaxVisible(8),
+            SettingsAction::SetNotificationsShowCountdown(false),
+            SettingsAction::SetNotificationsHideBody(true),
+            SettingsAction::SetNotificationsLockScreen(LockScreenNotificationMode::Off),
+            SettingsAction::SetNotificationsLockScreen(LockScreenNotificationMode::Private),
+            SettingsAction::SetNotificationsLockScreen(LockScreenNotificationMode::Full),
+            SettingsAction::SetNotificationsTimeoutLowMs(2_000),
+            SettingsAction::SetNotificationsTimeoutLowMs(4_000),
+            SettingsAction::SetNotificationsTimeoutLowMs(6_000),
+            SettingsAction::SetNotificationsTimeoutLowMs(10_000),
+            SettingsAction::SetNotificationsTimeoutLowMs(0),
+            SettingsAction::SetNotificationsTimeoutNormalMs(3_000),
+            SettingsAction::SetNotificationsTimeoutNormalMs(5_000),
+            SettingsAction::SetNotificationsTimeoutNormalMs(8_000),
+            SettingsAction::SetNotificationsTimeoutNormalMs(10_000),
+            SettingsAction::SetNotificationsTimeoutNormalMs(0),
+            SettingsAction::SetNotificationsPauseOnHover(false),
+            SettingsAction::SetNotificationsHistoryLimit(0),
+            SettingsAction::SetNotificationsHistoryLimit(20),
+            SettingsAction::SetNotificationsHistoryLimit(50),
+            SettingsAction::SetNotificationsHistoryLimit(100),
+        ];
+
+        // Offline: DND and SendTestNotification have no hits, while all 13 persistent controls do.
+        let offline = DesktopUiData {
+            dnd: None,
+            default_apps: DefaultAppsState::default(),
+            notification_apps: Vec::new(),
+        };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &offline,
+            &status,
+            920,
+            1600,
+            1.0,
+        );
+        assert!(hit_center(&view, &SettingsAction::SetDnd(true)).is_none());
+        assert!(hit_center(&view, &SettingsAction::SetDnd(false)).is_none());
+        assert!(hit_center(&view, &SettingsAction::SendTestNotification).is_none());
+        for target in &persistent_targets {
+            let (cx, cy) = hit_center(&view, target)
+                .unwrap_or_else(|| panic!("offline: missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 1600.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target.clone()));
+        }
+
+        // Online: SetDnd(true), SendTestNotification, and all 13 persistent controls have valid hits.
+        let online = DesktopUiData {
+            dnd: Some(false),
+            default_apps: DefaultAppsState::default(),
+            notification_apps: Vec::new(),
+        };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &online,
+            &status,
+            920,
+            1600,
+            1.0,
+        );
+        for target in [SettingsAction::SetDnd(true), SettingsAction::SendTestNotification]
+            .into_iter()
+            .chain(persistent_targets)
+        {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("online: missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 1600.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+    }
+
+    #[test]
+    fn notifications_page_per_app_rules_and_add_app_modal() {
+        use {crate::config::NotificationAppMode, xkbcommon::xkb::keysyms};
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Notifications);
+        let mut text = TextEngine::new();
+        let mut config = ShellConfig::default();
+        config.notifications.app_rules = vec![
+            NotificationAppRule {
+                app_name: "Firefox".into(),
+                mode: NotificationAppMode::Default,
+                bypass_dnd: true,
+                sound: None,
+            },
+            NotificationAppRule {
+                app_name: "Slack".into(),
+                mode: NotificationAppMode::Silent,
+                bypass_dnd: false,
+                sound: None,
+            },
+        ];
+        let desktop = DesktopUiData {
+            dnd: Some(false),
+            default_apps: DefaultAppsState::default(),
+            notification_apps: vec![
+                "firefox".into(), // case-insensitive duplicate of configured "Firefox"
+                "Signal".into(),
+            ],
+        };
+
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &desktop,
+            &SettingsStatus::default(),
+            920,
+            2400,
+            1.0,
+        );
+
+        let expected_hits = [
+            SettingsAction::OpenAddNotificationAppModal,
+            // Configured "Firefox" (Default, bypass_dnd = true) -> mode pills, Bypass DND toggle, Reset
+            SettingsAction::SetNotificationAppRule(NotificationAppRule {
+                app_name: "Firefox".into(),
+                mode: NotificationAppMode::Silent,
+                bypass_dnd: true,
+                sound: None,
+            }),
+            SettingsAction::SetNotificationAppRule(NotificationAppRule {
+                app_name: "Firefox".into(),
+                mode: NotificationAppMode::Blocked,
+                bypass_dnd: true,
+                sound: None,
+            }),
+            SettingsAction::SetNotificationAppRule(NotificationAppRule {
+                app_name: "Firefox".into(),
+                mode: NotificationAppMode::Default,
+                bypass_dnd: false,
+                sound: None,
+            }),
+            SettingsAction::RemoveNotificationAppRule("Firefox".into()),
+            // Seen-only "Signal" (unconfigured Default, bypass_dnd = false) -> mode pills + Bypass DND, no Reset
+            SettingsAction::SetNotificationAppRule(NotificationAppRule {
+                app_name: "Signal".into(),
+                mode: NotificationAppMode::Blocked,
+                bypass_dnd: false,
+                sound: None,
+            }),
+            SettingsAction::SetNotificationAppRule(NotificationAppRule {
+                app_name: "Signal".into(),
+                mode: NotificationAppMode::Default,
+                bypass_dnd: true,
+                sound: None,
+            }),
+            // Configured "Slack" (Silent) -> Reset exists, Bypass DND hidden
+            SettingsAction::RemoveNotificationAppRule("Slack".into()),
+        ];
+
+        for target in expected_hits {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 2400.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+
+        // Unconfigured seen app "Signal" does not emit Reset; Silent "Slack" hides Bypass DND.
+        assert!(hit_center(&view, &SettingsAction::RemoveNotificationAppRule("Signal".into()))
+            .is_none());
+        assert!(hit_center(
+            &view,
+            &SettingsAction::SetNotificationAppRule(NotificationAppRule {
+                app_name: "Slack".into(),
+                mode: NotificationAppMode::Silent,
+                bypass_dnd: true,
+                sound: None,
+            }),
+        )
+        .is_none());
+        // Case-insensitive duplicate "firefox" did not create a second entry.
+        assert!(hit_center(&view, &SettingsAction::RemoveNotificationAppRule("firefox".into()))
+            .is_none());
+
+        // Add App modal keyboard flow + layout hits.
+        let no_mods = KeyModifiers::default();
+        view.open_add_notification_app_modal();
+        assert_eq!(view.add_notification_app_input(), Some(""));
+        for ch in "Firefox".chars() {
+            let s = ch.to_string();
+            assert_eq!(view.handle_key(ch as u32, &s, no_mods), SettingsKeyOutcome::Redraw);
+        }
+        assert_eq!(view.add_notification_app_input(), Some("Firefox"));
+        assert_eq!(
+            view.handle_key(keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::SubmitAddNotificationApp)
+        );
+
+        view.set_modal_error(Some("Enter an application name".into()));
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &desktop,
+            &SettingsStatus::default(),
+            920,
+            640,
+            1.0,
+        );
+        let add_id = view
+            .modal_hits
+            .iter()
+            .find_map(|(id, act)| {
+                (*id != HIT_MODAL_BACKDROP && *act == SettingsAction::SubmitAddNotificationApp)
+                    .then_some(*id)
+            })
+            .expect("missing Add button hit in AddNotificationApp modal");
+        let add_rect = view
+            .modal_layout
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == add_id)
+            .expect("missing Add hit rect")
+            .rect;
+        assert_eq!(
+            view.hit_test(add_rect.x + add_rect.width * 0.5, add_rect.y + add_rect.height * 0.5),
+            Some(SettingsAction::SubmitAddNotificationApp)
+        );
+        assert_eq!(view.hit_test(10.0, 10.0), Some(SettingsAction::CancelModal));
+
+        assert_eq!(view.handle_key(keysyms::KEY_Escape, "", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(view.modal().is_none());
+        assert_eq!(view.add_notification_app_input(), None);
+    }
+
+    #[test]
+    fn notifications_page_sound_controls_and_custom_file_modal() {
+        use {
+            crate::config::{NotificationAppMode, NotificationSoundPreset},
+            std::path::PathBuf,
+            xkbcommon::xkb::keysyms,
+        };
+
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Notifications);
+        let mut text = TextEngine::new();
+        let mut config = ShellConfig::default();
+        config.notifications.app_rules = vec![NotificationAppRule {
+            app_name: "Firefox".into(),
+            mode: NotificationAppMode::Default,
+            bypass_dnd: false,
+            sound: None,
+        }];
+        let status = SettingsStatus::default();
+
+        let persistent_sound_targets = [
+            SettingsAction::SetNotificationsSoundEnabled(false),
+            SettingsAction::SetNotificationsSoundPreset(NotificationSoundPreset::Subtle),
+            SettingsAction::SetNotificationsSoundPreset(NotificationSoundPreset::Chime),
+            SettingsAction::SetNotificationsSoundPreset(NotificationSoundPreset::Pop),
+            SettingsAction::SetNotificationsSoundPreset(NotificationSoundPreset::Custom),
+            SettingsAction::SetNotificationsSoundVolume(25),
+            SettingsAction::SetNotificationsSoundVolume(50),
+            SettingsAction::SetNotificationsSoundVolume(70),
+            SettingsAction::SetNotificationsSoundVolume(100),
+            // Per-app Sound pill toggles sound: Some(false) when currently None.
+            SettingsAction::SetNotificationAppRule(NotificationAppRule {
+                app_name: "Firefox".into(),
+                mode: NotificationAppMode::Default,
+                bypass_dnd: false,
+                sound: Some(false),
+            }),
+        ];
+
+        // Offline: Preview Sound has no hit, persistent sound controls and per-app Sound toggle do.
+        let offline = DesktopUiData {
+            dnd: None,
+            default_apps: DefaultAppsState::default(),
+            notification_apps: Vec::new(),
+        };
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &offline,
+            &status,
+            920,
+            2400,
+            1.0,
+        );
+        assert!(hit_center(&view, &SettingsAction::PreviewNotificationSound).is_none());
+        assert!(hit_center(&view, &SettingsAction::OpenNotificationSoundFileModal).is_none());
+        for target in &persistent_sound_targets {
+            let (cx, cy) = hit_center(&view, target)
+                .unwrap_or_else(|| panic!("offline: missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 2400.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target.clone()));
+        }
+
+        // Online + Custom preset without file: Preview Sound + Set Path visible, Clear hidden.
+        let online = DesktopUiData {
+            dnd: Some(false),
+            default_apps: DefaultAppsState::default(),
+            notification_apps: Vec::new(),
+        };
+        config.notifications.sound_preset = NotificationSoundPreset::Custom;
+        config.notifications.app_rules[0].sound = Some(false);
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &online,
+            &status,
+            920,
+            2400,
+            1.0,
+        );
+        for target in [
+            SettingsAction::PreviewNotificationSound,
+            SettingsAction::OpenNotificationSoundFileModal,
+            // Per-app Sound pill toggles back to None when currently Some(false).
+            SettingsAction::SetNotificationAppRule(NotificationAppRule {
+                app_name: "Firefox".into(),
+                mode: NotificationAppMode::Default,
+                bypass_dnd: false,
+                sound: None,
+            }),
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("online custom: missing hit rect for {target:?}"));
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+        assert!(hit_center(&view, &SettingsAction::SetNotificationsSoundFile(None)).is_none());
+
+        // Custom preset with file set exposes Clear button.
+        config.notifications.sound_file = Some(PathBuf::from("/tmp/chime.ogg"));
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &online,
+            &status,
+            920,
+            2400,
+            1.0,
+        );
+        let (clear_x, clear_y) =
+            hit_center(&view, &SettingsAction::SetNotificationsSoundFile(None))
+                .expect("missing Clear hit rect when sound_file is set");
+        assert_eq!(
+            view.hit_test(clear_x, clear_y),
+            Some(SettingsAction::SetNotificationsSoundFile(None))
+        );
+
+        // Custom file modal open / type / submit / error / escape flow.
+        let no_mods = KeyModifiers::default();
+        view.open_notification_sound_file_modal(Some("/tmp/chime.ogg"));
+        assert_eq!(view.notification_sound_file_input(), Some("/tmp/chime.ogg"));
+        view.open_notification_sound_file_modal(None);
+        assert_eq!(view.notification_sound_file_input(), Some(""));
+        for ch in "/tmp/pop.wav".chars() {
+            let s = ch.to_string();
+            assert_eq!(view.handle_key(ch as u32, &s, no_mods), SettingsKeyOutcome::Redraw);
+        }
+        assert_eq!(view.notification_sound_file_input(), Some("/tmp/pop.wav"));
+        assert_eq!(
+            view.handle_key(keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::SubmitNotificationSoundFile)
+        );
+
+        view.set_modal_error(Some("Enter an audio file path".into()));
+        view.layout(
+            &mut text,
+            &config,
+            &CompositorUiData::default(),
+            &DbusSnapshot::default(),
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &online,
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        let save_id = view
+            .modal_hits
+            .iter()
+            .find_map(|(id, act)| {
+                (*id != HIT_MODAL_BACKDROP && *act == SettingsAction::SubmitNotificationSoundFile)
+                    .then_some(*id)
+            })
+            .expect("missing Save button hit in SetNotificationSoundFile modal");
+        let save_rect = view
+            .modal_layout
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == save_id)
+            .expect("missing Save hit rect")
+            .rect;
+        assert_eq!(
+            view.hit_test(
+                save_rect.x + save_rect.width * 0.5,
+                save_rect.y + save_rect.height * 0.5
+            ),
+            Some(SettingsAction::SubmitNotificationSoundFile)
+        );
+        assert_eq!(view.hit_test(10.0, 10.0), Some(SettingsAction::CancelModal));
+
+        assert_eq!(view.handle_key(keysyms::KEY_Escape, "", no_mods), SettingsKeyOutcome::Redraw);
+        assert!(view.modal().is_none());
+        assert_eq!(view.notification_sound_file_input(), None);
+    }
+
+    #[test]
+    fn default_apps_page_emits_default_app_actions() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::DefaultApps);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let dbus = DbusSnapshot::default();
+        let status = SettingsStatus::default();
+
+        // Empty candidate list renders gracefully without SetDefaultApp hits.
+        let empty = DesktopUiData {
+            dnd: None,
+            default_apps: DefaultAppsState {
+                categories: vec![(DefaultAppCategory::FileManager, None, Vec::new())],
+            },
+            notification_apps: Vec::new(),
+        };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &empty,
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        assert!(view.content_hits.is_empty());
 
         let desktop = DesktopUiData {
             dnd: Some(false),
@@ -4082,6 +4743,7 @@ mod tests {
                     ),
                 ],
             },
+            notification_apps: Vec::new(),
         };
 
         view.layout(
@@ -4099,7 +4761,6 @@ mod tests {
         );
 
         for target in [
-            SettingsAction::SetDnd(true),
             SettingsAction::SetDefaultApp {
                 category: DefaultAppCategory::WebBrowser,
                 desktop_id: "chromium.desktop".to_string(),

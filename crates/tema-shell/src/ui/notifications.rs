@@ -9,8 +9,8 @@ use taffy::{
 };
 
 use crate::{
-    config::{AnimationStyle, Rgba, ShellConfig, ThemeConfig},
-    notifications::{Notification, NotificationAction, Urgency, MAX_VISIBLE_TOASTS},
+    config::{AnimationStyle, NotificationsConfig, Rgba, ShellConfig, ThemeConfig},
+    notifications::{Notification, NotificationAction, Urgency},
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
     ui::{
         anim::MotionFloat,
@@ -111,15 +111,21 @@ impl NotificationStackView {
             && self.open_anim.value() <= 0.001
     }
 
-    /// Compute the logical stack height for up to [`MAX_VISIBLE_TOASTS`] notifications.
-    pub fn preferred_height(toasts: &[Notification]) -> u32 {
-        let visible = &toasts[..toasts.len().min(MAX_VISIBLE_TOASTS)];
+    /// Compute the logical stack height for up to `cfg.max_visible` notifications.
+    pub fn preferred_height_for_config(toasts: &[Notification], cfg: &NotificationsConfig) -> u32 {
+        let max_visible = (cfg.max_visible as usize).clamp(1, 8);
+        let visible = &toasts[..toasts.len().min(max_visible)];
         if visible.is_empty() {
             return 0;
         }
-        let cards_h: u32 = visible.iter().map(toast_logical_height).sum();
+        let cards_h: u32 = visible.iter().map(|n| toast_logical_height(n, cfg)).sum();
         let gaps_h = (visible.len() as u32 - 1) * TOAST_GAP_LOGICAL;
         cards_h + gaps_h
+    }
+
+    /// Compute the logical stack height using default [`NotificationsConfig`].
+    pub fn preferred_height(toasts: &[Notification]) -> u32 {
+        Self::preferred_height_for_config(toasts, &NotificationsConfig::default())
     }
 
     /// Physical pixel icon placeholder rectangles paired with their notification IDs.
@@ -135,11 +141,13 @@ impl NotificationStackView {
     /// Compute the `taffy` layout for `(phys_w, phys_h)` at `scale`, extracting icon
     /// rectangles via sentinel [`HitId`]s and stripping them from `last_layout.hit_rects`.
     #[allow(clippy::too_many_arguments)]
-    pub fn layout(
+    pub fn layout_with_pause(
         &mut self,
         config: &ShellConfig,
         toasts: &[Notification],
         now: Instant,
+        paused_at: Option<Instant>,
+        pause_offsets: &HashMap<(u32, Instant), Duration>,
         phys_w: f32,
         phys_h: f32,
         scale: f32,
@@ -148,7 +156,9 @@ impl NotificationStackView {
         self.hit_actions.clear();
         self.icon_rects.clear();
 
-        let visible = &toasts[..toasts.len().min(MAX_VISIBLE_TOASTS)];
+        let notif_cfg = &config.notifications;
+        let max_visible = (notif_cfg.max_visible as usize).clamp(1, 8);
+        let visible = &toasts[..toasts.len().min(max_visible)];
         if visible.is_empty() {
             self.last_layout = LayoutOutput::default();
             return;
@@ -187,8 +197,11 @@ impl NotificationStackView {
 
             cards.push(build_toast_card(
                 theme,
+                notif_cfg,
                 notif,
                 now,
+                paused_at,
+                pause_offsets,
                 card_hit_id,
                 icon_sentinel,
                 &action_hits,
@@ -216,9 +229,7 @@ impl NotificationStackView {
         self.last_layout = compute_layout(&root, w, h, text);
 
         self.last_layout.hit_rects.retain(|hr| {
-            if hr.id.0 <= ICON_SENTINEL_BASE
-                && hr.id.0 > ICON_SENTINEL_BASE - MAX_VISIBLE_TOASTS as u64
-            {
+            if hr.id.0 <= ICON_SENTINEL_BASE && hr.id.0 > ICON_SENTINEL_BASE - max_visible as u64 {
                 let idx = (ICON_SENTINEL_BASE - hr.id.0) as usize;
                 if let Some(notif) = visible.get(idx) {
                     self.icon_rects.push((hr.rect, notif.id));
@@ -252,6 +263,61 @@ impl NotificationStackView {
         }
     }
 
+    /// Compute the `taffy` layout for `(phys_w, phys_h)` at `scale` without hover pause.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout(
+        &mut self,
+        config: &ShellConfig,
+        toasts: &[Notification],
+        now: Instant,
+        phys_w: f32,
+        phys_h: f32,
+        scale: f32,
+        text: &mut TextEngine,
+    ) {
+        self.layout_with_pause(
+            config,
+            toasts,
+            now,
+            None,
+            &HashMap::new(),
+            phys_w,
+            phys_h,
+            scale,
+            text,
+        );
+    }
+
+    /// Recompute layout with hover pause state and paint all toast cards, urgency stripes,
+    /// buttons, progress bars, and text.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_and_render_with_pause(
+        &mut self,
+        config: &ShellConfig,
+        toasts: &[Notification],
+        now: Instant,
+        paused_at: Option<Instant>,
+        pause_offsets: &HashMap<(u32, Instant), Duration>,
+        phys_w: f32,
+        phys_h: f32,
+        scale: f32,
+        renderer: &mut GlesRenderer,
+        text: &mut TextEngine,
+    ) {
+        self.layout_with_pause(
+            config,
+            toasts,
+            now,
+            paused_at,
+            pause_offsets,
+            phys_w,
+            phys_h,
+            scale,
+            text,
+        );
+        self.last_layout.paint(renderer, text);
+    }
+
     /// Recompute layout and paint all toast cards, urgency stripes, buttons, progress bars, and text.
     #[allow(clippy::too_many_arguments)]
     pub fn build_and_render(
@@ -265,8 +331,18 @@ impl NotificationStackView {
         renderer: &mut GlesRenderer,
         text: &mut TextEngine,
     ) {
-        self.layout(config, toasts, now, phys_w, phys_h, scale, text);
-        self.last_layout.paint(renderer, text);
+        self.build_and_render_with_pause(
+            config,
+            toasts,
+            now,
+            None,
+            &HashMap::new(),
+            phys_w,
+            phys_h,
+            scale,
+            renderer,
+            text,
+        );
     }
 
     /// Hit-test interactive targets at physical coordinates `(phys_x, phys_y)`.
@@ -298,23 +374,24 @@ fn estimate_action_rows(actions: &[NotificationAction], max_row_width: u32) -> u
     rows
 }
 
-fn toast_logical_height(notif: &Notification) -> u32 {
+fn toast_logical_height(notif: &Notification, notif_cfg: &NotificationsConfig) -> u32 {
     let mut inner_h = 34_u32;
-    if !notif.body.trim().is_empty() {
+    if !notif_cfg.hide_body && !notif.body.trim().is_empty() {
         inner_h += 34;
     }
-    let action_row_w = TOAST_LOGICAL_W
-        - CARD_BORDER_LOGICAL * 2
-        - (CARD_PAD_X_LOGICAL as u32) * 2
-        - (STRIPE_W_LOGICAL as u32)
-        - (STRIPE_GAP_LOGICAL as u32);
+    let action_row_w = notif_cfg.width.saturating_sub(
+        CARD_BORDER_LOGICAL * 2
+            + (CARD_PAD_X_LOGICAL as u32) * 2
+            + (STRIPE_W_LOGICAL as u32)
+            + (STRIPE_GAP_LOGICAL as u32),
+    );
     let action_rows = estimate_action_rows(&notif.actions, action_row_w);
     if action_rows > 0 {
         inner_h += ACTION_ROW_TOP_MARGIN_LOGICAL
             + action_rows * ACTION_BTN_HEIGHT_LOGICAL
             + (action_rows - 1) * ACTION_BTN_GAP_LOGICAL;
     }
-    if notif.expires_at.is_some() {
+    if notif_cfg.show_countdown && notif.expires_at.is_some() {
         inner_h += 10;
     }
     CARD_PAD_Y_LOGICAL * 2 + CARD_BORDER_LOGICAL * 2 + inner_h
@@ -394,8 +471,11 @@ fn sanitize_and_truncate(raw: &str, max_chars: usize) -> String {
 #[allow(clippy::too_many_arguments)]
 fn build_toast_card(
     theme: &ThemeConfig,
+    notif_cfg: &NotificationsConfig,
     notif: &Notification,
     now: Instant,
+    paused_at: Option<Instant>,
+    pause_offsets: &HashMap<(u32, Instant), Duration>,
     card_hit_id: HitId,
     icon_sentinel: Option<HitId>,
     action_hits: &[(HitId, &crate::notifications::NotificationAction)],
@@ -405,8 +485,9 @@ fn build_toast_card(
     let accent = urgency_color(theme, notif.urgency);
     let border_color = if notif.urgency == Urgency::Critical { theme.danger } else { theme.accent };
 
-    let card_h = toast_logical_height(notif) as f32 * s;
-    let inner_w = TOAST_LOGICAL_W as f32
+    let toast_w = notif_cfg.width as f32;
+    let card_h = toast_logical_height(notif, notif_cfg) as f32 * s;
+    let inner_w = toast_w
         - (CARD_BORDER_LOGICAL as f32 * 2.0)
         - (CARD_PAD_X_LOGICAL * 2.0)
         - STRIPE_W_LOGICAL
@@ -427,7 +508,7 @@ fn build_toast_card(
         text_node(summary_label, theme, 12.5 * s, true, theme.text, Some(text_max_w)),
     ];
 
-    if !notif.body.trim().is_empty() {
+    if !notif_cfg.hide_body && !notif.body.trim().is_empty() {
         let body_label = sanitize_and_truncate(&notif.body, if has_icon { 64 } else { 76 });
         text_col_children.push(text_node(
             body_label,
@@ -564,60 +645,73 @@ fn build_toast_card(
         });
     }
 
-    if let Some(expires_at) = notif.expires_at {
-        let total = expires_at.saturating_duration_since(notif.created_at);
-        let remaining = expires_at.saturating_duration_since(now);
-        let frac = if total.is_zero() {
-            0.0
-        } else {
-            (remaining.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0)
-        };
-        let track_w = (TOAST_LOGICAL_W as f32
-            - (CARD_BORDER_LOGICAL as f32 * 2.0)
-            - (CARD_PAD_X_LOGICAL * 2.0)
-            - STRIPE_W_LOGICAL
-            - STRIPE_GAP_LOGICAL)
-            * s;
-        let bar_h = PROGRESS_H_LOGICAL * s;
-        let fill_w = (track_w * frac).max(0.0);
+    if notif_cfg.show_countdown {
+        if let Some(expires_at) = notif.expires_at {
+            let total = notif
+                .timeout_duration
+                .unwrap_or_else(|| expires_at.saturating_duration_since(notif.created_at));
+            let accumulated = pause_offsets
+                .get(&(notif.id, notif.created_at))
+                .copied()
+                .unwrap_or(Duration::ZERO);
+            let effective_exp = expires_at + accumulated;
+            let sample_now = match paused_at {
+                Some(p) => p.max(notif.created_at),
+                None => now,
+            };
+            let remaining = effective_exp.saturating_duration_since(sample_now);
+            let frac = if total.is_zero() {
+                0.0
+            } else {
+                (remaining.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0)
+            };
+            let track_w = (toast_w
+                - (CARD_BORDER_LOGICAL as f32 * 2.0)
+                - (CARD_PAD_X_LOGICAL * 2.0)
+                - STRIPE_W_LOGICAL
+                - STRIPE_GAP_LOGICAL)
+                * s;
+            let bar_h = PROGRESS_H_LOGICAL * s;
+            let fill_w = (track_w * frac).max(0.0);
 
-        let fill_node = UiNode {
-            style: Style {
-                size: Size {
-                    width: Dimension::length(fill_w),
-                    height: Dimension::length(bar_h),
+            let fill_node = UiNode {
+                style: Style {
+                    size: Size {
+                        width: Dimension::length(fill_w),
+                        height: Dimension::length(bar_h),
+                    },
+                    ..Default::default()
                 },
-                ..Default::default()
-            },
-            background: UiBackground::RoundedRect(rounded_style(
-                accent,
-                bar_h * 0.5,
-                0.0,
-                Rgba::new(0, 0, 0, 0),
-            )),
-            hit_id: None,
-            content: UiContent::Container(Vec::new()),
-        };
+                background: UiBackground::RoundedRect(rounded_style(
+                    accent,
+                    bar_h * 0.5,
+                    0.0,
+                    Rgba::new(0, 0, 0, 0),
+                )),
+                hit_id: None,
+                content: UiContent::Container(Vec::new()),
+            };
 
-        body_col_children.push(UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                size: Size {
-                    width: Dimension::length(track_w.max(1.0)),
-                    height: Dimension::length(bar_h),
+            body_col_children.push(UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    size: Size {
+                        width: Dimension::length(track_w.max(1.0)),
+                        height: Dimension::length(bar_h),
+                    },
+                    ..Default::default()
                 },
-                ..Default::default()
-            },
-            background: UiBackground::RoundedRect(rounded_style(
-                with_alpha(theme.surface, 200),
-                bar_h * 0.5,
-                0.0,
-                Rgba::new(0, 0, 0, 0),
-            )),
-            hit_id: None,
-            content: UiContent::Container(vec![fill_node]),
-        });
+                background: UiBackground::RoundedRect(rounded_style(
+                    with_alpha(theme.surface, 200),
+                    bar_h * 0.5,
+                    0.0,
+                    Rgba::new(0, 0, 0, 0),
+                )),
+                hit_id: None,
+                content: UiContent::Container(vec![fill_node]),
+            });
+        }
     }
 
     let stripe_node = UiNode {
@@ -664,7 +758,7 @@ fn build_toast_card(
             align_items: AlignItems::STRETCH,
             box_sizing: BoxSizing::BorderBox,
             size: Size {
-                width: Dimension::length(TOAST_LOGICAL_W as f32 * s),
+                width: Dimension::length(toast_w * s),
                 height: Dimension::length(card_h),
             },
             padding: taffy::Rect {
@@ -700,7 +794,7 @@ fn build_toast_card(
 mod tests {
     use std::time::Duration;
 
-    use crate::ui::layout::DrawOp;
+    use crate::{notifications::MAX_VISIBLE_TOASTS, ui::layout::DrawOp};
 
     use super::*;
 
@@ -724,6 +818,7 @@ mod tests {
             internal: false,
             created_at: t0,
             expires_at: Some(t0 + Duration::from_secs(5)),
+            timeout_duration: Some(Duration::from_secs(5)),
         };
 
         let n2 = Notification {
@@ -738,6 +833,7 @@ mod tests {
             internal: false,
             created_at: t0,
             expires_at: None,
+            timeout_duration: None,
         };
 
         assert_eq!(NotificationStackView::preferred_height(&[]), 0);
@@ -897,6 +993,7 @@ mod tests {
             internal: false,
             created_at: t0,
             expires_at: None,
+            timeout_duration: None,
         };
         let toasts = vec![n1];
         let phys_w = TOAST_LOGICAL_W as f32;
@@ -961,6 +1058,268 @@ mod tests {
     }
 
     #[test]
+    fn preferred_height_respects_max_visible_hide_body_and_show_countdown() {
+        let t0 = Instant::now();
+        let make_notif = |id: u32| Notification {
+            id,
+            app_name: "Chat".to_string(),
+            summary: "Summary".to_string(),
+            body: "Body line".to_string(),
+            urgency: Urgency::Normal,
+            resident: false,
+            actions: vec![],
+            icon_rgba: None,
+            internal: false,
+            created_at: t0,
+            expires_at: Some(t0 + Duration::from_secs(5)),
+            timeout_duration: Some(Duration::from_secs(5)),
+        };
+        let toasts = vec![make_notif(1), make_notif(2), make_notif(3)];
+
+        let default_cfg = NotificationsConfig::default();
+        let full_h = NotificationStackView::preferred_height_for_config(&toasts, &default_cfg);
+
+        // Hiding body reduces each of the 3 toasts by 34 logical px.
+        let hide_body_cfg = NotificationsConfig { hide_body: true, ..default_cfg.clone() };
+        let no_body_h = NotificationStackView::preferred_height_for_config(&toasts, &hide_body_cfg);
+        assert_eq!(full_h - no_body_h, 3 * 34);
+
+        // Hiding countdown reduces each of the 3 toasts by 10 logical px.
+        let no_cd_cfg = NotificationsConfig { show_countdown: false, ..default_cfg.clone() };
+        let no_cd_h = NotificationStackView::preferred_height_for_config(&toasts, &no_cd_cfg);
+        assert_eq!(full_h - no_cd_h, 3 * 10);
+
+        // max_visible caps the rendered count.
+        let max_two_cfg = NotificationsConfig { max_visible: 2, ..default_cfg.clone() };
+        let two_cfg_h = NotificationStackView::preferred_height_for_config(&toasts, &max_two_cfg);
+        let two_slice_h =
+            NotificationStackView::preferred_height_for_config(&toasts[..2], &default_cfg);
+        assert_eq!(two_cfg_h, two_slice_h);
+        assert!(two_cfg_h < full_h);
+    }
+
+    #[test]
+    fn countdown_fraction_freezes_on_hover_and_resumes_without_jump() {
+        let config = ShellConfig::default();
+        let t0 = Instant::now();
+        let total = Duration::from_secs(5);
+        let n1 = Notification {
+            id: 1,
+            app_name: "Chat".to_string(),
+            summary: "Existing toast".to_string(),
+            body: String::new(),
+            urgency: Urgency::Normal,
+            resident: false,
+            actions: vec![],
+            icon_rgba: None,
+            internal: false,
+            created_at: t0,
+            expires_at: Some(t0 + total),
+            timeout_duration: Some(total),
+        };
+        // Newly arrived toast created after hover began.
+        let t_pause = t0 + Duration::from_secs(2);
+        let t_new = t0 + Duration::from_secs(3);
+        let n2 = Notification {
+            id: 2,
+            app_name: "Mail".to_string(),
+            summary: "Arrived during pause".to_string(),
+            body: String::new(),
+            urgency: Urgency::Normal,
+            resident: false,
+            actions: vec![],
+            icon_rgba: None,
+            internal: false,
+            created_at: t_new,
+            expires_at: Some(t_new + total),
+            timeout_duration: Some(total),
+        };
+
+        let toasts = vec![n1.clone(), n2.clone()];
+        let phys_w = config.notifications.width as f32;
+        let phys_h =
+            NotificationStackView::preferred_height_for_config(&toasts, &config.notifications)
+                as f32;
+        let mut text = TextEngine::new();
+        let mut view = NotificationStackView::new();
+        let offsets = HashMap::new();
+
+        let extract_fill_widths = |view: &NotificationStackView| -> Vec<f32> {
+            view.last_layout()
+                .draw_ops
+                .iter()
+                .filter_map(|op| match op {
+                    DrawOp::RoundedRect { rect, style }
+                        if (rect.height - PROGRESS_H_LOGICAL).abs() < 0.1
+                            && style.fill == config.theme.highlight =>
+                    {
+                        Some(rect.width)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // At t_pause (2s elapsed of 5s => 60% remaining), pause starts.
+        view.layout_with_pause(
+            &config,
+            &toasts,
+            t_pause,
+            Some(t_pause),
+            &offsets,
+            phys_w,
+            phys_h,
+            1.0,
+            &mut text,
+        );
+        let paused_at_start = extract_fill_widths(&view);
+        assert_eq!(paused_at_start.len(), 2);
+
+        // Advance wall clock by 2s while paused: n1 stays frozen at 60%, n2 (created_at > paused_at)
+        // samples at n2.created_at => 100% remaining.
+        let t_later = t0 + Duration::from_secs(4);
+        view.layout_with_pause(
+            &config,
+            &toasts,
+            t_later,
+            Some(t_pause),
+            &offsets,
+            phys_w,
+            phys_h,
+            1.0,
+            &mut text,
+        );
+        let paused_later = extract_fill_widths(&view);
+        assert_eq!(paused_later.len(), 2);
+        assert!((paused_later[0] - paused_at_start[0]).abs() < 1e-3);
+        assert!((paused_later[1] - paused_at_start[1]).abs() < 1e-3);
+        assert!(paused_later[1] > paused_later[0]);
+
+        // Resume at t_later: n1 accrued (t_later - t_pause) = 2s, n2 accrued (t_later - n2.created_at) = 1s.
+        let mut resumed_offsets = HashMap::new();
+        resumed_offsets.insert((n1.id, n1.created_at), t_later.saturating_duration_since(t_pause));
+        resumed_offsets
+            .insert((n2.id, n2.created_at), t_later.saturating_duration_since(n2.created_at));
+        view.layout_with_pause(
+            &config,
+            &toasts,
+            t_later,
+            None,
+            &resumed_offsets,
+            phys_w,
+            phys_h,
+            1.0,
+            &mut text,
+        );
+        let right_after_resume = extract_fill_widths(&view);
+        assert_eq!(right_after_resume.len(), 2);
+        assert!((right_after_resume[0] - paused_later[0]).abs() < 1e-3);
+        assert!((right_after_resume[1] - paused_later[1]).abs() < 1e-3);
+
+        // 1s after resume, both bars shrink smoothly.
+        view.layout_with_pause(
+            &config,
+            &toasts,
+            t_later + Duration::from_secs(1),
+            None,
+            &resumed_offsets,
+            phys_w,
+            phys_h,
+            1.0,
+            &mut text,
+        );
+        let after_one_sec = extract_fill_widths(&view);
+        assert!(after_one_sec[0] < right_after_resume[0]);
+        assert!(after_one_sec[1] < right_after_resume[1]);
+    }
+
+    #[test]
+    fn layout_respects_configured_width_and_hide_body() {
+        let mut config = ShellConfig::default();
+        config.notifications.width = 420;
+        let t0 = Instant::now();
+        let n1 = Notification {
+            id: 1,
+            app_name: "Chat".to_string(),
+            summary: "New message".to_string(),
+            body: "Hidden body check".to_string(),
+            urgency: Urgency::Normal,
+            resident: false,
+            actions: vec![],
+            icon_rgba: None,
+            internal: false,
+            created_at: t0,
+            expires_at: None,
+            timeout_duration: None,
+        };
+        let toasts = vec![n1];
+        let mut text = TextEngine::new();
+        let mut view = NotificationStackView::new();
+
+        let phys_w = config.notifications.width as f32;
+        let phys_h_with_body =
+            NotificationStackView::preferred_height_for_config(&toasts, &config.notifications)
+                as f32;
+        view.layout_with_pause(
+            &config,
+            &toasts,
+            t0,
+            None,
+            &HashMap::new(),
+            phys_w,
+            phys_h_with_body,
+            1.0,
+            &mut text,
+        );
+
+        let card_rect = view
+            .last_layout()
+            .hit_rects
+            .first()
+            .expect("card hit rect")
+            .rect;
+        assert!((card_rect.width - 420.0).abs() < 0.5);
+        let text_count_with_body = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .filter(|op| matches!(op, DrawOp::Text { .. }))
+            .count();
+        assert_eq!(text_count_with_body, 3);
+        assert!(view.last_layout().draw_ops.iter().any(|op| matches!(
+            op,
+            DrawOp::Text { color, .. } if *color == config.theme.secondary_text
+        )));
+
+        config.notifications.hide_body = true;
+        let phys_h_no_body =
+            NotificationStackView::preferred_height_for_config(&toasts, &config.notifications)
+                as f32;
+        view.layout_with_pause(
+            &config,
+            &toasts,
+            t0,
+            None,
+            &HashMap::new(),
+            phys_w,
+            phys_h_no_body,
+            1.0,
+            &mut text,
+        );
+        let text_count_no_body = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .filter(|op| matches!(op, DrawOp::Text { .. }))
+            .count();
+        assert_eq!(text_count_no_body, 2);
+        assert!(!view.last_layout().draw_ops.iter().any(|op| matches!(
+            op,
+            DrawOp::Text { color, .. } if *color == config.theme.secondary_text
+        )));
+    }
+
+    #[test]
     fn action_buttons_preserve_20_char_labels_and_wrap_four_buttons_within_width() {
         let config = ShellConfig::default();
         let t0 = Instant::now();
@@ -980,6 +1339,7 @@ mod tests {
             internal: true,
             created_at: t0,
             expires_at: None,
+            timeout_duration: None,
         };
         let four_action_notif = Notification {
             actions: vec![
@@ -1042,8 +1402,11 @@ mod tests {
             .collect();
         let card = build_toast_card(
             &config.theme,
+            &config.notifications,
             &four_action_notif,
             t0,
+            None,
+            &HashMap::new(),
             HitId(1),
             None,
             &action_hits,
@@ -1080,6 +1443,7 @@ mod tests {
             internal: false,
             created_at: t0,
             expires_at: None,
+            timeout_duration: None,
         };
         let two_short_actions = Notification {
             actions: vec![

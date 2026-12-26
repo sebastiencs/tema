@@ -54,12 +54,12 @@ impl NotificationsServer {
         hints: HashMap<String, OwnedVariant>,
         expire_timeout: i32,
     ) -> u32 {
-        let (urgency, resident, icon_rgba) = extract_hints(&hints, &app_icon);
+        let (urgency, resident, suppress_sound, icon_rgba) = extract_hints(&hints, &app_icon);
         let parsed_actions = parse_action_pairs(&actions);
         let now = Instant::now();
         let mut assigned_id = 0;
         update_snapshot(&self.snapshot, self.wakeup_write_fd.as_deref(), |snap| {
-            assigned_id = snap.notifications.push_or_replace(
+            assigned_id = snap.notifications.push_or_replace_with_sound(
                 replaces_id,
                 app_name,
                 summary,
@@ -69,6 +69,7 @@ impl NotificationsServer {
                 parsed_actions,
                 icon_rgba,
                 expire_timeout,
+                suppress_sound,
                 now,
             );
             true
@@ -217,20 +218,27 @@ pub(super) async fn handle_notification_command(
             }
         }
         NotificationCommand::SetDnd(dnd) => {
+            let mut pruned_ids = Vec::new();
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                if snap.notifications.dnd == dnd {
-                    false
-                } else {
-                    snap.notifications.dnd = dnd;
-                    true
-                }
+                let (changed, pruned) = snap.notifications.set_dnd(dnd);
+                pruned_ids = pruned;
+                changed
             });
+            for id in pruned_ids {
+                emit_notification_closed(session_conn, id, CLOSE_REASON_CLOSED).await;
+            }
         }
         NotificationCommand::ToggleDnd => {
+            let mut pruned_ids = Vec::new();
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                snap.notifications.dnd = !snap.notifications.dnd;
-                true
+                let next_dnd = !snap.notifications.dnd;
+                let (changed, pruned) = snap.notifications.set_dnd(next_dnd);
+                pruned_ids = pruned;
+                changed
             });
+            for id in pruned_ids {
+                emit_notification_closed(session_conn, id, CLOSE_REASON_CLOSED).await;
+            }
         }
         NotificationCommand::ClearHistory => {
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
@@ -240,6 +248,34 @@ pub(super) async fn handle_notification_command(
                     snap.notifications.history.clear();
                     true
                 }
+            });
+        }
+        NotificationCommand::SetPolicy(policy) => {
+            let mut pruned_ids = Vec::new();
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                let (changed, pruned) = snap.notifications.set_policy(policy);
+                pruned_ids = pruned;
+                changed
+            });
+            for id in pruned_ids {
+                emit_notification_closed(session_conn, id, CLOSE_REASON_CLOSED).await;
+            }
+        }
+        NotificationCommand::SetFullscreen(fullscreen) => {
+            let mut pruned_ids = Vec::new();
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                let (changed, pruned) = snap.notifications.set_fullscreen(fullscreen);
+                pruned_ids = pruned;
+                changed
+            });
+            for id in pruned_ids {
+                emit_notification_closed(session_conn, id, CLOSE_REASON_CLOSED).await;
+            }
+        }
+        NotificationCommand::SendTest => {
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                snap.notifications.push_test(Instant::now());
+                true
             });
         }
     }

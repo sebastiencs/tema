@@ -29,6 +29,15 @@ pub enum LauncherMode {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LockNotificationItem {
+    pub app_name: String,
+    pub summary: String,
+    pub body: Option<String>,
+    pub urgency: u8,
+    pub age_secs: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "kebab-case")]
 pub enum CtlRequest {
     Reload,
@@ -44,6 +53,10 @@ pub enum CtlRequest {
     SetDnd {
         enabled: bool,
     },
+    SendTestNotification,
+    ListNotificationApps,
+    PreviewNotificationSound,
+    GetLockNotifications,
     Screenshot {
         mode: ScreenshotMode,
         #[serde(default)]
@@ -58,6 +71,8 @@ pub enum CtlRequest {
 pub enum CtlReply {
     Ok,
     Dnd { enabled: bool },
+    NotificationApps { apps: Vec<String> },
+    LockNotifications { mode: String, total_count: usize, items: Vec<LockNotificationItem> },
     Error { message: String },
 }
 
@@ -288,13 +303,22 @@ fn handle_client(stream: UnixStream) -> Option<PendingCtlRequest> {
 }
 
 pub fn send_ctl_request(path: &Path, req: &CtlRequest) -> Result<CtlReply, String> {
+    send_ctl_request_with_timeout(path, req, CLIENT_IO_TIMEOUT)
+}
+
+/// Send a control request with a custom read/write timeout.
+pub fn send_ctl_request_with_timeout(
+    path: &Path,
+    req: &CtlRequest,
+    timeout: Duration,
+) -> Result<CtlReply, String> {
     let mut stream = UnixStream::connect(path)
         .map_err(|err| format!("failed to connect to {}: {err}", path.display()))?;
     stream
-        .set_read_timeout(Some(CLIENT_IO_TIMEOUT))
+        .set_read_timeout(Some(timeout))
         .map_err(|err| format!("failed to set read timeout: {err}"))?;
     stream
-        .set_write_timeout(Some(CLIENT_IO_TIMEOUT))
+        .set_write_timeout(Some(timeout))
         .map_err(|err| format!("failed to set write timeout: {err}"))?;
 
     let mut payload =
@@ -644,5 +668,111 @@ mod tests {
         let decoded: CtlRequest = serde_json::from_str(r#"{"command":"toggle-audio"}"#)
             .expect("deserialize toggle-audio");
         assert_eq!(decoded, CtlRequest::ToggleAudio);
+    }
+
+    #[test]
+    fn send_test_notification_ctl_json_roundtrip() {
+        let json = serde_json::to_string(&CtlRequest::SendTestNotification)
+            .expect("serialize send-test-notification");
+        assert_eq!(json, r#"{"command":"send-test-notification"}"#);
+        let decoded: CtlRequest =
+            serde_json::from_str(&json).expect("deserialize send-test-notification");
+        assert_eq!(decoded, CtlRequest::SendTestNotification);
+    }
+
+    #[test]
+    fn list_notification_apps_ctl_json_roundtrip() {
+        let json = serde_json::to_string(&CtlRequest::ListNotificationApps)
+            .expect("serialize list-notification-apps");
+        assert_eq!(json, r#"{"command":"list-notification-apps"}"#);
+        let decoded: CtlRequest =
+            serde_json::from_str(&json).expect("deserialize list-notification-apps");
+        assert_eq!(decoded, CtlRequest::ListNotificationApps);
+
+        let reply = CtlReply::NotificationApps { apps: vec!["Calendar".into(), "Firefox".into()] };
+        let reply_json = serde_json::to_string(&reply).expect("serialize notification-apps reply");
+        assert_eq!(reply_json, r#"{"status":"notification_apps","apps":["Calendar","Firefox"]}"#);
+        let decoded_reply: CtlReply =
+            serde_json::from_str(&reply_json).expect("deserialize notification-apps reply");
+        assert_eq!(decoded_reply, reply);
+    }
+
+    #[test]
+    fn preview_notification_sound_ctl_json_roundtrip() {
+        let json = serde_json::to_string(&CtlRequest::PreviewNotificationSound)
+            .expect("serialize preview-notification-sound");
+        assert_eq!(json, r#"{"command":"preview-notification-sound"}"#);
+        let decoded: CtlRequest =
+            serde_json::from_str(&json).expect("deserialize preview-notification-sound");
+        assert_eq!(decoded, CtlRequest::PreviewNotificationSound);
+    }
+
+    #[test]
+    fn get_lock_notifications_ctl_json_roundtrip() {
+        let json = serde_json::to_string(&CtlRequest::GetLockNotifications)
+            .expect("serialize get-lock-notifications");
+        assert_eq!(json, r#"{"command":"get-lock-notifications"}"#);
+        let decoded: CtlRequest =
+            serde_json::from_str(&json).expect("deserialize get-lock-notifications");
+        assert_eq!(decoded, CtlRequest::GetLockNotifications);
+
+        let reply = CtlReply::LockNotifications {
+            mode: "private".to_string(),
+            total_count: 5,
+            items: vec![
+                LockNotificationItem {
+                    app_name: "Signal".to_string(),
+                    summary: "New message".to_string(),
+                    body: None,
+                    urgency: 1,
+                    age_secs: 12,
+                },
+                LockNotificationItem {
+                    app_name: "Battery".to_string(),
+                    summary: "Low battery".to_string(),
+                    body: Some("10% remaining".to_string()),
+                    urgency: 2,
+                    age_secs: 45,
+                },
+            ],
+        };
+        let reply_json = serde_json::to_string(&reply).expect("serialize lock-notifications reply");
+        let decoded_reply: CtlReply =
+            serde_json::from_str(&reply_json).expect("deserialize lock-notifications reply");
+        assert_eq!(decoded_reply, reply);
+
+        let dir = unique_temp_dir("ctl-lock-notifs");
+        let sock_path = dir.join("tema-shell.sock");
+        let mut server = CtlServer::bind(sock_path.clone()).expect("bind ctl server");
+
+        let client_path = sock_path.clone();
+        let handle = std::thread::spawn(move || {
+            send_ctl_request_with_timeout(
+                &client_path,
+                &CtlRequest::GetLockNotifications,
+                Duration::from_millis(500),
+            )
+        });
+
+        let mut pending_reqs = Vec::new();
+        for _ in 0..20 {
+            pending_reqs.extend(server.drain_pending_requests());
+            if !pending_reqs.is_empty() {
+                break;
+            }
+            let borrowed = unsafe { std::os::unix::io::BorrowedFd::borrow_raw(server.as_raw_fd()) };
+            let mut fds = [PollFd::new(borrowed, PollFlags::POLLIN)];
+            let _ = poll(&mut fds, PollTimeout::from(100u16));
+        }
+        assert_eq!(pending_reqs.len(), 1);
+        let pending = pending_reqs.pop().expect("pending request");
+        assert_eq!(pending.request, CtlRequest::GetLockNotifications);
+        pending.reply(reply.clone());
+
+        let got = handle.join().expect("client thread").expect("client reply");
+        assert_eq!(got, reply);
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

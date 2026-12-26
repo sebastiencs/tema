@@ -46,7 +46,9 @@ mod tests {
     use {
         super::{ast::TMP_SEQ, *},
         crate::config::{
-            parse_kdl, AnimationStyle, BarModule, BarPosition, LauncherLayout, SwitcherAnimation,
+            parse_kdl, AnimationStyle, BarModule, BarPosition, LauncherLayout,
+            LockScreenNotificationMode, NotificationAppMode, NotificationAppRule,
+            NotificationMonitor, NotificationPosition, NotificationSoundPreset, SwitcherAnimation,
             SwitcherStyle, ThemePreset, WallpaperMode,
         },
         std::{
@@ -657,6 +659,110 @@ shell {
             crate::config::parse_unified_kdl(&unified_out).expect("parse unified");
         assert!(saw_shell);
         assert_eq!(unified_cfg.switcher.animation, SwitcherAnimation::Both);
+    }
+
+    #[test]
+    fn unified_notifications_patch_roundtrips_and_preserves_comments() {
+        let source = r#"// Unified config header
+general {
+    outer-gap 10
+}
+
+shell {
+    // Keep theme comment
+    theme preset="tokyo_night"
+    notifications {
+        // Keep existing notif comment
+        enabled #true
+        width 360
+    }
+}
+"#;
+        let patch = ShellSettingsPatch {
+            notifications_enabled: Some(false),
+            notifications_position: Some(NotificationPosition::TopCenter),
+            notifications_monitor: Some(NotificationMonitor::Focused),
+            notifications_width: Some(440),
+            notifications_max_visible: Some(2),
+            notifications_history_limit: Some(100),
+            notifications_timeout_low_ms: Some(3_000),
+            notifications_timeout_normal_ms: Some(7_500),
+            notifications_critical_bypass_dnd: Some(false),
+            notifications_silence_in_fullscreen: Some(true),
+            notifications_show_countdown: Some(false),
+            notifications_hide_body: Some(true),
+            notifications_pause_on_hover: Some(false),
+            ..Default::default()
+        };
+
+        let updated = apply_unified_shell_patch_to_str(source, &patch)
+            .expect("apply unified notifications patch");
+
+        assert!(updated.contains("// Unified config header"));
+        assert!(updated.contains("// Keep theme comment"));
+        assert!(updated.contains("// Keep existing notif comment"));
+        assert!(updated.contains("general {\n    outer-gap 10\n}"));
+
+        let (cfg, saw_shell) =
+            crate::config::parse_unified_kdl(&updated).expect("parse updated unified kdl");
+        assert!(saw_shell);
+        assert_eq!(cfg.theme.preset, ThemePreset::TokyoNight);
+        assert!(!cfg.notifications.enabled);
+        assert_eq!(cfg.notifications.position, NotificationPosition::TopCenter);
+        assert_eq!(cfg.notifications.monitor, NotificationMonitor::Focused);
+        assert_eq!(cfg.notifications.width, 440);
+        assert_eq!(cfg.notifications.max_visible, 2);
+        assert_eq!(cfg.notifications.history_limit, 100);
+        assert_eq!(cfg.notifications.timeout_low_ms, 3_000);
+        assert_eq!(cfg.notifications.timeout_normal_ms, 7_500);
+        assert!(!cfg.notifications.critical_bypass_dnd);
+        assert!(cfg.notifications.silence_in_fullscreen);
+        assert!(!cfg.notifications.show_countdown);
+        assert!(cfg.notifications.hide_body);
+        assert!(!cfg.notifications.pause_on_hover);
+
+        // Also test creating `shell { notifications { ... } }` from scratch without an existing shell block.
+        let fresh = apply_unified_shell_patch_to_str(
+            "general {\n    outer-gap 4\n}\n",
+            &ShellSettingsPatch {
+                notifications_position: Some(NotificationPosition::BottomLeft),
+                notifications_width: Some(300),
+                ..Default::default()
+            },
+        )
+        .expect("create shell notifications block");
+        let (fresh_cfg, fresh_saw_shell) =
+            crate::config::parse_unified_kdl(&fresh).expect("parse fresh unified kdl");
+        assert!(fresh_saw_shell);
+        assert_eq!(fresh_cfg.notifications.position, NotificationPosition::BottomLeft);
+        assert_eq!(fresh_cfg.notifications.width, 300);
+    }
+
+    #[test]
+    fn notifications_patch_rejects_out_of_bounds() {
+        let cases = [
+            ShellSettingsPatch { notifications_width: Some(239), ..Default::default() },
+            ShellSettingsPatch { notifications_width: Some(601), ..Default::default() },
+            ShellSettingsPatch { notifications_max_visible: Some(0), ..Default::default() },
+            ShellSettingsPatch { notifications_max_visible: Some(9), ..Default::default() },
+            ShellSettingsPatch { notifications_history_limit: Some(201), ..Default::default() },
+            ShellSettingsPatch {
+                notifications_timeout_low_ms: Some(60_001),
+                ..Default::default()
+            },
+            ShellSettingsPatch {
+                notifications_timeout_normal_ms: Some(60_001),
+                ..Default::default()
+            },
+        ];
+
+        for patch in cases {
+            let err = apply_unified_shell_patch_to_str("", &patch).unwrap_err();
+            assert!(
+                matches!(err, SettingsEditError::InvalidValue { .. }),
+                "expected InvalidValue, got {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -1624,5 +1730,337 @@ shell {
             crate::config::parse_unified_kdl(&created_out).expect("parse created unified");
         assert!(created_saw_shell);
         assert!(created_cfg.devices.auto_mount);
+    }
+
+    #[test]
+    fn notification_app_rule_upsert_update_and_remove_roundtrip() {
+        let source = r#"// Unified header
+general {
+    outer-gap 8
+}
+
+shell {
+    // Shell comment
+    notifications {
+        // Keep notification comment
+        enabled #true
+        app "Slack" mode="default" bypass-dnd=#false
+    }
+}
+"#;
+
+        // 1. Upsert a new rule ("Firefox").
+        let with_firefox = apply_unified_shell_patch_to_str(
+            source,
+            &ShellSettingsPatch {
+                notifications_app_rule_upsert: Some(NotificationAppRule {
+                    app_name: "Firefox".to_string(),
+                    mode: NotificationAppMode::Silent,
+                    bypass_dnd: false,
+                    sound: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("upsert Firefox rule");
+        assert!(with_firefox.contains("// Unified header"));
+        assert!(with_firefox.contains("// Shell comment"));
+        assert!(with_firefox.contains("// Keep notification comment"));
+
+        let (cfg1, saw1) = crate::config::parse_unified_kdl(&with_firefox).expect("parse 1");
+        assert!(saw1);
+        assert!(cfg1.notifications.enabled);
+        assert_eq!(
+            cfg1.notifications.app_rules,
+            vec![
+                NotificationAppRule {
+                    app_name: "Slack".to_string(),
+                    mode: NotificationAppMode::Default,
+                    bypass_dnd: false,
+                    sound: None,
+                },
+                NotificationAppRule {
+                    app_name: "Firefox".to_string(),
+                    mode: NotificationAppMode::Silent,
+                    bypass_dnd: false,
+                    sound: None,
+                },
+            ]
+        );
+
+        // 2. Update existing rule case-insensitively ("firefox") without duplicating.
+        let updated_firefox = apply_unified_shell_patch_to_str(
+            &with_firefox,
+            &ShellSettingsPatch {
+                notifications_app_rule_upsert: Some(NotificationAppRule {
+                    app_name: "firefox".to_string(),
+                    mode: NotificationAppMode::Default,
+                    bypass_dnd: true,
+                    sound: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("update Firefox rule case-insensitively");
+        assert_eq!(
+            updated_firefox.matches("Firefox").count() + updated_firefox.matches("firefox").count(),
+            1
+        );
+        let (cfg2, _) = crate::config::parse_unified_kdl(&updated_firefox).expect("parse 2");
+        assert_eq!(
+            cfg2.notifications.app_rules,
+            vec![
+                NotificationAppRule {
+                    app_name: "Slack".to_string(),
+                    mode: NotificationAppMode::Default,
+                    bypass_dnd: false,
+                    sound: None,
+                },
+                NotificationAppRule {
+                    app_name: "Firefox".to_string(),
+                    mode: NotificationAppMode::Default,
+                    bypass_dnd: true,
+                    sound: None,
+                },
+            ]
+        );
+
+        // 3. Remove "FIREFOX" without disturbing sibling nodes or comments.
+        let removed_firefox = apply_unified_shell_patch_to_str(
+            &updated_firefox,
+            &ShellSettingsPatch {
+                notifications_app_rule_remove: Some("FIREFOX".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("remove Firefox rule");
+        assert!(removed_firefox.contains("// Unified header"));
+        assert!(removed_firefox.contains("// Shell comment"));
+        assert!(removed_firefox.contains("// Keep notification comment"));
+        assert!(!removed_firefox.to_ascii_lowercase().contains("firefox"));
+        let (cfg3, _) = crate::config::parse_unified_kdl(&removed_firefox).expect("parse 3");
+        assert!(cfg3.notifications.enabled);
+        assert_eq!(
+            cfg3.notifications.app_rules,
+            vec![NotificationAppRule {
+                app_name: "Slack".to_string(),
+                mode: NotificationAppMode::Default,
+                bypass_dnd: false,
+                sound: None,
+            }]
+        );
+
+        // 4. Removing from a file without a `shell` block is a no-op.
+        let no_shell = "general {\n    outer-gap 8\n}\n";
+        let after_noop_remove = apply_unified_shell_patch_to_str(
+            no_shell,
+            &ShellSettingsPatch {
+                notifications_app_rule_remove: Some("Firefox".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("remove without shell block");
+        assert_eq!(after_noop_remove, no_shell);
+        assert!(!after_noop_remove.contains("shell"));
+
+        // 5. Rejects empty/whitespace app name on upsert and remove.
+        for bad_patch in [
+            ShellSettingsPatch {
+                notifications_app_rule_upsert: Some(NotificationAppRule {
+                    app_name: "   ".to_string(),
+                    mode: NotificationAppMode::Blocked,
+                    bypass_dnd: false,
+                    sound: None,
+                }),
+                ..Default::default()
+            },
+            ShellSettingsPatch {
+                notifications_app_rule_remove: Some(String::new()),
+                ..Default::default()
+            },
+        ] {
+            let err = apply_unified_shell_patch_to_str(no_shell, &bad_patch).unwrap_err();
+            assert!(
+                matches!(err, SettingsEditError::InvalidValue { ref field, .. } if field == "notifications.app"),
+                "expected InvalidValue on notifications.app, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn notification_sound_patch_and_file_removal_roundtrip() {
+        let source = r#"// Unified header
+general {
+    outer-gap 8
+}
+
+shell {
+    // Keep shell comment
+    notifications {
+        // Keep notification comment
+        enabled #true
+        app "Slack" mode="default" bypass-dnd=#false
+    }
+}
+"#;
+
+        // 1. Upsert all sound fields + per-app sound override.
+        let with_sound = apply_unified_shell_patch_to_str(
+            source,
+            &ShellSettingsPatch {
+                notifications_sound_enabled: Some(false),
+                notifications_sound_preset: Some(NotificationSoundPreset::Custom),
+                notifications_sound_file: Some(Some("  /tmp/chime.ogg  ".to_string())),
+                notifications_sound_volume: Some(45),
+                notifications_app_rule_upsert: Some(NotificationAppRule {
+                    app_name: "Slack".to_string(),
+                    mode: NotificationAppMode::Default,
+                    bypass_dnd: false,
+                    sound: Some(false),
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("upsert sound fields and app sound");
+        assert!(with_sound.contains("// Unified header"));
+        assert!(with_sound.contains("// Keep shell comment"));
+        assert!(with_sound.contains("// Keep notification comment"));
+
+        let (cfg1, saw1) = crate::config::parse_unified_kdl(&with_sound).expect("parse 1");
+        assert!(saw1);
+        assert!(!cfg1.notifications.sound_enabled);
+        assert_eq!(cfg1.notifications.sound_preset, NotificationSoundPreset::Custom);
+        assert_eq!(cfg1.notifications.sound_file, Some(PathBuf::from("/tmp/chime.ogg")));
+        assert_eq!(cfg1.notifications.sound_volume, 45);
+        assert_eq!(
+            cfg1.notifications.app_rules,
+            vec![NotificationAppRule {
+                app_name: "Slack".to_string(),
+                mode: NotificationAppMode::Default,
+                bypass_dnd: false,
+                sound: Some(false),
+            }]
+        );
+
+        // 2. Remove `sound-file` via Some(None) and clear per-app `sound` via None.
+        let without_file = apply_unified_shell_patch_to_str(
+            &with_sound,
+            &ShellSettingsPatch {
+                notifications_sound_file: Some(None),
+                notifications_app_rule_upsert: Some(NotificationAppRule {
+                    app_name: "slack".to_string(),
+                    mode: NotificationAppMode::Default,
+                    bypass_dnd: true,
+                    sound: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("remove sound-file and clear app sound");
+        assert!(without_file.contains("// Unified header"));
+        assert!(without_file.contains("// Keep shell comment"));
+        assert!(without_file.contains("// Keep notification comment"));
+        assert!(!without_file.contains("sound-file"));
+
+        let (cfg2, _) = crate::config::parse_unified_kdl(&without_file).expect("parse 2");
+        assert_eq!(cfg2.notifications.sound_preset, NotificationSoundPreset::Custom);
+        assert_eq!(cfg2.notifications.sound_file, None);
+        assert_eq!(
+            cfg2.notifications.app_rules,
+            vec![NotificationAppRule {
+                app_name: "Slack".to_string(),
+                mode: NotificationAppMode::Default,
+                bypass_dnd: true,
+                sound: None,
+            }]
+        );
+
+        // 3. Standalone `notifications_sound_file: Some(None)` removes only `sound-file`.
+        let standalone_source = "shell {\n    notifications {\n        sound-preset \"custom\"\n        sound-file \"/tmp/a.wav\"\n    }\n}\n";
+        let standalone_removed = apply_unified_shell_patch_to_str(
+            standalone_source,
+            &ShellSettingsPatch { notifications_sound_file: Some(None), ..Default::default() },
+        )
+        .expect("standalone sound-file removal");
+        assert!(!standalone_removed.contains("sound-file"));
+        let (cfg3, _) = crate::config::parse_unified_kdl(&standalone_removed).expect("parse 3");
+        assert_eq!(cfg3.notifications.sound_preset, NotificationSoundPreset::Custom);
+        assert_eq!(cfg3.notifications.sound_file, None);
+
+        // 4. Removing `sound-file` when there is no `shell` block is a no-op.
+        let no_shell = "general {\n    outer-gap 8\n}\n";
+        let noop = apply_unified_shell_patch_to_str(
+            no_shell,
+            &ShellSettingsPatch { notifications_sound_file: Some(None), ..Default::default() },
+        )
+        .expect("noop sound-file removal");
+        assert_eq!(noop, no_shell);
+
+        // 5. Rejects out-of-range volume and empty/whitespace sound-file.
+        for bad_patch in [
+            ShellSettingsPatch { notifications_sound_volume: Some(101), ..Default::default() },
+            ShellSettingsPatch {
+                notifications_sound_file: Some(Some("   ".to_string())),
+                ..Default::default()
+            },
+        ] {
+            let err = apply_unified_shell_patch_to_str(no_shell, &bad_patch).unwrap_err();
+            assert!(
+                matches!(err, SettingsEditError::InvalidValue { .. }),
+                "expected InvalidValue, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lock_screen_notification_patch_roundtrip() {
+        let source = r#"// Unified header
+general {
+    outer-gap 8
+}
+
+shell {
+    // Keep shell comment
+    notifications {
+        // Keep notification comment
+        enabled #true
+    }
+}
+"#;
+
+        for mode in [
+            LockScreenNotificationMode::Full,
+            LockScreenNotificationMode::Off,
+            LockScreenNotificationMode::Private,
+        ] {
+            let updated = apply_unified_shell_patch_to_str(
+                source,
+                &ShellSettingsPatch { notifications_lock_screen: Some(mode), ..Default::default() },
+            )
+            .expect("apply lock_screen patch");
+            assert!(updated.contains("// Unified header"));
+            assert!(updated.contains("// Keep shell comment"));
+            assert!(updated.contains("// Keep notification comment"));
+
+            let (cfg, saw_shell) =
+                crate::config::parse_unified_kdl(&updated).expect("parse unified");
+            assert!(saw_shell);
+            assert!(cfg.notifications.enabled);
+            assert_eq!(cfg.notifications.lock_screen, mode);
+        }
+
+        // Also creates `shell { notifications { lock-screen ... } }` when none existed.
+        let no_shell = "general {\n    outer-gap 8\n}\n";
+        let created = apply_unified_shell_patch_to_str(
+            no_shell,
+            &ShellSettingsPatch {
+                notifications_lock_screen: Some(LockScreenNotificationMode::Full),
+                ..Default::default()
+            },
+        )
+        .expect("create shell.notifications.lock-screen");
+        let (cfg, saw_shell) = crate::config::parse_unified_kdl(&created).expect("parse created");
+        assert!(saw_shell);
+        assert_eq!(cfg.notifications.lock_screen, LockScreenNotificationMode::Full);
     }
 }
