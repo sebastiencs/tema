@@ -6,9 +6,9 @@ use {
     super::{
         egl::{EglContext, EglContextHandle, EglError, EglRenderTarget},
         gbm::GbmBo,
-        text::{AtlasDirtyRect, ShapedText, TextEngine},
+        text::{foreground_srgb_luma, AtlasDirtyRect, ShapedText, TextEngine},
     },
-    crate::config::Rgba,
+    crate::config::{Rgba, TextRenderingMode},
 };
 
 const QUAD_ATTR_POS: gl::GLuint = 0;
@@ -226,6 +226,73 @@ void main() {
 }
 "#;
 
+const TEXT_FRAG_SHADER: &str = r#"#version 300 es
+precision highp float;
+
+in vec2 v_uv;
+
+uniform sampler2D u_tex;
+uniform vec4 u_color;
+uniform int u_text_mode;
+uniform float u_fg_luma;
+
+out vec4 frag_color;
+
+float srgb_to_lin(float c) {
+    float x = clamp(c, 0.0, 1.0);
+    return (x <= 0.04045) ? (x / 12.92) : pow((x + 0.055) / 1.055, 2.4);
+}
+
+float lin_to_srgb(float y) {
+    float x = clamp(y, 0.0, 1.0);
+    return (x <= 0.0031308) ? (x * 12.92) : (1.055 * pow(x, 1.0 / 2.4) - 0.055);
+}
+
+float shape_coverage(float alpha, float luma, int mode) {
+    if (alpha <= 0.0) return 0.0;
+    if (alpha >= 1.0) return 1.0;
+    float src = clamp(luma, 0.0, 1.0);
+    if (mode == 0) {
+        return alpha;
+    }
+    if (mode == 2) {
+        float gamma = 1.45 * (1.0 - src) + 0.90 * src;
+        return clamp(pow(alpha, 1.0 / gamma), 0.0, 1.0);
+    }
+    float dst = 1.0 - src;
+    if (mode == 1) {
+        float lin_src = pow(max(src, 0.0), 1.8);
+        float lin_dst = pow(max(dst, 0.0), 1.8);
+        float srca = alpha + (1.0 - alpha) * (0.25 * lin_dst) * alpha;
+        if (abs(src - dst) < (1.0 / 256.0)) {
+            return clamp(srca, 0.0, 1.0);
+        }
+        float lin_out = lin_src * srca + (1.0 - srca) * lin_dst;
+        float out_v = pow(max(lin_out, 0.0), 1.0 / 1.8);
+        return clamp((out_v - dst) / (src - dst), 0.0, 1.0);
+    }
+    // mode == 3 (accurate): IEC 61966-2-1 sRGB linear-light
+    float lin_src = srgb_to_lin(src);
+    float lin_dst = srgb_to_lin(dst);
+    if (abs(src - dst) < (1.0 / 256.0)) {
+        return alpha;
+    }
+    float lin_out = lin_src * alpha + (1.0 - alpha) * lin_dst;
+    float out_v = lin_to_srgb(lin_out);
+    return clamp((out_v - dst) / (src - dst), 0.0, 1.0);
+}
+
+void main() {
+    float cov = clamp(texture(u_tex, v_uv).a, 0.0, 1.0);
+    if (cov <= 0.0) {
+        frag_color = vec4(0.0);
+        return;
+    }
+    float shaped = shape_coverage(cov, u_fg_luma, u_text_mode);
+    frag_color = u_color * shaped;
+}
+"#;
+
 const SPARKLINE_VERT_SHADER: &str = r#"#version 300 es
 layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec4 a_color;
@@ -367,6 +434,18 @@ struct TexturedProgram {
     u_color: gl::GLint,
     u_clip_rect: gl::GLint,
     u_clip_radius: gl::GLint,
+}
+
+#[derive(Debug)]
+struct TextProgram {
+    program: gl::GLuint,
+    u_viewport: gl::GLint,
+    u_quad_rect: gl::GLint,
+    u_uv_rect: gl::GLint,
+    u_tex: gl::GLint,
+    u_color: gl::GLint,
+    u_text_mode: gl::GLint,
+    u_fg_luma: gl::GLint,
 }
 
 /// Compute `[u0, v0, uw, vh]` (origin + extent, matching `TEXTURED_VERT_SHADER`'s
@@ -584,6 +663,20 @@ fn build_textured_program() -> Result<TexturedProgram, RenderError> {
     })
 }
 
+fn build_text_program() -> Result<TextProgram, RenderError> {
+    let program = link_program("text", TEXTURED_VERT_SHADER, TEXT_FRAG_SHADER)?;
+    Ok(TextProgram {
+        program,
+        u_viewport: uniform_loc(program, c"u_viewport"),
+        u_quad_rect: uniform_loc(program, c"u_quad_rect"),
+        u_uv_rect: uniform_loc(program, c"u_uv_rect"),
+        u_tex: uniform_loc(program, c"u_tex"),
+        u_color: uniform_loc(program, c"u_color"),
+        u_text_mode: uniform_loc(program, c"u_text_mode"),
+        u_fg_luma: uniform_loc(program, c"u_fg_luma"),
+    })
+}
+
 /// GLES 3.0 2D GPU renderer for SDF rounded rects, gradients, textures, and `GlyphAtlas` text.
 #[derive(Debug)]
 pub struct GlesRenderer {
@@ -591,6 +684,7 @@ pub struct GlesRenderer {
     rounded_rect_prog: RoundedRectProgram,
     gradient_prog: GradientProgram,
     textured_prog: TexturedProgram,
+    text_prog: TextProgram,
     sparkline_prog: u32,
     sparkline_vao: u32,
     sparkline_vbo: u32,
@@ -604,10 +698,11 @@ pub struct GlesRenderer {
     viewport_w: u32,
     viewport_h: u32,
     clip_rect: Option<RectF>,
+    text_rendering: TextRenderingMode,
 }
 
 impl GlesRenderer {
-    /// Compile all 4 GLSL ES 3.00 shader programs, allocate the unit-quad and sparkline VAOs/VBOs,
+    /// Compile all 5 GLSL ES 3.00 shader programs, allocate the unit-quad and sparkline VAOs/VBOs,
     /// and create the glyph atlas texture on the provided `EglContext`.
     pub fn new(egl: EglContext) -> Result<Self, RenderError> {
         egl.make_current()?;
@@ -630,11 +725,23 @@ impl GlesRenderer {
                 return Err(err);
             }
         };
+        let text_prog = match build_text_program() {
+            Ok(prog) => prog,
+            Err(err) => {
+                unsafe {
+                    gl::DeleteProgram(textured_prog.program);
+                    gl::DeleteProgram(gradient_prog.program);
+                    gl::DeleteProgram(rounded_rect_prog.program);
+                }
+                return Err(err);
+            }
+        };
         let sparkline_prog =
             match link_program("sparkline", SPARKLINE_VERT_SHADER, SPARKLINE_FRAG_SHADER) {
                 Ok(prog) => prog,
                 Err(err) => {
                     unsafe {
+                        gl::DeleteProgram(text_prog.program);
                         gl::DeleteProgram(textured_prog.program);
                         gl::DeleteProgram(gradient_prog.program);
                         gl::DeleteProgram(rounded_rect_prog.program);
@@ -713,6 +820,7 @@ impl GlesRenderer {
             rounded_rect_prog,
             gradient_prog,
             textured_prog,
+            text_prog,
             sparkline_prog,
             sparkline_vao,
             sparkline_vbo,
@@ -726,11 +834,20 @@ impl GlesRenderer {
             viewport_w: 0,
             viewport_h: 0,
             clip_rect: None,
+            text_rendering: TextRenderingMode::default(),
         })
     }
 
     pub fn egl(&self) -> &EglContext {
         &self.egl
+    }
+
+    pub fn set_text_rendering(&mut self, mode: TextRenderingMode) {
+        self.text_rendering = mode;
+    }
+
+    pub fn text_rendering(&self) -> TextRenderingMode {
+        self.text_rendering
     }
 
     pub fn begin_frame(&mut self, target: &EglRenderTarget, clear_color: Rgba) {
@@ -1042,43 +1159,61 @@ impl GlesRenderer {
         }
 
         let mask_color = rgba_to_premul_f32(color);
-        let prog = &self.textured_prog;
+        let fg_luma = foreground_srgb_luma(color);
+        let text_mode = self.text_rendering.as_shader_mode();
+        let vw = self.viewport_w as f32;
+        let vh = self.viewport_h as f32;
+
         unsafe {
             gl::BindVertexArray(self.vao);
-            gl::UseProgram(prog.program);
             gl::ActiveTexture(gl::TEXTURE0 as _);
             gl::BindTexture(gl::TEXTURE_2D as _, self.atlas_texture);
-            gl::Uniform1i(prog.u_tex, 0);
-            gl::Uniform2f(prog.u_viewport, self.viewport_w as f32, self.viewport_h as f32);
-            gl::Uniform4f(prog.u_clip_rect, 0.0, 0.0, 0.0, 0.0);
-            gl::Uniform1f(prog.u_clip_radius, 0.0);
 
+            let mut bound_is_color: Option<bool> = None;
             for quad in &shaped.quads {
                 if quad.width <= 0.0 || quad.height <= 0.0 {
                     continue;
                 }
-                let quad_color = if quad.is_color { [1.0, 1.0, 1.0, 1.0] } else { mask_color };
+                let (u_quad_rect, u_uv_rect) = if quad.is_color {
+                    if bound_is_color != Some(true) {
+                        let prog = &self.textured_prog;
+                        gl::UseProgram(prog.program);
+                        gl::Uniform1i(prog.u_tex, 0);
+                        gl::Uniform2f(prog.u_viewport, vw, vh);
+                        gl::Uniform4f(prog.u_clip_rect, 0.0, 0.0, 0.0, 0.0);
+                        gl::Uniform1f(prog.u_clip_radius, 0.0);
+                        gl::Uniform4f(prog.u_color, 1.0, 1.0, 1.0, 1.0);
+                        bound_is_color = Some(true);
+                    }
+                    (self.textured_prog.u_quad_rect, self.textured_prog.u_uv_rect)
+                } else {
+                    if bound_is_color != Some(false) {
+                        let prog = &self.text_prog;
+                        gl::UseProgram(prog.program);
+                        gl::Uniform1i(prog.u_tex, 0);
+                        gl::Uniform2f(prog.u_viewport, vw, vh);
+                        gl::Uniform1i(prog.u_text_mode, text_mode);
+                        gl::Uniform1f(prog.u_fg_luma, fg_luma);
+                        gl::Uniform4f(
+                            prog.u_color,
+                            mask_color[0],
+                            mask_color[1],
+                            mask_color[2],
+                            mask_color[3],
+                        );
+                        bound_is_color = Some(false);
+                    }
+                    (self.text_prog.u_quad_rect, self.text_prog.u_uv_rect)
+                };
+
                 gl::Uniform4f(
-                    prog.u_quad_rect,
+                    u_quad_rect,
                     origin_x + quad.x,
                     origin_y + quad.y,
                     quad.width,
                     quad.height,
                 );
-                gl::Uniform4f(
-                    prog.u_uv_rect,
-                    quad.u0,
-                    quad.v0,
-                    quad.u1 - quad.u0,
-                    quad.v1 - quad.v0,
-                );
-                gl::Uniform4f(
-                    prog.u_color,
-                    quad_color[0],
-                    quad_color[1],
-                    quad_color[2],
-                    quad_color[3],
-                );
+                gl::Uniform4f(u_uv_rect, quad.u0, quad.v0, quad.u1 - quad.u0, quad.v1 - quad.v0);
                 gl::DrawArrays(gl::TRIANGLE_STRIP as _, 0, 4);
             }
 
@@ -1182,6 +1317,7 @@ impl Drop for GlesRenderer {
         let rounded_prog = self.rounded_rect_prog.program;
         let gradient_prog = self.gradient_prog.program;
         let textured_prog = self.textured_prog.program;
+        let text_prog = self.text_prog.program;
         let sparkline_prog = self.sparkline_prog;
         let sparkline_vbo = self.sparkline_vbo;
         let sparkline_vao = self.sparkline_vao;
@@ -1198,6 +1334,9 @@ impl Drop for GlesRenderer {
             }
             if textured_prog != 0 {
                 gl::DeleteProgram(textured_prog);
+            }
+            if text_prog != 0 {
+                gl::DeleteProgram(text_prog);
             }
             if sparkline_prog != 0 {
                 gl::DeleteProgram(sparkline_prog);
@@ -1222,6 +1361,7 @@ impl Drop for GlesRenderer {
         self.rounded_rect_prog.program = 0;
         self.gradient_prog.program = 0;
         self.textured_prog.program = 0;
+        self.text_prog.program = 0;
         self.sparkline_prog = 0;
         self.sparkline_vbo = 0;
         self.sparkline_vao = 0;
@@ -1290,6 +1430,7 @@ mod tests {
             GRADIENT_FRAG_SHADER,
             TEXTURED_VERT_SHADER,
             TEXTURED_FRAG_SHADER,
+            TEXT_FRAG_SHADER,
         ] {
             assert!(shader.starts_with("#version 300 es\n"));
             assert!(!shader.contains("attribute "));
@@ -1297,10 +1438,24 @@ mod tests {
             assert!(!shader.contains("gl_FragColor"));
         }
 
-        for frag in [ROUNDED_RECT_FRAG_SHADER, GRADIENT_FRAG_SHADER, TEXTURED_FRAG_SHADER] {
+        for frag in
+            [ROUNDED_RECT_FRAG_SHADER, GRADIENT_FRAG_SHADER, TEXTURED_FRAG_SHADER, TEXT_FRAG_SHADER]
+        {
             assert!(frag.contains("precision highp float;"));
             assert!(frag.contains("out vec4 frag_color;"));
         }
+    }
+
+    #[test]
+    fn text_frag_shader_handles_all_four_clearstem_modes() {
+        assert!(TEXT_FRAG_SHADER.contains("u_text_mode"));
+        assert!(TEXT_FRAG_SHADER.contains("u_fg_luma"));
+        assert!(TEXT_FRAG_SHADER.contains("srgb_to_lin"));
+        assert!(TEXT_FRAG_SHADER.contains("lin_to_srgb"));
+        assert!(TEXT_FRAG_SHADER.contains("mode == 0"));
+        assert!(TEXT_FRAG_SHADER.contains("mode == 1"));
+        assert!(TEXT_FRAG_SHADER.contains("mode == 2"));
+        assert!(TEXT_FRAG_SHADER.contains("mode == 3"));
     }
 
     #[test]
