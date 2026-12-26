@@ -377,7 +377,11 @@ impl IoUringState {
             let id = RingId::fresh();
             self.push_op(Operation::Cancel { id, target });
         }
+        // Also cancel any in-flight kernel SQEs that raced with completion or re-arm.
+        self.push_op(Operation::CancelAll { id: RingId::fresh() });
 
+        const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+        let deadline = std::time::Instant::now() + DRAIN_TIMEOUT;
         let mut spins = 0;
         loop {
             self.ring
@@ -402,12 +406,31 @@ impl IoUringState {
                 );
                 break;
             }
-            match self.ring.wait_pop() {
-                Ok(completed) => {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                log::warn!(
+                    "io_uring drain timed out after {:?} with {} operations still pending",
+                    DRAIN_TIMEOUT,
+                    self.pending.len()
+                );
+                break;
+            };
+            match self.ring.wait_pop_timeout(remaining) {
+                Ok(Some(completed)) => {
                     self.completed.push_back(completed);
                     while let Some(extra) = self.ring.pop() {
                         self.completed.push_back(extra);
                     }
+                }
+                Ok(None) => {
+                    self.harvest(dispatcher);
+                    if !self.pending.is_empty() {
+                        log::warn!(
+                            "io_uring drain timed out after {:?} with {} operations still pending",
+                            DRAIN_TIMEOUT,
+                            self.pending.len()
+                        );
+                    }
+                    break;
                 }
                 Err(error) => {
                     log::warn!("io_uring drain wait failed: {error}");
@@ -481,6 +504,7 @@ impl IoUringState {
                         );
                     }
                 }
+                Operation::CancelAll { .. } => {}
                 Operation::PollRemove { target, .. } => {
                     self.pending.clear_ignored_if_absent(target);
                     if result != -libc::ENOENT {
@@ -525,6 +549,7 @@ impl IoUringState {
             Operation::Cancel { target, .. } => {
                 self.pending.clear_ignored_if_absent(target);
             }
+            Operation::CancelAll { .. } => {}
             Operation::PollRemove { target, .. } => {
                 self.pending.clear_ignored_if_absent(target);
             }
@@ -1255,5 +1280,32 @@ mod write_fds_tests {
         let mut poll_fd = libc::pollfd { fd: peer.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         assert_eq!(unsafe { libc::poll(&mut poll_fd, 1, 0) }, 1);
         assert_ne!(poll_fd.revents & libc::POLLHUP, 0);
+    }
+
+    #[test]
+    fn drain_times_out_instead_of_hanging_on_uncompletable_pending_op() {
+        let Ok(mut ring) = IoUringState::try_new() else {
+            return;
+        };
+        // Simulate a tracked pending op whose kernel CQE will never arrive.
+        let orphan_id = RingId::fresh();
+        ring.pending.insert(
+            orphan_id,
+            Operation::Accept { id: orphan_id, fd: -1, dispatch_to: Redispatcher::None },
+        );
+
+        let mut state = crate::test_support::state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let start = std::time::Instant::now();
+        ring.process(&mut state, IoUringAction::Drain, &mut dispatcher)
+            .unwrap();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "drain should return promptly on timeout, took {elapsed:?}"
+        );
+        assert!(ring.pending.is_empty());
+        assert!(ring.drained);
     }
 }

@@ -55,6 +55,54 @@ pub(super) fn io_uring_enter(
     }
 }
 
+/// Like [`io_uring_enter`], but bounds `GETEVENTS` waiting to `timeout` via
+/// `IORING_ENTER_EXT_ARG`. Returns `Ok(false)` on `ETIME`.
+pub(super) fn io_uring_enter_timeout(
+    fd: &IoUringFd,
+    to_submit: u32,
+    min_complete: u32,
+    flags: EnterFlags,
+    timeout: std::time::Duration,
+) -> std::io::Result<bool> {
+    let ts = super::types::timespec {
+        tv_sec: timeout.as_secs().min(i64::MAX as u64) as i64,
+        tv_nsec: i64::from(timeout.subsec_nanos()),
+    };
+    let arg = super::types::io_uring_getevents_arg {
+        sigmask: 0,
+        sigmask_sz: 0,
+        pad: 0,
+        ts: (&ts as *const super::types::timespec) as u64,
+    };
+    let ext_flags = (flags | EnterFlags::IORING_ENTER_EXT_ARG).bits();
+    let arg_size = std::mem::size_of::<super::types::io_uring_getevents_arg>();
+
+    loop {
+        let res = unsafe {
+            syscall(
+                SYS_IO_URING_ENTER,
+                fd.0,
+                to_submit,
+                min_complete,
+                ext_flags,
+                (&arg as *const super::types::io_uring_getevents_arg) as *const libc::c_void,
+                arg_size,
+            ) as i32
+        };
+
+        if res < 0 {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EAGAIN | libc::EINTR) => continue,
+                Some(libc::ETIME) => return Ok(false),
+                _ => return Err(err),
+            }
+        }
+
+        return Ok(true);
+    }
+}
+
 pub(super) fn io_uring_register(
     fd: &IoUringFd,
     opcode: u32,

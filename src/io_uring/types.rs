@@ -84,6 +84,9 @@ pub(super) const IORING_POLL_ADD_MULTI: u32 = 1 << 0;
 pub(super) const IORING_POLL_UPDATE_EVENTS: u32 = 1 << 1;
 pub(super) const IORING_POLL_UPDATE_USER_DATA: u32 = 1 << 2;
 
+pub(super) const IORING_ASYNC_CANCEL_ALL: u32 = 1 << 0;
+pub(super) const IORING_ASYNC_CANCEL_ANY: u32 = 1 << 2;
+
 bitflags! {
     pub(super) struct EnterFlags: u32 {
         const IORING_ENTER_GETEVENTS = 1 << 0;
@@ -287,6 +290,15 @@ pub(super) struct SubmissionQueueEntry {
 pub struct timespec {
     pub(super) tv_sec: i64,
     pub(super) tv_nsec: libc::c_longlong,
+}
+
+#[allow(non_camel_case_types)]
+#[repr(C)]
+pub(super) struct io_uring_getevents_arg {
+    pub(super) sigmask: u64,
+    pub(super) sigmask_sz: u32,
+    pub(super) pad: u32,
+    pub(super) ts: u64,
 }
 
 pub fn empty_msghdr() -> libc::msghdr {

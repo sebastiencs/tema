@@ -18,14 +18,17 @@ use libc::msghdr;
 use crate::{io_uring::types::IORING_OP_RECVMSG, runner::Redispatcher};
 
 use super::{
-    syscalls::{io_uring_enter, io_uring_register, io_uring_setup, mmap, munmap},
+    syscalls::{
+        io_uring_enter, io_uring_enter_timeout, io_uring_register, io_uring_setup, mmap, munmap,
+    },
     types::{
         io_uring_files_update, io_uring_params, io_uring_probe, CompletionQueueEntry, EnterFlags,
-        FeaturesFlags, IoUringFd, SubmissionQueueEntry, IORING_OFF_CQ_RING, IORING_OFF_SQES,
-        IORING_OFF_SQ_RING, IORING_OP_ACCEPT, IORING_OP_ASYNC_CANCEL, IORING_OP_NOP,
-        IORING_OP_POLL_ADD, IORING_OP_POLL_REMOVE, IORING_OP_READ, IORING_OP_SENDMSG,
-        IORING_OP_WRITE, IORING_POLL_ADD_MULTI, IORING_REGISTER_FILES,
-        IORING_REGISTER_FILES_UPDATE, IORING_REGISTER_PROBE, IORING_UNREGISTER_FILES,
+        FeaturesFlags, IoUringFd, SubmissionQueueEntry, IORING_ASYNC_CANCEL_ALL,
+        IORING_ASYNC_CANCEL_ANY, IORING_OFF_CQ_RING, IORING_OFF_SQES, IORING_OFF_SQ_RING,
+        IORING_OP_ACCEPT, IORING_OP_ASYNC_CANCEL, IORING_OP_NOP, IORING_OP_POLL_ADD,
+        IORING_OP_POLL_REMOVE, IORING_OP_READ, IORING_OP_SENDMSG, IORING_OP_WRITE,
+        IORING_POLL_ADD_MULTI, IORING_REGISTER_FILES, IORING_REGISTER_FILES_UPDATE,
+        IORING_REGISTER_PROBE, IORING_UNREGISTER_FILES,
     },
 };
 
@@ -269,6 +272,9 @@ pub(super) enum Operation {
         id: RingId,
         target: RingId,
     },
+    CancelAll {
+        id: RingId,
+    },
     PollRemove {
         id: RingId,
         target: RingId,
@@ -372,6 +378,7 @@ impl Debug for Operation {
                 .field("id", id)
                 .field("target", target)
                 .finish(),
+            Self::CancelAll { id } => f.debug_struct("CancelAll").field("id", id).finish(),
             Self::PollRemove { id, target } => f
                 .debug_struct("PollRemove")
                 .field("id", id)
@@ -394,12 +401,16 @@ impl Operation {
             Operation::Poll { id, .. } => Some(*id),
             Operation::PollOut { id, .. } => Some(*id),
             Operation::Cancel { id, .. } => Some(*id),
+            Operation::CancelAll { id } => Some(*id),
             Operation::PollRemove { id, .. } => Some(*id),
         }
     }
 
     pub(super) fn is_cancellation(&self) -> bool {
-        matches!(self, Operation::Cancel { .. } | Operation::PollRemove { .. })
+        matches!(
+            self,
+            Operation::Cancel { .. } | Operation::CancelAll { .. } | Operation::PollRemove { .. }
+        )
     }
 }
 
@@ -527,6 +538,12 @@ impl SubmissionQueueEntry {
                 self.opcode = IORING_OP_ASYNC_CANCEL;
                 self.fd = -1;
                 self.addr_splice_off_in = target.to_user_data();
+                self.user_data = id.to_user_data();
+            }
+            Operation::CancelAll { id } => {
+                self.opcode = IORING_OP_ASYNC_CANCEL;
+                self.fd = -1;
+                self.flags = IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY;
                 self.user_data = id.to_user_data();
             }
             Operation::PollRemove { id, target } => {
@@ -1028,6 +1045,41 @@ impl IoUring {
                 return Ok(completed);
             };
         }
+    }
+
+    /// Wait for a completion up to `timeout`, returning `Ok(None)` if the timeout expires.
+    #[allow(clippy::unnecessary_unwrap)]
+    pub(super) fn wait_pop_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Option<Completed>> {
+        let completed = self.pop();
+        let nto_submit = self.sq_pending();
+
+        if nto_submit == 0 && completed.is_some() {
+            return Ok(completed);
+        }
+
+        let (min_complete, enter_flags) = match completed.is_some() {
+            true => (0, EnterFlags::empty()),
+            false => (1, EnterFlags::IORING_ENTER_GETEVENTS),
+        };
+
+        if nto_submit > 0 {
+            let (_head_ref, tail_ref) = self.sq_refs();
+            tail_ref.store(self.sq_tail_local, Release);
+        }
+
+        let got_event =
+            io_uring_enter_timeout(&self.fd, nto_submit, min_complete, enter_flags, timeout)?;
+
+        if completed.is_some() {
+            return Ok(completed);
+        }
+        if !got_event {
+            return Ok(self.pop());
+        }
+        Ok(self.pop())
     }
 
     /// Number of entries pushed by the kernel, but not yet read by us
