@@ -96,6 +96,7 @@ pub enum ControlCenterAction {
     SetDdcBrightnessPct { connector: String, percent: u8 },
     SetScreenshotDelay(u8),
     TakeScreenshot { mode: ScreenshotMode, delay_secs: u8 },
+    ToggleRecording,
     InspectWindow,
     OpenSettings,
     Power(PowerAction),
@@ -116,6 +117,7 @@ struct ControlCenterLayoutCacheKey {
     tema: TemaState,
     expanded: Option<ControlCenterDrawer>,
     screenshot_delay_secs: u8,
+    recording_active: bool,
     slider_override: Option<(ControlCenterSlider, u8)>,
     phys_w_bits: u32,
     phys_h_bits: u32,
@@ -129,6 +131,7 @@ pub struct ControlCenterView {
     open_anim: MotionFloat,
     expanded: Option<ControlCenterDrawer>,
     screenshot_delay_secs: u8,
+    recording_active: bool,
     last_layout: LayoutOutput,
     hit_actions: HashMap<HitId, ControlCenterAction>,
     volume_track_rect: Option<RectF>,
@@ -156,6 +159,7 @@ impl ControlCenterView {
             open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
             expanded: None,
             screenshot_delay_secs: 0,
+            recording_active: false,
             last_layout: LayoutOutput::default(),
             hit_actions: HashMap::new(),
             volume_track_rect: None,
@@ -178,6 +182,11 @@ impl ControlCenterView {
     /// Currently configured screenshot delay in seconds.
     pub fn screenshot_delay(&self) -> u8 {
         self.screenshot_delay_secs
+    }
+
+    /// Update whether a screen recording is currently active.
+    pub fn set_recording_active(&mut self, active: bool) {
+        self.recording_active = active;
     }
 
     /// Toggle `drawer` open or closed; opening one drawer closes any other open drawer.
@@ -328,6 +337,7 @@ impl ControlCenterView {
             tema: tema.clone(),
             expanded: self.expanded,
             screenshot_delay_secs: self.screenshot_delay_secs,
+            recording_active: self.recording_active,
             slider_override: self.slider_override.map(|o| (o.slider, o.pct)),
             phys_w_bits: w.to_bits(),
             phys_h_bits: h.to_bits(),
@@ -348,6 +358,7 @@ impl ControlCenterView {
                 theme,
                 dbus,
                 self.expanded,
+                self.recording_active,
                 &mut next_hit_id,
                 &mut self.base_hit_actions,
                 s,
@@ -817,12 +828,13 @@ fn build_header_icon_pill(
     theme: &ThemeConfig,
     glyph: &str,
     active: bool,
+    active_color: Rgba,
     hit_id: HitId,
     s: f32,
     border_w: f32,
 ) -> UiNode {
     let (fill, border, icon_color) = if active {
-        (theme.highlight, theme.highlight, theme.background)
+        (active_color, active_color, theme.background)
     } else {
         (theme.surface, theme.accent, theme.text)
     };
@@ -847,10 +859,12 @@ fn build_header_icon_pill(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_header(
     theme: &ThemeConfig,
     dbus: &DbusSnapshot,
     expanded: Option<ControlCenterDrawer>,
+    recording_active: bool,
     next_hit_id: &mut u64,
     hit_actions: &mut HashMap<HitId, ControlCenterAction>,
     s: f32,
@@ -906,7 +920,15 @@ fn build_header(
     };
 
     let inspect_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::InspectWindow);
-    let inspect_pill = build_header_icon_pill(theme, "\u{f01a4}", false, inspect_hit, s, border_w);
+    let inspect_pill = build_header_icon_pill(
+        theme,
+        "\u{f01a4}",
+        false,
+        theme.highlight,
+        inspect_hit,
+        s,
+        border_w,
+    );
 
     let mut right_children =
         vec![text_node(right_text, theme, 10.0 * s, false, theme.muted), inspect_pill];
@@ -924,6 +946,7 @@ fn build_header(
             theme,
             "\u{f287}",
             expanded == Some(ControlCenterDrawer::Drives),
+            theme.highlight,
             drives_hit,
             s,
             border_w,
@@ -939,11 +962,24 @@ fn build_header(
         theme,
         "\u{f0100}",
         expanded == Some(ControlCenterDrawer::Screenshot),
+        theme.highlight,
         camera_hit,
         s,
         border_w,
     );
     right_children.push(camera_pill);
+
+    let record_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ToggleRecording);
+    let record_pill = build_header_icon_pill(
+        theme,
+        "\u{f044a}",
+        recording_active,
+        theme.danger,
+        record_hit,
+        s,
+        border_w,
+    );
+    right_children.push(record_pill);
 
     let right = UiNode {
         style: Style {
@@ -3592,6 +3628,77 @@ mod tests {
             &mut text,
         );
         assert_all_ops_in_bounds(&view, phys_w * 2.0, (expanded_h * 2) as f32);
+    }
+
+    #[test]
+    fn control_center_record_button_emits_toggle_recording() {
+        let config = ShellConfig::default();
+        let audio = sample_audio();
+        let dbus = sample_dbus(true, false);
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+        let phys_w = CC_LOGICAL_W as f32;
+        let phys_h = view.preferred_height(&audio, &dbus) as f32;
+
+        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        assert_all_ops_in_bounds(&view, phys_w, phys_h);
+
+        let (cam_x, _) = hit_center_for(
+            &view,
+            &ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Screenshot),
+        );
+        let (rec_x, rec_y) = hit_center_for(&view, &ControlCenterAction::ToggleRecording);
+        assert!(cam_x < rec_x, "record pill should sit next to camera pill");
+        assert_eq!(view.hit_test(rec_x, rec_y), Some(ControlCenterAction::ToggleRecording));
+
+        let rec_rect = view
+            .last_layout
+            .hit_rects
+            .iter()
+            .find(|hr| view.hit_actions.get(&hr.id) == Some(&ControlCenterAction::ToggleRecording))
+            .expect("record hit rect")
+            .rect;
+        let idle_fill = view
+            .last_layout
+            .draw_ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::RoundedRect { rect, style }
+                    if (rect.x - rec_rect.x).abs() < 0.5
+                        && (rect.y - rec_rect.y).abs() < 0.5
+                        && (rect.width - rec_rect.width).abs() < 0.5 =>
+                {
+                    Some(style.fill)
+                }
+                _ => None,
+            })
+            .expect("record pill rounded rect");
+        assert_eq!(idle_fill, config.theme.surface);
+
+        // Setting recording_active invalidates layout cache and highlights the pill in theme.danger.
+        let recomputes_before = view.layout_recompute_count;
+        view.set_recording_active(true);
+        view.layout(&config, &audio, &dbus, &tema, phys_w, phys_h, 1.0, &mut text);
+        assert_eq!(view.layout_recompute_count, recomputes_before + 1);
+        assert_all_ops_in_bounds(&view, phys_w, phys_h);
+
+        let active_fill = view
+            .last_layout
+            .draw_ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::RoundedRect { rect, style }
+                    if (rect.x - rec_rect.x).abs() < 0.5
+                        && (rect.y - rec_rect.y).abs() < 0.5
+                        && (rect.width - rec_rect.width).abs() < 0.5 =>
+                {
+                    Some(style.fill)
+                }
+                _ => None,
+            })
+            .expect("active record pill rounded rect");
+        assert_eq!(active_fill, config.theme.danger);
     }
 
     fn collect_node_texts(node: &UiNode, out: &mut Vec<String>) {

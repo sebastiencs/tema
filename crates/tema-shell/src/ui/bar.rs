@@ -21,8 +21,8 @@ use crate::{
     ui::{
         anim::{lerp_rgba, MotionFloat},
         layout::{
-            compute_layout, x11_badge_node, HitId, LayoutOutput, TextSpec, UiBackground, UiContent,
-            UiNode,
+            compute_layout, fade_rgba, x11_badge_node, HitId, LayoutOutput, TextSpec, UiBackground,
+            UiContent, UiNode,
         },
     },
 };
@@ -41,6 +41,7 @@ pub enum BarAction {
     ToggleStats,
     ToggleDrives,
     ToggleControlCenter,
+    StopRecording,
 }
 
 struct CachedFocusedWindow {
@@ -66,6 +67,7 @@ pub struct BarView {
     media_art_rect: Option<RectF>,
     tray_hit_items: HashMap<HitId, usize>,
     tray_icon_rects: Vec<(RectF, String)>,
+    recording_elapsed: Option<Duration>,
 }
 
 impl Default for BarView {
@@ -93,7 +95,13 @@ impl BarView {
             media_art_rect: None,
             tray_hit_items: HashMap::new(),
             tray_icon_rects: Vec::new(),
+            recording_elapsed: None,
         }
+    }
+
+    /// Update the active screen recording elapsed duration, or `None` when idle.
+    pub fn set_recording_elapsed(&mut self, elapsed: Option<Duration>) {
+        self.recording_elapsed = elapsed;
     }
 
     /// Update the live PipeWire [`AudioState`] snapshot rendered by [`BarModule::Audio`].
@@ -281,6 +289,7 @@ impl BarView {
             tema,
             phys_h,
             scale,
+            None,
             &mut next_hit_id,
             &mut active_ids,
             &mut audio_hit_steps,
@@ -294,11 +303,23 @@ impl BarView {
             tema,
             phys_h,
             scale,
+            None,
             &mut next_hit_id,
             &mut active_ids,
             &mut audio_hit_steps,
             &mut tray_icon_sentinels,
         );
+        let recording_pill = self.recording_elapsed.map(|elapsed| {
+            self.build_recording_pill(
+                elapsed,
+                config,
+                bar_cfg,
+                phys_h,
+                scale,
+                &mut next_hit_id,
+                &mut active_ids,
+            )
+        });
         let right = self.build_section(
             &bar_cfg.right,
             config,
@@ -307,6 +328,7 @@ impl BarView {
             tema,
             phys_h,
             scale,
+            recording_pill,
             &mut next_hit_id,
             &mut active_ids,
             &mut audio_hit_steps,
@@ -405,29 +427,31 @@ impl BarView {
         tema: &TemaState,
         phys_h: f32,
         scale: f32,
+        prepend: Option<UiNode>,
         next_hit_id: &mut u64,
         active_ids: &mut HashSet<HitId>,
         audio_hit_steps: &mut HashMap<HitId, u8>,
         tray_icon_sentinels: &mut HashMap<HitId, String>,
     ) -> UiNode {
-        let children = modules
-            .iter()
-            .filter_map(|module| {
-                self.build_pill_node(
-                    module,
-                    config,
-                    bar_cfg,
-                    output_name,
-                    tema,
-                    phys_h,
-                    scale,
-                    next_hit_id,
-                    active_ids,
-                    audio_hit_steps,
-                    tray_icon_sentinels,
-                )
-            })
-            .collect();
+        let mut children = Vec::with_capacity(modules.len() + usize::from(prepend.is_some()));
+        if let Some(node) = prepend {
+            children.push(node);
+        }
+        children.extend(modules.iter().filter_map(|module| {
+            self.build_pill_node(
+                module,
+                config,
+                bar_cfg,
+                output_name,
+                tema,
+                phys_h,
+                scale,
+                next_hit_id,
+                active_ids,
+                audio_hit_steps,
+                tray_icon_sentinels,
+            )
+        }));
 
         UiNode {
             style: Style {
@@ -443,6 +467,117 @@ impl BarView {
             background: UiBackground::None,
             hit_id: None,
             content: UiContent::Container(children),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_recording_pill(
+        &mut self,
+        elapsed: Duration,
+        config: &ShellConfig,
+        bar_cfg: &BarConfig,
+        phys_h: f32,
+        scale: f32,
+        next_hit_id: &mut u64,
+        active_ids: &mut HashSet<HitId>,
+    ) -> UiNode {
+        let pill_h = (phys_h - 8.0 * scale).max(1.0);
+        let pill_radius = (bar_cfg.radius as f32 * scale).min(pill_h * 0.5);
+        let border_width = (1.0 * scale).max(1.0);
+
+        let hit_id = HitId(*next_hit_id);
+        *next_hit_id += 1;
+        active_ids.insert(hit_id);
+        self.hit_actions.insert(hit_id, BarAction::StopRecording);
+
+        let hover_t = self
+            .hover_anims
+            .get(&hit_id)
+            .map(MotionFloat::value)
+            .unwrap_or(0.0);
+        let border_color = lerp_rgba(config.theme.danger, config.theme.highlight, hover_t);
+
+        let dot_bright = (elapsed.as_millis() / 500) % 2 == 0;
+        let dot_color =
+            if dot_bright { config.theme.danger } else { fade_rgba(config.theme.danger, 0.35) };
+        let dot_size = (8.0 * scale).max(4.0);
+        let dot_node = UiNode {
+            style: Style {
+                size: Size {
+                    width: Dimension::length(dot_size),
+                    height: Dimension::length(dot_size),
+                },
+                flex_shrink: 0.0,
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(RoundedRectStyle {
+                fill: dot_color,
+                radius: dot_size * 0.5,
+                border_width: 0.0,
+                border_color: Rgba::new(0, 0, 0, 0),
+                shadow_radius: 0.0,
+                shadow_offset_y: 0.0,
+                shadow_color: Rgba::new(0, 0, 0, 0),
+            }),
+            hit_id: None,
+            content: UiContent::Container(Vec::new()),
+        };
+
+        let total_secs = elapsed.as_secs();
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        let label = format!("{mins:02}:{secs:02}");
+        let text_node = UiNode {
+            style: Style::default(),
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Text(TextSpec {
+                text: label,
+                font_family: config.theme.font.clone(),
+                font_size_px: 12.0 * scale,
+                bold: true,
+                color: config.theme.text,
+            }),
+        };
+
+        let pad_x = 10.0 * scale;
+        UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                justify_content: JustifyContent::CENTER,
+                box_sizing: BoxSizing::BorderBox,
+                gap: Size {
+                    width: LengthPercentage::length(6.0 * scale),
+                    height: LengthPercentage::ZERO,
+                },
+                size: Size { width: Dimension::auto(), height: Dimension::length(pill_h) },
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(pad_x),
+                    right: LengthPercentage::length(pad_x),
+                    top: LengthPercentage::ZERO,
+                    bottom: LengthPercentage::ZERO,
+                },
+                border: taffy::Rect {
+                    left: LengthPercentage::length(border_width),
+                    right: LengthPercentage::length(border_width),
+                    top: LengthPercentage::length(border_width),
+                    bottom: LengthPercentage::length(border_width),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(RoundedRectStyle {
+                fill: config.theme.surface,
+                radius: pill_radius,
+                border_width,
+                border_color,
+                shadow_radius: 0.0,
+                shadow_offset_y: 0.0,
+                shadow_color: Rgba::new(0, 0, 0, 0),
+            }),
+            hit_id: Some(hit_id),
+            content: UiContent::Container(vec![dot_node, text_node]),
         }
     }
 
@@ -2499,5 +2634,68 @@ mod tests {
             }
             other => panic!("expected Text op, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bar_shows_recording_pill_with_timer_and_stop_action() {
+        let config = ShellConfig::default();
+        let mut bar_cfg = config.bar_for_output(Some("eDP-1"));
+        bar_cfg.left.clear();
+        bar_cfg.center.clear();
+        bar_cfg.right = vec![BarModule::ControlCenter];
+
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut bar = BarView::new();
+
+        // Idle: only ControlCenter pill.
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(bar.last_layout().hit_rects.len(), 1);
+        assert_eq!(
+            bar.action_for_hit(bar.last_layout().hit_rects[0].id),
+            Some(BarAction::ToggleControlCenter)
+        );
+
+        // Active recording at 65_000 ms -> "01:05" + bright danger dot, prepended before ControlCenter.
+        bar.set_recording_elapsed(Some(Duration::from_millis(65_000)));
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(bar.last_layout().hit_rects.len(), 2);
+        let rec_hr = &bar.last_layout().hit_rects[0];
+        let cc_hr = &bar.last_layout().hit_rects[1];
+        assert!(rec_hr.rect.x < cc_hr.rect.x, "recording pill should precede right modules");
+        assert_eq!(bar.action_for_hit(rec_hr.id), Some(BarAction::StopRecording));
+        assert_eq!(bar.action_for_hit(cc_hr.id), Some(BarAction::ToggleControlCenter));
+
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::RoundedRect { style, .. } => assert_eq!(style.fill, config.theme.danger),
+            other => panic!("expected pulsing dot RoundedRect, got {other:?}"),
+        }
+        match &bar.last_layout().draw_ops[2] {
+            DrawOp::Text { shaped, color, .. } => {
+                assert_eq!(*color, config.theme.text);
+                let expected = text.shape_line("01:05", &config.theme.font, 12.0, true, None);
+                assert!((shaped.width - expected.width).abs() < 1e-3);
+            }
+            other => panic!("expected timer Text op, got {other:?}"),
+        }
+
+        // Odd 500ms half-second -> dim danger dot.
+        bar.set_recording_elapsed(Some(Duration::from_millis(65_500)));
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        match &bar.last_layout().draw_ops[1] {
+            DrawOp::RoundedRect { style, .. } => {
+                assert_eq!(style.fill, fade_rgba(config.theme.danger, 0.35));
+            }
+            other => panic!("expected dimmed pulsing dot RoundedRect, got {other:?}"),
+        }
+
+        // Clearing recording elapsed removes the pill.
+        bar.set_recording_elapsed(None);
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(bar.last_layout().hit_rects.len(), 1);
+        assert_eq!(
+            bar.action_for_hit(bar.last_layout().hit_rects[0].id),
+            Some(BarAction::ToggleControlCenter)
+        );
     }
 }

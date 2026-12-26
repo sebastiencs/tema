@@ -2,6 +2,7 @@ pub mod audio;
 pub mod capture;
 pub mod h264_bitstream;
 pub mod mux;
+pub mod paths;
 pub mod pipeline;
 pub mod vaapi_ffi;
 pub mod vaapi_h264;
@@ -16,6 +17,7 @@ pub use {
         CaptureRing, CaptureSlotBuffer, CaptureSourceTarget, CapturedFrame, DEFAULT_RING_SLOTS,
     },
     mux::{MkvVideoCodec, MkvWriter},
+    paths::{build_unique_recording_path, parse_xdg_videos_dir, resolve_recording_dir},
     pipeline::{
         build_ffmpeg_args, build_ffmpeg_copy_args, crop_bgra_frame, probe_nvenc_available,
         resolve_even_crop, FfmpegFallbackEncoder, RecorderSession, RecordingConfig,
