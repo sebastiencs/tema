@@ -11115,6 +11115,7 @@ fn sync_udev_hotplug_toasts(
                 };
                 device_rule_engine.dispatch(&config.devices.rules, &ctx, session_locked, now);
             }
+            UdevHotplugEvent::BacklightChanged => {}
         }
     }
     if pushed_toast {
@@ -21424,6 +21425,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         ctl_now,
                     )?;
                 }
+                CtlRequest::Osd { .. } => {}
                 CtlRequest::Inspect => {
                     if polkit_modal.is_some()
                         || pinentry_modal.is_some()

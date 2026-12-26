@@ -38,6 +38,15 @@ pub struct LockNotificationItem {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum OsdTriggerKind {
+    Volume { percent: u8, muted: bool },
+    MicMute { muted: bool },
+    Brightness { percent: u8 },
+    Custom { label: String, progress: Option<u8> },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "kebab-case")]
 pub enum CtlRequest {
     Reload,
@@ -61,6 +70,9 @@ pub enum CtlRequest {
         mode: ScreenshotMode,
         #[serde(default)]
         delay_secs: u8,
+    },
+    Osd {
+        kind: OsdTriggerKind,
     },
     Inspect,
     Quit,
@@ -117,7 +129,7 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
         "inspect" => Ok(CtlRequest::Inspect),
         "quit" => Ok(CtlRequest::Quit),
         _ => Err(format!(
-            "unknown control command '{arg}' (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, toggle-launcher, screenshot, inspect, quit)"
+            "unknown control command '{arg}' (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, toggle-launcher, screenshot, osd, inspect, quit)"
         )),
     }
 }
@@ -125,7 +137,7 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
 pub fn parse_ctl_cli_args(args: &[String]) -> Result<CtlRequest, String> {
     let Some(cmd) = args.first() else {
         return Err(
-            "missing control command after `ctl` (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, toggle-launcher, screenshot, inspect, quit)".to_string(),
+            "missing control command after `ctl` (expected one of: reload, toggle-audio, toggle-control-center, toggle-dnd, toggle-stats, toggle-launcher, screenshot, osd, inspect, quit)".to_string(),
         );
     };
 
@@ -145,6 +157,10 @@ pub fn parse_ctl_cli_args(args: &[String]) -> Result<CtlRequest, String> {
             }
         };
         return Ok(CtlRequest::ToggleLauncher { mode });
+    }
+
+    if cmd == "osd" {
+        return parse_osd_ctl_args(&args[1..]);
     }
 
     if cmd != "screenshot" {
@@ -203,6 +219,124 @@ pub fn parse_ctl_cli_args(args: &[String]) -> Result<CtlRequest, String> {
         mode: mode.unwrap_or(ScreenshotMode::Full),
         delay_secs: delay_secs.unwrap_or(0),
     })
+}
+
+fn parse_bounded_percent(raw: &str, max: u8, what: &str) -> Result<u8, String> {
+    let parsed = raw
+        .parse::<u8>()
+        .map_err(|_| format!("invalid {what} '{raw}' (expected integer 0..={max})"))?;
+    if parsed > max {
+        return Err(format!("invalid {what} {parsed} (must be between 0 and {max})"));
+    }
+    Ok(parsed)
+}
+
+fn parse_osd_ctl_args(args: &[String]) -> Result<CtlRequest, String> {
+    let Some(subcmd) = args.first() else {
+        return Err(
+            "missing osd subcommand (expected one of: volume, mic, brightness, custom)".to_string()
+        );
+    };
+
+    let kind = match subcmd.as_str() {
+        "volume" => {
+            let mut percent: Option<u8> = None;
+            let mut muted = false;
+            for arg in &args[1..] {
+                if arg == "--muted" {
+                    if muted {
+                        return Err("duplicate --muted flag".to_string());
+                    }
+                    muted = true;
+                } else if arg.starts_with("--") {
+                    return Err(format!("unexpected flag '{arg}' for `osd volume`"));
+                } else if percent.is_some() {
+                    return Err(format!("unexpected argument '{arg}' after `osd volume <0-150>`"));
+                } else {
+                    percent = Some(parse_bounded_percent(arg, 150, "volume percent")?);
+                }
+            }
+            let percent = percent.ok_or_else(|| {
+                "missing volume percent after `osd volume` (expected integer 0..=150)".to_string()
+            })?;
+            OsdTriggerKind::Volume { percent, muted }
+        }
+        "mic" => {
+            let raw = args.get(1).ok_or_else(|| {
+                "missing state after `osd mic` (expected `muted` or `unmuted`)".to_string()
+            })?;
+            if let Some(extra) = args.get(2) {
+                return Err(format!("unexpected argument '{extra}' after `osd mic`"));
+            }
+            let muted = match raw.as_str() {
+                "muted" => true,
+                "unmuted" => false,
+                other => {
+                    return Err(format!(
+                        "invalid `osd mic` state '{other}' (expected `muted` or `unmuted`)"
+                    ));
+                }
+            };
+            OsdTriggerKind::MicMute { muted }
+        }
+        "brightness" => {
+            let raw = args.get(1).ok_or_else(|| {
+                "missing brightness percent after `osd brightness` (expected integer 0..=100)"
+                    .to_string()
+            })?;
+            if let Some(extra) = args.get(2) {
+                return Err(format!("unexpected argument '{extra}' after `osd brightness`"));
+            }
+            let percent = parse_bounded_percent(raw, 100, "brightness percent")?;
+            OsdTriggerKind::Brightness { percent }
+        }
+        "custom" => {
+            let mut idx = 1;
+            let mut label: Option<String> = None;
+            let mut progress: Option<u8> = None;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--progress" => {
+                        if progress.is_some() {
+                            return Err("duplicate --progress flag".to_string());
+                        }
+                        let raw = args.get(idx + 1).ok_or_else(|| {
+                            "missing value after --progress (expected integer 0..=100)".to_string()
+                        })?;
+                        progress = Some(parse_bounded_percent(raw, 100, "--progress value")?);
+                        idx += 2;
+                    }
+                    other if other.starts_with("--") => {
+                        return Err(format!("unexpected flag '{other}' for `osd custom`"));
+                    }
+                    raw_label => {
+                        if label.is_some() {
+                            return Err(format!(
+                                "unexpected argument '{raw_label}' after `osd custom <label>`"
+                            ));
+                        }
+                        if raw_label.trim().is_empty() {
+                            return Err("custom OSD label must not be empty".to_string());
+                        }
+                        label = Some(raw_label.to_string());
+                        idx += 1;
+                    }
+                }
+            }
+            let label = label.ok_or_else(|| {
+                "missing label for `osd custom` (expected `osd custom <label> [--progress <0-100>]`)"
+                    .to_string()
+            })?;
+            OsdTriggerKind::Custom { label, progress }
+        }
+        other => {
+            return Err(format!(
+                "unknown osd subcommand '{other}' (expected one of: volume, mic, brightness, custom)"
+            ));
+        }
+    };
+
+    Ok(CtlRequest::Osd { kind })
 }
 
 #[derive(Debug)]
@@ -774,5 +908,102 @@ mod tests {
 
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn osd_ctl_cli_and_json_roundtrip() {
+        let to_args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["osd", "volume", "75"])),
+            Ok(CtlRequest::Osd { kind: OsdTriggerKind::Volume { percent: 75, muted: false } })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["osd", "volume", "150", "--muted"])),
+            Ok(CtlRequest::Osd { kind: OsdTriggerKind::Volume { percent: 150, muted: true } })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["osd", "volume", "--muted", "0"])),
+            Ok(CtlRequest::Osd { kind: OsdTriggerKind::Volume { percent: 0, muted: true } })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["osd", "mic", "muted"])),
+            Ok(CtlRequest::Osd { kind: OsdTriggerKind::MicMute { muted: true } })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["osd", "mic", "unmuted"])),
+            Ok(CtlRequest::Osd { kind: OsdTriggerKind::MicMute { muted: false } })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["osd", "brightness", "0"])),
+            Ok(CtlRequest::Osd { kind: OsdTriggerKind::Brightness { percent: 0 } })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["osd", "brightness", "100"])),
+            Ok(CtlRequest::Osd { kind: OsdTriggerKind::Brightness { percent: 100 } })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["osd", "custom", "Night Light"])),
+            Ok(CtlRequest::Osd {
+                kind: OsdTriggerKind::Custom { label: "Night Light".to_string(), progress: None }
+            })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["osd", "custom", "Charging", "--progress", "80"])),
+            Ok(CtlRequest::Osd {
+                kind: OsdTriggerKind::Custom { label: "Charging".to_string(), progress: Some(80) }
+            })
+        );
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["osd", "custom", "--progress", "0", "Muted"])),
+            Ok(CtlRequest::Osd {
+                kind: OsdTriggerKind::Custom { label: "Muted".to_string(), progress: Some(0) }
+            })
+        );
+
+        for invalid in [
+            &["osd"][..],
+            &["osd", "bogus"],
+            &["osd", "volume"],
+            &["osd", "volume", "151"],
+            &["osd", "volume", "-1"],
+            &["osd", "volume", "abc"],
+            &["osd", "volume", "50", "--muted", "--muted"],
+            &["osd", "volume", "50", "--unknown"],
+            &["osd", "volume", "50", "extra"],
+            &["osd", "mic"],
+            &["osd", "mic", "toggle"],
+            &["osd", "mic", "muted", "extra"],
+            &["osd", "brightness"],
+            &["osd", "brightness", "101"],
+            &["osd", "brightness", "50", "extra"],
+            &["osd", "custom"],
+            &["osd", "custom", "   "],
+            &["osd", "custom", "Label", "--progress"],
+            &["osd", "custom", "Label", "--progress", "101"],
+            &["osd", "custom", "Label", "--progress", "10", "--progress", "20"],
+            &["osd", "custom", "Label", "--unknown"],
+            &["osd", "custom", "Label", "Extra"],
+        ] {
+            assert!(
+                parse_ctl_cli_args(&to_args(invalid)).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
+
+        for kind in [
+            OsdTriggerKind::Volume { percent: 64, muted: false },
+            OsdTriggerKind::Volume { percent: 120, muted: true },
+            OsdTriggerKind::MicMute { muted: true },
+            OsdTriggerKind::Brightness { percent: 45 },
+            OsdTriggerKind::Custom { label: "Caps Lock".to_string(), progress: None },
+            OsdTriggerKind::Custom { label: "Power".to_string(), progress: Some(90) },
+        ] {
+            let req = CtlRequest::Osd { kind };
+            let json = serde_json::to_string(&req).expect("serialize osd request");
+            let decoded: CtlRequest = serde_json::from_str(&json).expect("deserialize osd request");
+            assert_eq!(decoded, req);
+        }
     }
 }

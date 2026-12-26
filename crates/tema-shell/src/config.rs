@@ -466,6 +466,33 @@ impl Default for DevicesConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OsdPosition {
+    #[default]
+    BottomCenter,
+    TopCenter,
+    Center,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OsdConfig {
+    pub enabled: bool,
+    pub position: OsdPosition,
+    pub timeout_ms: u32,
+    pub margin: i32,
+}
+
+impl Default for OsdConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: OsdPosition::BottomCenter,
+            timeout_ms: 1500,
+            margin: 48,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShellConfig {
     pub bar: BarConfig,
@@ -477,6 +504,7 @@ pub struct ShellConfig {
     pub switcher: SwitcherConfig,
     pub notifications: NotificationsConfig,
     pub devices: DevicesConfig,
+    pub osd: OsdConfig,
 }
 
 impl ShellConfig {
@@ -602,6 +630,7 @@ fn apply_shell_nodes(doc: &KdlDocument, config: &mut ShellConfig) -> Result<(), 
             "switcher" => parse_switcher_node(node, &mut config.switcher)?,
             "notifications" => parse_notifications_node(node, &mut config.notifications)?,
             "devices" => parse_devices_node(node, &mut config.devices)?,
+            "osd" => parse_osd_node(node, &mut config.osd)?,
             _ => {
                 return Err(ConfigError::InvalidValue {
                     field: node.name().value().to_string(),
@@ -1099,6 +1128,13 @@ fn expect_u32(field: &str, value: &KdlValue) -> Result<u32, ConfigError> {
         .as_integer()
         .ok_or_else(|| invalid(field, "expected non-negative integer"))?;
     u32::try_from(raw).map_err(|_| invalid(field, format!("integer `{raw}` out of range for u32")))
+}
+
+fn expect_i32(field: &str, value: &KdlValue) -> Result<i32, ConfigError> {
+    let raw = value
+        .as_integer()
+        .ok_or_else(|| invalid(field, "expected integer"))?;
+    i32::try_from(raw).map_err(|_| invalid(field, format!("integer `{raw}` out of range for i32")))
 }
 
 fn expect_u64(field: &str, value: &KdlValue) -> Result<u64, ConfigError> {
@@ -2356,6 +2392,70 @@ fn parse_devices_node(node: &KdlNode, devices: &mut DevicesConfig) -> Result<(),
                 return Err(invalid(&field, "expected single positional value argument"));
             }
             apply_devices_setting(setting, &field, first.value(), devices)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_osd_position(field: &str, value: &KdlValue) -> Result<OsdPosition, ConfigError> {
+    let s = expect_string(field, value)?;
+    match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "bottom-center" => Ok(OsdPosition::BottomCenter),
+        "top-center" => Ok(OsdPosition::TopCenter),
+        "center" => Ok(OsdPosition::Center),
+        _ => Err(invalid(
+            field,
+            format!("expected \"bottom-center\", \"top-center\", or \"center\", got `{s}`"),
+        )),
+    }
+}
+
+fn apply_osd_setting(
+    key: &str,
+    field: &str,
+    value: &KdlValue,
+    osd: &mut OsdConfig,
+    is_property: bool,
+) -> Result<(), ConfigError> {
+    match key {
+        "enabled" => osd.enabled = expect_bool(field, value)?,
+        "position" => osd.position = parse_osd_position(field, value)?,
+        "timeout_ms" => osd.timeout_ms = expect_u32(field, value)?.clamp(300, 10_000),
+        "margin" => osd.margin = expect_i32(field, value)?.clamp(0, 256),
+        other => {
+            let kind = if is_property { "property" } else { "child node" };
+            return Err(invalid(field, format!("unknown {kind} `{other}`")));
+        }
+    }
+    Ok(())
+}
+
+fn parse_osd_node(node: &KdlNode, osd: &mut OsdConfig) -> Result<(), ConfigError> {
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("osd", "unexpected positional argument"));
+        };
+        let key = normalize_key(prop.value());
+        let field = format!("osd.{key}");
+        apply_osd_setting(&key, &field, entry.value(), osd, true)?;
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let raw_key = child.name().value();
+            let key = normalize_key(raw_key);
+            let field = format!("osd.{key}");
+            ensure_no_children(child, &field)?;
+
+            let mut arg_iter = child.entries().iter();
+            let Some(first) = arg_iter.next() else {
+                return Err(invalid(&field, "expected value argument"));
+            };
+            if first.name().is_some() || arg_iter.next().is_some() {
+                return Err(invalid(&field, "expected single positional value argument"));
+            }
+            apply_osd_setting(&key, &field, first.value(), osd, false)?;
         }
     }
 
@@ -3636,5 +3736,98 @@ mod tests {
             ),
             Err(ConfigError::InvalidValue { ref field, .. }) if field == "devices.rule.unknown_prop"
         ));
+    }
+
+    #[test]
+    fn osd_defaults_and_kdl_parsing() {
+        let default_cfg = ShellConfig::default();
+        assert_eq!(
+            default_cfg.osd,
+            OsdConfig {
+                enabled: true,
+                position: OsdPosition::BottomCenter,
+                timeout_ms: 1500,
+                margin: 48,
+            }
+        );
+
+        let empty_cfg = parse_kdl("").expect("empty KDL");
+        assert_eq!(empty_cfg.osd, OsdConfig::default());
+
+        let unified = r#"
+            shell {
+                osd {
+                    enabled #false
+                    position "top-center"
+                    timeout-ms 2400
+                    margin 32
+                }
+            }
+        "#;
+        let (unified_cfg, saw_shell) = parse_unified_kdl(unified).expect("valid unified osd");
+        assert!(saw_shell);
+        assert_eq!(
+            unified_cfg.osd,
+            OsdConfig {
+                enabled: false,
+                position: OsdPosition::TopCenter,
+                timeout_ms: 2400,
+                margin: 32,
+            }
+        );
+
+        // Values outside bounds are clamped to 300..=10000 and 0..=256.
+        let clamped_low = parse_kdl(
+            r#"
+                osd {
+                    position "center"
+                    timeout_ms 50
+                    margin -20
+                }
+            "#,
+        )
+        .expect("clamped low osd");
+        assert_eq!(
+            clamped_low.osd,
+            OsdConfig {
+                enabled: true,
+                position: OsdPosition::Center,
+                timeout_ms: 300,
+                margin: 0,
+            }
+        );
+
+        let clamped_high =
+            parse_kdl(r#"osd enabled=#true position="bottom_center" timeout-ms=25000 margin=999"#)
+                .expect("clamped high osd");
+        assert_eq!(
+            clamped_high.osd,
+            OsdConfig {
+                enabled: true,
+                position: OsdPosition::BottomCenter,
+                timeout_ms: 10_000,
+                margin: 256,
+            }
+        );
+
+        for (snippet, expected_field) in [
+            (r#"osd "positional""#, "osd"),
+            (r#"osd unknown-prop=#true"#, "osd.unknown_prop"),
+            ("osd {\n unknown-child #true\n}", "osd.unknown_child"),
+            (r#"osd { position "left" }"#, "osd.position"),
+            (r#"osd { enabled "yes" }"#, "osd.enabled"),
+            (r#"osd { timeout-ms -5 }"#, "osd.timeout_ms"),
+            (r#"osd { margin "far" }"#, "osd.margin"),
+            ("osd {\n margin\n}", "osd.margin"),
+            ("osd {\n margin 10 {\n nested #true\n }\n}", "osd.margin"),
+        ] {
+            assert!(
+                matches!(
+                    parse_kdl(snippet),
+                    Err(ConfigError::InvalidValue { ref field, .. }) if field == expected_field
+                ),
+                "expected InvalidValue on `{expected_field}` for `{snippet}`"
+            );
+        }
     }
 }

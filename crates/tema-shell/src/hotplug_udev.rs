@@ -40,6 +40,7 @@ pub enum UdevHotplugEvent {
         vid: Option<String>,
         pid: Option<String>,
     },
+    BacklightChanged,
 }
 
 /// Pure property snapshot decoupled from `udev::Device` for unit testing.
@@ -61,18 +62,19 @@ pub struct RawUdevEvent {
     pub model_name: Option<String>,
 }
 
-/// Non-blocking `udev` netlink monitor for `usb` and `input` hotplug events.
+/// Non-blocking `udev` netlink monitor for `usb`, `input`, and `backlight` events.
 pub struct UdevHotplugMonitor {
     socket: udev::MonitorSocket,
     seen_usb_gamepads: HashSet<String>,
 }
 
 impl UdevHotplugMonitor {
-    /// Start listening to `udev` netlink events for the `usb` and `input` subsystems.
+    /// Start listening to `udev` netlink events for the `usb`, `input`, and `backlight` subsystems.
     pub fn start() -> std::io::Result<Self> {
         let socket = udev::MonitorBuilder::new()?
             .match_subsystem("usb")?
             .match_subsystem("input")?
+            .match_subsystem("backlight")?
             .listen()?;
         Ok(Self { socket, seen_usb_gamepads: HashSet::new() })
     }
@@ -82,19 +84,34 @@ impl UdevHotplugMonitor {
         self.socket.as_raw_fd()
     }
 
-    /// Drain all pending `Add` and `Remove` events from the non-blocking socket.
+    /// Drain all pending `Add`, `Remove`, and backlight `Change` events from the non-blocking socket.
     pub fn drain_events(&mut self) -> Vec<UdevHotplugEvent> {
         let mut events = Vec::new();
         for event in self.socket.iter() {
             let action = match event.event_type() {
                 udev::EventType::Add => HotplugEventAction::Add,
                 udev::EventType::Remove => HotplugEventAction::Remove,
+                udev::EventType::Change => {
+                    let device = event.device();
+                    let subsystem = device.subsystem().and_then(|s| s.to_str());
+                    if let Some(ev) = classify_udev_change_event(subsystem) {
+                        events.push(ev);
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             let raw = extract_raw_udev_event(&event.device(), action);
             events.extend(classify_raw_udev_event(&raw, &mut self.seen_usb_gamepads));
         }
         events
+    }
+}
+
+fn classify_udev_change_event(subsystem: Option<&str>) -> Option<UdevHotplugEvent> {
+    match subsystem {
+        Some("backlight") => Some(UdevHotplugEvent::BacklightChanged),
+        _ => None,
     }
 }
 
@@ -497,5 +514,16 @@ mod tests {
         ));
         assert!(is_gio_already_mounted_error("ALREADY MOUNTED"));
         assert!(!is_gio_already_mounted_error("gio: Unable to open MTP device"));
+    }
+
+    #[test]
+    fn classify_udev_change_event_matches_backlight_only() {
+        assert_eq!(
+            classify_udev_change_event(Some("backlight")),
+            Some(UdevHotplugEvent::BacklightChanged)
+        );
+        assert_eq!(classify_udev_change_event(Some("usb")), None);
+        assert_eq!(classify_udev_change_event(Some("input")), None);
+        assert_eq!(classify_udev_change_event(None), None);
     }
 }
