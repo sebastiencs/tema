@@ -26,7 +26,7 @@ use tema_shell::{
         SwitcherStyle, WallpaperMode,
     },
     ctl::{self, CtlReply, CtlRequest, CtlServer, LauncherMode},
-    dbus::DbusRuntime,
+    dbus::{DbusRuntime, DbusSnapshot},
     ipc::{TemaIpcClient, TemaState},
     launcher::{
         calc, desktop, frecency, state::layout_visible_cap, DesktopEntry, DesktopWatcher,
@@ -37,8 +37,9 @@ use tema_shell::{
     mpris::{MediaCommand, MediaState, PlaybackStatus},
     network::NetworkCommand,
     notifications::{
-        InternalActionRegistry, Notification, NotificationCommand, NotificationState,
-        CLOSE_REASON_DISMISSED, CLOSE_REASON_EXPIRED, MAX_VISIBLE_TOASTS,
+        InternalActionRegistry, InternalNotificationSpec, Notification, NotificationAction,
+        NotificationCommand, NotificationState, Urgency, CLOSE_REASON_DISMISSED,
+        CLOSE_REASON_EXPIRED, MAX_VISIBLE_TOASTS,
     },
     pinentry::{self, PendingPinentryClient, PinentryReply, PinentryRequest, PinentryServer},
     polkit::{PolkitCommand, PolkitRequest, PolkitState},
@@ -47,6 +48,7 @@ use tema_shell::{
         GlesTexture, RectF, SwapchainError, TextEngine,
     },
     screenshot::{self, CropRect, ScreenshotMode},
+    storage::{format_capacity_bytes, StorageCommand, StorageFeedbackKind, VolumeKind},
     system::{PowerAction, SystemCommand},
     telemetry::{ProcessSort, TelemetryCollector},
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
@@ -9864,11 +9866,313 @@ fn run_ctl(req: CtlRequest) -> ExitCode {
 }
 
 /// Shell-local action executed when an internal notification toast button is clicked.
-/// Subsequent milestones (M2–M5) extend this enum with storage, monitor, audio, and MTP actions.
-#[allow(dead_code)] // Constructed starting in M2 when device backends register toast actions.
+/// Subsequent milestones (M3–M5) extend this enum with unlock, monitor, audio, and MTP actions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ShellNotificationAction {
-    DismissOnly,
+    StorageMount { object_path: String, open_after: bool },
+    StorageOpen { mount_point: String },
+    StorageEject { drive_path: String },
+}
+
+fn open_path_in_file_manager(config: &ShellConfig, path: &str) {
+    let program = config
+        .devices
+        .file_manager
+        .as_deref()
+        .unwrap_or("xdg-open")
+        .to_string();
+    let path = path.to_string();
+    if let Err(err) = std::thread::Builder::new()
+        .name("tema-open-dir".into())
+        .spawn(move || {
+            let mut child = match Command::new(&program)
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(err) => {
+                    log::warn!("failed to launch file manager {program} for {path}: {err}");
+                    return;
+                }
+            };
+            if let Err(err) = child.wait() {
+                log::debug!("failed to wait on file manager {program}: {err}");
+            }
+        })
+    {
+        log::warn!("failed to spawn tema-open-dir thread: {err}");
+    }
+}
+
+fn push_storage_toast(
+    dbus: &DbusRuntime,
+    session_locked: bool,
+    summary: impl Into<String>,
+    body: impl Into<String>,
+    actions: Vec<(&str, &str, ShellNotificationAction)>,
+    internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
+) -> bool {
+    let notif_actions = actions
+        .iter()
+        .map(|(key, label, _)| NotificationAction {
+            key: (*key).to_string(),
+            label: (*label).to_string(),
+        })
+        .collect();
+    let spec = InternalNotificationSpec {
+        replaces_id: 0,
+        app_name: "tema-shell".to_string(),
+        summary: summary.into(),
+        body: body.into(),
+        urgency: Urgency::Normal,
+        resident: false,
+        actions: notif_actions,
+        expire_timeout_ms: -1,
+        suppress_when_locked: true,
+    };
+    if let Some(id) = dbus.push_internal_notification(spec, session_locked) {
+        if !actions.is_empty() {
+            let registry_actions = actions
+                .into_iter()
+                .map(|(key, _, action)| (key.to_string(), action))
+                .collect();
+            internal_toast_actions.register(id, registry_actions);
+        }
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_storage_events(
+    dbus: &DbusRuntime,
+    dbus_snap: &mut DbusSnapshot,
+    config: &ShellConfig,
+    session_locked: bool,
+    storage_baseline_initialized: &mut bool,
+    known_storage_volumes: &mut HashSet<String>,
+    last_storage_feedback_seq: &mut u64,
+    internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
+) {
+    if !dbus_snap.storage.initial_sync_done {
+        return;
+    }
+
+    if !*storage_baseline_initialized {
+        *known_storage_volumes = dbus_snap
+            .storage
+            .volumes
+            .iter()
+            .map(|v| v.object_path.clone())
+            .collect();
+        *last_storage_feedback_seq = dbus_snap
+            .storage
+            .recent_feedback
+            .last()
+            .map_or(0, |f| f.seq);
+        *storage_baseline_initialized = true;
+        return;
+    }
+
+    let mut pushed_toast = false;
+    let mut current_volumes = HashSet::with_capacity(dbus_snap.storage.volumes.len());
+    for v in &dbus_snap.storage.volumes {
+        current_volumes.insert(v.object_path.clone());
+        if known_storage_volumes.contains(&v.object_path) {
+            continue;
+        }
+        if v.crypto_backing_path
+            .as_deref()
+            .is_some_and(|p| known_storage_volumes.contains(p))
+        {
+            continue;
+        }
+        let drive_name = dbus_snap
+            .storage
+            .drives
+            .iter()
+            .find(|d| d.object_path == v.drive_path)
+            .map(|d| d.display_name());
+        let label = v.display_label(drive_name.as_deref());
+        let cap = format_capacity_bytes(v.size_bytes);
+        match v.kind {
+            VolumeKind::Filesystem => {
+                if !v.is_mounted() && config.devices.auto_mount && !session_locked {
+                    dbus.send_storage(StorageCommand::Mount {
+                        object_path: v.object_path.clone(),
+                        open_after: config.devices.auto_open,
+                    });
+                } else if config.devices.notify_storage {
+                    if v.is_mounted() {
+                        let mount_point = v.mount_points.first().cloned().unwrap_or_default();
+                        pushed_toast |= push_storage_toast(
+                            dbus,
+                            session_locked,
+                            "USB Drive Connected",
+                            format!("{label} ({cap})"),
+                            vec![
+                                (
+                                    "open",
+                                    "Open",
+                                    ShellNotificationAction::StorageOpen { mount_point },
+                                ),
+                                (
+                                    "eject",
+                                    "Eject",
+                                    ShellNotificationAction::StorageEject {
+                                        drive_path: v.drive_path.clone(),
+                                    },
+                                ),
+                            ],
+                            internal_toast_actions,
+                        );
+                    } else {
+                        pushed_toast |= push_storage_toast(
+                            dbus,
+                            session_locked,
+                            "USB Drive Connected",
+                            format!("{label} ({cap})"),
+                            vec![
+                                (
+                                    "mount_open",
+                                    "Mount & Open",
+                                    ShellNotificationAction::StorageMount {
+                                        object_path: v.object_path.clone(),
+                                        open_after: true,
+                                    },
+                                ),
+                                (
+                                    "mount",
+                                    "Mount",
+                                    ShellNotificationAction::StorageMount {
+                                        object_path: v.object_path.clone(),
+                                        open_after: false,
+                                    },
+                                ),
+                            ],
+                            internal_toast_actions,
+                        );
+                    }
+                }
+            }
+            VolumeKind::Encrypted if v.locked => {
+                if config.devices.notify_storage {
+                    pushed_toast |= push_storage_toast(
+                        dbus,
+                        session_locked,
+                        "Encrypted Drive Connected",
+                        format!("{label} ({cap})"),
+                        Vec::new(),
+                        internal_toast_actions,
+                    );
+                }
+            }
+            VolumeKind::Encrypted => {}
+        }
+    }
+    *known_storage_volumes = current_volumes;
+
+    for fb in &dbus_snap.storage.recent_feedback {
+        if fb.seq <= *last_storage_feedback_seq {
+            continue;
+        }
+        *last_storage_feedback_seq = fb.seq;
+        match &fb.kind {
+            StorageFeedbackKind::Mounted { drive_path, label, mount_point, open_after, .. } => {
+                if *open_after && !session_locked {
+                    open_path_in_file_manager(config, mount_point);
+                }
+                if config.devices.notify_storage {
+                    pushed_toast |= push_storage_toast(
+                        dbus,
+                        session_locked,
+                        "Drive Mounted",
+                        format!("{label} — {mount_point}"),
+                        vec![
+                            (
+                                "open",
+                                "Open",
+                                ShellNotificationAction::StorageOpen {
+                                    mount_point: mount_point.clone(),
+                                },
+                            ),
+                            (
+                                "eject",
+                                "Eject",
+                                ShellNotificationAction::StorageEject {
+                                    drive_path: drive_path.clone(),
+                                },
+                            ),
+                        ],
+                        internal_toast_actions,
+                    );
+                }
+            }
+            StorageFeedbackKind::Unmounted { label, .. } => {
+                if config.devices.notify_storage {
+                    pushed_toast |= push_storage_toast(
+                        dbus,
+                        session_locked,
+                        "Drive Unmounted",
+                        label,
+                        Vec::new(),
+                        internal_toast_actions,
+                    );
+                }
+            }
+            StorageFeedbackKind::Ejected { drive_name, .. } => {
+                if config.devices.notify_storage {
+                    pushed_toast |= push_storage_toast(
+                        dbus,
+                        session_locked,
+                        "Safe to Remove",
+                        format!("{drive_name} can now be unplugged."),
+                        Vec::new(),
+                        internal_toast_actions,
+                    );
+                }
+            }
+            StorageFeedbackKind::Unlocked { label, .. } => {
+                if config.devices.notify_storage {
+                    pushed_toast |= push_storage_toast(
+                        dbus,
+                        session_locked,
+                        "Drive Unlocked",
+                        label,
+                        Vec::new(),
+                        internal_toast_actions,
+                    );
+                }
+            }
+            StorageFeedbackKind::Busy { target_name, message } => {
+                pushed_toast |= push_storage_toast(
+                    dbus,
+                    session_locked,
+                    "Device Is Busy",
+                    format!("{target_name}: {message}"),
+                    Vec::new(),
+                    internal_toast_actions,
+                );
+            }
+            StorageFeedbackKind::Error { target_name, message } => {
+                pushed_toast |= push_storage_toast(
+                    dbus,
+                    session_locked,
+                    "Storage Error",
+                    format!("{target_name}: {message}"),
+                    Vec::new(),
+                    internal_toast_actions,
+                );
+            }
+        }
+    }
+
+    if pushed_toast {
+        *dbus_snap = dbus.snapshot();
+    }
 }
 
 fn run_daemon(config_path: PathBuf) -> Result<(), String> {
@@ -9908,6 +10212,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut pending_expired: HashSet<u32> = HashSet::new();
     let mut internal_toast_actions: InternalActionRegistry<ShellNotificationAction> =
         InternalActionRegistry::new();
+    let mut storage_baseline_initialized = false;
+    let mut known_storage_volumes: HashSet<String> = HashSet::new();
+    let mut last_storage_feedback_seq: u64 = 0;
 
     let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
     let mut gpu = init_gpu(&client, &config.wallpaper);
@@ -16021,7 +16328,33 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     }
                                                     if let Some(action) = action {
                                                         match action {
-                                                            ShellNotificationAction::DismissOnly => {
+                                                            ShellNotificationAction::StorageMount {
+                                                                object_path,
+                                                                open_after,
+                                                            } => {
+                                                                dbus.send_storage(
+                                                                    StorageCommand::Mount {
+                                                                        object_path,
+                                                                        open_after,
+                                                                    },
+                                                                );
+                                                            }
+                                                            ShellNotificationAction::StorageOpen {
+                                                                mount_point,
+                                                            } => {
+                                                                open_path_in_file_manager(
+                                                                    &config,
+                                                                    &mount_point,
+                                                                );
+                                                            }
+                                                            ShellNotificationAction::StorageEject {
+                                                                drive_path,
+                                                            } => {
+                                                                dbus.send_storage(
+                                                                    StorageCommand::PowerOffDrive {
+                                                                        drive_path,
+                                                                    },
+                                                                );
                                                             }
                                                         }
                                                     }
@@ -18227,6 +18560,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 .map(|n| n.id)
                 .collect();
             internal_toast_actions.retain_active(&active_ids);
+            sync_storage_events(
+                &dbus,
+                &mut dbus_snap,
+                &config,
+                tema_ipc.state().session_locked,
+                &mut storage_baseline_initialized,
+                &mut known_storage_volumes,
+                &mut last_storage_feedback_seq,
+                &mut internal_toast_actions,
+            );
             sync_tray_icon_textures(
                 gpu.as_mut(),
                 &dbus_snap.tray.items,
