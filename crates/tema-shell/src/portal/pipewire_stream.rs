@@ -197,6 +197,15 @@ fn build_video_raw_format_pod(
     framerate_denom: u32,
     modifier_prop: Option<Property>,
 ) -> Option<Vec<u8>> {
+    let denom = framerate_denom.max(1);
+    let default_fps = Fraction { num: framerate_num, denom };
+    let max_fps_default =
+        if framerate_num == 0 { Fraction { num: 60, denom: 1 } } else { default_fps };
+    let max_fps_upper = Fraction {
+        num: if denom == 1 { framerate_num.max(240) } else { 240 },
+        denom: 1,
+    };
+
     let mut properties = vec![
         Property::new(
             FormatProperties::MediaType.as_raw(),
@@ -213,7 +222,25 @@ fn build_video_raw_format_pod(
         ),
         Property::new(
             FormatProperties::VideoFramerate.as_raw(),
-            Value::Fraction(Fraction { num: framerate_num, denom: framerate_denom.max(1) }),
+            Value::Choice(ChoiceValue::Fraction(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Range {
+                    default: default_fps,
+                    min: Fraction { num: 0, denom: 1 },
+                    max: max_fps_upper,
+                },
+            ))),
+        ),
+        Property::new(
+            FormatProperties::VideoMaxFramerate.as_raw(),
+            Value::Choice(ChoiceValue::Fraction(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Range {
+                    default: max_fps_default,
+                    min: Fraction { num: 1, denom: 1 },
+                    max: max_fps_upper,
+                },
+            ))),
         ),
     ];
     if let Some(mod_prop) = modifier_prop {
@@ -338,36 +365,40 @@ fn build_buffers_and_meta_pods(slots: &[PwSlotDescriptor], cursor_metadata: bool
     };
     let n = slots.len() as i32;
     let blocks = first.planes.len() as i32;
-    let plane_size = first.planes.first().map_or(0, |p| p.size) as i32;
-    let stride = first.planes.first().map_or(0, |p| p.stride) as i32;
-    let data_type =
-        if first.modifier.is_some() { spa::sys::SPA_DATA_DmaBuf } else { spa::sys::SPA_DATA_MemFd };
+    let is_dmabuf = first.modifier.is_some();
+    let data_type = if is_dmabuf { spa::sys::SPA_DATA_DmaBuf } else { spa::sys::SPA_DATA_MemFd };
     let data_type_mask = (1_u32 << data_type) as i32;
+
+    let mut buffer_props = vec![
+        Property::new(
+            spa::sys::SPA_PARAM_BUFFERS_buffers,
+            Value::Choice(ChoiceValue::Int(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Range { default: n, min: 1, max: n },
+            ))),
+        ),
+        Property::new(spa::sys::SPA_PARAM_BUFFERS_blocks, Value::Int(blocks)),
+    ];
+    if !is_dmabuf {
+        let plane_size = first.planes.first().map_or(0, |p| p.size) as i32;
+        let stride = first.planes.first().map_or(0, |p| p.stride) as i32;
+        buffer_props.push(Property::new(spa::sys::SPA_PARAM_BUFFERS_size, Value::Int(plane_size)));
+        buffer_props.push(Property::new(spa::sys::SPA_PARAM_BUFFERS_stride, Value::Int(stride)));
+        buffer_props.push(Property::new(spa::sys::SPA_PARAM_BUFFERS_align, Value::Int(16)));
+    }
+    buffer_props.push(Property::new(
+        spa::sys::SPA_PARAM_BUFFERS_dataType,
+        Value::Choice(ChoiceValue::Int(Choice(
+            ChoiceFlags::empty(),
+            ChoiceEnum::Flags { default: data_type_mask, flags: Vec::new() },
+        ))),
+    ));
 
     let mut pods = Vec::new();
     if let Some(buffers_pod) = serialize_object_pod(Object {
         type_: SpaTypes::ObjectParamBuffers.as_raw(),
         id: ParamType::Buffers.as_raw(),
-        properties: vec![
-            Property::new(
-                spa::sys::SPA_PARAM_BUFFERS_buffers,
-                Value::Choice(ChoiceValue::Int(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Range { default: n, min: 1, max: n },
-                ))),
-            ),
-            Property::new(spa::sys::SPA_PARAM_BUFFERS_blocks, Value::Int(blocks)),
-            Property::new(spa::sys::SPA_PARAM_BUFFERS_size, Value::Int(plane_size)),
-            Property::new(spa::sys::SPA_PARAM_BUFFERS_stride, Value::Int(stride)),
-            Property::new(spa::sys::SPA_PARAM_BUFFERS_align, Value::Int(16)),
-            Property::new(
-                spa::sys::SPA_PARAM_BUFFERS_dataType,
-                Value::Choice(ChoiceValue::Int(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Flags { default: data_type_mask, flags: Vec::new() },
-                ))),
-            ),
-        ],
+        properties: buffer_props,
     }) {
         pods.push(buffers_pod);
     }
@@ -512,6 +543,23 @@ fn drain_available_buffers(
     }
 }
 
+fn take_matching_fixated_slots(
+    pending: &mut Option<Vec<PwSlotDescriptor>>,
+    width: u32,
+    height: u32,
+    drm_format: u32,
+    modifier: u64,
+) -> Option<Vec<PwSlotDescriptor>> {
+    let slots = pending.take()?;
+    if slots.first().is_some_and(|s| {
+        (s.width, s.height, s.drm_format, s.modifier) == (width, height, drm_format, Some(modifier))
+    }) {
+        Some(slots)
+    } else {
+        None
+    }
+}
+
 fn create_pw_stream(
     core: &CoreRc,
     stream_id: u64,
@@ -653,7 +701,13 @@ fn create_pw_stream(
                 let stashed_pods = {
                     let mut entry = entry_rc.borrow_mut();
                     entry.fixation_pending = false;
-                    if let Some(slots) = entry.pending_fixated_slots.take() {
+                    if let Some(slots) = take_matching_fixated_slots(
+                        &mut entry.pending_fixated_slots,
+                        width,
+                        height,
+                        drm_format,
+                        info.modifier(),
+                    ) {
                         let pods = build_buffers_and_meta_pods(&slots, entry.spec.cursor_metadata);
                         entry.unattached_slots = slots.into();
                         Some(pods)
@@ -1119,19 +1173,51 @@ impl PipeWireStreamHandle {
         }
     }
 
+    fn reset_dead_thread(&mut self) {
+        self.tx = None;
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+
     /// Sends a command to the PipeWire thread, lazily starting it on `CreateStream`.
     pub fn send(&mut self, cmd: PwStreamCommand) -> Result<(), String> {
-        match (&self.tx, &cmd) {
-            (None, PwStreamCommand::Shutdown | PwStreamCommand::DestroyStream { .. }) => Ok(()),
-            (None, PwStreamCommand::CreateStream { .. }) => {
+        if self.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+            self.reset_dead_thread();
+        }
+
+        if let Some(ref tx) = self.tx {
+            let is_create = matches!(cmd, PwStreamCommand::CreateStream { .. });
+            match tx.send(cmd) {
+                Ok(()) => return Ok(()),
+                Err(unsent_cmd) => {
+                    self.reset_dead_thread();
+                    if !is_create {
+                        return if matches!(
+                            unsent_cmd,
+                            PwStreamCommand::Shutdown | PwStreamCommand::DestroyStream { .. }
+                        ) {
+                            Ok(())
+                        } else {
+                            Err("PipeWire stream thread is no longer running".to_string())
+                        };
+                    }
+                    let tx = self.ensure_started()?;
+                    return tx
+                        .send(unsent_cmd)
+                        .map_err(|_| "failed to send CreateStream to PipeWire thread".to_string());
+                }
+            }
+        }
+
+        match cmd {
+            PwStreamCommand::Shutdown | PwStreamCommand::DestroyStream { .. } => Ok(()),
+            PwStreamCommand::CreateStream { .. } => {
                 let tx = self.ensure_started()?;
                 tx.send(cmd)
                     .map_err(|_| "failed to send CreateStream to PipeWire thread".to_string())
             }
-            (None, _) => Err("PipeWire stream thread has not been started".to_string()),
-            (Some(tx), _) => tx
-                .send(cmd)
-                .map_err(|_| "PipeWire stream thread is no longer running".to_string()),
+            _ => Err("PipeWire stream thread has not been started".to_string()),
         }
     }
 
@@ -1212,7 +1298,44 @@ mod tests {
             .expect("spa_format_video_raw_parse DMABUF");
         assert_eq!(dmabuf_info.format(), VideoFormat::BGRA);
         assert_eq!(dmabuf_info.size(), Rectangle { width: 1920, height: 1080 });
-        assert_eq!(dmabuf_info.framerate(), Fraction { num: 60, denom: 1 });
+        assert_eq!(dmabuf_info.framerate(), Fraction { num: 0, denom: 0 });
+        let (_, Value::Object(dmabuf_obj)) =
+            PodDeserializer::deserialize_any_from(dmabuf_pod.as_bytes()).expect("deserialize pod")
+        else {
+            panic!("expected SPA object pod");
+        };
+        let fps_prop = dmabuf_obj
+            .properties
+            .iter()
+            .find(|p| p.key == FormatProperties::VideoFramerate.as_raw())
+            .expect("VideoFramerate property");
+        assert!(matches!(
+            fps_prop.value,
+            Value::Choice(ChoiceValue::Fraction(Choice(
+                _,
+                ChoiceEnum::Range {
+                    default: Fraction { num: 60, denom: 1 },
+                    min: Fraction { num: 0, denom: 1 },
+                    max: Fraction { num: 240, denom: 1 },
+                }
+            )))
+        ));
+        let max_fps_prop = dmabuf_obj
+            .properties
+            .iter()
+            .find(|p| p.key == FormatProperties::VideoMaxFramerate.as_raw())
+            .expect("VideoMaxFramerate property");
+        assert!(matches!(
+            max_fps_prop.value,
+            Value::Choice(ChoiceValue::Fraction(Choice(
+                _,
+                ChoiceEnum::Range {
+                    default: Fraction { num: 60, denom: 1 },
+                    min: Fraction { num: 1, denom: 1 },
+                    max: Fraction { num: 240, denom: 1 },
+                }
+            )))
+        ));
         let raw_flags = dmabuf_info.flags().bits();
         assert_ne!(raw_flags & spa::sys::SPA_VIDEO_FLAG_MODIFIER, 0);
         assert_ne!(raw_flags & spa::sys::SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED, 0);
@@ -1298,6 +1421,102 @@ mod tests {
         for bytes in &pods_with_cursor {
             assert!(Pod::from_bytes(bytes).is_some());
         }
+    }
+
+    fn make_dummy_slot(modifier: Option<u64>) -> PwSlotDescriptor {
+        let dummy_fd = unsafe {
+            let mut arr = [-1 as libc::c_int; 2];
+            assert_eq!(libc::pipe2(arr.as_mut_ptr(), libc::O_CLOEXEC), 0);
+            let _ = libc::close(arr[1]);
+            OwnedFd::from_raw_fd(arr[0])
+        };
+        PwSlotDescriptor {
+            slot_id: 1,
+            planes: vec![PwPlaneDescriptor {
+                fd: dummy_fd,
+                offset: 0,
+                stride: 7680,
+                size: 7680 * 1080,
+            }],
+            width: 1920,
+            height: 1080,
+            drm_format: DRM_FORMAT_ARGB8888,
+            modifier,
+        }
+    }
+
+    #[test]
+    fn buffers_pod_omits_size_stride_align_for_dmabuf_and_includes_them_for_shm() {
+        let dmabuf_slots = [make_dummy_slot(Some(DRM_FORMAT_MOD_LINEAR))];
+        let dmabuf_pods = build_buffers_and_meta_pods(&dmabuf_slots, false);
+        let (_, Value::Object(dmabuf_buf_obj)) =
+            PodDeserializer::deserialize_any_from(&dmabuf_pods[0]).expect("deserialize DMABUF pod")
+        else {
+            panic!("expected buffers object pod");
+        };
+        let dmabuf_keys: Vec<u32> = dmabuf_buf_obj.properties.iter().map(|p| p.key).collect();
+        assert!(dmabuf_keys.contains(&spa::sys::SPA_PARAM_BUFFERS_buffers));
+        assert!(dmabuf_keys.contains(&spa::sys::SPA_PARAM_BUFFERS_blocks));
+        assert!(dmabuf_keys.contains(&spa::sys::SPA_PARAM_BUFFERS_dataType));
+        assert!(!dmabuf_keys.contains(&spa::sys::SPA_PARAM_BUFFERS_size));
+        assert!(!dmabuf_keys.contains(&spa::sys::SPA_PARAM_BUFFERS_stride));
+        assert!(!dmabuf_keys.contains(&spa::sys::SPA_PARAM_BUFFERS_align));
+
+        let shm_slots = [make_dummy_slot(None)];
+        let shm_pods = build_buffers_and_meta_pods(&shm_slots, false);
+        let (_, Value::Object(shm_buf_obj)) =
+            PodDeserializer::deserialize_any_from(&shm_pods[0]).expect("deserialize SHM pod")
+        else {
+            panic!("expected buffers object pod");
+        };
+        let shm_keys: Vec<u32> = shm_buf_obj.properties.iter().map(|p| p.key).collect();
+        assert!(shm_keys.contains(&spa::sys::SPA_PARAM_BUFFERS_buffers));
+        assert!(shm_keys.contains(&spa::sys::SPA_PARAM_BUFFERS_blocks));
+        assert!(shm_keys.contains(&spa::sys::SPA_PARAM_BUFFERS_size));
+        assert!(shm_keys.contains(&spa::sys::SPA_PARAM_BUFFERS_stride));
+        assert!(shm_keys.contains(&spa::sys::SPA_PARAM_BUFFERS_align));
+        assert!(shm_keys.contains(&spa::sys::SPA_PARAM_BUFFERS_dataType));
+    }
+
+    #[test]
+    fn take_matching_fixated_slots_validates_format_size_and_modifier() {
+        let mut pending = Some(vec![make_dummy_slot(Some(42))]);
+        assert!(
+            take_matching_fixated_slots(&mut pending, 1280, 720, DRM_FORMAT_ARGB8888, 42).is_none()
+        );
+        assert!(pending.is_none());
+
+        let mut pending = Some(vec![make_dummy_slot(Some(42))]);
+        let matched =
+            take_matching_fixated_slots(&mut pending, 1920, 1080, DRM_FORMAT_ARGB8888, 42);
+        assert!(matched.is_some());
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn handle_clears_dead_thread_when_send_fails() {
+        let (event_tx, _event_rx) = async_channel::unbounded();
+        let mut fds = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(fds[1]) });
+
+        let (pw_tx, pw_rx) = pipewire::channel::channel();
+        drop(pw_rx);
+        let dead_thread = thread::spawn(|| {});
+        while !dead_thread.is_finished() {
+            thread::yield_now();
+        }
+
+        let mut handle = PipeWireStreamHandle::new(event_tx, write_fd);
+        handle.tx = Some(pw_tx);
+        handle.thread = Some(dead_thread);
+
+        let err = handle.send(PwStreamCommand::DestroyStream { stream_id: 1 });
+        assert!(err.is_ok());
+        assert!(handle.tx.is_none());
+        assert!(handle.thread.is_none());
+        drop(read_fd);
     }
 
     #[test]

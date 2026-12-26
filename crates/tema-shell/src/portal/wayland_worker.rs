@@ -1352,6 +1352,7 @@ impl ScreenCastManager {
             return true;
         }
 
+        let mut should_reschedule = false;
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             if let Some(in_flight) = stream.in_flight_frame.take() {
                 if reason == ext_image_copy_capture_frame_v1::FAILURE_BUFFER_CONSTRAINTS {
@@ -1369,8 +1370,12 @@ impl ScreenCastManager {
                     {
                         stream.available_slots.push_back(in_flight.slot_id);
                     }
+                    should_reschedule = true;
                 }
             }
+        }
+        if should_reschedule {
+            self.maybe_schedule_capture(client, stream_id);
         }
         true
     }
@@ -1617,6 +1622,7 @@ impl ScreenCastManager {
         let mut pw_slots = Vec::with_capacity(SCREENCAST_SLOT_COUNT);
 
         for _ in 0..SCREENCAST_SLOT_COUNT {
+            let mut created_wl_buffer_id = None;
             let res: Result<(CaptureSlot, PwSlotDescriptor), String> = (|| {
                 let bo = gbm
                     .allocate_format(width, height, drm_format, modifiers)
@@ -1633,21 +1639,18 @@ impl ScreenCastManager {
                         &planes,
                     )
                     .map_err(|e| format!("Wayland import_dmabuf_buffer failed: {e}"))?;
+                created_wl_buffer_id = Some(wl_buffer_id);
                 let slot_id = self.alloc_slot_id();
                 let modifier = bo.modifier();
-                let mut pw_planes = Vec::with_capacity(planes.len());
-                for plane in planes {
-                    let fd = plane
-                        .fd
-                        .try_clone()
-                        .map_err(|e| format!("dup DMABUF plane fd failed: {e}"))?;
-                    pw_planes.push(PwPlaneDescriptor {
-                        fd,
+                let pw_planes = planes
+                    .into_iter()
+                    .map(|plane| PwPlaneDescriptor {
+                        fd: plane.fd,
                         offset: plane.offset,
                         stride: plane.stride,
                         size: (plane.stride as usize).saturating_mul(height as usize),
-                    });
-                }
+                    })
+                    .collect();
                 Ok((
                     CaptureSlot {
                         slot_id,
@@ -1673,6 +1676,9 @@ impl ScreenCastManager {
                     pw_slots.push(pw_slot);
                 }
                 Err(err) => {
+                    if let Some(wl_buffer_id) = created_wl_buffer_id {
+                        client.destroy_buffer(wl_buffer_id);
+                    }
                     for slot in capture_slots {
                         client.destroy_buffer(slot.wl_buffer_id);
                     }
@@ -1698,16 +1704,18 @@ impl ScreenCastManager {
         let mut pw_slots = Vec::with_capacity(SCREENCAST_SLOT_COUNT);
 
         for _ in 0..SCREENCAST_SLOT_COUNT {
+            let mut created_wl_buffer_id = None;
             let res: Result<(CaptureSlot, PwSlotDescriptor), String> = (|| {
                 let buf = client
                     .create_capture_shm_buffer(width, height, shm_fmt)
                     .map_err(|e| format!("create_capture_shm_buffer failed: {e}"))?;
+                let wl_buffer_id = buf.buffer_id;
+                created_wl_buffer_id = Some(wl_buffer_id);
                 let fd = buf
                     .try_clone_fd()
                     .map_err(|e| format!("ShmCaptureBuffer::try_clone_fd failed: {e}"))?;
                 let stride = buf.stride();
                 let size = (stride as usize).saturating_mul(height as usize);
-                let wl_buffer_id = buf.buffer_id;
                 let slot_id = self.alloc_slot_id();
 
                 Ok((
@@ -1735,6 +1743,9 @@ impl ScreenCastManager {
                     pw_slots.push(pw_slot);
                 }
                 Err(err) => {
+                    if let Some(wl_buffer_id) = created_wl_buffer_id {
+                        client.destroy_buffer(wl_buffer_id);
+                    }
                     for slot in capture_slots {
                         client.destroy_buffer(slot.wl_buffer_id);
                     }
