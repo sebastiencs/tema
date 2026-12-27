@@ -311,6 +311,100 @@ pub(crate) struct AnimationNodeFile {
     pub(crate) style: Option<String>,
 }
 
+impl AnimationNodeFile {
+    fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.speed.is_none()
+            && self.bezier.is_none()
+            && self.style.is_none()
+    }
+}
+
+impl AnimationsConfigFile {
+    fn node(&self, node: AnimationNode) -> Option<&AnimationNodeFile> {
+        match node {
+            AnimationNode::Global => self.global.as_ref(),
+            AnimationNode::Windows => self.windows.as_ref(),
+            AnimationNode::WindowsIn => self.windows_in.as_ref(),
+            AnimationNode::WindowsOut => self.windows_out.as_ref(),
+            AnimationNode::WindowsMove => self.windows_move.as_ref(),
+            AnimationNode::Fade => self.fade.as_ref(),
+            AnimationNode::FadeIn => self.fade_in.as_ref(),
+            AnimationNode::FadeOut => self.fade_out.as_ref(),
+            AnimationNode::Workspaces => self.workspaces.as_ref(),
+            AnimationNode::WorkspacesIn => self.workspaces_in.as_ref(),
+            AnimationNode::WorkspacesOut => self.workspaces_out.as_ref(),
+        }
+    }
+
+    fn node_slot_mut(&mut self, node: AnimationNode) -> &mut Option<AnimationNodeFile> {
+        match node {
+            AnimationNode::Global => &mut self.global,
+            AnimationNode::Windows => &mut self.windows,
+            AnimationNode::WindowsIn => &mut self.windows_in,
+            AnimationNode::WindowsOut => &mut self.windows_out,
+            AnimationNode::WindowsMove => &mut self.windows_move,
+            AnimationNode::Fade => &mut self.fade,
+            AnimationNode::FadeIn => &mut self.fade_in,
+            AnimationNode::FadeOut => &mut self.fade_out,
+            AnimationNode::Workspaces => &mut self.workspaces,
+            AnimationNode::WorkspacesIn => &mut self.workspaces_in,
+            AnimationNode::WorkspacesOut => &mut self.workspaces_out,
+        }
+    }
+
+    pub(crate) fn overlay_from(&mut self, mut overrides: AnimationsConfigFile) {
+        self.bezier.extend(std::mem::take(&mut overrides.bezier));
+        for node in AnimationNode::ALL {
+            let slot = self.node_slot_mut(node);
+            let Some(base) = slot.as_mut() else {
+                continue;
+            };
+            let mut ancestor = node.parent();
+            while let Some(parent) = ancestor {
+                if let Some(parent_ov) = overrides.node(parent) {
+                    if parent_ov.enabled.is_some() {
+                        base.enabled = None;
+                    }
+                    if parent_ov.speed.is_some() {
+                        base.speed = None;
+                    }
+                    if parent_ov.bezier.is_some() {
+                        base.bezier = None;
+                    }
+                    if parent_ov.style.is_some() {
+                        base.style = None;
+                    }
+                }
+                ancestor = parent.parent();
+            }
+            if base.is_empty() {
+                *slot = None;
+            }
+        }
+        for node in AnimationNode::ALL {
+            let Some(ov) = overrides.node_slot_mut(node).take() else {
+                continue;
+            };
+            let slot = self
+                .node_slot_mut(node)
+                .get_or_insert_with(Default::default);
+            if ov.enabled.is_some() {
+                slot.enabled = ov.enabled;
+            }
+            if ov.speed.is_some() {
+                slot.speed = ov.speed;
+            }
+            if ov.bezier.is_some() {
+                slot.bezier = ov.bezier;
+            }
+            if ov.style.is_some() {
+                slot.style = ov.style;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct NodePatch {
     enabled: Option<bool>,

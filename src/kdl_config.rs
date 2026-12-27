@@ -340,6 +340,7 @@ fn apply_doc_permissive(
                         continue;
                     }
                 };
+                let mut block = AnimationsConfigFile::default();
                 let mut seen_beziers = BTreeSet::new();
                 let mut seen_keys = BTreeSet::new();
                 for child in children.nodes() {
@@ -356,7 +357,7 @@ fn apply_doc_permissive(
                             }
                         }
                         let single = single_node_doc(child);
-                        if let Err(err) = parse_animations_doc(&single, &mut config.animations) {
+                        if let Err(err) = parse_animations_doc(&single, &mut block) {
                             errors.push(format!("{err:#}"));
                             continue;
                         }
@@ -369,11 +370,12 @@ fn apply_doc_permissive(
                             continue;
                         }
                         let single = single_node_doc(child);
-                        if let Err(err) = parse_animations_doc(&single, &mut config.animations) {
+                        if let Err(err) = parse_animations_doc(&single, &mut block) {
                             errors.push(format!("{err:#}"));
                         }
                     }
                 }
+                config.animations.overlay_from(block);
             }
             "output" => {
                 let connector = match single_positional_string(node, "output") {
@@ -727,7 +729,9 @@ fn apply_doc(
             "animations" => {
                 mark_seen(&mut seen_sections, name, "config")?;
                 let children = require_block(node, "animations")?;
-                parse_animations_doc(children, &mut config.animations)?;
+                let mut block = AnimationsConfigFile::default();
+                parse_animations_doc(children, &mut block)?;
+                config.animations.overlay_from(block);
             }
             "output" => {
                 let connector = single_positional_string(node, "output")?;
@@ -4600,5 +4604,86 @@ mod tests {
         )
         .expect("shell theme with text-rendering should parse cleanly");
         assert_eq!(parsed.general.shell_theme_preset, ShellThemePreset::TokyoNight);
+    }
+
+    #[test]
+    fn include_parent_animation_override_clears_included_child_fields() {
+        use crate::animation_config::{compile as compile_animations, AnimationStyle};
+
+        let dir = crate::test_support::Temp::new_dir().unwrap();
+        let root_dir = dir.to_path_buf();
+        let base_path = root_dir.join("base.kdl");
+        let root_path = root_dir.join("config.kdl");
+
+        std::fs::write(
+            &base_path,
+            r#"
+            animations {
+                workspaces enabled=#true speed=1.94 bezier="almostLinear" style="slide"
+                workspaces-in enabled=#true speed=1.21 bezier="almostLinear" style="slide"
+                workspaces-out enabled=#true speed=1.94 bezier="almostLinear" style="slide"
+            }
+            "#,
+        )
+        .unwrap();
+
+        // 1. Parent speed + style overrides included child speed + style.
+        let styled_root = r#"
+            include "base.kdl"
+            animations {
+                workspaces enabled=#true speed=2.4 bezier="easeInOutCubic" style="slidefade 20%"
+            }
+        "#;
+        std::fs::write(&root_path, styled_root).unwrap();
+        let (parsed, _) = parse_config_file_with_base(&root_path, styled_root).unwrap();
+        let compiled = compile_animations(parsed.animations).unwrap();
+        for anim in [compiled.workspace(), compiled.workspace_in(), compiled.workspace_out()] {
+            assert!(anim.enabled());
+            assert_eq!(anim.speed(), 2.4);
+            assert_eq!(anim.style(), AnimationStyle::SlideFade { percent: 20 });
+        }
+
+        // 2. Parent enabled=#false disables included children in both strict and permissive modes.
+        let disabled_root = r#"
+            include "base.kdl"
+            animations {
+                workspaces enabled=#false
+            }
+        "#;
+        std::fs::write(&root_path, disabled_root).unwrap();
+        let (strict_parsed, _) = parse_config_file_with_base(&root_path, disabled_root).unwrap();
+        let strict_compiled = compile_animations(strict_parsed.animations).unwrap();
+        for anim in [
+            strict_compiled.workspace(),
+            strict_compiled.workspace_in(),
+            strict_compiled.workspace_out(),
+        ] {
+            assert!(!anim.enabled());
+        }
+
+        let (perm_parsed, _, perm_errors) =
+            parse_config_file_with_base_permissive(&root_path, disabled_root).unwrap();
+        assert!(perm_errors.is_empty(), "expected no errors, got: {perm_errors:?}");
+        let perm_compiled = compile_animations(perm_parsed.animations).unwrap();
+        for anim in
+            [perm_compiled.workspace(), perm_compiled.workspace_in(), perm_compiled.workspace_out()]
+        {
+            assert!(!anim.enabled());
+        }
+
+        // 3. Parent override + explicit child override in the same overlaying block preserves child.
+        let child_override_root = r#"
+            include "base.kdl"
+            animations {
+                workspaces enabled=#false
+                workspaces-in enabled=#true
+            }
+        "#;
+        std::fs::write(&root_path, child_override_root).unwrap();
+        let (parsed, _) = parse_config_file_with_base(&root_path, child_override_root).unwrap();
+        let compiled = compile_animations(parsed.animations).unwrap();
+        assert!(!compiled.workspace().enabled());
+        assert!(compiled.workspace_in().enabled());
+        assert!(!compiled.workspace_out().enabled());
     }
 }
