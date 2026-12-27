@@ -869,6 +869,9 @@ impl Runner {
                     self.stop_loaded_singleton::<crate::content_type_timer::ContentTypeTimer>(
                         &mut dispatcher,
                     );
+                    self.stop_loaded_singleton::<crate::smooth_scroll::SmoothScrollTimer>(
+                        &mut dispatcher,
+                    );
                     self.stop_loaded_singleton::<crate::cpu_worker::CpuWorkerModel>(
                         &mut dispatcher,
                     );

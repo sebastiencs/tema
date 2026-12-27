@@ -223,6 +223,7 @@ mod session_lock;
 mod session_store;
 mod shm_sigbus;
 mod signals;
+mod smooth_scroll;
 mod state;
 pub(crate) mod svg_cursor;
 mod sync;
@@ -433,6 +434,7 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
     runner.add_model(Box::new(scheduler::IdleScheduler::new()));
     runner.add_model(Box::new(commit_gate::CommitGateModel::new()));
     runner.add_model(Box::new(content_type_timer::ContentTypeTimer::new()));
+    runner.add_model(Box::new(smooth_scroll::SmoothScrollTimer::new()));
     runner.add_model(Box::new(cpu_worker::CpuWorkerModel::new()));
     runner.add_model(Box::new(async_shm::AsyncShmModel::new()));
     runner.add_model(Box::new(anr_timer::AnrTimer::new()));
