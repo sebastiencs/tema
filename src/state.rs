@@ -5007,6 +5007,115 @@ impl State {
         tiling::window_is_floating(self, window)
     }
 
+    /// Walk `Toplevel::parent_window()` while the parent is mapped on the same
+    /// `workspace_id`, returning the topmost mapped ancestor on that workspace.
+    /// Bounded to 32 hops to guard against malformed parent cycles.
+    pub(crate) fn monocle_root_for_window(
+        &self,
+        workspace_id: WorkspaceId,
+        window: WindowId,
+    ) -> WindowId {
+        let mut current = window;
+        for _ in 0..32 {
+            let Some(parent) = self
+                .toplevel(current)
+                .and_then(|toplevel| toplevel.parent_window())
+            else {
+                break;
+            };
+            if parent == current {
+                break;
+            }
+            let same_workspace = self
+                .managed_window_state(parent)
+                .is_some_and(|managed| managed.workspace_id == workspace_id);
+            let parent_mapped = self
+                .window_root_surface(parent)
+                .is_some_and(|root| self.root_surface_is_mapped(root));
+            if !same_workspace || !parent_mapped {
+                break;
+            }
+            current = parent;
+        }
+        current
+    }
+
+    /// Deterministic top-level mapped window ring on `workspace_id`:
+    /// tiled windows in tree order followed by non-transient floating windows in
+    /// ascending `WindowId` order (independent of `floating.stack` z-order).
+    pub(crate) fn workspace_monocle_ring(&self, workspace_id: WorkspaceId) -> Vec<WindowId> {
+        let Some(workspace) = self.workspaces.try_get(workspace_id) else {
+            return Vec::new();
+        };
+        let is_top_level_mapped = |window: WindowId| -> bool {
+            let mapped = self
+                .window_root_surface(window)
+                .is_some_and(|root| self.root_surface_is_mapped(root));
+            mapped && self.monocle_root_for_window(workspace_id, window) == window
+        };
+        let mut ring: Vec<WindowId> = workspace
+            .layout
+            .tiled_windows()
+            .into_iter()
+            .filter(|&w| is_top_level_mapped(w))
+            .collect();
+        let mut floating: Vec<WindowId> = workspace
+            .layout
+            .floating_windows()
+            .into_iter()
+            .filter(|&w| is_top_level_mapped(w))
+            .collect();
+        floating.sort_unstable();
+        ring.extend(floating);
+        ring
+    }
+
+    /// Active top-level monocle window on `workspace_id` (falling back to the
+    /// focused leaf's root or the first window in the ring when `monocle_window`
+    /// is unset or no longer mapped).
+    pub(crate) fn active_monocle_root(&self, workspace_id: WorkspaceId) -> Option<WindowId> {
+        let workspace = self.workspaces.try_get(workspace_id)?;
+        let ring = self.workspace_monocle_ring(workspace_id);
+        if ring.is_empty() {
+            return None;
+        }
+        if let Some(active) = workspace.layout.monocle_window {
+            let root = self.monocle_root_for_window(workspace_id, active);
+            if ring.contains(&root) {
+                return Some(root);
+            }
+        }
+        if let Some(focused_leaf) = workspace.layout.focused_leaf {
+            if let Some(crate::tiling::LayoutNode::Leaf(leaf)) =
+                workspace.layout.nodes.get(&focused_leaf)
+            {
+                let root = self.monocle_root_for_window(workspace_id, leaf.window);
+                if ring.contains(&root) {
+                    return Some(root);
+                }
+            }
+        }
+        ring.first().copied()
+    }
+
+    /// True when `window` is visible under `workspace_id`'s monocle mode.
+    pub(crate) fn workspace_monocle_allows_window(
+        &self,
+        workspace_id: WorkspaceId,
+        window: WindowId,
+    ) -> bool {
+        let Some(workspace) = self.workspaces.try_get(workspace_id) else {
+            return false;
+        };
+        if !workspace.layout.monocle {
+            return true;
+        }
+        let Some(active) = self.active_monocle_root(workspace_id) else {
+            return true;
+        };
+        self.monocle_root_for_window(workspace_id, window) == active
+    }
+
     /// Fullscreen root on the output's active workspace, when that window asked to tear
     /// and this output is allowed to. A session lock or a live workspace transition hides it.
     pub fn output_tearing_candidate(&self, output_id: OutputId) -> Option<Resolved<WlSurfaceId>> {

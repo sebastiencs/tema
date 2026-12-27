@@ -92,11 +92,19 @@ fn append_workspace_scene_entries(
             }
         }
     }
-    for root_surface in crate::tiling::tiled_scene_order(state, &workspace.layout) {
-        push_workspace_root(entries, next_id, seen, root_surface, workspace_id);
-    }
-    for root_surface in crate::tiling::floating_scene_order(state, &workspace.layout) {
-        push_workspace_root(entries, next_id, seen, root_surface, workspace_id);
+    let allows_monocle_root = |root_surface: Resolved<WlSurfaceId>| -> bool {
+        !workspace.layout.monocle
+            || state
+                .window_for_root(root_surface)
+                .is_some_and(|w| state.workspace_monocle_allows_window(workspace_id, w))
+    };
+    for root_surface in crate::tiling::tiled_scene_order(state, &workspace.layout)
+        .into_iter()
+        .chain(crate::tiling::floating_scene_order(state, &workspace.layout))
+    {
+        if allows_monocle_root(root_surface) {
+            push_workspace_root(entries, next_id, seen, root_surface, workspace_id);
+        }
     }
 }
 

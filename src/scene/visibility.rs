@@ -367,6 +367,11 @@ pub(crate) fn fullscreen_allows_root(
             }
         }
     }
+    if workspace.layout.monocle {
+        return state
+            .window_for_root(root_surface)
+            .is_some_and(|window| state.workspace_monocle_allows_window(workspace_id, window));
+    }
     true
 }
 
@@ -1079,5 +1084,288 @@ mod tests {
         assert!(top_entry.participates_in_render);
         assert!(top_entry.participates_in_input);
         assert!(top_entry.participates_in_protocol_visibility);
+    }
+
+    fn insert_mapped_toplevel_on_workspace(
+        state: &mut crate::state::State,
+        client: &mut crate::clients::Client,
+        client_dispatcher: &mut crate::clients::ClientDispatcher<'_>,
+        workspace_id: crate::state::WorkspaceId,
+        base_id: u32,
+    ) -> (
+        crate::clients::Resolved<WlSurfaceId>,
+        crate::window::WindowId,
+        crate::clients::Resolved<crate::protocol_generated::XdgToplevelId>,
+    ) {
+        use crate::{
+            protocol_generated::{XdgSurfaceId, XdgToplevelId, XdgWmBaseId},
+            state::ObjectId,
+            wayland_objects::{
+                wl_surface::Role,
+                xdg_surface::{xdg_toplevel::XdgToplevel, XdgSurface},
+            },
+        };
+
+        let (surface, _) = client.insert_object(
+            state,
+            WlSurface::new(WlSurfaceId::from(base_id), client.client_id(), 6),
+        );
+        let object_id = surface.object_id();
+        {
+            let wl = state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap();
+            assert!(wl.set_role(Role::XdgSurface, client_dispatcher).is_ok());
+            wl.test_map(ObjectId::from(1usize), 0, 0, 200, 150);
+        }
+        state.register_root_surface(surface);
+        let (xdg, _) = client.insert_object(
+            state,
+            XdgSurface::new(
+                XdgSurfaceId::from(base_id + 1),
+                crate::clients::Resolved::new(
+                    client.client_id(),
+                    XdgWmBaseId::from(1u32),
+                    ObjectId::from(1usize),
+                ),
+                surface,
+                7,
+            ),
+        );
+        state
+            .objects
+            .try_ref_object_mut::<WlSurface>(object_id)
+            .unwrap()
+            .set_xdg_surface_impl(xdg);
+        let window = state.allocate_window_id();
+        let (toplevel, _) = client.insert_object(
+            state,
+            XdgToplevel::new(XdgToplevelId::from(base_id + 2), xdg, 7, window),
+        );
+        state.insert_window(window, surface, toplevel.object_id());
+        state.assign_root_surface_to_workspace(surface, workspace_id);
+        state.confirm_window_mapped(window);
+        state.relayout_dirty_workspaces();
+        (surface, window, toplevel)
+    }
+
+    #[test]
+    fn monocle_hides_unfocused_tiled_and_unrelated_floating_but_keeps_transient_child_and_top_layer(
+    ) {
+        use crate::{
+            protocol_generated::ZxdgImportedV1Id,
+            state::ObjectId,
+            wayland_objects::{
+                xdg_foreign::ImportedRef,
+                zwlr_layer_surface_v1::{LayerShellLayer, ZwlrLayerSurfaceV1},
+            },
+        };
+
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 800, 600));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+
+        let (mut client, mut dispatcher) = crate::test_support::test_client_and_dispatcher(32);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        let (root_a, win_a, toplevel_a) = insert_mapped_toplevel_on_workspace(
+            &mut state,
+            &mut client,
+            &mut client_dispatcher,
+            workspace_id,
+            210,
+        );
+        let (root_b, _win_b, _toplevel_b) = insert_mapped_toplevel_on_workspace(
+            &mut state,
+            &mut client,
+            &mut client_dispatcher,
+            workspace_id,
+            220,
+        );
+        let (root_f, win_f, _toplevel_f) = insert_mapped_toplevel_on_workspace(
+            &mut state,
+            &mut client,
+            &mut client_dispatcher,
+            workspace_id,
+            230,
+        );
+        assert!(state.set_window_floating(win_f, true));
+        let (root_d, win_d, toplevel_d) = insert_mapped_toplevel_on_workspace(
+            &mut state,
+            &mut client,
+            &mut client_dispatcher,
+            workspace_id,
+            240,
+        );
+        assert!(state.set_window_floating(win_d, true));
+        toplevel_d.ref_mut(&mut state).set_foreign_parent(
+            toplevel_a,
+            win_a,
+            ImportedRef::V1(crate::clients::Resolved::new(
+                client.client_id(),
+                ZxdgImportedV1Id::from(901u32),
+                ObjectId::from(901usize),
+            )),
+        );
+
+        let top_root = {
+            let oid = state.insert_object(WlSurface::new(
+                WlSurfaceId::from(250),
+                ClientId::from_raw(1),
+                6,
+            ));
+            let root =
+                crate::clients::Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(250), oid);
+            state.register_root_surface(root);
+            let mut layer_obj = ZwlrLayerSurfaceV1::new(
+                crate::protocol_generated::ZwlrLayerSurfaceV1Id::from(350u32),
+                crate::clients::Resolved::new(
+                    ClientId::from_raw(1),
+                    crate::protocol_generated::ZwlrLayerShellV1Id::from(96u32),
+                    ObjectId::from(96usize),
+                ),
+                4,
+                root,
+                Some(output_id),
+                LayerShellLayer::Top,
+                "panel".to_string(),
+            );
+            layer_obj.test_set_mapped(true);
+            let layer_oid = state.insert_object(layer_obj);
+            let layer_resolved = crate::clients::Resolved::new(
+                ClientId::from_raw(1),
+                crate::protocol_generated::ZwlrLayerSurfaceV1Id::from(350u32),
+                layer_oid,
+            );
+            state
+                .objects
+                .get_mut(root.object_id())
+                .downcast_mut::<WlSurface>()
+                .unwrap()
+                .set_layer_surface_impl(layer_resolved);
+            state.register_layer_surface_object(layer_resolved);
+            root
+        };
+
+        {
+            let layout = &mut state.workspaces.try_get_mut(workspace_id).unwrap().layout;
+            assert!(layout.set_monocle(true));
+            assert!(layout.set_monocle_window(Some(win_a)));
+        }
+
+        assert!(super::fullscreen_allows_root(&state, workspace_id, root_a));
+        assert!(super::fullscreen_allows_root(&state, workspace_id, root_d));
+        assert!(!super::fullscreen_allows_root(&state, workspace_id, root_b));
+        assert!(!super::fullscreen_allows_root(&state, workspace_id, root_f));
+
+        let scene = crate::scene::build_scene_model(&state);
+        let workspace_roots = scene
+            .entries
+            .iter()
+            .filter(|entry| entry.role == crate::scene::SceneRole::WorkspaceRoot)
+            .map(|entry| entry.root_surface)
+            .collect::<Vec<_>>();
+        assert_eq!(workspace_roots, vec![root_a, root_d]);
+
+        let composed = super::compose_output(&state, &scene, output_id, None);
+        let top_entry = composed
+            .entries
+            .iter()
+            .find(|entry| entry.root_surface == top_root)
+            .expect("top layer entry composed");
+        assert!(top_entry.participates_in_render);
+        assert!(top_entry.participates_in_input);
+        assert!(top_entry.participates_in_protocol_visibility);
+
+        assert!(state
+            .workspaces
+            .try_get_mut(workspace_id)
+            .unwrap()
+            .layout
+            .set_monocle_window(Some(win_f)));
+
+        assert!(super::fullscreen_allows_root(&state, workspace_id, root_f));
+        assert!(!super::fullscreen_allows_root(&state, workspace_id, root_a));
+        assert!(!super::fullscreen_allows_root(&state, workspace_id, root_b));
+        assert!(!super::fullscreen_allows_root(&state, workspace_id, root_d));
+
+        let scene = crate::scene::build_scene_model(&state);
+        let workspace_roots = scene
+            .entries
+            .iter()
+            .filter(|entry| entry.role == crate::scene::SceneRole::WorkspaceRoot)
+            .map(|entry| entry.root_surface)
+            .collect::<Vec<_>>();
+        assert_eq!(workspace_roots, vec![root_f]);
+    }
+
+    #[test]
+    fn monocle_ring_is_stable_across_floating_stack_raises() {
+        use crate::{
+            protocol_generated::ZxdgImportedV1Id, state::ObjectId,
+            wayland_objects::xdg_foreign::ImportedRef,
+        };
+
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 800, 600));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+
+        let (mut client, mut dispatcher) = crate::test_support::test_client_and_dispatcher(33);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        let (_root_t1, win_t1, toplevel_t1) = insert_mapped_toplevel_on_workspace(
+            &mut state,
+            &mut client,
+            &mut client_dispatcher,
+            workspace_id,
+            310,
+        );
+        let (_root_f1, win_f1, _toplevel_f1) = insert_mapped_toplevel_on_workspace(
+            &mut state,
+            &mut client,
+            &mut client_dispatcher,
+            workspace_id,
+            320,
+        );
+        assert!(state.set_window_floating(win_f1, true));
+        let (_root_f2, win_f2, _toplevel_f2) = insert_mapped_toplevel_on_workspace(
+            &mut state,
+            &mut client,
+            &mut client_dispatcher,
+            workspace_id,
+            330,
+        );
+        assert!(state.set_window_floating(win_f2, true));
+        let (_root_d, win_d, toplevel_d) = insert_mapped_toplevel_on_workspace(
+            &mut state,
+            &mut client,
+            &mut client_dispatcher,
+            workspace_id,
+            340,
+        );
+        assert!(state.set_window_floating(win_d, true));
+        toplevel_d.ref_mut(&mut state).set_foreign_parent(
+            toplevel_t1,
+            win_t1,
+            ImportedRef::V1(crate::clients::Resolved::new(
+                client.client_id(),
+                ZxdgImportedV1Id::from(902u32),
+                ObjectId::from(902usize),
+            )),
+        );
+
+        assert!(win_f1 < win_f2);
+        assert_eq!(state.workspace_monocle_ring(workspace_id), vec![win_t1, win_f1, win_f2]);
+
+        assert!(state
+            .workspaces
+            .try_get_mut(workspace_id)
+            .unwrap()
+            .layout
+            .raise_floating_window(win_f1));
+        assert_eq!(state.workspace_monocle_ring(workspace_id), vec![win_t1, win_f1, win_f2]);
     }
 }
