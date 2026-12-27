@@ -424,6 +424,7 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
     shm_sigbus::install().map_err(StartupError::ShmSigbus)?;
     let signals = Box::new(signals::SignalHandler::install().map_err(StartupError::Signals)?);
     state.cpu_worker = Some(cpu_worker::CpuWorker::new_default().map_err(StartupError::CpuWorker)?);
+    let xwayland_enabled = state.config.xwayland.enabled;
     let mut runner = Runner::with_state(state);
     runner.add_model(uring);
     runner.add_model(dbus);
@@ -453,7 +454,7 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
     runner.add_model(Box::new(drm::VisualAnimationPump::new()));
     runner.add_model(signals);
     runner.add_model(Box::new(process::ProcessManager::new(forker, !utils::is_x11())));
-    runner.add_model(Box::new(xwayland::Xwayland::new()));
+    let mut xwayland = xwayland::Xwayland::new();
 
     let mut dispatcher = Dispatcher::default();
     dispatcher.start::<ClientManager>();
@@ -475,6 +476,8 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
         vars: process::activation_environment(),
     });
     config::dispatch_cursor_environment(&general, &mut dispatcher);
+    xwayland.start_at_boot(xwayland_enabled, &mut dispatcher);
+    runner.add_model(Box::new(xwayland));
     dispatcher.start::<xwayland::Xwayland>();
     dispatcher.start::<libinput::Libinput>();
     dispatcher.start::<scheduler::IdleScheduler>();

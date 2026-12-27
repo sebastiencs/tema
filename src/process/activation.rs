@@ -4,7 +4,11 @@
 //! asked to set. Jobs are queued while the session is allowed to export and
 //! the config has it turned on. The process manager runs them one at a time.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    os::fd::OwnedFd,
+    rc::Rc,
+};
 
 use crate::runner::Redispatcher;
 
@@ -48,6 +52,32 @@ pub(crate) fn job_request(job: &Job, notify: Redispatcher<ProcessEvent>) -> Spaw
     }
 }
 
+/// Transient systemd user scope that upholds `graphical-session.target` while
+/// `tema` holds the write end of `read_end` open. Dropping the write end (on
+/// clean exit, config toggle, or crash) closes the pipe immediately so the
+/// scope exits and `PropagatesStopTo` stops `graphical-session.target`.
+pub(crate) fn graphical_session_scope_request(read_end: OwnedFd) -> SpawnRequest {
+    SpawnRequest {
+        program: "systemd-run".to_string(),
+        args: vec![
+            "--user".to_string(),
+            "--scope".to_string(),
+            "--quiet".to_string(),
+            "--collect".to_string(),
+            "--description=Tema graphical session".to_string(),
+            "--property=Upholds=graphical-session.target".to_string(),
+            "--property=PropagatesStopTo=graphical-session.target".to_string(),
+            "--".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            "read -r _ || true".to_string(),
+        ],
+        env: Vec::new(),
+        fds: vec![(0, Rc::new(read_end))],
+        notify: None,
+    }
+}
+
 fn pairs(job: &Job) -> &[(String, String)] {
     match job {
         Job::Set(pairs) | Job::Unset(pairs) => pairs,
@@ -80,6 +110,18 @@ impl Activation {
 
     fn active(&self) -> bool {
         self.allowed && self.enabled
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active()
+    }
+
+    pub(crate) fn has_exported(&self) -> bool {
+        !self.exported.is_empty()
+    }
+
+    pub(crate) fn is_idle(&self) -> bool {
+        !self.running && self.queue.is_empty()
     }
 
     /// Record `vars` as wanted. While active, queue one `Set` for the pairs

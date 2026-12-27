@@ -21,8 +21,9 @@ use crate::{
 };
 
 use super::{
-    activation::{job_request, Activation},
-    decode, encode, pidfd_send_signal, send_now, ChildExit, ForkerHandle, FromForker, ToForker,
+    activation::{graphical_session_scope_request, job_request, Activation},
+    decode, encode, pidfd_send_signal, pipe_cloexec, send_now, ChildExit, ForkerHandle, FromForker,
+    ToForker,
 };
 
 /// What happened to one spawn.
@@ -107,6 +108,10 @@ pub(crate) struct ProcessManager {
     activation: Activation,
     /// Pidfd of the activation helper that is running, if it has spawned.
     activation_pidfd: Option<Rc<OwnedFd>>,
+    /// Write end of the pipe held open for the transient `graphical-session.target` scope.
+    /// Dropping this fd (on stop, disable, or compositor crash) closes the pipe and lets
+    /// systemd tear down `graphical-session.target`.
+    session_scope_pipe: Option<OwnedFd>,
 }
 
 impl ProcessManager {
@@ -121,6 +126,7 @@ impl ProcessManager {
             export_allowed,
             activation: Activation::new(export_allowed),
             activation_pidfd: None,
+            session_scope_pipe: None,
         }
     }
 
@@ -328,6 +334,9 @@ impl ProcessManager {
             return;
         }
         log::info!("stopping the forker");
+        // Drop the graphical-session pipe first so systemd tears down
+        // graphical-session.target on exit.
+        self.session_scope_pipe = None;
         // Kill first, so a helper still applying an export cannot land after the unset.
         self.kill_activation_helper();
         self.send_final_unset();
@@ -404,6 +413,9 @@ impl ProcessManager {
         if !self.activation.set_enabled(enabled) {
             return;
         }
+        if !enabled {
+            self.session_scope_pipe = None;
+        }
         if self.export_allowed {
             if enabled {
                 log::info!("importing the session environment into D-Bus and systemd");
@@ -422,12 +434,34 @@ impl ProcessManager {
     /// A missing forker fails the job through the spawn path. That queues
     /// `ActivationJob`, which finishes the job and pumps the next one.
     fn pump(&mut self, dispatcher: &mut Dispatcher) {
-        let Some(job) = self.activation.next_job() else { return };
-        let request = job_request(
-            &job,
-            Redispatcher::to::<Self>(|event| ProcessManagerAction::ActivationJob { event }),
-        );
-        self.spawn(request, dispatcher);
+        if let Some(job) = self.activation.next_job() {
+            let request = job_request(
+                &job,
+                Redispatcher::to::<Self>(|event| ProcessManagerAction::ActivationJob { event }),
+            );
+            self.spawn(request, dispatcher);
+            return;
+        }
+        self.ensure_graphical_session_scope(dispatcher);
+    }
+
+    fn ensure_graphical_session_scope(&mut self, dispatcher: &mut Dispatcher) {
+        if self.session_scope_pipe.is_some()
+            || !self.activation.is_active()
+            || !self.activation.has_exported()
+            || !self.activation.is_idle()
+        {
+            return;
+        }
+        let (read_end, write_end) = match pipe_cloexec() {
+            Ok(pair) => pair,
+            Err(error) => {
+                log::warn!("could not create graphical-session scope pipe: {error}");
+                return;
+            }
+        };
+        self.session_scope_pipe = Some(write_end);
+        self.spawn(graphical_session_scope_request(read_end), dispatcher);
     }
 
     fn activation_job(&mut self, event: ProcessEvent, dispatcher: &mut Dispatcher) {
@@ -990,14 +1024,47 @@ mod tests {
             },
             &mut dispatcher,
         );
-        drive(&mut manager, ProcessManagerAction::SetExportEnabled(false), &mut dispatcher);
+        // Once the initial export finishes, the graphical-session scope is spawned.
         let spawns = sendmsg_spawns(&dispatcher);
         assert_eq!(spawns.len(), 2);
-        assert_eq!(spawns[1].0, b"systemctl");
+        assert_eq!(spawns[1].0, b"systemd-run");
+        assert!(manager.session_scope_pipe.is_some());
+        sent(&mut manager, &mut dispatcher);
+
+        drive(&mut manager, ProcessManagerAction::SetExportEnabled(false), &mut dispatcher);
+        assert!(manager.session_scope_pipe.is_none());
+        let spawns = sendmsg_spawns(&dispatcher);
+        assert_eq!(spawns.len(), 3);
+        assert_eq!(spawns[2].0, b"systemctl");
         assert_eq!(
-            spawns[1].1,
+            spawns[2].1,
             vec![b"--user".to_vec(), b"unset-environment".to_vec(), b"DISPLAY=:500".to_vec()]
         );
+    }
+
+    #[test]
+    fn stop_drops_the_graphical_session_scope_pipe() {
+        let (mut manager, _peer) = paired(true);
+        let mut dispatcher = Dispatcher::default();
+        enable_export(&mut manager, &mut dispatcher);
+        drive(
+            &mut manager,
+            ProcessManagerAction::ExportEnv {
+                vars: vec![("WAYLAND_DISPLAY".into(), "tema-0".into())],
+            },
+            &mut dispatcher,
+        );
+        sent(&mut manager, &mut dispatcher);
+        drive(
+            &mut manager,
+            ProcessManagerAction::ActivationJob {
+                event: ProcessEvent::Exited { exit: ChildExit::Code(0) },
+            },
+            &mut dispatcher,
+        );
+        assert!(manager.session_scope_pipe.is_some());
+        drive(&mut manager, ProcessManagerAction::Stop, &mut dispatcher);
+        assert!(manager.session_scope_pipe.is_none());
     }
 
     #[test]

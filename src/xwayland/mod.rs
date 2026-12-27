@@ -179,6 +179,16 @@ impl Xwayland {
         }
     }
 
+    /// Allocate the X display and queue `SetEnv("DISPLAY", ...)` synchronously
+    /// during startup so `exec-once` spawns queued later in the same batch
+    /// inherit `DISPLAY`.
+    pub(crate) fn start_at_boot(&mut self, enabled: bool, dispatcher: &mut Dispatcher) {
+        if !self.stopped && self.display.is_none() && matches!(self.phase, Phase::Disabled) {
+            self.enabled = enabled;
+        }
+        self.start(dispatcher);
+    }
+
     fn start(&mut self, dispatcher: &mut Dispatcher) {
         if self.stopped || !matches!(self.phase, Phase::Disabled) || self.display.is_some() {
             return;
@@ -1665,6 +1675,31 @@ mod tests {
         use std::os::fd::AsFd;
         let mut polls = [nix::poll::PollFd::new(pidfd.as_fd(), nix::poll::PollFlags::POLLIN)];
         nix::poll::poll(&mut polls, timeout_ms).expect("poll") > 0
+    }
+
+    #[test]
+    fn start_at_boot_queues_display_before_exec_once() {
+        let mut xwayland = Xwayland::new();
+        let mut dispatcher = Dispatcher::default();
+        xwayland.start_at_boot(true, &mut dispatcher);
+        crate::config::dispatch_exec_once(&["tema-shell".to_string()], &mut dispatcher);
+
+        let mut saw_display = false;
+        let mut saw_spawn_after_display = false;
+        dispatcher.test_for_each_queued_action::<ProcessManagerAction>(|action| match action {
+            ProcessManagerAction::SetEnv { key, value: Some(val) }
+                if key == "DISPLAY" && val.starts_with(':') =>
+            {
+                saw_display = true;
+            }
+            ProcessManagerAction::Spawn(_) => {
+                assert!(saw_display, "exec-once Spawn was queued before SetEnv(DISPLAY)");
+                saw_spawn_after_display = true;
+            }
+            _ => {}
+        });
+        assert!(saw_display, "start_at_boot did not queue SetEnv(DISPLAY)");
+        assert!(saw_spawn_after_display, "exec-once did not queue Spawn");
     }
 
     /// Kills and collects the child if the test fails before it exits.
