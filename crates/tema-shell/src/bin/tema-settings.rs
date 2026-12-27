@@ -61,7 +61,7 @@ use tema_shell::{
         CompositorUiData, SettingsAction, SettingsKeyOutcome, SettingsPage, SettingsSlider,
         SettingsStatus, SettingsView,
     },
-    vpn::VpnCommand,
+    vpn::{MullvadConnectionState, VpnCommand, WarpConnectionState},
     wayland::{
         client::{ShellEvent, WaylandClient, XdgToplevelIds},
         proto::{wl_pointer, wp_cursor_shape_device_v1, DRM_FORMAT_ARGB8888},
@@ -3239,7 +3239,15 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
 
         let now = Instant::now();
         let scanning_active = (window.view.active_page() == SettingsPage::Wifi
-            && (dbus_snap.wifi.scanning || dbus_snap.wifi.connecting_ssid.is_some()))
+            && (dbus_snap.wifi.scanning
+                || dbus_snap.wifi.connecting_ssid.is_some()
+                || dbus_snap.wifi.busy_vpn.is_some()
+                || dbus_snap.vpn.tailscale.busy_op.is_some()
+                || matches!(
+                    dbus_snap.vpn.mullvad.state,
+                    MullvadConnectionState::Connecting | MullvadConnectionState::Disconnecting
+                )
+                || dbus_snap.vpn.warp.state == WarpConnectionState::Connecting))
             || (window.view.active_page() == SettingsPage::Bluetooth
                 && (dbus_snap.bluetooth.discovering || dbus_snap.bluetooth.busy_device.is_some()))
             || (window.view.active_page() == SettingsPage::Printers

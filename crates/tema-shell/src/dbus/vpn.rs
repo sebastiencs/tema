@@ -7,10 +7,13 @@ use std::{
 
 use {
     super::{update_snapshot, DbusSnapshot},
-    crate::vpn::{
-        mullvad,
-        tailscale::{self, TailscaleError},
-        warp, TailscaleState, VpnCommand, TAILSCALE_SOCKET_PATH,
+    crate::{
+        network::VpnBusyOp,
+        vpn::{
+            mullvad,
+            tailscale::{self, TailscaleError},
+            warp, TailscaleState, VpnCommand, TAILSCALE_SOCKET_PATH,
+        },
     },
 };
 
@@ -52,6 +55,14 @@ pub(super) fn execute_vpn_command(
             refresh_warp(snapshot, wakeup_write_fd);
         }
         VpnCommand::TailscaleSetRunning(running) => {
+            let op = if running { VpnBusyOp::Connecting } else { VpnBusyOp::Disconnecting };
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                let prev = snap.vpn.tailscale.busy_op;
+                let prev_err = snap.vpn.tailscale.last_error.clone();
+                snap.vpn.tailscale.busy_op = Some(op);
+                snap.vpn.tailscale.last_error = None;
+                snap.vpn.tailscale.busy_op != prev || snap.vpn.tailscale.last_error != prev_err
+            });
             let res = tailscale::set_want_running(socket_path, running);
             handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
         }
@@ -141,6 +152,7 @@ fn set_tailscale_permission_denied(
         let prev = snap.vpn.tailscale.clone();
         snap.vpn.tailscale.available = true;
         snap.vpn.tailscale.operator_required = true;
+        snap.vpn.tailscale.busy_op = None;
         snap.vpn.tailscale.last_error = Some(OPERATOR_PERMISSION_HINT.to_string());
         snap.vpn.tailscale != prev
     });
@@ -175,6 +187,7 @@ fn refresh_tailscale(
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
                 let prev = snap.vpn.tailscale.clone();
                 snap.vpn.tailscale.available = true;
+                snap.vpn.tailscale.busy_op = None;
                 snap.vpn.tailscale.last_error = Some(err.to_string());
                 snap.vpn.tailscale != prev
             });
@@ -202,6 +215,7 @@ fn handle_tailscale_mutation(
             log::debug!("tailscale command failed: {err}");
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
                 let prev = snap.vpn.tailscale.clone();
+                snap.vpn.tailscale.busy_op = None;
                 snap.vpn.tailscale.last_error = Some(err.to_string());
                 snap.vpn.tailscale != prev
             });
@@ -507,6 +521,48 @@ mod tests {
             snap.vpn.warp.last_error.as_deref(),
             Some("warp-cli mode failed: daemon unavailable")
         );
+        assert!(drain_fd(&read_fd) > 0);
+    }
+
+    #[test]
+    fn tailscale_busy_op_clears_on_error_paths() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let sock = temp_socket_path("busy-err");
+
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.vpn.tailscale.busy_op = Some(VpnBusyOp::Connecting);
+        }
+        handle_tailscale_mutation(
+            &sock,
+            &snapshot,
+            Some(&write_fd),
+            Err(TailscaleError::Parse("bad json".to_string())),
+        );
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.vpn.tailscale.busy_op, None);
+            assert!(snap
+                .vpn
+                .tailscale
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("bad json")));
+        }
+        assert!(drain_fd(&read_fd) > 0);
+
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.vpn.tailscale.busy_op = Some(VpnBusyOp::Disconnecting);
+            snap.vpn.tailscale.last_error = None;
+        }
+        set_tailscale_permission_denied(&snapshot, Some(&write_fd));
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.vpn.tailscale.busy_op, None);
+            assert!(snap.vpn.tailscale.operator_required);
+        }
         assert!(drain_fd(&read_fd) > 0);
     }
 }
