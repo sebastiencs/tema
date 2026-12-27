@@ -60,7 +60,7 @@ cat > /etc/greetd/config.toml <<'EOF'
 vt = 1
 
 [default_session]
-command = "tuigreet --time --remember --remember-session --sessions /usr/local/share/wayland-sessions:/usr/share/wayland-sessions --xsessions /usr/local/share/xsessions --no-xsession-wrapper --cmd /usr/local/bin/tema"
+command = "tuigreet --time --remember --remember-session --sessions /usr/local/share/wayland-sessions:/usr/share/wayland-sessions --xsessions /usr/local/share/xsessions --no-xsession-wrapper --cmd 'env RUST_LOG=warn /usr/local/bin/tema'"
 user = "greetd"
 EOF
 chmod 644 /etc/greetd/config.toml
