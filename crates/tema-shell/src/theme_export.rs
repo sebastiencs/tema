@@ -33,12 +33,28 @@ fn relative_luminance(c: Rgba) -> f64 {
         + 0.0722 * linearize_channel(c.b)
 }
 
+fn kde_rgb(c: Rgba) -> String {
+    format!("{},{},{}", c.r, c.g, c.b)
+}
+
 fn contrast_fg(bg: Rgba) -> &'static str {
     if relative_luminance(bg) > 0.179 {
         "#000000"
     } else {
         "#ffffff"
     }
+}
+
+fn contrast_fg_rgb(bg: Rgba) -> Rgba {
+    if relative_luminance(bg) > 0.179 {
+        Rgba::rgb(0, 0, 0)
+    } else {
+        Rgba::rgb(255, 255, 255)
+    }
+}
+
+fn is_dark_theme(theme: &ThemeConfig) -> bool {
+    relative_luminance(theme.background) <= 0.179
 }
 
 /// Renders `theme` as standard GTK4/GTK3 `@define-color` CSS declarations.
@@ -108,6 +124,107 @@ fn write_atomic(path: &Path, tmp_path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+fn write_if_changed_atomic(dir: &Path, file_name: &str, content: &str) -> io::Result<()> {
+    let path = dir.join(file_name);
+    if fs::read_to_string(&path).ok().as_deref() == Some(content) {
+        return Ok(());
+    }
+    let tmp_path = dir.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    write_atomic(&path, &tmp_path, content.as_bytes())
+}
+
+fn read_existing_or_empty(path: &Path) -> io::Result<String> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(content),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(err),
+    }
+}
+
+fn flush_section_updates(output: &mut Vec<String>, pairs: &[(&str, String)], written: &mut [bool]) {
+    let mut pending = Vec::new();
+    for (idx, (key, value)) in pairs.iter().enumerate() {
+        if !written[idx] {
+            written[idx] = true;
+            pending.push(format!("{key}={value}"));
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+    let insert_at = output
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .map_or(0, |idx| idx + 1);
+    output.splice(insert_at..insert_at, pending);
+}
+
+fn merge_ini_sections(existing: &str, updates: &[(&str, Vec<(&str, String)>)]) -> String {
+    let mut output: Vec<String> = Vec::new();
+    let mut seen_sections = vec![false; updates.len()];
+    let mut written_keys: Vec<Vec<bool>> = updates
+        .iter()
+        .map(|(_, pairs)| vec![false; pairs.len()])
+        .collect();
+    let mut current_section: Option<usize> = None;
+
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if let Some(name) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if let Some(sec_idx) = current_section {
+                flush_section_updates(&mut output, &updates[sec_idx].1, &mut written_keys[sec_idx]);
+            }
+            current_section = updates.iter().position(|(sec_name, _)| *sec_name == name);
+            if let Some(sec_idx) = current_section {
+                seen_sections[sec_idx] = true;
+            }
+            output.push(line.to_string());
+        } else if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            output.push(line.to_string());
+        } else if let Some(sec_idx) = current_section {
+            if let Some((raw_key, _)) = line.split_once('=') {
+                let key = raw_key.trim();
+                if let Some(key_idx) = updates[sec_idx].1.iter().position(|(k, _)| *k == key) {
+                    if !written_keys[sec_idx][key_idx] {
+                        written_keys[sec_idx][key_idx] = true;
+                        output.push(format!("{key}={}", updates[sec_idx].1[key_idx].1));
+                    }
+                } else {
+                    output.push(line.to_string());
+                }
+            } else {
+                output.push(line.to_string());
+            }
+        } else {
+            output.push(line.to_string());
+        }
+    }
+
+    if let Some(sec_idx) = current_section {
+        flush_section_updates(&mut output, &updates[sec_idx].1, &mut written_keys[sec_idx]);
+    }
+
+    for (sec_idx, (section_name, pairs)) in updates.iter().enumerate() {
+        if !seen_sections[sec_idx] {
+            if output.last().is_some_and(|line| !line.trim().is_empty()) {
+                output.push(String::new());
+            }
+            output.push(format!("[{section_name}]"));
+            for (key, value) in pairs {
+                output.push(format!("{key}={value}"));
+            }
+        }
+    }
+
+    if output.is_empty() {
+        String::new()
+    } else {
+        let mut joined = output.join("\n");
+        joined.push('\n');
+        joined
+    }
+}
+
 /// Atomically exports `theme` to `colors.css` under `gtk-4.0` and `gtk-3.0` in `config_home`,
 /// and creates `gtk.css` importing `colors.css` only if `gtk.css` does not already exist.
 pub fn export_gtk_colors_to_dir(config_home: &Path, theme: &ThemeConfig) -> io::Result<()> {
@@ -116,11 +233,7 @@ pub fn export_gtk_colors_to_dir(config_home: &Path, theme: &ThemeConfig) -> io::
         let dir = config_home.join(subdir);
         fs::create_dir_all(&dir)?;
 
-        let colors_path = dir.join("colors.css");
-        if fs::read_to_string(&colors_path).ok().as_deref() != Some(css.as_str()) {
-            let tmp_path = dir.join(format!(".colors.css.tmp.{}", std::process::id()));
-            write_atomic(&colors_path, &tmp_path, css.as_bytes())?;
-        }
+        write_if_changed_atomic(&dir, "colors.css", &css)?;
 
         let gtk_css_path = dir.join("gtk.css");
         match OpenOptions::new()
@@ -134,6 +247,141 @@ pub fn export_gtk_colors_to_dir(config_home: &Path, theme: &ThemeConfig) -> io::
         }
     }
     Ok(())
+}
+
+/// Atomically syncs `gtk-application-prefer-dark-theme` in `settings.ini` under `gtk-4.0` and
+/// `gtk-3.0` in `config_home`, preserving all existing comments, sections, and unrelated keys.
+pub fn export_gtk_settings_to_dir(config_home: &Path, theme: &ThemeConfig) -> io::Result<()> {
+    let prefer_dark = if is_dark_theme(theme) { "1" } else { "0" };
+    let updates =
+        [("Settings", vec![("gtk-application-prefer-dark-theme", prefer_dark.to_string())])];
+
+    for subdir in GTK_SUBDIRS {
+        let dir = config_home.join(subdir);
+        fs::create_dir_all(&dir)?;
+        let settings_path = dir.join("settings.ini");
+        let existing = read_existing_or_empty(&settings_path)?;
+        let merged = merge_ini_sections(&existing, &updates);
+        write_if_changed_atomic(&dir, "settings.ini", &merged)?;
+    }
+    Ok(())
+}
+
+/// Atomically exports `theme` color-scheme sections to `kdeglobals` in `config_home`,
+/// preserving all existing sections and unrelated keys.
+pub fn export_kdeglobals_to_dir(config_home: &Path, theme: &ThemeConfig) -> io::Result<()> {
+    fs::create_dir_all(config_home)?;
+    let path = config_home.join("kdeglobals");
+    let existing = read_existing_or_empty(&path)?;
+
+    let bg = kde_rgb(theme.background);
+    let surface = kde_rgb(theme.surface);
+    let accent_bg = kde_rgb(theme.accent);
+    let fg = kde_rgb(theme.text);
+    let muted = kde_rgb(theme.muted);
+    let highlight = kde_rgb(theme.highlight);
+    let highlight_fg = kde_rgb(contrast_fg_rgb(theme.highlight));
+    let danger = kde_rgb(theme.danger);
+    let success = kde_rgb(theme.success);
+    let neutral = kde_rgb(theme.secondary_text);
+
+    let updates = [
+        ("General", vec![("ColorScheme", "Tema".to_string()), ("AccentColor", highlight.clone())]),
+        (
+            "Colors:Window",
+            vec![
+                ("BackgroundNormal", surface.clone()),
+                ("BackgroundAlternate", bg.clone()),
+                ("ForegroundNormal", fg.clone()),
+                ("ForegroundInactive", muted.clone()),
+                ("ForegroundActive", highlight.clone()),
+                ("ForegroundLink", highlight.clone()),
+                ("ForegroundNegative", danger.clone()),
+                ("ForegroundPositive", success.clone()),
+                ("ForegroundNeutral", neutral.clone()),
+                ("DecorationFocus", highlight.clone()),
+                ("DecorationHover", highlight.clone()),
+            ],
+        ),
+        (
+            "Colors:View",
+            vec![
+                ("BackgroundNormal", bg.clone()),
+                ("BackgroundAlternate", surface.clone()),
+                ("ForegroundNormal", fg.clone()),
+                ("ForegroundInactive", muted.clone()),
+                ("ForegroundActive", highlight.clone()),
+                ("ForegroundLink", highlight.clone()),
+                ("ForegroundNegative", danger.clone()),
+                ("ForegroundPositive", success.clone()),
+                ("ForegroundNeutral", neutral.clone()),
+                ("DecorationFocus", highlight.clone()),
+                ("DecorationHover", highlight.clone()),
+            ],
+        ),
+        (
+            "Colors:Button",
+            vec![
+                ("BackgroundNormal", surface.clone()),
+                ("BackgroundAlternate", accent_bg.clone()),
+                ("ForegroundNormal", fg.clone()),
+                ("ForegroundInactive", muted.clone()),
+                ("ForegroundActive", highlight.clone()),
+                ("ForegroundLink", highlight.clone()),
+                ("ForegroundNegative", danger.clone()),
+                ("ForegroundPositive", success.clone()),
+                ("ForegroundNeutral", neutral.clone()),
+                ("DecorationFocus", highlight.clone()),
+                ("DecorationHover", highlight.clone()),
+            ],
+        ),
+        (
+            "Colors:Selection",
+            vec![
+                ("BackgroundNormal", highlight.clone()),
+                ("BackgroundAlternate", accent_bg),
+                ("ForegroundNormal", highlight_fg.clone()),
+                ("ForegroundInactive", highlight_fg.clone()),
+                ("ForegroundActive", highlight_fg),
+                ("DecorationFocus", highlight.clone()),
+                ("DecorationHover", highlight.clone()),
+            ],
+        ),
+        (
+            "Colors:Header",
+            vec![
+                ("BackgroundNormal", surface.clone()),
+                ("BackgroundAlternate", bg.clone()),
+                ("ForegroundNormal", fg.clone()),
+                ("ForegroundInactive", muted.clone()),
+                ("DecorationFocus", highlight.clone()),
+                ("DecorationHover", highlight.clone()),
+            ],
+        ),
+        (
+            "Colors:Tooltip",
+            vec![
+                ("BackgroundNormal", surface.clone()),
+                ("BackgroundAlternate", bg.clone()),
+                ("ForegroundNormal", fg.clone()),
+                ("ForegroundInactive", muted.clone()),
+                ("DecorationFocus", highlight.clone()),
+                ("DecorationHover", highlight.clone()),
+            ],
+        ),
+        (
+            "Colors:Complementary",
+            vec![
+                ("BackgroundNormal", bg),
+                ("BackgroundAlternate", surface),
+                ("ForegroundNormal", fg),
+                ("ForegroundInactive", muted),
+            ],
+        ),
+    ];
+
+    let merged = merge_ini_sections(&existing, &updates);
+    write_if_changed_atomic(config_home, "kdeglobals", &merged)
 }
 
 fn resolve_config_home(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
@@ -156,6 +404,26 @@ pub fn export_gtk_colors(theme: &ThemeConfig) {
     };
     if let Err(err) = export_gtk_colors_to_dir(&dir, theme) {
         log::warn!("failed to export GTK colors to {}: {err}", dir.display());
+    }
+}
+
+/// Exports `theme` to `$XDG_CONFIG_HOME` (or `$HOME/.config`) for GTK4/GTK3 CSS,
+/// GTK `settings.ini`, and KDE/Qt `kdeglobals`, logging warnings on individual failures.
+pub fn export_desktop_theme(theme: &ThemeConfig) {
+    let Some(dir) = resolve_config_home(
+        env::var_os("XDG_CONFIG_HOME").as_deref(),
+        env::var_os("HOME").as_deref(),
+    ) else {
+        return;
+    };
+    if let Err(err) = export_gtk_colors_to_dir(&dir, theme) {
+        log::warn!("failed to export GTK colors to {}: {err}", dir.display());
+    }
+    if let Err(err) = export_gtk_settings_to_dir(&dir, theme) {
+        log::warn!("failed to export GTK settings to {}: {err}", dir.display());
+    }
+    if let Err(err) = export_kdeglobals_to_dir(&dir, theme) {
+        log::warn!("failed to export kdeglobals to {}: {err}", dir.display());
     }
 }
 
@@ -385,5 +653,293 @@ mod tests {
         );
         assert_eq!(resolve_config_home(None, Some(OsStr::new(""))), None);
         assert_eq!(resolve_config_home(None, None), None);
+    }
+
+    #[test]
+    fn merge_ini_sections_preserves_comments_unrelated_sections_and_updates_in_place() {
+        let existing = "\
+# Top comment
+; Semi comment
+
+[Settings]
+  # gtk-application-prefer-dark-theme=0
+  ; gtk-application-prefer-dark-theme=0
+gtk-font-name=Noto Sans 11
+gtk-application-prefer-dark-theme = 0
+
+[OtherSection]
+foo=bar
+";
+        let updates = [
+            (
+                "Settings",
+                vec![
+                    ("gtk-application-prefer-dark-theme", "1".to_string()),
+                    ("gtk-theme-name", "Adwaita".to_string()),
+                ],
+            ),
+            ("NewSection", vec![("alpha", "42".to_string())]),
+        ];
+
+        let merged = merge_ini_sections(existing, &updates);
+        let expected = "\
+# Top comment
+; Semi comment
+
+[Settings]
+  # gtk-application-prefer-dark-theme=0
+  ; gtk-application-prefer-dark-theme=0
+gtk-font-name=Noto Sans 11
+gtk-application-prefer-dark-theme=1
+gtk-theme-name=Adwaita
+
+[OtherSection]
+foo=bar
+
+[NewSection]
+alpha=42
+";
+        assert_eq!(merged, expected);
+    }
+
+    #[test]
+    fn merge_ini_sections_handles_duplicates_crlf_missing_newline_and_empty_input() {
+        assert_eq!(merge_ini_sections("", &[]), "");
+
+        let updates = [(
+            "Settings",
+            vec![
+                ("gtk-application-prefer-dark-theme", "1".to_string()),
+                ("added", "yes".to_string()),
+            ],
+        )];
+        assert_eq!(
+            merge_ini_sections("", &updates),
+            "[Settings]\ngtk-application-prefer-dark-theme=1\nadded=yes\n"
+        );
+
+        let crlf_and_dups = "[Settings]\r\nfoo=1\r\ngtk-application-prefer-dark-theme = 0\r\ngtk-application-prefer-dark-theme=9\r\n   \r\n[Settings]\r\ngtk-application-prefer-dark-theme=0\r\nbar=2";
+        let merged = merge_ini_sections(crlf_and_dups, &updates);
+        assert_eq!(
+            merged,
+            "[Settings]\nfoo=1\ngtk-application-prefer-dark-theme=1\nadded=yes\n   \n[Settings]\nbar=2\n"
+        );
+
+        let trailing_whitespace_sep = "[Other]\na=1\n   \n";
+        assert_eq!(
+            merge_ini_sections(trailing_whitespace_sep, &[("Added", vec![("k", "v".to_string())])]),
+            "[Other]\na=1\n   \n[Added]\nk=v\n"
+        );
+    }
+
+    #[test]
+    fn export_gtk_settings_to_dir_updates_dark_preference_and_preserves_clearstem_and_font_keys() {
+        let dir = TempDir::new("gtk-settings-dark");
+        let existing_ini = "\
+# Clearstem font & rendering settings
+[Settings]
+gtk-font-name=Noto Sans, 12
+gtk-xft-antialias=1
+gtk-xft-hinting=1
+gtk-xft-hintstyle=hintslight
+gtk-xft-rgba=rgb
+gtk-application-prefer-dark-theme=0
+
+[Custom]
+keep=true
+";
+        for subdir in GTK_SUBDIRS {
+            let gtk_dir = dir.path.join(subdir);
+            fs::create_dir_all(&gtk_dir).expect("create gtk dir");
+            fs::write(gtk_dir.join("settings.ini"), existing_ini).expect("write settings.ini");
+        }
+
+        let theme = ThemeConfig::from_preset(ThemePreset::ClearNavy);
+        export_gtk_settings_to_dir(&dir.path, &theme).expect("export gtk settings");
+
+        let expected_ini = "\
+# Clearstem font & rendering settings
+[Settings]
+gtk-font-name=Noto Sans, 12
+gtk-xft-antialias=1
+gtk-xft-hinting=1
+gtk-xft-hintstyle=hintslight
+gtk-xft-rgba=rgb
+gtk-application-prefer-dark-theme=1
+
+[Custom]
+keep=true
+";
+        for subdir in GTK_SUBDIRS {
+            let actual = fs::read_to_string(dir.path.join(subdir).join("settings.ini"))
+                .expect("read settings.ini");
+            assert_eq!(actual, expected_ini);
+        }
+    }
+
+    #[test]
+    fn export_gtk_settings_to_dir_sets_zero_for_light_theme_and_skips_unchanged_rewrite() {
+        let dir = TempDir::new("gtk-settings-light");
+        let mut light_theme = ThemeConfig::from_preset(ThemePreset::ClearNavy);
+        light_theme.background = Rgba::rgb(0xF5, 0xF7, 0xFA);
+
+        export_gtk_settings_to_dir(&dir.path, &light_theme).expect("first export");
+
+        for subdir in GTK_SUBDIRS {
+            let content = fs::read_to_string(dir.path.join(subdir).join("settings.ini"))
+                .expect("read settings.ini");
+            assert_eq!(content, "[Settings]\ngtk-application-prefer-dark-theme=0\n");
+        }
+
+        let gtk4_ino_first = fs::metadata(dir.path.join("gtk-4.0/settings.ini"))
+            .expect("gtk4 metadata")
+            .ino();
+        let gtk3_ino_first = fs::metadata(dir.path.join("gtk-3.0/settings.ini"))
+            .expect("gtk3 metadata")
+            .ino();
+
+        export_gtk_settings_to_dir(&dir.path, &light_theme).expect("second export");
+
+        let gtk4_ino_second = fs::metadata(dir.path.join("gtk-4.0/settings.ini"))
+            .expect("gtk4 metadata 2")
+            .ino();
+        let gtk3_ino_second = fs::metadata(dir.path.join("gtk-3.0/settings.ini"))
+            .expect("gtk3 metadata 2")
+            .ino();
+        assert_eq!(gtk4_ino_first, gtk4_ino_second, "unchanged gtk-4.0/settings.ini was rewritten");
+        assert_eq!(gtk3_ino_first, gtk3_ino_second, "unchanged gtk-3.0/settings.ini was rewritten");
+    }
+
+    #[test]
+    fn export_kdeglobals_to_dir_writes_all_color_sections_and_preserves_existing_sections() {
+        let dir = TempDir::new("kdeglobals-write");
+        let existing = "\
+# User KDE settings
+[General]
+Fixed=JetBrainsMono Nerd Font,10,-1,5,50,0,0,0,0,0
+ColorScheme=OldScheme
+
+[KFileDialog Settings]
+Allow Expansion=false
+Automatically select filename extension=true
+Show hidden files=true
+";
+        fs::write(dir.path.join("kdeglobals"), existing).expect("write existing kdeglobals");
+
+        let theme = ThemeConfig::from_preset(ThemePreset::ClearNavy);
+        export_kdeglobals_to_dir(&dir.path, &theme).expect("export kdeglobals");
+
+        let actual = fs::read_to_string(dir.path.join("kdeglobals")).expect("read kdeglobals");
+        let expected = "\
+# User KDE settings
+[General]
+Fixed=JetBrainsMono Nerd Font,10,-1,5,50,0,0,0,0,0
+ColorScheme=Tema
+AccentColor=107,164,255
+
+[KFileDialog Settings]
+Allow Expansion=false
+Automatically select filename extension=true
+Show hidden files=true
+
+[Colors:Window]
+BackgroundNormal=29,37,52
+BackgroundAlternate=20,25,35
+ForegroundNormal=230,237,247
+ForegroundInactive=124,141,168
+ForegroundActive=107,164,255
+ForegroundLink=107,164,255
+ForegroundNegative=240,106,106
+ForegroundPositive=94,211,161
+ForegroundNeutral=183,197,219
+DecorationFocus=107,164,255
+DecorationHover=107,164,255
+
+[Colors:View]
+BackgroundNormal=20,25,35
+BackgroundAlternate=29,37,52
+ForegroundNormal=230,237,247
+ForegroundInactive=124,141,168
+ForegroundActive=107,164,255
+ForegroundLink=107,164,255
+ForegroundNegative=240,106,106
+ForegroundPositive=94,211,161
+ForegroundNeutral=183,197,219
+DecorationFocus=107,164,255
+DecorationHover=107,164,255
+
+[Colors:Button]
+BackgroundNormal=29,37,52
+BackgroundAlternate=46,62,89
+ForegroundNormal=230,237,247
+ForegroundInactive=124,141,168
+ForegroundActive=107,164,255
+ForegroundLink=107,164,255
+ForegroundNegative=240,106,106
+ForegroundPositive=94,211,161
+ForegroundNeutral=183,197,219
+DecorationFocus=107,164,255
+DecorationHover=107,164,255
+
+[Colors:Selection]
+BackgroundNormal=107,164,255
+BackgroundAlternate=46,62,89
+ForegroundNormal=0,0,0
+ForegroundInactive=0,0,0
+ForegroundActive=0,0,0
+DecorationFocus=107,164,255
+DecorationHover=107,164,255
+
+[Colors:Header]
+BackgroundNormal=29,37,52
+BackgroundAlternate=20,25,35
+ForegroundNormal=230,237,247
+ForegroundInactive=124,141,168
+DecorationFocus=107,164,255
+DecorationHover=107,164,255
+
+[Colors:Tooltip]
+BackgroundNormal=29,37,52
+BackgroundAlternate=20,25,35
+ForegroundNormal=230,237,247
+ForegroundInactive=124,141,168
+DecorationFocus=107,164,255
+DecorationHover=107,164,255
+
+[Colors:Complementary]
+BackgroundNormal=20,25,35
+BackgroundAlternate=29,37,52
+ForegroundNormal=230,237,247
+ForegroundInactive=124,141,168
+";
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn export_kdeglobals_to_dir_skips_unchanged_rewrite() {
+        let dir = TempDir::new("kdeglobals-idempotent");
+        let theme = ThemeConfig::from_preset(ThemePreset::TokyoNight);
+
+        export_kdeglobals_to_dir(&dir.path, &theme).expect("first kdeglobals export");
+        let first_ino = fs::metadata(dir.path.join("kdeglobals"))
+            .expect("kdeglobals metadata 1")
+            .ino();
+
+        export_kdeglobals_to_dir(&dir.path, &theme).expect("second kdeglobals export");
+        let second_ino = fs::metadata(dir.path.join("kdeglobals"))
+            .expect("kdeglobals metadata 2")
+            .ino();
+        assert_eq!(first_ino, second_ino, "unchanged kdeglobals was rewritten");
+
+        let has_tmp = fs::read_dir(&dir.path)
+            .expect("read config dir")
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".kdeglobals.tmp.")
+            });
+        assert!(!has_tmp, "leftover kdeglobals temp file");
     }
 }
