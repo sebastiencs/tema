@@ -1894,6 +1894,21 @@ fn parse_pointer_device_children(
             }
             "scroll-button" => out.scroll_button = Some(single_u32(node, &ctx)?),
             "scroll-button-lock" => out.scroll_button_lock = Some(single_bool(node, &ctx)?),
+            "scroll-factor" => {
+                let factor = single_f64(node, &ctx)?;
+                if !factor.is_finite()
+                    || !(crate::config::MIN_SCROLL_FACTOR..=crate::config::MAX_SCROLL_FACTOR)
+                        .contains(&factor)
+                {
+                    bail!(
+                        "invalid scroll-factor `{factor}` in `{ctx}`; expected a number in {}..={}",
+                        crate::config::MIN_SCROLL_FACTOR,
+                        crate::config::MAX_SCROLL_FACTOR
+                    );
+                }
+                out.scroll_factor = Some(factor);
+            }
+            "smooth-scroll" => out.smooth_scroll = Some(single_bool(node, &ctx)?),
             "accel-speed" => out.accel_speed = Some(single_f64(node, &ctx)?),
             "accel-profile" => {
                 let s = single_string(node, &ctx)?;
@@ -2824,6 +2839,34 @@ mod tests {
         assert!(parse_config_file("input { device name=\"a\" name=\"b\" {} }").is_err());
         assert!(parse_config_file("input { device name=1 {} }").is_err());
         assert!(parse_config_file("input { device name=\"a\" { unknown #true; } }").is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_scroll_factor_and_smooth_scroll() {
+        let kdl = r#"
+            input {
+                mouse {
+                    scroll-factor 0.5
+                    smooth-scroll #true
+                }
+                device name="Logitech G Pro" {
+                    scroll-factor 2.5
+                    smooth-scroll #false
+                }
+            }
+        "#;
+        let parsed = parse_config_file(kdl).expect("scroll settings should parse");
+        assert_eq!(parsed.input.mouse.scroll_factor, Some(0.5));
+        assert_eq!(parsed.input.mouse.smooth_scroll, Some(true));
+        assert_eq!(parsed.input.devices.len(), 1);
+        assert_eq!(parsed.input.devices[0].settings.scroll_factor, Some(2.5));
+        assert_eq!(parsed.input.devices[0].settings.smooth_scroll, Some(false));
+
+        for bad in ["0.0", "-1.0", "25.0"] {
+            let err = parse_config_file(&format!("input {{ mouse {{ scroll-factor {bad}; }} }}"))
+                .unwrap_err();
+            assert!(err.to_string().contains("scroll-factor"), "{err:#}");
+        }
     }
 
     #[test]

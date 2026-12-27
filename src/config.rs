@@ -295,6 +295,10 @@ pub enum AccelProfileConfig {
     Flat,
 }
 
+pub const MIN_SCROLL_FACTOR: f64 = 0.05;
+pub const MAX_SCROLL_FACTOR: f64 = 20.0;
+pub const DEFAULT_SCROLL_FACTOR: f64 = 1.0;
+
 #[derive(Clone, Debug, Default)]
 pub struct PointerDeviceConfig {
     pub tap: Option<bool>,
@@ -308,6 +312,8 @@ pub struct PointerDeviceConfig {
     pub scroll_method: Option<ScrollMethodConfig>,
     pub scroll_button: Option<u32>,
     pub scroll_button_lock: Option<bool>,
+    pub scroll_factor: Option<f64>,
+    pub smooth_scroll: Option<bool>,
     pub accel_speed: Option<f64>,
     pub accel_profile: Option<AccelProfileConfig>,
     pub left_handed: Option<bool>,
@@ -328,6 +334,8 @@ impl PointerDeviceConfig {
             scroll_method: overrides.scroll_method.or(self.scroll_method),
             scroll_button: overrides.scroll_button.or(self.scroll_button),
             scroll_button_lock: overrides.scroll_button_lock.or(self.scroll_button_lock),
+            scroll_factor: overrides.scroll_factor.or(self.scroll_factor),
+            smooth_scroll: overrides.smooth_scroll.or(self.smooth_scroll),
             accel_speed: overrides.accel_speed.or(self.accel_speed),
             accel_profile: overrides.accel_profile.or(self.accel_profile),
             left_handed: overrides.left_handed.or(self.left_handed),
@@ -349,6 +357,8 @@ impl PartialEq for PointerDeviceConfig {
             && self.scroll_method == other.scroll_method
             && self.scroll_button == other.scroll_button
             && self.scroll_button_lock == other.scroll_button_lock
+            && optional_bits(self.scroll_factor) == optional_bits(other.scroll_factor)
+            && self.smooth_scroll == other.smooth_scroll
             && optional_bits(self.accel_speed) == optional_bits(other.accel_speed)
             && self.accel_profile == other.accel_profile
             && self.left_handed == other.left_handed
@@ -1028,6 +1038,8 @@ pub(crate) struct PointerDeviceConfigFile {
     pub(crate) scroll_method: Option<ScrollMethodConfig>,
     pub(crate) scroll_button: Option<u32>,
     pub(crate) scroll_button_lock: Option<bool>,
+    pub(crate) scroll_factor: Option<f64>,
+    pub(crate) smooth_scroll: Option<bool>,
     pub(crate) accel_speed: Option<f64>,
     pub(crate) accel_profile: Option<AccelProfileConfig>,
     pub(crate) left_handed: Option<bool>,
@@ -4039,6 +4051,13 @@ fn parse_pointer_device_config(
             bail!("{section}.accel_speed must be a finite number in -1.0..=1.0, got {speed}");
         }
     }
+    if let Some(factor) = file.scroll_factor {
+        if !factor.is_finite() || !(MIN_SCROLL_FACTOR..=MAX_SCROLL_FACTOR).contains(&factor) {
+            bail!(
+                "{section}.scroll_factor must be a finite number in {MIN_SCROLL_FACTOR}..={MAX_SCROLL_FACTOR}, got {factor}"
+            );
+        }
+    }
     Ok(PointerDeviceConfig {
         tap: file.tap,
         tap_button_map: file.tap_button_map,
@@ -4051,6 +4070,8 @@ fn parse_pointer_device_config(
         scroll_method: file.scroll_method,
         scroll_button: file.scroll_button,
         scroll_button_lock: file.scroll_button_lock,
+        scroll_factor: file.scroll_factor,
+        smooth_scroll: file.smooth_scroll,
         accel_speed: file.accel_speed,
         accel_profile: file.accel_profile,
         left_handed: file.left_handed,
@@ -8738,6 +8759,95 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("input.device[0]"), "{err:#}");
+    }
+
+    #[test]
+    fn pointer_device_config_scroll_factor_and_smooth_scroll_overlay_and_eq() {
+        let xkb = Xkb::new();
+        let parsed = RuntimeConfig::parse_for_test(
+            r#"
+            input {
+                mouse {
+                    scroll-factor 0.5
+                    smooth-scroll #true
+                }
+                device name="Override Mouse" {
+                    scroll-factor 2.5
+                    smooth-scroll #false
+                }
+                device name="Partial Override Mouse" {
+                    accel-speed -0.25
+                }
+            }
+            "#,
+            &xkb,
+        )
+        .unwrap();
+
+        assert_eq!(parsed.input.mouse.scroll_factor, Some(0.5));
+        assert_eq!(parsed.input.mouse.smooth_scroll, Some(true));
+
+        let override_info = InputDeviceInfo {
+            name: "Override Mouse".into(),
+            sysname: "event4".into(),
+            id_path: None,
+        };
+        let resolved_override = parsed.input.resolve_for_device(&override_info, false);
+        assert_eq!(resolved_override.scroll_factor, Some(2.5));
+        assert_eq!(resolved_override.smooth_scroll, Some(false));
+
+        let partial_info = InputDeviceInfo {
+            name: "Partial Override Mouse".into(),
+            sysname: "event5".into(),
+            id_path: None,
+        };
+        let resolved_partial = parsed.input.resolve_for_device(&partial_info, false);
+        assert_eq!(resolved_partial.scroll_factor, Some(0.5));
+        assert_eq!(resolved_partial.smooth_scroll, Some(true));
+
+        let base = PointerDeviceConfig {
+            scroll_factor: Some(0.5),
+            smooth_scroll: Some(true),
+            ..PointerDeviceConfig::default()
+        };
+        let same = PointerDeviceConfig {
+            scroll_factor: Some(0.5),
+            smooth_scroll: Some(true),
+            ..PointerDeviceConfig::default()
+        };
+        let diff_factor = PointerDeviceConfig {
+            scroll_factor: Some(0.75),
+            smooth_scroll: Some(true),
+            ..PointerDeviceConfig::default()
+        };
+        let diff_smooth = PointerDeviceConfig {
+            scroll_factor: Some(0.5),
+            smooth_scroll: Some(false),
+            ..PointerDeviceConfig::default()
+        };
+        assert_eq!(base, same);
+        assert_ne!(base, diff_factor);
+        assert_ne!(base, diff_smooth);
+
+        let overlaid_none = base.overlay(&PointerDeviceConfig::default());
+        assert_eq!(overlaid_none, base);
+
+        let overlaid_both = base.overlay(&PointerDeviceConfig {
+            scroll_factor: Some(1.5),
+            smooth_scroll: Some(false),
+            ..PointerDeviceConfig::default()
+        });
+        assert_eq!(overlaid_both.scroll_factor, Some(1.5));
+        assert_eq!(overlaid_both.smooth_scroll, Some(false));
+
+        for invalid in [0.0, -1.0, 25.0, f64::NAN, f64::INFINITY] {
+            let file = PointerDeviceConfigFile {
+                scroll_factor: Some(invalid),
+                ..PointerDeviceConfigFile::default()
+            };
+            let err = parse_pointer_device_config("input.mouse", file).unwrap_err();
+            assert!(err.to_string().contains("scroll_factor"), "{err:#}");
+        }
     }
 
     #[test]

@@ -356,6 +356,8 @@ window-rule app-id="tema-settings" {
 //         scroll-method "no-scroll"
 //         scroll-button 274
 //         scroll-button-lock #false
+//         scroll-factor 1.0           // 0.05..=20.0 (scales scroll distance; default 1.0)
+//         smooth-scroll #false        // smooth 250 Hz wheel interpolation (default #false)
 //     }
 //     device name="Logitech G Pro" {
 //         accel-speed -0.4
