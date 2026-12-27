@@ -110,6 +110,16 @@ pub enum Request {
     UnregisterGlobalShortcuts {
         session_id: String,
     },
+    ToggleMonocle {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
+    CycleMonocle {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reverse: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +138,10 @@ fn powered_default() -> bool {
 
 fn one() -> u32 {
     1
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 fn default_content_type() -> String {
@@ -391,6 +405,15 @@ pub struct Workspace {
     pub active: bool,
     pub focused: bool,
     pub windows: u32,
+    /// True when this workspace is in monocle layout mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub monocle: bool,
+    /// 1-based position of the active monocle window in the workspace ring (0 when not monocle or empty).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub monocle_index: u32,
+    /// Total top-level mapped windows in the monocle ring (0 when not monocle).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub monocle_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -641,6 +664,9 @@ mod tests {
             active: true,
             focused: true,
             windows: 3,
+            monocle: false,
+            monocle_index: 0,
+            monocle_count: 0,
         }
     }
 
@@ -1339,6 +1365,48 @@ mod tests {
         assert_json(
             &Event::KeyboardState(info),
             r#"{"event":"keyboard_state","seat":"seat0","layout_index":1,"layout_name":"French","caps_lock":true,"num_lock":false}"#,
+        );
+    }
+
+    #[test]
+    fn monocle_requests_and_workspace_fields_round_trip() {
+        assert_json(&Request::ToggleMonocle { output: None }, r#"{"request":"toggle_monocle"}"#);
+        assert_json(
+            &Request::ToggleMonocle { output: Some("DP-1".into()) },
+            r#"{"request":"toggle_monocle","output":"DP-1"}"#,
+        );
+        assert_json(
+            &Request::CycleMonocle { output: None, reverse: false },
+            r#"{"request":"cycle_monocle"}"#,
+        );
+        assert_json(
+            &Request::CycleMonocle { output: Some("DP-1".into()), reverse: true },
+            r#"{"request":"cycle_monocle","output":"DP-1","reverse":true}"#,
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(r#"{"request":"cycle_monocle","reverse":true}"#)
+                .unwrap(),
+            Request::CycleMonocle { output: None, reverse: true }
+        );
+
+        let default_json = serde_json::to_string(&workspace()).unwrap();
+        assert!(!default_json.contains("monocle"), "{default_json}");
+
+        let legacy: Workspace = serde_json::from_str(
+            r#"{"id":"ws-1-2","name":"2","index":2,"coordinates":[1],"outputs":["DP-1"],"active":true,"focused":true,"windows":3}"#,
+        )
+        .unwrap();
+        assert!(!legacy.monocle);
+        assert_eq!(legacy.monocle_index, 0);
+        assert_eq!(legacy.monocle_count, 0);
+
+        let mut mono = workspace();
+        mono.monocle = true;
+        mono.monocle_index = 2;
+        mono.monocle_count = 3;
+        assert_json(
+            &mono,
+            r#"{"id":"ws-1-2","name":"2","index":2,"coordinates":[1],"outputs":["DP-1"],"active":true,"focused":true,"windows":3,"monocle":true,"monocle_index":2,"monocle_count":3}"#,
         );
     }
 }

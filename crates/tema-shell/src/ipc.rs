@@ -533,6 +533,9 @@ mod tests {
             active,
             focused: active,
             windows,
+            monocle: false,
+            monocle_index: 0,
+            monocle_count: 0,
         }
     }
 

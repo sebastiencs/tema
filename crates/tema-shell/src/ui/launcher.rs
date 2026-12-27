@@ -3021,6 +3021,9 @@ mod tests {
             focused: true,
             active: true,
             windows: 1,
+            monocle: false,
+            monocle_index: 0,
+            monocle_count: 0,
         }];
         let frecency = empty_frecency();
         let ctx = QueryContext {
@@ -3267,6 +3270,9 @@ mod tests {
             focused: true,
             active: true,
             windows: 1,
+            monocle: false,
+            monocle_index: 0,
+            monocle_count: 0,
         }];
         (windows, workspaces)
     }

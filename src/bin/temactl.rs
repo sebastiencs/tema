@@ -28,6 +28,8 @@ Commands:
   unmirror-output OUTPUT
   workspaces [-j]
   workspace INDEX
+  toggle-monocle [OUTPUT]
+  cycle-monocle [--reverse] [OUTPUT]
   windows [-j]
   focused-window [-j] [--seat NAME]
   focus-window ID
@@ -67,6 +69,8 @@ enum Command {
     SetOutputMirror { output: String, source: Option<String> },
     Workspaces { json: bool },
     Workspace { index: u32 },
+    ToggleMonocle { output: Option<String> },
+    CycleMonocle { output: Option<String>, reverse: bool },
     Windows { json: bool },
     FocusedWindow { json: bool, seat: Option<String> },
     FocusWindow { id: u64 },
@@ -208,6 +212,14 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Command, ()
             }
             Ok(Command::Workspace { index })
         }
+        ["toggle-monocle"] => Ok(Command::ToggleMonocle { output: None }),
+        ["toggle-monocle", output] => {
+            if output.trim().is_empty() || output.starts_with('-') {
+                return Err(());
+            }
+            Ok(Command::ToggleMonocle { output: Some(output.to_string()) })
+        }
+        ["cycle-monocle", flags @ ..] => parse_cycle_monocle_args(flags),
         ["windows"] => Ok(Command::Windows { json: false }),
         ["windows", "-j"] => Ok(Command::Windows { json: true }),
         ["focused-window"] => Ok(Command::FocusedWindow { json: false, seat: None }),
@@ -253,6 +265,29 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Command, ()
         ["waybar", "window", flags @ ..] => Ok(Command::WaybarWindow(parse_waybar_flags(flags)?)),
         _ => Err(()),
     }
+}
+
+fn parse_cycle_monocle_args(args: &[&str]) -> Result<Command, ()> {
+    let mut reverse = false;
+    let mut output: Option<String> = None;
+    for &arg in args {
+        match arg {
+            "--reverse" => {
+                if reverse {
+                    return Err(());
+                }
+                reverse = true;
+            }
+            other if other.starts_with('-') => return Err(()),
+            name => {
+                if name.trim().is_empty() || output.is_some() {
+                    return Err(());
+                }
+                output = Some(name.to_string());
+            }
+        }
+    }
+    Ok(Command::CycleMonocle { output, reverse })
 }
 
 fn parse_create_output_args(args: &[&str]) -> Result<Command, ()> {
@@ -448,6 +483,14 @@ fn execute(command: Command) -> Result<(), Failure> {
         }
         Command::Workspace { index } => {
             ok_response(request(&proto::Request::SwitchWorkspace { index })?)?;
+            Ok(())
+        }
+        Command::ToggleMonocle { output } => {
+            ok_response(request(&proto::Request::ToggleMonocle { output })?)?;
+            Ok(())
+        }
+        Command::CycleMonocle { output, reverse } => {
+            ok_response(request(&proto::Request::CycleMonocle { output, reverse })?)?;
             Ok(())
         }
         Command::Windows { json } => {
@@ -671,7 +714,7 @@ fn format_windows(windows: &[proto::Window]) -> String {
 }
 
 fn format_workspace(workspace: &proto::Workspace) -> String {
-    format!(
+    let mut text = format!(
         "Workspace {}{}\n  Id: {}\n  Index: {}\n  Coordinates: {}\n  Outputs: {}\n  Windows: {}\n",
         workspace.name,
         workspace_suffix(workspace),
@@ -680,7 +723,14 @@ fn format_workspace(workspace: &proto::Workspace) -> String {
         joined_or_none(&workspace.coordinates),
         joined_or_none(&workspace.outputs),
         workspace.windows
-    )
+    );
+    if workspace.monocle {
+        text.push_str(&format!(
+            "  Monocle: {}/{}\n",
+            workspace.monocle_index, workspace.monocle_count
+        ));
+    }
+    text
 }
 
 fn format_focused_window(window: Option<&proto::Window>) -> String {
@@ -1354,6 +1404,9 @@ mod tests {
             active,
             focused,
             windows: 3,
+            monocle: false,
+            monocle_index: 0,
+            monocle_count: 0,
         }
     }
 
@@ -2217,6 +2270,63 @@ Window 12: nvim — ~/src
         let mut mirrored = output(true);
         mirrored.mirror_of = Some("eDP-1".into());
         assert!(format_output(&mirrored).contains("  Mirror of: eDP-1\n"));
+    }
+
+    #[test]
+    fn parse_args_reads_monocle_commands_and_formats_workspace_monocle() {
+        assert_eq!(
+            parse_args(["toggle-monocle"]).unwrap(),
+            Command::ToggleMonocle { output: None }
+        );
+        assert_eq!(
+            parse_args(["toggle-monocle", "DP-1"]).unwrap(),
+            Command::ToggleMonocle { output: Some("DP-1".into()) }
+        );
+        assert!(parse_args(["toggle-monocle", "--bad"]).is_err());
+        assert!(parse_args(["toggle-monocle", "  "]).is_err());
+        assert!(parse_args(["toggle-monocle", "DP-1", "extra"]).is_err());
+
+        assert_eq!(
+            parse_args(["cycle-monocle"]).unwrap(),
+            Command::CycleMonocle { output: None, reverse: false }
+        );
+        assert_eq!(
+            parse_args(["cycle-monocle", "--reverse"]).unwrap(),
+            Command::CycleMonocle { output: None, reverse: true }
+        );
+        assert_eq!(
+            parse_args(["cycle-monocle", "DP-1"]).unwrap(),
+            Command::CycleMonocle { output: Some("DP-1".into()), reverse: false }
+        );
+        assert_eq!(
+            parse_args(["cycle-monocle", "--reverse", "DP-1"]).unwrap(),
+            Command::CycleMonocle { output: Some("DP-1".into()), reverse: true }
+        );
+        assert_eq!(
+            parse_args(["cycle-monocle", "DP-1", "--reverse"]).unwrap(),
+            Command::CycleMonocle { output: Some("DP-1".into()), reverse: true }
+        );
+        assert!(parse_args(["cycle-monocle", "--unknown"]).is_err());
+        assert!(parse_args(["cycle-monocle", "--reverse", "--reverse"]).is_err());
+        assert!(parse_args(["cycle-monocle", "   "]).is_err());
+        assert!(parse_args(["cycle-monocle", "DP-1", "HDMI-A-1"]).is_err());
+
+        let mut mono = workspace(true, true);
+        mono.monocle = true;
+        mono.monocle_index = 2;
+        mono.monocle_count = 3;
+        assert_eq!(
+            format_workspace(&mono),
+            "\
+Workspace 2 (active, focused)
+  Id: ws-1-2
+  Index: 2
+  Coordinates: 1
+  Outputs: DP-1
+  Windows: 3
+  Monocle: 2/3
+"
+        );
     }
 
     fn serve(name: &str, handler: impl FnOnce(UnixStream) + Send + 'static) -> PathBuf {

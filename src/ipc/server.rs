@@ -114,6 +114,13 @@ pub(crate) enum IpcServerAction {
     KillWindow {
         id: u64,
     },
+    ToggleMonocle {
+        output: Option<String>,
+    },
+    CycleMonocle {
+        output: Option<String>,
+        reverse: bool,
+    },
     Stop,
 }
 
@@ -332,12 +339,49 @@ impl Model for IpcServer {
                     crate::anr::kill_window(state, window, dispatcher);
                 }
             }
+            IpcServerAction::ToggleMonocle { output } => {
+                if let Some(workspace_id) = monocle_target_workspace(state, output.as_deref()) {
+                    crate::config::toggle_monocle_workspace(
+                        state,
+                        dispatcher,
+                        crate::seats::SeatId::SEAT0,
+                        workspace_id,
+                    );
+                }
+            }
+            IpcServerAction::CycleMonocle { output, reverse } => {
+                if let Some(workspace_id) = monocle_target_workspace(state, output.as_deref()) {
+                    crate::config::cycle_monocle_workspace(
+                        state,
+                        dispatcher,
+                        crate::seats::SeatId::SEAT0,
+                        workspace_id,
+                        reverse,
+                    );
+                }
+            }
             IpcServerAction::Stop => {
                 state.ipc_enabled = false;
                 self.stop(dispatcher);
             }
         }
         Ok(())
+    }
+}
+
+fn monocle_target_workspace(
+    state: &State,
+    output: Option<&str>,
+) -> Option<crate::state::WorkspaceId> {
+    match output {
+        Some(name) => {
+            let output_id = crate::output_power::outputs_by_name(state, Some(name))
+                .ok()?
+                .into_iter()
+                .next()?;
+            state.active_workspace_for_output(output_id)
+        }
+        None => crate::config::active_workspace_for_seat(state, crate::seats::SeatId::SEAT0),
     }
 }
 
@@ -1221,6 +1265,48 @@ mod tests {
             vec!["{\"event\":\"global_shortcut_activated\",\"session_id\":\"s1\",\"shortcut_id\":\"mute\",\"timestamp_ms\":42}\n"]
         );
         assert!(sent_lines(&mut dispatcher, all_id).is_empty());
+    }
+
+    #[test]
+    fn toggle_and_cycle_monocle_actions_update_target_workspace() {
+        let dir = TempDir::new();
+        let mut server = IpcServer::bind(dir.path.join("ipc")).unwrap();
+        let mut state = state_for_tests();
+        let out_a = insert_named_output(&mut state, "DP-1");
+        let out_b = insert_named_output(&mut state, "HDMI-A-1");
+        let ws_a = state.active_workspace_for_output(out_a).unwrap();
+        let ws_b = state.active_workspace_for_output(out_b).unwrap();
+        let mut dispatcher = Dispatcher::default();
+
+        // Named output targets ws_b even though seat0 is on out_a.
+        server
+            .process(
+                &mut state,
+                IpcServerAction::ToggleMonocle { output: Some("HDMI-A-1".to_string()) },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(state.workspaces[ws_b].layout.monocle);
+        assert!(!state.workspaces[ws_a].layout.monocle);
+
+        // None targets seat0's active workspace (ws_a).
+        server
+            .process(&mut state, IpcServerAction::ToggleMonocle { output: None }, &mut dispatcher)
+            .unwrap();
+        assert!(state.workspaces[ws_a].layout.monocle);
+
+        // Cycle on empty workspace is a clean no-op.
+        server
+            .process(
+                &mut state,
+                IpcServerAction::CycleMonocle {
+                    output: Some("HDMI-A-1".to_string()),
+                    reverse: true,
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(state.workspaces[ws_b].layout.monocle);
     }
 
     fn insert_named_output(state: &mut State, name: &str) -> crate::state::OutputId {

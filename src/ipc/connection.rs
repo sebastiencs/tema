@@ -350,6 +350,27 @@ impl IpcConnection {
             state.global_shortcuts.unregister_session(&session_id);
             return self.enqueue_or_close(&proto::encode_line(&Reply::Ok(Response::Done)));
         }
+        if let Ok(Request::ToggleMonocle { output }) = serde_json::from_str::<Request>(line) {
+            let reply = match crate::output_power::outputs_by_name(state, output.as_deref()) {
+                Ok(_) => {
+                    dispatcher.dispatch(IpcServerAction::ToggleMonocle { output });
+                    Reply::Ok(Response::Done)
+                }
+                Err(error) => Reply::Error(error),
+            };
+            return self.enqueue_or_close(&proto::encode_line(&reply));
+        }
+        if let Ok(Request::CycleMonocle { output, reverse }) = serde_json::from_str::<Request>(line)
+        {
+            let reply = match crate::output_power::outputs_by_name(state, output.as_deref()) {
+                Ok(_) => {
+                    dispatcher.dispatch(IpcServerAction::CycleMonocle { output, reverse });
+                    Reply::Ok(Response::Done)
+                }
+                Err(error) => Reply::Error(error),
+            };
+            return self.enqueue_or_close(&proto::encode_line(&reply));
+        }
         self.enqueue_or_close(&handle_line(state, line))
     }
 
@@ -514,6 +535,12 @@ pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
         Ok(Request::UnregisterGlobalShortcuts { .. }) => {
             Reply::Error("unregister_global_shortcuts needs a connection".to_string())
         }
+        Ok(Request::ToggleMonocle { .. }) => {
+            Reply::Error("toggle_monocle needs a connection".to_string())
+        }
+        Ok(Request::CycleMonocle { .. }) => {
+            Reply::Error("cycle_monocle needs a connection".to_string())
+        }
         Err(_) => Reply::Error(request_error(line)),
     };
     proto::encode_line(&reply)
@@ -569,7 +596,9 @@ fn request_error(line: &str) -> String {
         | "set_output_mirror"
         | "set_output_enabled"
         | "register_global_shortcuts"
-        | "unregister_global_shortcuts" => "malformed request".to_string(),
+        | "unregister_global_shortcuts"
+        | "toggle_monocle"
+        | "cycle_monocle" => "malformed request".to_string(),
         other => format!("unknown request `{other}`"),
     }
 }
@@ -1579,5 +1608,81 @@ mod tests {
             text(&handle_line(&state, r#"{"request":"unregister_global_shortcuts"}"#)),
             "{\"error\":\"malformed request\"}\n"
         );
+    }
+
+    #[test]
+    fn monocle_requests_validate_output_and_dispatch_server_actions() {
+        let mut state = state_for_tests();
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"toggle_monocle"}"#)),
+            "{\"error\":\"toggle_monocle needs a connection\"}\n"
+        );
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"cycle_monocle"}"#)),
+            "{\"error\":\"cycle_monocle needs a connection\"}\n"
+        );
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"cycle_monocle","reverse":"yes"}"#)),
+            "{\"error\":\"malformed request\"}\n"
+        );
+
+        let output = state.insert_output(crate::test_support::test_output_drm1(0, 0, 800, 600));
+        let name = state.outputs.get(output).name.clone();
+        let mut connection = open_connection();
+        let mut dispatcher = Dispatcher::default();
+
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"toggle_monocle\"}\n",
+            &mut dispatcher
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::ToggleMonocle { output: None }]
+        ));
+
+        let named_toggle = format!("{{\"request\":\"toggle_monocle\",\"output\":\"{name}\"}}\n");
+        assert!(connection.ingest(&mut state, named_toggle.as_bytes(), &mut dispatcher));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::ToggleMonocle { output: Some(o) }] if o == &name
+        ));
+
+        let named_cycle =
+            format!("{{\"request\":\"cycle_monocle\",\"output\":\"{name}\",\"reverse\":true}}\n");
+        assert!(connection.ingest(&mut state, named_cycle.as_bytes(), &mut dispatcher));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::CycleMonocle { output: Some(o), reverse: true }] if o == &name
+        ));
+
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"toggle_monocle\",\"output\":\"NOPE\"}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"error\":\"no output named `NOPE`\"}\n");
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"cycle_monocle\",\"output\":\"NOPE\"}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"error\":\"no output named `NOPE`\"}\n");
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
     }
 }

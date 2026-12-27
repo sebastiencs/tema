@@ -292,6 +292,18 @@ fn workspaces(state: &State) -> Vec<proto::Workspace> {
             .map(|group| group_output_names(state, group))
             .unwrap_or_default();
         let index = workspace_index(state, id);
+        let (monocle, monocle_index, monocle_count) = if workspace.layout.monocle {
+            let ring = state.workspace_monocle_ring(id);
+            let count = u32::try_from(ring.len()).unwrap_or(u32::MAX);
+            let active_index = state
+                .active_monocle_root(id)
+                .and_then(|active| ring.iter().position(|&w| w == active))
+                .map(|i| u32::try_from(i + 1).unwrap_or(u32::MAX))
+                .unwrap_or(0);
+            (true, active_index, count)
+        } else {
+            (false, 0, 0)
+        };
         rows.push((
             outputs.clone(),
             index,
@@ -304,6 +316,9 @@ fn workspaces(state: &State) -> Vec<proto::Workspace> {
                 active: state.workspace_is_active(id),
                 focused: focused == Some(id),
                 windows: u32::try_from(workspace.root_surfaces.len()).unwrap_or(u32::MAX),
+                monocle,
+                monocle_index,
+                monocle_count,
             },
         ));
     }
@@ -1084,5 +1099,129 @@ mod tests {
             snapshot_on.outputs[0].supersample.as_deref(),
             Some("hw-kms (5120x2880 -> 3840x2160)")
         );
+    }
+
+    #[test]
+    fn workspace_snapshot_reports_monocle_state_index_and_count() {
+        let mut fixture = mapped_window("One", "App1");
+        let workspace_id = fixture
+            .state
+            .managed_window_state(fixture.window)
+            .unwrap()
+            .workspace_id;
+
+        let off = build(&fixture.state);
+        let ws_off = off
+            .workspaces
+            .iter()
+            .find(|ws| ws.active)
+            .expect("active workspace");
+        assert!(!ws_off.monocle);
+        assert_eq!(ws_off.monocle_index, 0);
+        assert_eq!(ws_off.monocle_count, 0);
+
+        let (mut client, mut wl_dispatcher) = test_client_and_dispatcher(2);
+        let w2 = {
+            let mut client_dispatcher = client.test_dispatcher(&mut wl_dispatcher);
+            let (root, _) = client.insert_object(
+                &mut fixture.state,
+                WlSurface::new(WlSurfaceId::from(40), client.client_id(), 6),
+            );
+            root.ref_mut(&mut fixture.state)
+                .set_role(Role::XdgSurface, &mut client_dispatcher)
+                .unwrap();
+            fixture.state.register_root_surface(root);
+            let xdg_surface_id = XdgSurfaceId::from(41);
+            let (xdg_surface, _) = client.insert_object(
+                &mut fixture.state,
+                XdgSurface::new(
+                    xdg_surface_id,
+                    Resolved::new(
+                        client.client_id(),
+                        XdgWmBaseId::from(2),
+                        ObjectId::from(2_000_000usize),
+                    ),
+                    root,
+                    7,
+                ),
+            );
+            root.ref_mut(&mut fixture.state)
+                .set_xdg_surface_impl(xdg_surface);
+            client
+                .dispatch_request_for_tests(
+                    xdg_surface_id,
+                    &mut fixture.state,
+                    get_toplevel_request(xdg_surface_id, XdgToplevelId::from(42)),
+                    &mut client_dispatcher,
+                )
+                .unwrap();
+            let window = fixture.state.window_for_root(root).unwrap();
+            let role = fixture.state.window_role_object(window).unwrap();
+            fixture
+                .state
+                .objects
+                .try_ref_object_mut::<XdgToplevel>(role)
+                .unwrap()
+                .test_set_identity("Two", "App2");
+            window
+        };
+        capture::map_window(&mut fixture.state, &mut wl_dispatcher, w2);
+
+        for window in [fixture.window, w2] {
+            let root = fixture.state.window_root_surface(window).unwrap();
+            fixture
+                .state
+                .objects
+                .try_ref_object_mut::<WlSurface>(root.object_id())
+                .unwrap()
+                .test_map(ObjectId::from(0usize), 0, 0, 100, 100);
+            fixture
+                .state
+                .managed_window_state_mut(window)
+                .unwrap()
+                .mapped = true;
+        }
+
+        {
+            let ws = fixture.state.workspaces.try_get_mut(workspace_id).unwrap();
+            ws.layout.insert_tiled(fixture.window);
+            ws.layout.insert_tiled(w2);
+            ws.layout.set_monocle(true);
+            ws.layout.set_monocle_window(Some(w2));
+        }
+        let on = build(&fixture.state);
+        let ws_on = on
+            .workspaces
+            .iter()
+            .find(|ws| ws.active)
+            .expect("active workspace");
+        assert!(ws_on.monocle);
+        assert_eq!(ws_on.monocle_index, 2);
+        assert_eq!(ws_on.monocle_count, 2);
+
+        // Empty workspace in monocle mode reports monocle=true, index=0, count=0.
+        let second_ws = fixture
+            .state
+            .workspaces
+            .iter()
+            .map(|(id, _)| id)
+            .find(|&id| id != workspace_id)
+            .unwrap();
+        fixture
+            .state
+            .workspaces
+            .try_get_mut(second_ws)
+            .unwrap()
+            .layout
+            .set_monocle(true);
+        let empty_mono = build(&fixture.state);
+        let empty_ws = empty_mono
+            .workspaces
+            .iter()
+            .find(|ws| ws.id == fixture.state.workspaces[second_ws].stable_id)
+            .unwrap();
+        assert!(empty_ws.monocle);
+        assert_eq!(empty_ws.monocle_index, 0);
+        assert_eq!(empty_ws.monocle_count, 0);
     }
 }

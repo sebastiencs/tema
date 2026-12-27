@@ -1570,6 +1570,9 @@ mod tests {
             active,
             focused,
             windows,
+            monocle: false,
+            monocle_index: 0,
+            monocle_count: 0,
         }
     }
 

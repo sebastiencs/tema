@@ -30085,6 +30085,9 @@ mod tests {
                 active: true,
                 focused: true,
                 windows: 2,
+                monocle: false,
+                monocle_index: 0,
+                monocle_count: 0,
             }],
             windows: vec![
                 make_win(
