@@ -117,6 +117,7 @@ pub enum DrmFourcc {
     Argb8888 = fourcc(b'A', b'R', b'2', b'4'),
     Xrgb8888 = fourcc(b'X', b'R', b'2', b'4'),
     Abgr8888 = fourcc(b'A', b'B', b'2', b'4'),
+    Xbgr8888 = fourcc(b'X', b'B', b'2', b'4'),
     Rgba8888 = fourcc(b'R', b'A', b'2', b'4'),
     Argb2101010 = fourcc(b'A', b'R', b'3', b'0'),
     Xrgb2101010 = fourcc(b'X', b'R', b'3', b'0'),
@@ -146,6 +147,7 @@ impl TryFrom<u32> for DrmFourcc {
             v if v == Self::Argb8888 as u32 => Ok(Self::Argb8888),
             v if v == Self::Xrgb8888 as u32 => Ok(Self::Xrgb8888),
             v if v == Self::Abgr8888 as u32 => Ok(Self::Abgr8888),
+            v if v == Self::Xbgr8888 as u32 => Ok(Self::Xbgr8888),
             v if v == Self::Rgba8888 as u32 => Ok(Self::Rgba8888),
             v if v == Self::Argb2101010 as u32 => Ok(Self::Argb2101010),
             v if v == Self::Xrgb2101010 as u32 => Ok(Self::Xrgb2101010),
@@ -501,11 +503,12 @@ mod tests {
     use {super::*, std::collections::BTreeSet};
 
     #[test]
-    fn fourcc_round_trips_all_16_variants_and_rejects_unknown() {
+    fn fourcc_round_trips_all_17_variants_and_rejects_unknown() {
         let variants = [
             (DrmFourcc::Argb8888, fourcc(b'A', b'R', b'2', b'4')),
             (DrmFourcc::Xrgb8888, fourcc(b'X', b'R', b'2', b'4')),
             (DrmFourcc::Abgr8888, fourcc(b'A', b'B', b'2', b'4')),
+            (DrmFourcc::Xbgr8888, fourcc(b'X', b'B', b'2', b'4')),
             (DrmFourcc::Rgba8888, fourcc(b'R', b'A', b'2', b'4')),
             (DrmFourcc::Argb2101010, fourcc(b'A', b'R', b'3', b'0')),
             (DrmFourcc::Xrgb2101010, fourcc(b'X', b'R', b'3', b'0')),

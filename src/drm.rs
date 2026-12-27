@@ -115,6 +115,26 @@ pub static XRGB8888: &Format = &Format {
     external_only_guess: false,
 };
 
+pub static ABGR8888: &Format = &Format {
+    name: "abgr8888",
+    drm: DrmFourcc::Abgr8888,
+    wayland_shm_id: None,
+    kind: FormatKind::Rgb8,
+    has_alpha: true,
+    bpp: 4,
+    external_only_guess: false,
+};
+
+pub static XBGR8888: &Format = &Format {
+    name: "xbgr8888",
+    drm: DrmFourcc::Xbgr8888,
+    wayland_shm_id: None,
+    kind: FormatKind::Rgb8,
+    has_alpha: false,
+    bpp: 4,
+    external_only_guess: false,
+};
+
 pub static ARGB2101010: &Format = &Format {
     name: "argb2101010",
     drm: DrmFourcc::Argb2101010,
@@ -199,6 +219,8 @@ pub static XBGR16161616F: &Format = &Format {
 pub static CLIENT_FORMATS: &[&Format] = &[
     ARGB8888,
     XRGB8888,
+    ABGR8888,
+    XBGR8888,
     ARGB2101010,
     XRGB2101010,
     ABGR2101010,
@@ -306,7 +328,8 @@ mod format_table_tests {
     use super::{
         client_format, is_ten_bit_scanout_fourcc, known_format, output_format,
         preferred_scanout_fourcc, renderer_query_fourccs, scanout_attempts, shm_capture_formats,
-        FormatKind, ARGB2101010, ARGB8888, CLIENT_FORMATS, OUTPUT_FORMATS, XRGB8888,
+        FormatKind, ABGR8888, ARGB2101010, ARGB8888, CLIENT_FORMATS, OUTPUT_FORMATS, XBGR8888,
+        XRGB8888,
     };
 
     #[test]
@@ -318,6 +341,8 @@ mod format_table_tests {
             vec![
                 DrmFourcc::Argb8888,
                 DrmFourcc::Xrgb8888,
+                DrmFourcc::Abgr8888,
+                DrmFourcc::Xbgr8888,
                 DrmFourcc::Argb2101010,
                 DrmFourcc::Xrgb2101010,
                 DrmFourcc::Abgr2101010,
@@ -367,6 +392,12 @@ mod format_table_tests {
         assert!(ARGB8888.has_alpha);
         assert!(!XRGB8888.has_alpha);
         assert!(!ARGB8888.external_only_guess);
+        assert!(ABGR8888.wayland_shm_id.is_none());
+        assert!(XBGR8888.wayland_shm_id.is_none());
+        assert!(ABGR8888.has_alpha);
+        assert!(!XBGR8888.has_alpha);
+        assert!(output_format(DrmFourcc::Abgr8888).is_none());
+        assert!(output_format(DrmFourcc::Xbgr8888).is_none());
         for format in CLIENT_FORMATS
             .iter()
             .filter(|format| format.kind == FormatKind::Rgb10)
@@ -388,14 +419,29 @@ mod format_table_tests {
 
     #[test]
     fn advertised_dmabuf_formats_stay_inside_the_client_list() {
-        let reported =
-            [DrmFourcc::Xrgb8888, DrmFourcc::Nv12, DrmFourcc::Argb8888, DrmFourcc::Abgr8888];
+        let reported = [
+            DrmFourcc::Xrgb8888,
+            DrmFourcc::Nv12,
+            DrmFourcc::Argb8888,
+            DrmFourcc::Abgr8888,
+            DrmFourcc::Xbgr8888,
+            DrmFourcc::Rgba8888,
+        ];
         let advertised: Vec<_> = reported
             .into_iter()
             .filter_map(client_format)
             .map(|format| format.drm)
             .collect();
-        assert_eq!(advertised, vec![DrmFourcc::Xrgb8888, DrmFourcc::Nv12, DrmFourcc::Argb8888]);
+        assert_eq!(
+            advertised,
+            vec![
+                DrmFourcc::Xrgb8888,
+                DrmFourcc::Nv12,
+                DrmFourcc::Argb8888,
+                DrmFourcc::Abgr8888,
+                DrmFourcc::Xbgr8888,
+            ]
+        );
         assert!(output_format(DrmFourcc::Nv12).is_none());
         assert!(client_format(DrmFourcc::Nv12).is_some_and(|format| {
             !format.has_alpha && format.wayland_shm_id.is_none() && format.bpp == 1
