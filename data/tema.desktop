@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Tema
+Comment=Tema Wayland Compositor
+Exec=/usr/local/bin/tema
+Type=Application
+DesktopNames=tema
