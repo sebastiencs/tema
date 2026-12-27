@@ -11078,10 +11078,9 @@ mod tests {
         state.advance_visual_animations(now + Duration::from_millis(200));
 
         // Slide keyboard transition emits the 16px divider at global output coordinates.
-        state
-            .config
-            .animations
-            .set_workspace_style(crate::animation_config::AnimationStyle::SlideFade);
+        state.config.animations.set_workspace_style(
+            crate::animation_config::AnimationStyle::SlideFade { percent: 100 },
+        );
         assert!(state.activate_workspace(workspaces[0]));
         let t1 = now + Duration::from_millis(200);
         state.advance_visual_animations(t1);

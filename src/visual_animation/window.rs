@@ -281,7 +281,7 @@ pub fn lifecycle_pose(style: AnimationStyle, goal: RectI, output: Option<RectI>)
         AnimationStyle::Popin { percent } => popin_pose(goal, percent),
         AnimationStyle::Slide { edge } => slide_pose(goal, edge, output),
         AnimationStyle::Gnomed => gnomed_pose(goal),
-        AnimationStyle::None | AnimationStyle::Fade | AnimationStyle::SlideFade => goal,
+        AnimationStyle::None | AnimationStyle::Fade | AnimationStyle::SlideFade { .. } => goal,
     }
 }
 

@@ -2,8 +2,8 @@
 //!
 //! Speed uses Hyprland's unit: the duration is `speed * 100` milliseconds. The shipped tree matches
 //! Hyprland's example config. A field present in that base stays in place until the user's config
-//! replaces that field. A field present in neither layer inherits the resolved parent, which is how
-//! `windowsMove` follows `windows`.
+//! replaces that field or overrides it on an ancestor. A field absent on a node inherits the
+//! resolved parent, which is how `windowsMove` follows `windows` and how parent overrides propagate.
 
 use std::{collections::BTreeMap, time::Duration};
 
@@ -100,7 +100,7 @@ pub enum AnimationStyle {
     Slide { edge: Option<SlideEdge> },
     Gnomed,
     Fade,
-    SlideFade,
+    SlideFade { percent: u8 },
 }
 
 pub const MAX_ANIMATION_SPEED: f64 = 100.0; // 10 seconds (100 * 100ms)
@@ -158,11 +158,19 @@ impl ResolvedAnimation {
     }
 
     pub fn fades(self) -> bool {
-        matches!(self.style, AnimationStyle::Fade | AnimationStyle::SlideFade)
+        matches!(self.style, AnimationStyle::Fade | AnimationStyle::SlideFade { .. })
+    }
+
+    pub fn slide_fraction(self) -> f64 {
+        match self.style {
+            AnimationStyle::Fade => 0.0,
+            AnimationStyle::SlideFade { percent } => f64::from(percent) / 100.0,
+            _ => 1.0,
+        }
     }
 
     pub fn slides(self) -> bool {
-        !matches!(self.style, AnimationStyle::Fade)
+        self.slide_fraction() > 0.0
     }
 }
 
@@ -314,7 +322,31 @@ struct NodePatch {
 pub(crate) fn compile(file: AnimationsConfigFile) -> anyhow::Result<AnimationsConfig> {
     let curves = bezier_library(&file)?;
     let mut patches = example_patches();
-    for (node, patch) in user_patches(&file) {
+    let user = user_patches(&file);
+    for node in AnimationNode::ALL {
+        let Some(base) = patches.get_mut(&node) else {
+            continue;
+        };
+        let mut ancestor = node.parent();
+        while let Some(parent) = ancestor {
+            if let Some(parent_user) = user.get(&parent) {
+                if parent_user.enabled.is_some() {
+                    base.enabled = None;
+                }
+                if parent_user.speed.is_some() {
+                    base.speed = None;
+                }
+                if parent_user.bezier.is_some() {
+                    base.bezier = None;
+                }
+                if parent_user.style.is_some() {
+                    base.style = None;
+                }
+            }
+            ancestor = parent.parent();
+        }
+    }
+    for (node, patch) in user {
         let base = patches.entry(node).or_default();
         overlay(base, patch);
     }
@@ -486,7 +518,7 @@ fn parse_style(node: AnimationNode, style: &str) -> anyhow::Result<AnimationStyl
     let argument = words.collect::<Vec<_>>().join(" ");
     let parsed = match (node.family(), kind) {
         (StyleFamily::Window, "popin") => {
-            AnimationStyle::Popin { percent: parse_percent(node, &argument)? }
+            AnimationStyle::Popin { percent: parse_percent(node, "popin", &argument, 0)? }
         }
         (StyleFamily::Window, "slide") => {
             AnimationStyle::Slide { edge: parse_edge(node, &argument)? }
@@ -496,24 +528,31 @@ fn parse_style(node: AnimationNode, style: &str) -> anyhow::Result<AnimationStyl
         (StyleFamily::Workspace, "slide") if argument.is_empty() => {
             AnimationStyle::Slide { edge: None }
         }
-        (StyleFamily::Workspace, "slidefade") if argument.is_empty() => AnimationStyle::SlideFade,
+        (StyleFamily::Workspace, "slidefade") => {
+            AnimationStyle::SlideFade { percent: parse_percent(node, "slidefade", &argument, 100)? }
+        }
         _ => bail!("animations.{} has unsupported style `{style}`", node.name()),
     };
     Ok(parsed)
 }
 
-fn parse_percent(node: AnimationNode, argument: &str) -> anyhow::Result<u8> {
+fn parse_percent(
+    node: AnimationNode,
+    kind: &str,
+    argument: &str,
+    default: u8,
+) -> anyhow::Result<u8> {
     if argument.is_empty() {
-        return Ok(0);
+        return Ok(default);
     }
     let number = argument.strip_suffix('%').unwrap_or(argument);
     let percent = number.parse::<u32>().with_context(|| {
-        format!("animations.{} popin percent `{argument}` is invalid", node.name())
+        format!("animations.{} {kind} percent `{argument}` is invalid", node.name())
     })?;
     u8::try_from(percent)
         .ok()
         .filter(|percent| *percent <= 100)
-        .ok_or_else(|| anyhow!("animations.{} popin percent must be within 0..=100", node.name()))
+        .ok_or_else(|| anyhow!("animations.{} {kind} percent must be within 0..=100", node.name()))
 }
 
 fn parse_edge(node: AnimationNode, argument: &str) -> anyhow::Result<Option<SlideEdge>> {
@@ -673,5 +712,95 @@ mod tests {
         let mut clamped = compile(AnimationsConfigFile::default()).unwrap();
         clamped.set_duration_msec(AnimationNode::Windows, 1_000_000);
         assert_eq!(clamped.node(AnimationNode::Windows).duration(), super::MAX_ANIMATION_DURATION);
+    }
+
+    #[test]
+    fn slidefade_parses_default_percent_custom_percent_and_rejects_out_of_range() {
+        let default_sf = compile(kdl(r#"
+            workspaces style="slidefade"
+            "#))
+        .unwrap();
+        let ws = default_sf.workspace();
+        assert_eq!(ws.style(), AnimationStyle::SlideFade { percent: 100 });
+        assert_eq!(ws.slide_fraction(), 1.0);
+        assert!(ws.slides());
+        assert!(ws.fades());
+
+        for input in [r#"workspaces style="slidefade 20%""#, r#"workspaces style="slidefade 20""#] {
+            let custom = compile(kdl(input)).unwrap();
+            let ws = custom.workspace();
+            assert_eq!(ws.style(), AnimationStyle::SlideFade { percent: 20 });
+            assert_eq!(ws.slide_fraction(), 0.2);
+            assert!(ws.slides());
+            assert!(ws.fades());
+        }
+
+        let zero = compile(kdl(r#"
+            workspaces style="slidefade 0%"
+            "#))
+        .unwrap();
+        let ws = zero.workspace();
+        assert_eq!(ws.style(), AnimationStyle::SlideFade { percent: 0 });
+        assert_eq!(ws.slide_fraction(), 0.0);
+        assert!(!ws.slides());
+        assert!(ws.fades());
+
+        let over = compile(kdl(r#"
+            workspaces style="slidefade 120%"
+            "#));
+        assert!(over.unwrap_err().to_string().contains("0..=100"));
+
+        let invalid = compile(kdl(r#"
+            workspaces style="slidefade foo"
+            "#));
+        assert!(invalid
+            .unwrap_err()
+            .to_string()
+            .contains("slidefade percent"));
+    }
+
+    #[test]
+    fn user_parent_override_propagates_to_descendants_over_example_defaults() {
+        let disabled_ws = compile(kdl(r#"
+            workspaces enabled=#false
+            "#))
+        .unwrap();
+        assert!(!disabled_ws.workspace().enabled());
+        assert!(!disabled_ws.workspace_in().enabled());
+        assert!(!disabled_ws.workspace_out().enabled());
+
+        let styled_ws = compile(kdl(r#"
+            workspaces speed=2.5 style="slidefade 20%"
+            "#))
+        .unwrap();
+        for anim in [styled_ws.workspace(), styled_ws.workspace_in(), styled_ws.workspace_out()] {
+            assert_eq!(anim.speed(), 2.5);
+            assert_eq!(anim.style(), AnimationStyle::SlideFade { percent: 20 });
+        }
+
+        let child_override = compile(kdl(r#"
+            workspaces enabled=#false
+            workspaces-in enabled=#true
+            "#))
+        .unwrap();
+        assert!(!child_override.workspace().enabled());
+        assert!(child_override.workspace_in().enabled());
+        assert!(!child_override.workspace_out().enabled());
+
+        let disabled_global = compile(kdl(r#"
+            global enabled=#false
+            "#))
+        .unwrap();
+        for node in [
+            AnimationNode::Global,
+            AnimationNode::Windows,
+            AnimationNode::WindowsIn,
+            AnimationNode::Fade,
+            AnimationNode::Workspaces,
+            AnimationNode::WorkspacesIn,
+            AnimationNode::WorkspacesOut,
+        ] {
+            assert!(!disabled_global.node(node).enabled(), "{node:?} should be disabled");
+        }
     }
 }

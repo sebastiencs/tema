@@ -1497,10 +1497,9 @@ mod tests {
     fn workspace_transition_picks_incoming_workspace_at_visual_offset_and_ignores_outgoing() {
         let mut state = state_for_tests();
         state.config.animations.set_workspace_duration_msec(200);
-        state
-            .config
-            .animations
-            .set_workspace_style(crate::animation_config::AnimationStyle::SlideFade);
+        state.config.animations.set_workspace_style(
+            crate::animation_config::AnimationStyle::SlideFade { percent: 100 },
+        );
         for node in [
             crate::animation_config::AnimationNode::Workspaces,
             crate::animation_config::AnimationNode::WorkspacesIn,

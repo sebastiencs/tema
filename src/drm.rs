@@ -16592,10 +16592,9 @@ mod window_animation_tests {
     fn workspace_switch_reverses_restarts_and_settles_on_zero_duration() {
         let mut state = state_for_tests();
         state.config.animations.set_workspace_duration_msec(200);
-        state
-            .config
-            .animations
-            .set_workspace_style(crate::animation_config::AnimationStyle::SlideFade);
+        state.config.animations.set_workspace_style(
+            crate::animation_config::AnimationStyle::SlideFade { percent: 100 },
+        );
         let (output_id, group_id, first, second) = live_group(&mut state, 800, 600, 1);
         let third = state.create_workspace(Some(group_id), Some("3".to_string()));
         assert!(state.activate_workspace(second));
@@ -16720,10 +16719,9 @@ mod window_animation_tests {
     fn shared_progress_uses_each_output_width_and_pauses_without_presentation() {
         let mut state = state_for_tests();
         state.config.animations.set_workspace_duration_msec(200);
-        state
-            .config
-            .animations
-            .set_workspace_style(crate::animation_config::AnimationStyle::SlideFade);
+        state.config.animations.set_workspace_style(
+            crate::animation_config::AnimationStyle::SlideFade { percent: 100 },
+        );
         let (wide, group_id, from, to) = live_group(&mut state, 800, 600, 1);
         let narrow = state.insert_output(test_output_with_crtc_name(
             BackendOutputRef::new(DrmId::from(0usize)),
@@ -16858,7 +16856,7 @@ mod window_animation_tests {
             .set_linear(crate::animation_config::AnimationNode::WorkspacesOut);
         state.config.animations.set_style(
             crate::animation_config::AnimationNode::WorkspacesOut,
-            crate::animation_config::AnimationStyle::SlideFade,
+            crate::animation_config::AnimationStyle::SlideFade { percent: 100 },
         );
         let (output_id, group_id, from, to) = live_group(&mut state, 800, 600, 1);
         assert!(state.activate_workspace(to));
@@ -16963,10 +16961,9 @@ mod window_animation_tests {
             .is_none());
 
         // AnimationStyle::SlideFade still slides and fades.
-        state
-            .config
-            .animations
-            .set_workspace_style(crate::animation_config::AnimationStyle::SlideFade);
+        state.config.animations.set_workspace_style(
+            crate::animation_config::AnimationStyle::SlideFade { percent: 100 },
+        );
         assert!(state.activate_workspace(to));
         let t2 = t1 + Duration::from_millis(100);
         state.advance_visual_animations(t2);
@@ -17805,10 +17802,9 @@ mod closing_capture_tests {
     fn closing_snapshots_follow_their_workspace_under_incoming_content() {
         let mut state = state_for_tests();
         state.config.animations.set_workspace_duration_msec(200);
-        state
-            .config
-            .animations
-            .set_workspace_style(crate::animation_config::AnimationStyle::SlideFade);
+        state.config.animations.set_workspace_style(
+            crate::animation_config::AnimationStyle::SlideFade { percent: 100 },
+        );
         let output_id = state.insert_output(test_output_drm0_wh(800, 600));
         let group_id = state.workspace_group_for_output(output_id).unwrap();
         let outgoing = state.active_workspace_for_output(output_id).unwrap();
@@ -17881,10 +17877,9 @@ mod closing_capture_tests {
     fn closing_pose_is_translated_with_the_workspace_and_then_released() {
         let mut state = state_for_tests();
         state.config.animations.set_workspace_duration_msec(200);
-        state
-            .config
-            .animations
-            .set_workspace_style(crate::animation_config::AnimationStyle::SlideFade);
+        state.config.animations.set_workspace_style(
+            crate::animation_config::AnimationStyle::SlideFade { percent: 100 },
+        );
         state.config.animations.set_close_duration_msec(100);
         state
             .config
@@ -17957,10 +17952,9 @@ mod closing_capture_tests {
             .config
             .animations
             .set_linear(crate::animation_config::AnimationNode::WorkspacesOut);
-        state
-            .config
-            .animations
-            .set_workspace_style(crate::animation_config::AnimationStyle::SlideFade);
+        state.config.animations.set_workspace_style(
+            crate::animation_config::AnimationStyle::SlideFade { percent: 100 },
+        );
         let mut output = test_output_drm0_wh(800, 600);
         output.x = 100;
         output.y = 50;
