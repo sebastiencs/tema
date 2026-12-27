@@ -257,7 +257,7 @@ gestures {
 // Match properties (`app-id` and/or `title`) can be inline on `window-rule` or in a child `match` node.
 // Supports exact strings or glob wildcards (`*` for 0+ chars, `?` for 1 char); when both are specified, both must match.
 // Matching rules merge in file order; later rules override earlier fields.
-// Actions: `mode "tiled"|"floating"|"maximized"|"fullscreen"`, `center #true/#false`, `size <w> <h>`, `workspace <index> [follow=#true]`.
+// Actions: `mode "tiled"|"floating"|"maximized"|"fullscreen"`, `center #true/#false`, `size <w> <h>`, `workspace <index> [follow=#true]`, `workspace-layout "tiled"|"monocle"`.
 window-rule app-id="tema-settings" {
     mode "floating"
     // center #true

@@ -22,7 +22,7 @@ use crate::{
         TapButtonMapConfig, TilingConfigFile, TilingDragConfigFile, VirtualOutputConfigFile,
         XwaylandConfigFile,
     },
-    window_rules::{WindowRuleFile, WindowRuleMode, WindowRuleWorkspace},
+    window_rules::{WindowRuleFile, WindowRuleMode, WindowRuleWorkspace, WorkspaceRuleLayout},
 };
 
 const MAX_INCLUDE_DEPTH: usize = 16;
@@ -2324,6 +2324,18 @@ fn parse_window_rule(node: &KdlNode) -> anyhow::Result<WindowRuleFile> {
                 }
                 rule.workspace = Some(WindowRuleWorkspace { index, follow });
             }
+            "workspace-layout" => {
+                mark_seen(&mut seen, name, "window-rule")?;
+                let value = single_string(child, &ctx)?;
+                let layout = match value.as_str() {
+                    "tiled" => WorkspaceRuleLayout::Tiled,
+                    "monocle" => WorkspaceRuleLayout::Monocle,
+                    other => bail!(
+                        "unknown workspace-layout `{other}` in `{ctx}`; expected `tiled` or `monocle`"
+                    ),
+                };
+                rule.workspace_layout = Some(layout);
+            }
             other => bail!("unknown node `{other}` in `window-rule`"),
         }
     }
@@ -2335,9 +2347,10 @@ fn parse_window_rule(node: &KdlNode) -> anyhow::Result<WindowRuleFile> {
         && rule.center.is_none()
         && rule.size.is_none()
         && rule.workspace.is_none()
+        && rule.workspace_layout.is_none()
     {
         bail!(
-            "`window-rule` must specify at least one action (`mode`, `center`, `size`, `workspace`)"
+            "`window-rule` must specify at least one action (`mode`, `center`, `size`, `workspace`, `workspace-layout`)"
         );
     }
 
@@ -4174,6 +4187,7 @@ mod tests {
                     center: Some(true),
                     size: Some((900, 640)),
                     workspace: Some(WindowRuleWorkspace { index: 2, follow: true }),
+                    workspace_layout: None,
                 },
                 WindowRuleFile {
                     app_id: Some("org.example.*".to_string()),
@@ -4182,6 +4196,7 @@ mod tests {
                     center: None,
                     size: None,
                     workspace: Some(WindowRuleWorkspace { index: 3, follow: false }),
+                    workspace_layout: None,
                 },
                 WindowRuleFile {
                     app_id: Some("monocle-app".to_string()),
@@ -4190,6 +4205,7 @@ mod tests {
                     center: None,
                     size: None,
                     workspace: None,
+                    workspace_layout: None,
                 },
                 WindowRuleFile {
                     app_id: Some("game".to_string()),
@@ -4198,6 +4214,7 @@ mod tests {
                     center: None,
                     size: None,
                     workspace: None,
+                    workspace_layout: None,
                 },
             ]
         );
@@ -4265,6 +4282,7 @@ mod tests {
                     center: Some(true),
                     size: Some((900, 640)),
                     workspace: None,
+                    workspace_layout: None,
                 },
                 WindowRuleFile {
                     app_id: Some("firefox".to_string()),
@@ -4273,6 +4291,7 @@ mod tests {
                     center: None,
                     size: None,
                     workspace: None,
+                    workspace_layout: None,
                 },
                 WindowRuleFile {
                     app_id: None,
@@ -4281,6 +4300,7 @@ mod tests {
                     center: None,
                     size: None,
                     workspace: None,
+                    workspace_layout: None,
                 },
                 WindowRuleFile {
                     app_id: Some("org.example.*".to_string()),
@@ -4289,6 +4309,7 @@ mod tests {
                     center: None,
                     size: None,
                     workspace: Some(WindowRuleWorkspace { index: 3, follow: false }),
+                    workspace_layout: None,
                 },
             ]
         );
@@ -4343,6 +4364,7 @@ mod tests {
                     center: None,
                     size: None,
                     workspace: None,
+                    workspace_layout: None,
                 },
                 WindowRuleFile {
                     app_id: None,
@@ -4351,6 +4373,7 @@ mod tests {
                     center: None,
                     size: None,
                     workspace: None,
+                    workspace_layout: None,
                 },
             ]
         );
@@ -4362,6 +4385,55 @@ mod tests {
             "got: {:?}",
             errors
         );
+    }
+
+    #[test]
+    fn parses_window_rule_workspace_layout_and_rejects_invalid() {
+        let valid_kdl = r#"
+            window-rule app-id="emacs" {
+                workspace-layout "monocle"
+            }
+            window-rule {
+                match app-id="term"
+                workspace 2 follow=#false
+                workspace-layout "tiled"
+            }
+        "#;
+
+        let parsed =
+            parse_config_file(valid_kdl).expect("window-rule workspace-layout blocks should parse");
+        assert_eq!(
+            parsed.window_rules,
+            vec![
+                WindowRuleFile {
+                    app_id: Some("emacs".to_string()),
+                    title: None,
+                    mode: None,
+                    center: None,
+                    size: None,
+                    workspace: None,
+                    workspace_layout: Some(WorkspaceRuleLayout::Monocle),
+                },
+                WindowRuleFile {
+                    app_id: Some("term".to_string()),
+                    title: None,
+                    mode: None,
+                    center: None,
+                    size: None,
+                    workspace: Some(WindowRuleWorkspace { index: 2, follow: false }),
+                    workspace_layout: Some(WorkspaceRuleLayout::Tiled),
+                },
+            ]
+        );
+
+        let invalid_cases = [
+            r#"window-rule app-id="emacs" { workspace-layout "bogus"; }"#,
+            r#"window-rule app-id="emacs" { workspace-layout #true; }"#,
+            r#"window-rule app-id="emacs" { workspace-layout "monocle"; workspace-layout "tiled"; }"#,
+        ];
+        for bad_kdl in invalid_cases {
+            assert!(parse_config_file(bad_kdl).is_err(), "expected error for `{bad_kdl}`");
+        }
     }
 
     #[test]

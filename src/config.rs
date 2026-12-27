@@ -3999,9 +3999,10 @@ fn compile_window_rule(file: WindowRuleFile) -> anyhow::Result<WindowRule> {
         && file.center.is_none()
         && file.size.is_none()
         && file.workspace.is_none()
+        && file.workspace_layout.is_none()
     {
         bail!(
-            "`window-rule` must specify at least one action (`mode`, `center`, `size`, `workspace`)"
+            "`window-rule` must specify at least one action (`mode`, `center`, `size`, `workspace`, `workspace-layout`)"
         );
     }
     Ok(WindowRule {
@@ -4011,6 +4012,7 @@ fn compile_window_rule(file: WindowRuleFile) -> anyhow::Result<WindowRule> {
         center: file.center,
         size: file.size,
         workspace: file.workspace,
+        workspace_layout: file.workspace_layout,
     })
 }
 
@@ -9702,6 +9704,7 @@ mod tests {
                     center: Some(true),
                     size: Some((900, 640)),
                     workspace: None,
+                    workspace_layout: None,
                 },
                 WindowRule {
                     app_id: None,
@@ -9710,6 +9713,7 @@ mod tests {
                     center: None,
                     size: None,
                     workspace: Some(WindowRuleWorkspace { index: 3, follow: true }),
+                    workspace_layout: None,
                 },
             ]
         );

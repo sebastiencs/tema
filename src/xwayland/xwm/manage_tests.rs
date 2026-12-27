@@ -3613,6 +3613,7 @@ fn window_rule_floats_sizes_and_assigns_workspace_for_x11_window() {
             center: None,
             size: Some((500, 300)),
             workspace: Some(crate::window_rules::WindowRuleWorkspace { index: 2, follow: false }),
+            workspace_layout: None,
         });
 
     let managed = manage(
@@ -3664,6 +3665,7 @@ fn window_rule_center_false_and_floating_false_and_out_of_bounds_workspace_for_x
             center: Some(false),
             size: Some((200, 100)),
             workspace: Some(crate::window_rules::WindowRuleWorkspace { index: 99, follow: false }),
+            workspace_layout: None,
         });
     state
         .config
@@ -3675,6 +3677,7 @@ fn window_rule_center_false_and_floating_false_and_out_of_bounds_workspace_for_x
             center: None,
             size: None,
             workspace: None,
+            workspace_layout: None,
         });
 
     // pair_box places created window at X (30, 40) -> logical (15, 20) at WireScale::new(2).
@@ -3753,6 +3756,7 @@ fn window_rule_mode_maximized_fullscreen_and_workspace_follow_for_x11_window() {
             center: None,
             size: None,
             workspace: Some(crate::window_rules::WindowRuleWorkspace { index: 2, follow: true }),
+            workspace_layout: None,
         });
     state
         .config
@@ -3764,6 +3768,7 @@ fn window_rule_mode_maximized_fullscreen_and_workspace_follow_for_x11_window() {
             center: None,
             size: None,
             workspace: None,
+            workspace_layout: None,
         });
 
     // Focus an existing window on workspace 1 so we verify `follow=#true` focuses the new window.
@@ -3838,6 +3843,7 @@ fn early_property_notify_before_pair_does_not_skip_wm_class_for_window_rules() {
             center: None,
             size: None,
             workspace: None,
+            workspace_layout: None,
         });
 
     let window = Window(0x60);
@@ -3916,4 +3922,70 @@ fn early_property_notify_before_pair_does_not_skip_wm_class_for_window_rules() {
         state.window_is_maximized(id),
         "window-rule app-id=\"Emacs\" mode=\"maximized\" must apply once WM_CLASS is loaded"
     );
+}
+
+#[test]
+fn window_rule_workspace_layout_monocle_for_x11_window() {
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    let output = add_output(&mut state);
+    let group_id = state.workspace_group_for_output(output).expect("group");
+    let workspaces = state
+        .workspace_groups
+        .try_get(group_id)
+        .expect("group")
+        .workspaces
+        .clone();
+    assert!(workspaces.len() >= 2);
+    assert_eq!(state.active_workspace_for_output(output), Some(workspaces[0]));
+
+    state
+        .config
+        .window_rules
+        .push(crate::window_rules::WindowRule {
+            app_id: Some("MonocleX11".to_string()),
+            title: None,
+            mode: None,
+            center: None,
+            size: None,
+            workspace: Some(crate::window_rules::WindowRuleWorkspace { index: 2, follow: false }),
+            workspace_layout: Some(crate::window_rules::WorkspaceRuleLayout::Monocle),
+        });
+
+    let first = manage(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &mut surfaces,
+        Window(0x50),
+        80,
+        1,
+        "First",
+        "FirstApp",
+    );
+    assert_eq!(
+        state.focused_root_surface_for_seat(crate::seats::SeatId::SEAT0),
+        Some(first.surface)
+    );
+
+    let monocle = manage(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &mut surfaces,
+        Window(0x51),
+        81,
+        2,
+        "Monocle",
+        "MonocleX11",
+    );
+
+    assert_eq!(state.active_workspace_for_output(output), Some(workspaces[0]));
+    assert_eq!(
+        state.focused_root_surface_for_seat(crate::seats::SeatId::SEAT0),
+        Some(first.surface)
+    );
+    assert!(!state.workspaces.get(workspaces[0]).layout.monocle);
+    let ws2 = &state.workspaces.get(workspaces[1]).layout;
+    assert!(ws2.monocle);
+    assert_eq!(ws2.monocle_window, Some(monocle.window));
 }

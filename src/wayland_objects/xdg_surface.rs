@@ -927,6 +927,11 @@ impl Resolved<XdgSurfaceId> {
                                     );
                                 }
                             }
+                            if let Some(layout) = rule.workspace_layout {
+                                crate::window_rules::apply_workspace_layout_rule(
+                                    state, dispatcher, window, layout,
+                                );
+                            }
                             match rule.mode {
                                 Some(crate::window_rules::WindowRuleMode::Fullscreen) => {
                                     state.set_window_fullscreen(window, true);
@@ -5693,6 +5698,7 @@ mod tests {
                     index: 2,
                     follow: false,
                 }),
+                workspace_layout: None,
             });
 
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
@@ -5766,6 +5772,7 @@ mod tests {
                 center: None,
                 size: None,
                 workspace: None,
+                workspace_layout: None,
             });
 
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
@@ -5876,6 +5883,7 @@ mod tests {
                     index: 2,
                     follow: true,
                 }),
+                workspace_layout: None,
             });
         state
             .config
@@ -5887,6 +5895,7 @@ mod tests {
                 center: None,
                 size: None,
                 workspace: None,
+                workspace_layout: None,
             });
 
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
@@ -5967,5 +5976,149 @@ mod tests {
             .unwrap();
         assert!(fs_states
             .contains(&(crate::protocol_generated::xdg_toplevel::State::Fullscreen as u32)));
+    }
+
+    #[test]
+    fn window_rule_workspace_layout_monocle_and_tiled_respects_follow_false() {
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output_drm0_wh(1920, 1080));
+        let group_id = state.workspace_group_for_output(output_id).unwrap();
+        let workspaces = state.workspace_groups.get(group_id).workspaces.clone();
+        assert!(workspaces.len() >= 2);
+        assert_eq!(state.active_workspace_for_output(output_id), Some(workspaces[0]));
+
+        state
+            .config
+            .window_rules
+            .push(crate::window_rules::WindowRule {
+                app_id: Some("emacs".to_string()),
+                title: None,
+                mode: None,
+                center: None,
+                size: None,
+                workspace: Some(crate::window_rules::WindowRuleWorkspace {
+                    index: 2,
+                    follow: false,
+                }),
+                workspace_layout: Some(crate::window_rules::WorkspaceRuleLayout::Monocle),
+            });
+        state
+            .config
+            .window_rules
+            .push(crate::window_rules::WindowRule {
+                app_id: Some("tiled-reset".to_string()),
+                title: None,
+                mode: None,
+                center: None,
+                size: None,
+                workspace: Some(crate::window_rules::WindowRuleWorkspace {
+                    index: 2,
+                    follow: false,
+                }),
+                workspace_layout: Some(crate::window_rules::WorkspaceRuleLayout::Tiled),
+            });
+
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        // Existing focused window on workspace 1 must keep focus when follow=#false.
+        let (first_wl, first_xdg) = insert_test_xdg_surface(
+            &mut state,
+            client.client_id(),
+            WlSurfaceId::from(1),
+            XdgSurfaceId::from(2),
+        );
+        first_wl
+            .ref_mut(&mut state)
+            .set_role(Role::XdgSurface, &mut client_dispatcher)
+            .unwrap();
+        let first_window = state.allocate_window_id();
+        let (first_toplevel, _) = client.insert_object(
+            &mut state,
+            XdgToplevel::new(XdgToplevelId::from(3), first_xdg, 7, first_window),
+        );
+        state.insert_window(first_window, first_wl, first_toplevel.object_id());
+        first_xdg
+            .ref_mut(&mut state)
+            .test_assign_toplevel_role(first_toplevel);
+        first_toplevel
+            .ref_mut(&mut state)
+            .test_set_identity("", "other-app");
+        first_xdg
+            .test_commit(&mut client, &mut state, &mut client_dispatcher, false, false, None)
+            .expect("initial commit for first window should succeed");
+        crate::input::set_keyboard_focus(
+            &mut state,
+            &mut client_dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Some(crate::input::SurfaceFocus::new(first_wl)),
+        );
+
+        let (mono_wl, mono_xdg) = insert_test_xdg_surface(
+            &mut state,
+            client.client_id(),
+            WlSurfaceId::from(10),
+            XdgSurfaceId::from(11),
+        );
+        mono_wl
+            .ref_mut(&mut state)
+            .set_role(Role::XdgSurface, &mut client_dispatcher)
+            .unwrap();
+        let mono_window = state.allocate_window_id();
+        let (mono_toplevel, _) = client.insert_object(
+            &mut state,
+            XdgToplevel::new(XdgToplevelId::from(12), mono_xdg, 7, mono_window),
+        );
+        state.insert_window(mono_window, mono_wl, mono_toplevel.object_id());
+        mono_xdg
+            .ref_mut(&mut state)
+            .test_assign_toplevel_role(mono_toplevel);
+        mono_toplevel
+            .ref_mut(&mut state)
+            .test_set_identity("", "emacs");
+        mono_xdg
+            .test_commit(&mut client, &mut state, &mut client_dispatcher, false, false, None)
+            .expect("initial commit for monocle rule should succeed");
+
+        assert_eq!(state.active_workspace_for_output(output_id), Some(workspaces[0]));
+        assert_eq!(
+            state.focused_root_surface_for_seat(crate::seats::SeatId::SEAT0),
+            Some(first_wl)
+        );
+        assert!(!state.workspaces.get(workspaces[0]).layout.monocle);
+        let ws2 = &state.workspaces.get(workspaces[1]).layout;
+        assert!(ws2.monocle);
+        assert_eq!(ws2.monocle_window, Some(mono_window));
+
+        // A second window with `workspace-layout "tiled"` on workspace 2 returns it to tiled.
+        let (tiled_wl, tiled_xdg) = insert_test_xdg_surface(
+            &mut state,
+            client.client_id(),
+            WlSurfaceId::from(20),
+            XdgSurfaceId::from(21),
+        );
+        tiled_wl
+            .ref_mut(&mut state)
+            .set_role(Role::XdgSurface, &mut client_dispatcher)
+            .unwrap();
+        let tiled_window = state.allocate_window_id();
+        let (tiled_toplevel, _) = client.insert_object(
+            &mut state,
+            XdgToplevel::new(XdgToplevelId::from(22), tiled_xdg, 7, tiled_window),
+        );
+        state.insert_window(tiled_window, tiled_wl, tiled_toplevel.object_id());
+        tiled_xdg
+            .ref_mut(&mut state)
+            .test_assign_toplevel_role(tiled_toplevel);
+        tiled_toplevel
+            .ref_mut(&mut state)
+            .test_set_identity("", "tiled-reset");
+        tiled_xdg
+            .test_commit(&mut client, &mut state, &mut client_dispatcher, false, false, None)
+            .expect("initial commit for tiled reset rule should succeed");
+
+        assert!(!state.workspaces.get(workspaces[1]).layout.monocle);
+        assert_eq!(state.active_workspace_for_output(output_id), Some(workspaces[0]));
     }
 }

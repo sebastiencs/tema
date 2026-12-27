@@ -16,6 +16,13 @@ pub struct WindowRuleWorkspace {
     pub follow: bool,
 }
 
+/// Workspace layout mode configured by a `window-rule`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceRuleLayout {
+    Tiled,
+    Monocle,
+}
+
 /// Raw parsed `window-rule` block from `config.kdl`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindowRuleFile {
@@ -25,6 +32,7 @@ pub struct WindowRuleFile {
     pub center: Option<bool>,
     pub size: Option<(i32, i32)>,
     pub workspace: Option<WindowRuleWorkspace>,
+    pub workspace_layout: Option<WorkspaceRuleLayout>,
 }
 
 /// Validated `window-rule` stored in `RuntimeConfig`.
@@ -36,6 +44,7 @@ pub struct WindowRule {
     pub center: Option<bool>,
     pub size: Option<(i32, i32)>,
     pub workspace: Option<WindowRuleWorkspace>,
+    pub workspace_layout: Option<WorkspaceRuleLayout>,
 }
 
 /// Merged result of all `WindowRule`s matching a window's `(app_id, title)`.
@@ -45,6 +54,7 @@ pub struct ResolvedWindowRule {
     pub center: Option<bool>,
     pub size: Option<(i32, i32)>,
     pub workspace: Option<WindowRuleWorkspace>,
+    pub workspace_layout: Option<WorkspaceRuleLayout>,
 }
 
 /// Iterative glob matcher supporting `*` (0+ chars) and `?` (any 1 char).
@@ -111,6 +121,9 @@ pub fn resolve_window_rules(rules: &[WindowRule], app_id: &str, title: &str) -> 
         if rule.workspace.is_some() {
             resolved.workspace = rule.workspace;
         }
+        if rule.workspace_layout.is_some() {
+            resolved.workspace_layout = rule.workspace_layout;
+        }
     }
     resolved
 }
@@ -153,6 +166,43 @@ pub(crate) fn follow_workspace_for_rule(
     true
 }
 
+pub(crate) fn apply_workspace_layout_rule(
+    state: &mut State,
+    dispatcher: &mut crate::runner::Dispatcher,
+    window: crate::window::WindowId,
+    layout: WorkspaceRuleLayout,
+) {
+    let Some(workspace_id) = state
+        .managed_window_state(window)
+        .map(|managed| managed.workspace_id)
+    else {
+        return;
+    };
+    let enabled = matches!(layout, WorkspaceRuleLayout::Monocle);
+    let monocle_root = enabled.then(|| state.monocle_root_for_window(workspace_id, window));
+    let changed = state
+        .workspaces
+        .try_get_mut(workspace_id)
+        .is_some_and(|ws| {
+            let mut changed = ws.layout.set_monocle(enabled);
+            if let Some(root) = monocle_root {
+                changed |= ws.layout.set_monocle_window(Some(root));
+            }
+            changed
+        });
+    if changed {
+        let outputs = state.workspace_output_ids(workspace_id);
+        if !outputs.is_empty() {
+            crate::drm::request_outputs(state, outputs, dispatcher);
+        }
+        for seat in state.seats.ids() {
+            crate::input::focus::refresh_pointer_focus_only(state, dispatcher, seat);
+        }
+        state.schedule_workspace_reconcile(dispatcher);
+        crate::ipc::mark_dirty(state, dispatcher);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +240,7 @@ mod tests {
                 center: Some(true),
                 size: Some((800, 600)),
                 workspace: Some(WindowRuleWorkspace { index: 2, follow: true }),
+                workspace_layout: None,
             },
             WindowRule {
                 app_id: Some("org.example.App".to_string()),
@@ -198,6 +249,7 @@ mod tests {
                 center: Some(false),
                 size: Some((500, 400)),
                 workspace: Some(WindowRuleWorkspace { index: 2, follow: false }),
+                workspace_layout: None,
             },
             WindowRule {
                 app_id: None,
@@ -206,6 +258,7 @@ mod tests {
                 center: None,
                 size: None,
                 workspace: Some(WindowRuleWorkspace { index: 5, follow: false }),
+                workspace_layout: None,
             },
         ];
 
@@ -218,6 +271,7 @@ mod tests {
                 center: Some(true),
                 size: Some((800, 600)),
                 workspace: Some(WindowRuleWorkspace { index: 2, follow: true }),
+                workspace_layout: None,
             }
         );
 
@@ -230,11 +284,60 @@ mod tests {
                 center: Some(false),
                 size: Some((500, 400)),
                 workspace: Some(WindowRuleWorkspace { index: 2, follow: false }),
+                workspace_layout: None,
             }
         );
 
         // Matches nothing.
         let other = resolve_window_rules(&rules, "other.App", "Preferences");
         assert_eq!(other, ResolvedWindowRule::default());
+    }
+
+    #[test]
+    fn resolves_workspace_layout_rule_with_later_override() {
+        let rules = vec![
+            WindowRule {
+                app_id: Some("emacs*".to_string()),
+                title: None,
+                mode: None,
+                center: None,
+                size: None,
+                workspace: Some(WindowRuleWorkspace { index: 2, follow: false }),
+                workspace_layout: Some(WorkspaceRuleLayout::Monocle),
+            },
+            WindowRule {
+                app_id: Some("emacs".to_string()),
+                title: Some("*Tiled*".to_string()),
+                mode: None,
+                center: None,
+                size: None,
+                workspace: None,
+                workspace_layout: Some(WorkspaceRuleLayout::Tiled),
+            },
+        ];
+
+        let monocle = resolve_window_rules(&rules, "emacs", "init.el");
+        assert_eq!(
+            monocle,
+            ResolvedWindowRule {
+                mode: None,
+                center: None,
+                size: None,
+                workspace: Some(WindowRuleWorkspace { index: 2, follow: false }),
+                workspace_layout: Some(WorkspaceRuleLayout::Monocle),
+            }
+        );
+
+        let tiled = resolve_window_rules(&rules, "emacs", "Tiled Scratch");
+        assert_eq!(
+            tiled,
+            ResolvedWindowRule {
+                mode: None,
+                center: None,
+                size: None,
+                workspace: Some(WindowRuleWorkspace { index: 2, follow: false }),
+                workspace_layout: Some(WorkspaceRuleLayout::Tiled),
+            }
+        );
     }
 }

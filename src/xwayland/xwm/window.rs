@@ -976,6 +976,14 @@ impl Wm {
                 log::debug!("window-rule workspace {} out of bounds for `{app_id}`", ws.index);
             }
         }
+        if let Some(layout) = rule.workspace_layout {
+            crate::window_rules::apply_workspace_layout_rule(
+                ctx.state,
+                ctx.dispatcher,
+                window_id,
+                layout,
+            );
+        }
         let default_floating = match &self.phase {
             WmPhase::Ready(ready) => props::wants_floating(&props, &ready.atoms),
             _ => false,
