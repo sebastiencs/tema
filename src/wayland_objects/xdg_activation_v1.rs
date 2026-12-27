@@ -95,14 +95,41 @@ impl WaylandObject for XdgActivationV1 {
                     );
                     return Ok(());
                 };
-                let window = state.window_for_root(focus.surface);
-                let workspace_id = state.root_surface_workspace(focus.surface);
-                if let (Some(window), Some(workspace_id)) = (window, workspace_id) {
-                    if !state.workspace_is_active(workspace_id) {
-                        if state.set_window_urgent(window, true) {
-                            state.schedule_workspace_reconcile(dispatcher);
+                if state.session_lock.input_gated() {
+                    log::debug!("ignoring activation request while session is locked");
+                    return Ok(());
+                }
+                let _ = crate::window_switcher::cancel(state, dispatcher);
+                if let Some(workspace_id) = state.root_surface_workspace(focus.surface) {
+                    let switched = state.activate_workspace(workspace_id);
+                    if switched {
+                        crate::input::pointer_lock::release_pointer_capture(
+                            state, dispatcher, seat,
+                        );
+                    }
+                    let target_window = state.window_for_root(focus.surface);
+                    let other_fullscreen: Vec<_> = state
+                        .managed_window_states()
+                        .filter_map(|(candidate, managed)| {
+                            (managed.workspace_id == workspace_id
+                                && managed.fullscreen
+                                && Some(candidate) != target_window)
+                                .then_some(candidate)
+                        })
+                        .collect();
+                    let mut exited_fullscreen = false;
+                    for candidate in other_fullscreen {
+                        if state.set_window_fullscreen(candidate, false) {
+                            exited_fullscreen = true;
                         }
-                        return Ok(());
+                    }
+                    if switched || exited_fullscreen {
+                        let opened = state.relayout_dirty_workspaces();
+                        if !opened.is_empty() {
+                            crate::drm::kick_visual_animation_pump(dispatcher);
+                        }
+                        let outputs = state.workspace_output_ids(workspace_id);
+                        state.schedule_workspace_publish(dispatcher, outputs);
                     }
                 }
                 let raised = state
@@ -804,10 +831,10 @@ mod tests {
     }
 
     #[test]
-    fn activation_on_another_workspace_sets_urgent_without_focus() {
+    fn activation_on_another_workspace_switches_workspace_and_focuses() {
         let mut state = state_for_tests();
         let (mut client, mut dispatcher) = test_client_and_dispatcher(7);
-        let (_active, inactive) = output_workspaces(&mut state);
+        let (active, inactive) = output_workspaces(&mut state);
         let requester_surface_id = WlSurfaceId::from(70u32);
         let target_surface_id = WlSurfaceId::from(71u32);
         let requester_object_id =
@@ -831,8 +858,10 @@ mod tests {
             .rref(&state)
             .workspace_handle_id(inactive)
             .unwrap();
-        let focus =
-            focus_for_surface(client.client_id(), requester_surface_id, requester_object_id);
+        assert!(state.set_window_urgent(window, true));
+        assert!(state.workspace_is_urgent(inactive));
+        let target_focus =
+            focus_for_surface(client.client_id(), target_surface_id, target_object_id);
         let serial = press_for_serial(
             &mut state,
             &mut client,
@@ -853,34 +882,122 @@ mod tests {
 
         activate(&mut state, &mut client, &mut dispatcher, manager_id, &token, target_surface_id);
 
-        assert!(state.managed_window_state(window).unwrap().urgent);
-        assert!(state.workspace_is_urgent(inactive));
-        assert!(!state.workspace_is_active(inactive));
-        assert_eq!(state.seats.seat0.keyboard_focus(), Some(focus));
+        assert!(state.workspace_is_active(inactive));
+        assert!(!state.workspace_is_active(active));
+        assert!(!state.managed_window_state(window).unwrap().urgent);
+        assert!(!state.workspace_is_urgent(inactive));
+        assert_eq!(state.seats.seat0.keyboard_focus(), Some(target_focus));
         assert_eq!(workspace_state_changed(&dispatcher), 1);
         assert!(state.pending_layout.workspace);
         sync_workspaces(&mut state, &mut client, &mut dispatcher, workspace_manager_id);
-        let urgent = ext_workspace_handle_v1::State::Urgent as u32;
         let active_bit = ext_workspace_handle_v1::State::Active as u32;
         assert_eq!(
             workspace_state_values(&dispatcher, u32::from(handle.wayland_id())),
-            vec![0, urgent]
+            vec![0, active_bit]
         );
+    }
 
-        assert!(state.activate_workspace(inactive));
-        set_keyboard_focus_from_surface(
+    #[test]
+    fn activation_while_session_locked_does_not_switch_workspace_or_focus() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let (active, inactive) = output_workspaces(&mut state);
+        let requester_surface_id = WlSurfaceId::from(90u32);
+        let target_surface_id = WlSurfaceId::from(91u32);
+        let requester_object_id =
+            insert_mapped_surface(&mut state, &mut client, requester_surface_id, 900);
+        insert_mapped_surface(&mut state, &mut client, target_surface_id, 901);
+        let target = client.resolve(target_surface_id, &state).unwrap();
+        let window = crate::test_support::insert_window(&mut state, target);
+        assert!(state.assign_window_to_workspace(window, inactive));
+        let manager_id = XdgActivationV1Id::from(92u32);
+        let token_id = XdgActivationTokenV1Id::from(93u32);
+        let seat_id = WlSeatId::from(94u32);
+        insert_manager(&mut state, &mut client, manager_id);
+        insert_seat(&mut state, &mut client, seat_id);
+        let initial_focus =
+            focus_for_surface(client.client_id(), requester_surface_id, requester_object_id);
+        let serial = press_for_serial(
             &mut state,
-            &mut client.test_dispatcher(&mut dispatcher),
-            crate::seats::SeatId::SEAT0,
-            Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id)),
+            &mut client,
+            &mut dispatcher,
+            requester_surface_id,
+            requester_object_id,
         );
-        assert!(!state.managed_window_state(window).unwrap().urgent);
-        assert!(!state.workspace_is_urgent(inactive));
+        let token = issue_token(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            manager_id,
+            token_id,
+            seat_id,
+            requester_surface_id,
+            serial,
+        );
+        state
+            .session_lock
+            .set_phase_for_tests(crate::session_lock::SessionLockPhase::Locked);
+
+        activate(&mut state, &mut client, &mut dispatcher, manager_id, &token, target_surface_id);
+
+        assert!(!state.workspace_is_active(inactive));
+        assert!(state.workspace_is_active(active));
+        assert_eq!(state.seats.seat0.keyboard_focus(), Some(initial_focus));
+        assert_eq!(workspace_state_changed(&dispatcher), 0);
+        assert!(!state.pending_layout.workspace);
+    }
+
+    #[test]
+    fn activation_cancels_active_window_switcher() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(10);
+        let (_active, inactive) = output_workspaces(&mut state);
+        let requester_surface_id = WlSurfaceId::from(100u32);
+        let target_surface_id = WlSurfaceId::from(101u32);
+        let requester_object_id =
+            insert_mapped_surface(&mut state, &mut client, requester_surface_id, 1000);
+        let target_object_id =
+            insert_mapped_surface(&mut state, &mut client, target_surface_id, 1001);
+        let target = client.resolve(target_surface_id, &state).unwrap();
+        let window = crate::test_support::insert_window(&mut state, target);
+        assert!(state.assign_window_to_workspace(window, inactive));
+        let manager_id = XdgActivationV1Id::from(102u32);
+        let token_id = XdgActivationTokenV1Id::from(103u32);
+        let seat_id = WlSeatId::from(104u32);
+        insert_manager(&mut state, &mut client, manager_id);
+        insert_seat(&mut state, &mut client, seat_id);
+        let serial = press_for_serial(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            requester_surface_id,
+            requester_object_id,
+        );
+        let token = issue_token(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            manager_id,
+            token_id,
+            seat_id,
+            requester_surface_id,
+            serial,
+        );
+        state.window_switcher = Some(crate::window_switcher::WindowSwitcherSession {
+            seat: crate::seats::SeatId::SEAT0,
+            trigger_mods: 8,
+            window_ids: vec![window],
+            selected: 0,
+            output: None,
+        });
+
+        activate(&mut state, &mut client, &mut dispatcher, manager_id, &token, target_surface_id);
+
+        assert!(state.window_switcher.is_none());
         assert!(state.workspace_is_active(inactive));
-        sync_workspaces(&mut state, &mut client, &mut dispatcher, workspace_manager_id);
         assert_eq!(
-            workspace_state_values(&dispatcher, u32::from(handle.wayland_id())),
-            vec![0, urgent, active_bit]
+            state.seats.seat0.keyboard_focus(),
+            Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id))
         );
     }
 
@@ -935,6 +1052,72 @@ mod tests {
         assert!(!state.workspace_is_urgent(active));
         assert_eq!(workspace_state_changed(&dispatcher), 0);
         assert!(!state.pending_layout.workspace);
+        assert_eq!(
+            state.seats.seat0.keyboard_focus(),
+            Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id))
+        );
+    }
+
+    #[test]
+    fn activation_exits_other_fullscreen_window_on_target_workspace() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let (_active, inactive) = output_workspaces(&mut state);
+        let requester_surface_id = WlSurfaceId::from(90u32);
+        let target_surface_id = WlSurfaceId::from(91u32);
+        let blocker_surface_id = WlSurfaceId::from(92u32);
+        let requester_object_id =
+            insert_mapped_surface(&mut state, &mut client, requester_surface_id, 900);
+        let target_object_id =
+            insert_mapped_surface(&mut state, &mut client, target_surface_id, 901);
+        let _blocker_object_id =
+            insert_mapped_surface(&mut state, &mut client, blocker_surface_id, 902);
+        let target = client.resolve(target_surface_id, &state).unwrap();
+        let blocker = client.resolve(blocker_surface_id, &state).unwrap();
+        let target_window = crate::test_support::insert_window(&mut state, target);
+        let blocker_window = crate::test_support::insert_window(&mut state, blocker);
+        assert!(state.assign_window_to_workspace(target_window, inactive));
+        assert!(state.assign_window_to_workspace(blocker_window, inactive));
+        assert!(state.set_window_fullscreen(blocker_window, true));
+        assert!(
+            state
+                .managed_window_state(blocker_window)
+                .unwrap()
+                .fullscreen
+        );
+
+        let manager_id = XdgActivationV1Id::from(93u32);
+        let token_id = XdgActivationTokenV1Id::from(94u32);
+        let seat_id = WlSeatId::from(95u32);
+        insert_manager(&mut state, &mut client, manager_id);
+        insert_seat(&mut state, &mut client, seat_id);
+        let serial = press_for_serial(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            requester_surface_id,
+            requester_object_id,
+        );
+        let token = issue_token(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            manager_id,
+            token_id,
+            seat_id,
+            requester_surface_id,
+            serial,
+        );
+
+        activate(&mut state, &mut client, &mut dispatcher, manager_id, &token, target_surface_id);
+
+        assert!(state.workspace_is_active(inactive));
+        assert!(
+            !state
+                .managed_window_state(blocker_window)
+                .unwrap()
+                .fullscreen
+        );
         assert_eq!(
             state.seats.seat0.keyboard_focus(),
             Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id))
