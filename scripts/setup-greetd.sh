@@ -60,7 +60,7 @@ cat > /etc/greetd/config.toml <<'EOF'
 vt = 1
 
 [default_session]
-command = "tuigreet --time --remember --remember-session --sessions /usr/local/share/wayland-sessions:/usr/share/wayland-sessions --xsessions /usr/local/share/xsessions --no-xsession-wrapper --cmd 'env RUST_LOG=warn /usr/local/bin/tema'"
+command = "tuigreet --time --remember --remember-session --sessions /usr/local/share/wayland-sessions:/usr/share/wayland-sessions --xsessions /usr/local/share/xsessions --no-xsession-wrapper --cmd '/usr/local/bin/tema-session'"
 user = "greetd"
 EOF
 chmod 644 /etc/greetd/config.toml
@@ -87,6 +87,7 @@ systemctl set-default graphical.target
 echo ""
 echo "Done! Installed:"
 echo "  - Tema binaries & portals under /usr/local/"
+echo "  - /usr/local/bin/tema-session & /usr/local/lib/systemd/user/tema.service"
 echo "  - /usr/local/share/wayland-sessions/tema.desktop"
 echo "  - /usr/local/bin/bspwm-session & /usr/local/share/xsessions/bspwm.desktop"
 echo "  - /etc/greetd/config.toml (backup at /etc/greetd/config.toml.bak if one existed)"
