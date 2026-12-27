@@ -68,20 +68,41 @@ impl ZwpLinuxBufferParamsV1 {
         width: i32,
         height: i32,
         format: u32,
-    ) -> Result<DmaBuf, zwp_linux_buffer_params_v1::Error> {
+    ) -> Result<DmaBuf, (zwp_linux_buffer_params_v1::Error, String)> {
         if width <= 0 || height <= 0 {
-            return Err(zwp_linux_buffer_params_v1::Error::InvalidDimensions);
+            return Err((
+                zwp_linux_buffer_params_v1::Error::InvalidDimensions,
+                "invalid dma-buf params".to_string(),
+            ));
         }
-        let drm_format = crate::kms::DrmFourcc::try_from(format)
-            .map_err(|_| zwp_linux_buffer_params_v1::Error::InvalidFormat)?;
-        let format =
-            client_format(drm_format).ok_or(zwp_linux_buffer_params_v1::Error::InvalidFormat)?;
+        let drm_format = crate::kms::DrmFourcc::try_from(format).map_err(|_| {
+            log::warn!("linux-dmabuf rejected unknown fourcc {format:#010x}");
+            (
+                zwp_linux_buffer_params_v1::Error::InvalidFormat,
+                format!("unsupported dma-buf format {format:#010x}"),
+            )
+        })?;
+        let format = client_format(drm_format).ok_or_else(|| {
+            log::warn!(
+                "linux-dmabuf rejected unsupported client format {drm_format:?} ({format:#010x})"
+            );
+            (
+                zwp_linux_buffer_params_v1::Error::InvalidFormat,
+                format!("unsupported dma-buf format {drm_format:?} ({format:#010x})"),
+            )
+        })?;
         if self.planes.is_empty() {
-            return Err(zwp_linux_buffer_params_v1::Error::Incomplete);
+            return Err((
+                zwp_linux_buffer_params_v1::Error::Incomplete,
+                "invalid dma-buf params".to_string(),
+            ));
         }
         let max_plane = *self.planes.keys().last().unwrap();
         if self.planes.len() != (max_plane as usize + 1) {
-            return Err(zwp_linux_buffer_params_v1::Error::Incomplete);
+            return Err((
+                zwp_linux_buffer_params_v1::Error::Incomplete,
+                "invalid dma-buf params".to_string(),
+            ));
         }
 
         let mut modifier = None;
@@ -90,11 +111,21 @@ impl ZwpLinuxBufferParamsV1 {
             .iter()
             .map(|(index, plane)| {
                 if *index > 3 {
-                    return Err(zwp_linux_buffer_params_v1::Error::PlaneIdx);
+                    return Err((
+                        zwp_linux_buffer_params_v1::Error::PlaneIdx,
+                        "invalid dma-buf params".to_string(),
+                    ));
                 }
                 if let Some(existing) = modifier {
                     if existing != plane.modifier {
-                        return Err(zwp_linux_buffer_params_v1::Error::InvalidFormat);
+                        log::warn!(
+                            "linux-dmabuf rejected mismatched plane modifiers {existing:?} != {:?}",
+                            plane.modifier
+                        );
+                        return Err((
+                            zwp_linux_buffer_params_v1::Error::InvalidFormat,
+                            "dma-buf planes have different modifiers".to_string(),
+                        ));
                     }
                 } else {
                     modifier = Some(plane.modifier);
@@ -285,12 +316,9 @@ impl WaylandObject for ZwpLinuxBufferParamsV1 {
                                 .send_event(zwp_linux_buffer_params_v1::Event::Failed, dispatcher),
                         }
                     }
-                    Err(error) => {
-                        this.rref(state).send_error(
-                            dispatcher,
-                            error as u32,
-                            "invalid dma-buf buffer params",
-                        );
+                    Err((error, message)) => {
+                        this.rref(state)
+                            .send_error(dispatcher, error as u32, &message);
                     }
                 }
             }
@@ -335,12 +363,9 @@ impl WaylandObject for ZwpLinuxBufferParamsV1 {
                             ),
                         }
                     }
-                    Err(error) => {
-                        this.rref(state).send_error(
-                            dispatcher,
-                            error as u32,
-                            "invalid dma-buf params",
-                        );
+                    Err((error, message)) => {
+                        this.rref(state)
+                            .send_error(dispatcher, error as u32, &message);
                     }
                 }
             }
@@ -741,5 +766,41 @@ mod tests {
                 .is_some_and(|buffer| buffer.content().import_rejected())
         });
         assert!(rejected);
+    }
+
+    #[test]
+    fn abgr8888_and_xbgr8888_build_dmabuf_succeeds() {
+        let mut params = ZwpLinuxBufferParamsV1::new(ZwpLinuxBufferParamsV1Id::from(4), 6);
+        let fd = Rc::new(OwnedFd::from(File::open("/dev/null").unwrap()));
+        params
+            .planes
+            .insert(0, PendingPlane { fd, offset: 0, stride: 4, modifier: Modifier::INVALID });
+
+        let abgr = params
+            .build_dmabuf(1, 1, crate::kms::DrmFourcc::Abgr8888 as u32)
+            .unwrap();
+        assert_eq!(abgr.format.drm, crate::kms::DrmFourcc::Abgr8888);
+        assert!(abgr.format.has_alpha);
+
+        let xbgr = params
+            .build_dmabuf(1, 1, crate::kms::DrmFourcc::Xbgr8888 as u32)
+            .unwrap();
+        assert_eq!(xbgr.format.drm, crate::kms::DrmFourcc::Xbgr8888);
+        assert!(!xbgr.format.has_alpha);
+    }
+
+    #[test]
+    fn unsupported_fourcc_returns_invalid_format_with_fourcc_in_message() {
+        let params = ZwpLinuxBufferParamsV1::new(ZwpLinuxBufferParamsV1Id::from(4), 6);
+
+        let rgba = crate::kms::DrmFourcc::Rgba8888;
+        let (err, message) = params.build_dmabuf(1, 1, rgba as u32).unwrap_err();
+        assert_eq!(err, zwp_linux_buffer_params_v1::Error::InvalidFormat);
+        assert!(message.contains(&format!("{:#010x}", rgba as u32)));
+        assert!(message.contains("Rgba8888"));
+
+        let (err, message) = params.build_dmabuf(1, 1, 0xDEAD_BEEF).unwrap_err();
+        assert_eq!(err, zwp_linux_buffer_params_v1::Error::InvalidFormat);
+        assert!(message.contains("0xdeadbeef"));
     }
 }
