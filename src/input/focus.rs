@@ -116,6 +116,34 @@ fn set_keyboard_focus_with_snapshot(
         state.seats[seat].remember_keyboard_focus(root_focus);
         if let Some(window) = state.window_for_root(root_focus.surface) {
             crate::anr::ping_window(state, window, std::time::Instant::now(), dispatcher);
+            if state.root_surface_is_mapped(root_focus.surface) {
+                if let Some(workspace_id) = state
+                    .managed_window_state(window)
+                    .map(|managed| managed.workspace_id)
+                {
+                    if state
+                        .workspaces
+                        .try_get(workspace_id)
+                        .is_some_and(|ws| ws.layout.monocle)
+                    {
+                        let monocle_root = state.monocle_root_for_window(workspace_id, window);
+                        if state
+                            .workspaces
+                            .try_get_mut(workspace_id)
+                            .is_some_and(|ws| ws.layout.set_monocle_window(Some(monocle_root)))
+                        {
+                            crate::drm::request_outputs(
+                                state,
+                                state.workspace_output_ids(workspace_id),
+                                dispatcher,
+                            );
+                            refresh_pointer_focus_only(state, dispatcher, seat);
+                            state.schedule_workspace_reconcile(dispatcher);
+                            crate::ipc::mark_dirty(state, dispatcher);
+                        }
+                    }
+                }
+            }
         }
     }
     let affected_rects = [old_focus, new_focus].into_iter().filter_map(|focus| {
@@ -2313,6 +2341,144 @@ mod tests {
         dispatcher.test_count_queued_action::<crate::clients::ClientManagerAction>(|action| {
             matches!(action, crate::clients::ClientManagerAction::ReconcileLayout)
         })
+    }
+
+    #[test]
+    fn focusing_window_in_monocle_updates_active_monocle_root_and_anchors_transient_dialog() {
+        use crate::{
+            clients::Resolved,
+            protocol_generated::{XdgSurfaceId, XdgToplevelId, XdgWmBaseId, ZxdgImportedV1Id},
+            seats::SeatId,
+            state::ObjectId,
+            wayland_objects::{
+                wl_surface::Role,
+                xdg_foreign::ImportedRef,
+                xdg_surface::{xdg_toplevel::XdgToplevel, XdgSurface},
+            },
+        };
+
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 800, 600));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+        let (mut client, mut dispatcher) = crate::test_support::test_client_and_dispatcher(32);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        let mut insert_mapped = |base_id: u32| {
+            let (surface, _) = client.insert_object(
+                &mut state,
+                WlSurface::new(WlSurfaceId::from(base_id), client.client_id(), 6),
+            );
+            let object_id = surface.object_id();
+            {
+                let wl = state
+                    .objects
+                    .try_ref_object_mut::<WlSurface>(object_id)
+                    .unwrap();
+                assert!(wl
+                    .set_role(Role::XdgSurface, &mut client_dispatcher)
+                    .is_ok());
+                wl.test_map(ObjectId::from(1usize), 0, 0, 200, 150);
+            }
+            state.register_root_surface(surface);
+            let (xdg, _) = client.insert_object(
+                &mut state,
+                XdgSurface::new(
+                    XdgSurfaceId::from(base_id + 1),
+                    Resolved::new(
+                        client.client_id(),
+                        XdgWmBaseId::from(1u32),
+                        ObjectId::from(1usize),
+                    ),
+                    surface,
+                    7,
+                ),
+            );
+            state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap()
+                .set_xdg_surface_impl(xdg);
+            let window = state.allocate_window_id();
+            let (toplevel, _) = client.insert_object(
+                &mut state,
+                XdgToplevel::new(XdgToplevelId::from(base_id + 2), xdg, 7, window),
+            );
+            state.insert_window(window, surface, toplevel.object_id());
+            state.assign_root_surface_to_workspace(surface, workspace_id);
+            state.confirm_window_mapped(window);
+            state.relayout_dirty_workspaces();
+            (surface, window, toplevel)
+        };
+
+        let (root_a, win_a, _toplevel_a) = insert_mapped(210);
+        let (root_b, win_b, toplevel_b) = insert_mapped(220);
+        let (root_d, win_d, toplevel_d) = insert_mapped(230);
+        assert!(state.set_window_floating(win_d, true));
+        toplevel_d.ref_mut(&mut state).set_foreign_parent(
+            toplevel_b,
+            win_b,
+            ImportedRef::V1(Resolved::new(
+                client.client_id(),
+                ZxdgImportedV1Id::from(901u32),
+                ObjectId::from(901usize),
+            )),
+        );
+
+        {
+            let layout = &mut state.workspaces.try_get_mut(workspace_id).unwrap().layout;
+            assert!(layout.set_monocle(true));
+            assert!(layout.set_monocle_window(Some(win_a)));
+        }
+
+        set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            SeatId::SEAT0,
+            Some(SurfaceFocus::new(root_b)),
+        );
+        assert_eq!(
+            state
+                .workspaces
+                .try_get(workspace_id)
+                .unwrap()
+                .layout
+                .monocle_window,
+            Some(win_b)
+        );
+        assert!(workspace_state_changed(&dispatcher) > 0);
+
+        set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            SeatId::SEAT0,
+            Some(SurfaceFocus::new(root_d)),
+        );
+        assert_eq!(
+            state
+                .workspaces
+                .try_get(workspace_id)
+                .unwrap()
+                .layout
+                .monocle_window,
+            Some(win_b)
+        );
+
+        set_keyboard_focus(
+            &mut state,
+            &mut dispatcher,
+            SeatId::SEAT0,
+            Some(SurfaceFocus::new(root_a)),
+        );
+        assert_eq!(
+            state
+                .workspaces
+                .try_get(workspace_id)
+                .unwrap()
+                .layout
+                .monocle_window,
+            Some(win_a)
+        );
     }
 }
 

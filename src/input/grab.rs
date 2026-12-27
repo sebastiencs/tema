@@ -73,7 +73,7 @@ pub(crate) fn apply_interaction_intent(
         }
         InteractionIntent::StartMove(target) | InteractionIntent::StartResize(target, _) => {
             if let WindowRoleSnapshot::Toplevel { window, .. } = target.role {
-                if state.window_is_maximized(window) {
+                if state.window_is_maximized(window) || state.window_is_in_monocle_tiled(window) {
                     return false;
                 }
             }
@@ -1370,5 +1370,152 @@ mod tests {
             POINTER_INTERACTION_START_OPTIONS,
         ));
         assert!(state.seats[seat].pointer_interactive_grab.is_none());
+    }
+
+    #[test]
+    fn monocle_blocks_tiled_move_and_resize_but_allows_floating_move() {
+        use crate::{
+            input::{
+                InteractionIntent, WindowRoleSnapshot, WindowSnapshot,
+                POINTER_INTERACTION_START_OPTIONS,
+            },
+            protocol_generated::{
+                xdg_toplevel::ResizeEdge, XdgSurfaceId, XdgToplevelId, XdgWmBaseId,
+            },
+            root_geometry::WindowTargetGeometry,
+            state::{BackendOutputRef, DrmId, ObjectId},
+            test_support::test_output_with_crtc_name,
+            wayland_objects::{
+                wl_surface::Role,
+                xdg_surface::{
+                    xdg_toplevel::{
+                        InteractiveSizeConstraints, ToplevelDecorationMode, XdgToplevel,
+                    },
+                    XdgSurface,
+                },
+            },
+        };
+
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 800, 600));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+        let (mut client, mut dispatcher) = crate::test_support::test_client_and_dispatcher(32);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        let mut insert_mapped = |base_id: u32| {
+            let (root, _) = client.insert_object(
+                &mut state,
+                WlSurface::new(WlSurfaceId::from(base_id), client.client_id(), 6),
+            );
+            let root_oid = root.object_id();
+            {
+                let wl = state
+                    .objects
+                    .try_ref_object_mut::<WlSurface>(root_oid)
+                    .unwrap();
+                assert!(wl
+                    .set_role(Role::XdgSurface, &mut client_dispatcher)
+                    .is_ok());
+                wl.test_map(ObjectId::from(1usize), 0, 0, 400, 300);
+            }
+            state.register_root_surface(root);
+            let (xdg, _) = client.insert_object(
+                &mut state,
+                XdgSurface::new(
+                    XdgSurfaceId::from(base_id + 1),
+                    Resolved::new(
+                        client.client_id(),
+                        XdgWmBaseId::from(1u32),
+                        ObjectId::from(1usize),
+                    ),
+                    root,
+                    7,
+                ),
+            );
+            state
+                .objects
+                .try_ref_object_mut::<WlSurface>(root_oid)
+                .unwrap()
+                .set_xdg_surface_impl(xdg);
+            let window = state.allocate_window_id();
+            let (toplevel, _) = client.insert_object(
+                &mut state,
+                XdgToplevel::new(XdgToplevelId::from(base_id + 2), xdg, 7, window),
+            );
+            state.insert_window(window, root, toplevel.object_id());
+            state.assign_root_surface_to_workspace(root, workspace_id);
+            state.confirm_window_mapped(window);
+            state.relayout_dirty_workspaces();
+            (root, window)
+        };
+
+        let (root_tiled, win_tiled) = insert_mapped(210);
+        let (root_float, win_float) = insert_mapped(220);
+        assert!(state.set_window_floating(win_float, true));
+        state.relayout_dirty_workspaces();
+
+        {
+            let layout = &mut state.workspaces.try_get_mut(workspace_id).unwrap().layout;
+            assert!(layout.set_monocle(true));
+            assert!(layout.set_monocle_window(Some(win_tiled)));
+        }
+
+        let seat = crate::seats::SeatId::SEAT0;
+        let geometry = WindowTargetGeometry {
+            root_pos: (0, 0),
+            resize_size: (800, 600),
+            target_rect: RectI { x: 0, y: 0, width: 800, height: 600 },
+            binding_rect: RectI { x: 0, y: 0, width: 800, height: 600 },
+        };
+        let tiled_target = WindowSnapshot {
+            root_surface: root_tiled,
+            role: WindowRoleSnapshot::Toplevel {
+                window: win_tiled,
+                size_constraints: InteractiveSizeConstraints::default(),
+                is_maximized: false,
+                is_fullscreen: false,
+                decoration_mode: ToplevelDecorationMode::ServerSide,
+            },
+            geometry,
+        };
+        let float_target = WindowSnapshot {
+            root_surface: root_float,
+            role: WindowRoleSnapshot::Toplevel {
+                window: win_float,
+                size_constraints: InteractiveSizeConstraints::default(),
+                is_maximized: false,
+                is_fullscreen: false,
+                decoration_mode: ToplevelDecorationMode::ServerSide,
+            },
+            geometry,
+        };
+
+        assert!(!super::apply_interaction_intent(
+            &mut state,
+            &mut dispatcher,
+            seat,
+            InteractionIntent::StartMove(tiled_target),
+            POINTER_INTERACTION_START_OPTIONS,
+        ));
+        assert!(state.seats[seat].pointer_interactive_grab.is_none());
+
+        assert!(!super::apply_interaction_intent(
+            &mut state,
+            &mut dispatcher,
+            seat,
+            InteractionIntent::StartResize(tiled_target, ResizeEdge::BottomRight as u32),
+            POINTER_INTERACTION_START_OPTIONS,
+        ));
+        assert!(state.seats[seat].pointer_interactive_grab.is_none());
+
+        assert!(super::apply_interaction_intent(
+            &mut state,
+            &mut dispatcher,
+            seat,
+            InteractionIntent::StartMove(float_target),
+            POINTER_INTERACTION_START_OPTIONS,
+        ));
+        assert!(state.seats[seat].pointer_interactive_grab.is_some());
     }
 }

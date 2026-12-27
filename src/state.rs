@@ -5116,6 +5116,20 @@ impl State {
         self.monocle_root_for_window(workspace_id, window) == active
     }
 
+    /// True when `window` is a tiled window on a workspace currently in monocle mode.
+    pub(crate) fn window_is_in_monocle_tiled(&self, window: WindowId) -> bool {
+        let Some(workspace_id) = self
+            .managed_window_state(window)
+            .map(|managed| managed.workspace_id)
+        else {
+            return false;
+        };
+        let Some(workspace) = self.workspaces.try_get(workspace_id) else {
+            return false;
+        };
+        workspace.layout.monocle && workspace.layout.is_tiled_window(window)
+    }
+
     /// Fullscreen root on the output's active workspace, when that window asked to tear
     /// and this output is allowed to. A session lock or a live workspace transition hides it.
     pub fn output_tearing_candidate(&self, output_id: OutputId) -> Option<Resolved<WlSurfaceId>> {
