@@ -151,7 +151,8 @@ pub(crate) struct GlPixelUpload {
     pub swap_red_blue: bool,
 }
 
-/// `ARGB8888` and `XRGB8888` upload as little-endian `B, G, R, A`.
+/// `ARGB8888` and `XRGB8888` upload as little-endian `B, G, R, A`;
+/// `ABGR8888` and `XBGR8888` upload as little-endian `R, G, B, A`.
 ///
 /// Packed 10-bit formats upload as `GL_RGB10_A2`. That type is ABGR order, so
 /// the ARGB variants swap red and blue with `GL_TEXTURE_SWIZZLE_*`.
@@ -160,6 +161,12 @@ pub(crate) fn gl_upload_format(fourcc: DrmFourcc) -> Option<GlPixelUpload> {
         DrmFourcc::Argb8888 | DrmFourcc::Xrgb8888 => Some(GlPixelUpload {
             internal_format: gl::BGRA_EXT as gl::GLint,
             format: gl::BGRA_EXT as gl::GLenum,
+            ty: gl::UNSIGNED_BYTE as gl::GLenum,
+            swap_red_blue: false,
+        }),
+        DrmFourcc::Abgr8888 | DrmFourcc::Xbgr8888 => Some(GlPixelUpload {
+            internal_format: gl::RGBA as gl::GLint,
+            format: gl::RGBA as gl::GLenum,
             ty: gl::UNSIGNED_BYTE as gl::GLenum,
             swap_red_blue: false,
         }),
@@ -696,7 +703,19 @@ mod tests {
         assert_eq!(argb.format, gl::BGRA_EXT as gl::GLenum);
         assert_eq!(argb.ty, gl::UNSIGNED_BYTE as gl::GLenum);
         assert!(!argb.swap_red_blue);
-        assert!(gl_upload_format(DrmFourcc::Abgr8888).is_none());
+        assert!(gl_upload_format(DrmFourcc::Rgba8888).is_none());
+    }
+
+    #[test]
+    fn abgr_and_xbgr_shared_memory_uploads_as_rgba_bytes() {
+        let abgr = gl_upload_format(DrmFourcc::Abgr8888).unwrap();
+        let xbgr = gl_upload_format(DrmFourcc::Xbgr8888).unwrap();
+
+        assert_eq!(abgr, xbgr);
+        assert_eq!(abgr.internal_format, gl::RGBA as gl::GLint);
+        assert_eq!(abgr.format, gl::RGBA as gl::GLenum);
+        assert_eq!(abgr.ty, gl::UNSIGNED_BYTE as gl::GLenum);
+        assert!(!abgr.swap_red_blue);
     }
 
     #[test]
