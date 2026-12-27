@@ -232,6 +232,8 @@ pub struct WorkspaceLayout {
     pub floating: FloatingState,
     pub fullscreen: Option<FullscreenState>,
     pub maximized: Option<MaximizedState>,
+    pub monocle: bool,
+    pub monocle_window: Option<WindowId>,
     pub focused_leaf: Option<LayoutNodeId>,
     pub dirty: bool,
     pub split_handles: Vec<SplitHandle>,
@@ -580,6 +582,11 @@ impl WorkspaceLayout {
             removed = true;
         }
 
+        if self.monocle_window == Some(window) {
+            self.monocle_window = None;
+            removed = true;
+        }
+
         if let Some(leaf_id) = self.window_leaves.remove(&window) {
             self.remove_leaf(leaf_id);
             removed = true;
@@ -596,9 +603,13 @@ impl WorkspaceLayout {
             if self.is_floating_window(window) {
                 return false;
             }
+            let was_monocle = self.monocle_window == Some(window);
             self.remove_window(window);
             self.floating.stack.push(window);
             self.raise_floating_window(window);
+            if was_monocle {
+                self.monocle_window = Some(window);
+            }
             self.mark_dirty();
             return true;
         }
@@ -634,6 +645,23 @@ impl WorkspaceLayout {
             self.mark_dirty();
         }
         changed
+    }
+
+    pub fn set_monocle(&mut self, enabled: bool) -> bool {
+        if self.monocle == enabled {
+            return false;
+        }
+        self.monocle = enabled;
+        self.dirty = true;
+        true
+    }
+
+    pub fn set_monocle_window(&mut self, window: Option<WindowId>) -> bool {
+        if self.monocle_window == window {
+            return false;
+        }
+        self.monocle_window = window;
+        true
     }
 
     /// Keyboard and legacy resize. `dx`/`dy` grow the window's right/bottom
@@ -2193,6 +2221,28 @@ fn apply_workspace_layout(
                 fullscreen: false,
             },
         });
+        layout.split_handles.clear();
+        layout.dirty = false;
+        return operations;
+    }
+
+    if layout.monocle {
+        for window in layout.tiled_windows() {
+            if let Some(&leaf_id) = layout.window_leaves.get(&window) {
+                if let Some(LayoutNode::Leaf(leaf)) = layout.nodes.get_mut(&leaf_id) {
+                    leaf.last_applied_rect = Some(tiling_bounds);
+                    leaf.tiled_edges = EDGE_TOP | EDGE_BOTTOM | EDGE_LEFT | EDGE_RIGHT;
+                }
+            }
+            operations.push(LayoutOperation {
+                window,
+                allocation: LayoutAllocation {
+                    frame_rect: tiling_bounds,
+                    tiled_edges: EDGE_TOP | EDGE_BOTTOM | EDGE_LEFT | EDGE_RIGHT,
+                    fullscreen: false,
+                },
+            });
+        }
         layout.split_handles.clear();
         layout.dirty = false;
         return operations;
@@ -5904,5 +5954,145 @@ mod tests {
         assert_eq!(operations[0].allocation.frame_rect, fullscreen_bounds);
         assert!(operations[0].allocation.fullscreen);
         assert!(layout.split_handles.is_empty());
+    }
+
+    #[test]
+    fn monocle_gives_every_tiled_leaf_full_bounds_and_preserves_split_tree_on_restore() {
+        let mut layout = WorkspaceLayout::default();
+        let first = WindowId::for_tests(54);
+        let second = WindowId::for_tests(55);
+        assert!(layout.insert_tiled(first));
+        assert!(layout.insert_tiled(second));
+
+        let gap_policy = GapPolicy { outer_gap: 12, inner_gap: 8 };
+        let fullscreen_bounds = RectI { x: 0, y: 0, width: 800, height: 600 };
+        let tiling_bounds = outer_gapped_bounds(fullscreen_bounds, gap_policy);
+        let handle_params = SplitHandleParams { border: 2, grab_extent: 8 };
+
+        let initial_ops = apply_workspace_layout(
+            &mut layout,
+            tiling_bounds,
+            fullscreen_bounds,
+            gap_policy,
+            &BTreeMap::default(),
+            &BTreeMap::default(),
+            handle_params,
+        );
+        assert_eq!(initial_ops.len(), 2);
+        let initial_first_rect = layout.tiled_rect(first).unwrap();
+        let initial_second_rect = layout.tiled_rect(second).unwrap();
+        assert!(initial_first_rect.width < tiling_bounds.width);
+        assert!(initial_second_rect.width < tiling_bounds.width);
+        let initial_handles = layout.split_handles.clone();
+        assert!(!initial_handles.is_empty());
+
+        assert!(layout.set_monocle(true));
+        assert!(!layout.set_monocle(true));
+        let monocle_ops = apply_workspace_layout(
+            &mut layout,
+            tiling_bounds,
+            fullscreen_bounds,
+            gap_policy,
+            &BTreeMap::default(),
+            &BTreeMap::default(),
+            handle_params,
+        );
+        assert_eq!(monocle_ops.len(), 2);
+        for window in [first, second] {
+            let op = monocle_ops.iter().find(|op| op.window == window).unwrap();
+            assert_eq!(op.allocation.frame_rect, tiling_bounds);
+            assert_eq!(op.allocation.tiled_edges, EDGE_TOP | EDGE_BOTTOM | EDGE_LEFT | EDGE_RIGHT);
+            assert!(!op.allocation.fullscreen);
+            assert_eq!(layout.tiled_rect(window), Some(tiling_bounds));
+            assert_eq!(
+                layout.tiled_edges(window),
+                Some(EDGE_TOP | EDGE_BOTTOM | EDGE_LEFT | EDGE_RIGHT)
+            );
+        }
+        assert!(layout.split_handles.is_empty());
+        assert!(!layout.dirty);
+
+        assert!(layout.set_monocle(false));
+        let restored_ops = apply_workspace_layout(
+            &mut layout,
+            tiling_bounds,
+            fullscreen_bounds,
+            gap_policy,
+            &BTreeMap::default(),
+            &BTreeMap::default(),
+            handle_params,
+        );
+        assert_eq!(restored_ops.len(), 2);
+        assert_eq!(layout.tiled_rect(first), Some(initial_first_rect));
+        assert_eq!(layout.tiled_rect(second), Some(initial_second_rect));
+        assert_eq!(layout.split_handles, initial_handles);
+    }
+
+    #[test]
+    fn monocle_respects_fullscreen_and_maximized_precedence() {
+        let mut layout = WorkspaceLayout::default();
+        let first = WindowId::for_tests(56);
+        let second = WindowId::for_tests(57);
+        assert!(layout.insert_tiled(first));
+        assert!(layout.insert_tiled(second));
+        assert!(layout.set_monocle(true));
+
+        let gap_policy = GapPolicy { outer_gap: 10, inner_gap: 6 };
+        let fullscreen_bounds = RectI { x: 0, y: 0, width: 800, height: 600 };
+        let tiling_bounds = outer_gapped_bounds(fullscreen_bounds, gap_policy);
+        let handle_params = SplitHandleParams { border: 2, grab_extent: 8 };
+
+        assert!(layout.set_maximized(Some(first)));
+        let max_ops = apply_workspace_layout(
+            &mut layout,
+            tiling_bounds,
+            fullscreen_bounds,
+            gap_policy,
+            &BTreeMap::default(),
+            &BTreeMap::default(),
+            handle_params,
+        );
+        assert_eq!(max_ops.len(), 1);
+        assert_eq!(max_ops[0].window, first);
+        assert_eq!(max_ops[0].allocation.frame_rect, tiling_bounds);
+        assert!(!max_ops[0].allocation.fullscreen);
+        assert!(layout.split_handles.is_empty());
+
+        assert!(layout.set_fullscreen(Some(second)));
+        let fs_ops = apply_workspace_layout(
+            &mut layout,
+            tiling_bounds,
+            fullscreen_bounds,
+            gap_policy,
+            &BTreeMap::default(),
+            &BTreeMap::default(),
+            handle_params,
+        );
+        assert_eq!(fs_ops.len(), 1);
+        assert_eq!(fs_ops[0].window, second);
+        assert_eq!(fs_ops[0].allocation.frame_rect, fullscreen_bounds);
+        assert!(fs_ops[0].allocation.fullscreen);
+        assert!(layout.split_handles.is_empty());
+    }
+
+    #[test]
+    fn remove_window_clears_monocle_window_while_set_floating_preserves_it() {
+        let mut layout = WorkspaceLayout::default();
+        let first = WindowId::for_tests(58);
+        let second = WindowId::for_tests(59);
+        assert!(layout.insert_tiled(first));
+        assert!(layout.insert_tiled(second));
+        assert!(layout.set_monocle(true));
+        assert!(layout.set_monocle_window(Some(first)));
+        assert!(!layout.set_monocle_window(Some(first)));
+
+        assert!(layout.set_floating(first, true));
+        assert_eq!(layout.monocle_window, Some(first));
+        assert!(layout.is_floating_window(first));
+        assert!(layout.monocle);
+
+        assert!(layout.remove_window(first));
+        assert_eq!(layout.monocle_window, None);
+        assert!(layout.monocle);
     }
 }
