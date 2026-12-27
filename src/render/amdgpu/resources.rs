@@ -300,6 +300,8 @@ fn parse_m3b_color_fourcc(fourcc: DrmFourcc) -> Result<(LinearColorFormat, bool)
     match fourcc {
         DrmFourcc::Argb8888 => Ok((LinearColorFormat::Argb8888, false)),
         DrmFourcc::Xrgb8888 => Ok((LinearColorFormat::Xrgb8888, true)),
+        DrmFourcc::Abgr8888 => Ok((LinearColorFormat::Abgr8888, false)),
+        DrmFourcc::Xbgr8888 => Ok((LinearColorFormat::Xbgr8888, true)),
         DrmFourcc::Argb2101010 => Ok((LinearColorFormat::Argb2101010, false)),
         DrmFourcc::Xrgb2101010 => Ok((LinearColorFormat::Xrgb2101010, true)),
         DrmFourcc::Abgr2101010 => Ok((LinearColorFormat::Abgr2101010, false)),
@@ -1635,6 +1637,14 @@ mod tests {
 
         assert_eq!(
             parse_m3b_color_fourcc(DrmFourcc::Abgr8888),
+            Ok((LinearColorFormat::Abgr8888, false))
+        );
+        assert_eq!(
+            parse_m3b_color_fourcc(DrmFourcc::Xbgr8888),
+            Ok((LinearColorFormat::Xbgr8888, true))
+        );
+        assert_eq!(
+            parse_m3b_color_fourcc(DrmFourcc::Rgba8888),
             Err(RendererError::UnsupportedFormat)
         );
         assert_eq!(parse_m3b_color_fourcc(DrmFourcc::Nv12), Err(RendererError::UnsupportedFormat));
@@ -2061,7 +2071,7 @@ mod tests {
         );
 
         // Invalid SHM / RGBA uploads.
-        for bad_fourcc in [DrmFourcc::Abgr8888, DrmFourcc::Nv12, DrmFourcc::P010] {
+        for bad_fourcc in [DrmFourcc::Rgba8888, DrmFourcc::Nv12, DrmFourcc::P010] {
             let img = ShmImage {
                 bytes: &[0u8; 64],
                 width: 4,

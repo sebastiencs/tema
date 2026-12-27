@@ -29,6 +29,7 @@ pub enum LinearColorFormat {
     Argb8888,
     Xrgb8888,
     Abgr8888,
+    Xbgr8888,
     Argb2101010,
     Xrgb2101010,
     Abgr2101010,
@@ -43,6 +44,7 @@ impl LinearColorFormat {
             DrmFourcc::Argb8888 => Some(Self::Argb8888),
             DrmFourcc::Xrgb8888 => Some(Self::Xrgb8888),
             DrmFourcc::Abgr8888 => Some(Self::Abgr8888),
+            DrmFourcc::Xbgr8888 => Some(Self::Xbgr8888),
             DrmFourcc::Argb2101010 => Some(Self::Argb2101010),
             DrmFourcc::Xrgb2101010 => Some(Self::Xrgb2101010),
             DrmFourcc::Abgr2101010 => Some(Self::Abgr2101010),
@@ -58,6 +60,7 @@ impl LinearColorFormat {
             Self::Argb8888
             | Self::Xrgb8888
             | Self::Abgr8888
+            | Self::Xbgr8888
             | Self::Argb2101010
             | Self::Xrgb2101010
             | Self::Abgr2101010
@@ -179,6 +182,7 @@ fn cb_color_format_regs(format: LinearColorFormat) -> (u32, u32) {
         LinearColorFormat::Argb8888 => (0x0002_880A, 0),
         LinearColorFormat::Xrgb8888 => (0x0002_880A, 1 << 2),
         LinearColorFormat::Abgr8888 => (0x0002_800A, 0),
+        LinearColorFormat::Xbgr8888 => (0x0002_800A, 1 << 2),
         LinearColorFormat::Argb2101010 => (0x0002_8809, 0),
         LinearColorFormat::Xrgb2101010 => (0x0002_8809, 1 << 2),
         LinearColorFormat::Abgr2101010 => (0x0002_8009, 0),
@@ -193,6 +197,7 @@ fn sq_img_format_regs(format: LinearTexFormat) -> (u32, u32) {
         LinearTexFormat::Color(LinearColorFormat::Argb8888) => (42, 0xF2E),
         LinearTexFormat::Color(LinearColorFormat::Xrgb8888) => (42, 0x32E),
         LinearTexFormat::Color(LinearColorFormat::Abgr8888) => (42, 0xFAC),
+        LinearTexFormat::Color(LinearColorFormat::Xbgr8888) => (42, 0x3AC),
         LinearTexFormat::Color(LinearColorFormat::Argb2101010) => (36, 0xF2E),
         LinearTexFormat::Color(LinearColorFormat::Xrgb2101010) => (36, 0x32E),
         LinearTexFormat::Color(LinearColorFormat::Abgr2101010) => (36, 0xFAC),
@@ -451,6 +456,8 @@ pub fn gfx11_sample_modifiers(fourcc: DrmFourcc, pipe_xor_bits: u8, packers: u8)
     match fourcc {
         DrmFourcc::Argb8888
         | DrmFourcc::Xrgb8888
+        | DrmFourcc::Abgr8888
+        | DrmFourcc::Xbgr8888
         | DrmFourcc::Argb2101010
         | DrmFourcc::Xrgb2101010
         | DrmFourcc::Abgr2101010
@@ -673,6 +680,7 @@ mod tests {
             (DrmFourcc::Argb8888, LinearColorFormat::Argb8888, 4),
             (DrmFourcc::Xrgb8888, LinearColorFormat::Xrgb8888, 4),
             (DrmFourcc::Abgr8888, LinearColorFormat::Abgr8888, 4),
+            (DrmFourcc::Xbgr8888, LinearColorFormat::Xbgr8888, 4),
             (DrmFourcc::Argb2101010, LinearColorFormat::Argb2101010, 4),
             (DrmFourcc::Xrgb2101010, LinearColorFormat::Xrgb2101010, 4),
             (DrmFourcc::Abgr2101010, LinearColorFormat::Abgr2101010, 4),
@@ -701,6 +709,7 @@ mod tests {
             (LinearColorFormat::Argb8888, 0x0002_880Au32, 0u32, 4u32, true, 42u32, 0xF2Eu32),
             (LinearColorFormat::Xrgb8888, 0x0002_880A, 1 << 2, 4, true, 42, 0x32E),
             (LinearColorFormat::Abgr8888, 0x0002_800A, 0, 4, true, 42, 0xFAC),
+            (LinearColorFormat::Xbgr8888, 0x0002_800A, 1 << 2, 4, true, 42, 0x3AC),
             (LinearColorFormat::Argb2101010, 0x0002_8809, 0, 4, true, 36, 0xF2E),
             (LinearColorFormat::Xrgb2101010, 0x0002_8809, 1 << 2, 4, true, 36, 0x32E),
             (LinearColorFormat::Abgr2101010, 0x0002_8009, 0, 4, true, 36, 0xFAC),
@@ -953,6 +962,8 @@ mod tests {
         assert_eq!(sample_argb.last().copied(), Some(0));
         assert_eq!(sample_argb[0], 0x0200_0000_28a6_7f04);
         assert_eq!(sample_argb[4], 0x0200_0000_28a6_7b04);
+        assert_eq!(gfx11_sample_modifiers(DrmFourcc::Abgr8888, 5, 5), sample_argb);
+        assert_eq!(gfx11_sample_modifiers(DrmFourcc::Xbgr8888, 5, 5), sample_argb);
 
         let sample_4pipes = gfx11_sample_modifiers(DrmFourcc::Argb8888, 4, 4);
         assert_eq!(
