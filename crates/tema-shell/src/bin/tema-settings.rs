@@ -27,7 +27,7 @@ use tema_shell::{
     bluetooth::BluetoothCommand,
     config::{
         self, ConfigWatcher, GeoCoord, NotificationAppMode, NotificationAppRule, ShellConfig,
-        TextRenderingMode,
+        TextRenderingMode, WallpaperMode,
     },
     ctl::{default_ctl_socket_path, send_ctl_request, CtlReply, CtlRequest},
     dbus::{
@@ -410,6 +410,12 @@ fn apply_shell_action(
                 return false;
             }
             ShellSettingsPatch { theme_preset: Some(preset), ..Default::default() }
+        }
+        SettingsAction::ResetWallpaperDefault => {
+            if config.wallpaper == WallpaperMode::for_preset(config.theme.preset) {
+                return false;
+            }
+            ShellSettingsPatch { wallpaper: Some(None), ..Default::default() }
         }
         SettingsAction::SetAnimationStyle(style) => {
             if config.animations.style == style {
@@ -1009,13 +1015,25 @@ fn apply_shell_action(
         | SettingsAction::RefreshSharing
         | SettingsAction::ToggleSharingService { .. }
         | SettingsAction::ToggleDropdown(_)
-        | SettingsAction::CloseDropdown => return false,
+        | SettingsAction::CloseDropdown
+        | SettingsAction::PickWallpaperImage
+        | SettingsAction::PickWallpaperDirectory => return false,
     };
 
+    apply_shell_patch(&patch, config, config_path, unified, status)
+}
+
+fn apply_shell_patch(
+    patch: &ShellSettingsPatch,
+    config: &mut ShellConfig,
+    config_path: &Path,
+    unified: bool,
+    status: &mut SettingsStatus,
+) -> bool {
     let edit_res = if unified {
-        edit_unified_shell_config_file(config_path, &patch)
+        edit_unified_shell_config_file(config_path, patch)
     } else {
-        edit_shell_config_file(config_path, &patch)
+        edit_shell_config_file(config_path, patch)
     };
     match edit_res {
         Ok(updated) => {
@@ -1383,6 +1401,9 @@ fn apply_compositor_action(
         | SettingsAction::CloseWindow
         | SettingsAction::DragWindow
         | SettingsAction::SetThemePreset(_)
+        | SettingsAction::PickWallpaperImage
+        | SettingsAction::PickWallpaperDirectory
+        | SettingsAction::ResetWallpaperDefault
         | SettingsAction::SetAnimationStyle(_)
         | SettingsAction::SetBarPosition(_)
         | SettingsAction::SetBarHeight(_)
@@ -2728,6 +2749,129 @@ fn handle_firewall_action(
         }
     }
 }
+fn percent_decode_file_uri(uri: &str) -> Option<PathBuf> {
+    let raw = uri.strip_prefix("file://")?;
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    Some(PathBuf::from(decoded))
+}
+
+fn pick_wallpaper_via_portal(directory: bool) -> Result<Option<WallpaperMode>, String> {
+    use {
+        futures_lite::StreamExt,
+        std::collections::HashMap,
+        zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant},
+    };
+
+    zbus::block_on(async {
+        let conn = Connection::session()
+            .await
+            .map_err(|e| format!("D-Bus session connect failed: {e}"))?;
+        let token = format!(
+            "tema_settings_wp_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let sender = conn
+            .unique_name()
+            .ok_or_else(|| "missing D-Bus unique name".to_string())?
+            .as_str()
+            .trim_start_matches(':')
+            .replace('.', "_");
+        let req_path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
+
+        let req_proxy = Proxy::new(
+            &conn,
+            "org.freedesktop.portal.Desktop",
+            req_path.as_str(),
+            "org.freedesktop.portal.Request",
+        )
+        .await
+        .map_err(|e| format!("FileChooser request proxy failed: {e}"))?;
+        let mut responses = req_proxy
+            .receive_signal("Response")
+            .await
+            .map_err(|e| format!("FileChooser Response signal subscribe failed: {e}"))?;
+
+        let chooser = Proxy::new(
+            &conn,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.FileChooser",
+        )
+        .await
+        .map_err(|e| format!("FileChooser portal unavailable: {e}"))?;
+
+        let mut opts: HashMap<&str, Variant<'_>> = HashMap::new();
+        opts.insert("handle_token", Variant::from(token.as_str()));
+        opts.insert("modal", Variant::from(true));
+        if directory {
+            opts.insert("directory", Variant::from(true));
+        }
+
+        let title = if directory { "Choose Wallpaper Folder" } else { "Choose Wallpaper Image" };
+        let _handle: OwnedObjectPath = chooser
+            .call("OpenFile", &("", title, opts))
+            .await
+            .map_err(|e| format!("FileChooser.OpenFile failed: {e}"))?;
+
+        let Some(msg) = responses.next().await else {
+            return Ok(None);
+        };
+        let (code, results): (u32, HashMap<String, OwnedVariant>) = msg
+            .body()
+            .deserialize()
+            .map_err(|e| format!("FileChooser Response parse failed: {e}"))?;
+        if code != 0 {
+            return Ok(None);
+        }
+        let uris: Vec<String> = results
+            .get("uris")
+            .and_then(|v| Vec::<String>::try_from(v.clone()).ok())
+            .unwrap_or_default();
+        let Some(first) = uris.first() else {
+            return Ok(None);
+        };
+        let path = percent_decode_file_uri(first)
+            .ok_or_else(|| format!("Unsupported file URI: {first}"))?;
+        Ok(Some(if directory {
+            WallpaperMode::Directory(path)
+        } else {
+            WallpaperMode::Image(path)
+        }))
+    })
+}
+
+fn spawn_wallpaper_picker(
+    directory: bool,
+    tx: mpsc::Sender<Result<Option<WallpaperMode>, String>>,
+) {
+    let _ = thread::Builder::new()
+        .name("tema-settings-wp-picker".into())
+        .spawn(move || {
+            let res = pick_wallpaper_via_portal(directory);
+            let _ = tx.send(res);
+        });
+}
+
 fn handle_launch_ime_config(tool: &str, window: &mut WindowState) {
     if !matches!(tool, "fcitx5-configtool" | "ibus-setup") {
         window.status = SettingsStatus {
@@ -3032,10 +3176,13 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     let mut last_spinner_tick = Instant::now();
     let mut spinner_frame: u8 = 0;
     let mut wifi_scan_deadline: Option<Instant> = None;
+    let mut last_wifi_connect_poll = Instant::now();
     let mut last_printer_jobs_poll = Instant::now();
     let (weather_search_tx, weather_search_rx) =
         mpsc::channel::<(u64, Result<Vec<GeoSearchResult>, String>)>();
     let mut weather_search_seq: u64 = 0;
+    let (wallpaper_pick_tx, wallpaper_pick_rx) =
+        mpsc::channel::<Result<Option<WallpaperMode>, String>>();
     let loop_result: Result<(), String> = 'main_loop: loop {
         if !RUNNING.load(Ordering::SeqCst) {
             break 'main_loop Ok(());
@@ -3092,7 +3239,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
 
         let now = Instant::now();
         let scanning_active = (window.view.active_page() == SettingsPage::Wifi
-            && dbus_snap.wifi.scanning)
+            && (dbus_snap.wifi.scanning || dbus_snap.wifi.connecting_ssid.is_some()))
             || (window.view.active_page() == SettingsPage::Bluetooth
                 && dbus_snap.bluetooth.discovering)
             || (window.view.active_page() == SettingsPage::Printers
@@ -3128,6 +3275,13 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             last_spinner_tick = now;
             window.dirty = true;
             window.layout_dirty = true;
+        }
+        if window.view.active_page() == SettingsPage::Wifi
+            && dbus_snap.wifi.connecting_ssid.is_some()
+            && now.saturating_duration_since(last_wifi_connect_poll) >= Duration::from_millis(500)
+        {
+            dbus.send_network(NetworkCommand::Refresh);
+            last_wifi_connect_poll = now;
         }
         if let Some(deadline) = wifi_scan_deadline {
             if now >= deadline {
@@ -3175,6 +3329,30 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 window.view.set_weather_search_results(res);
                 window.dirty = true;
                 window.layout_dirty = true;
+            }
+        }
+
+        while let Ok(res) = wallpaper_pick_rx.try_recv() {
+            match res {
+                Ok(Some(mode)) => {
+                    let patch =
+                        ShellSettingsPatch { wallpaper: Some(Some(mode)), ..Default::default() };
+                    apply_shell_patch(
+                        &patch,
+                        &mut config,
+                        &opts.config_path,
+                        is_unified_config_path(&opts.config_path, &opts.tema_config_path),
+                        &mut window.status,
+                    );
+                    window.dirty = true;
+                    window.layout_dirty = true;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    window.status = SettingsStatus { message: Some(err), is_error: true };
+                    window.dirty = true;
+                    window.layout_dirty = true;
+                }
             }
         }
 
@@ -3534,6 +3712,12 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 window.layout_dirty = true;
                             }
                             match action {
+                                SettingsAction::PickWallpaperImage => {
+                                    spawn_wallpaper_picker(false, wallpaper_pick_tx.clone());
+                                }
+                                SettingsAction::PickWallpaperDirectory => {
+                                    spawn_wallpaper_picker(true, wallpaper_pick_tx.clone());
+                                }
                                 SettingsAction::SelectPage(page) => {
                                     let prev = window.view.active_page();
                                     window.view.set_active_page(page);

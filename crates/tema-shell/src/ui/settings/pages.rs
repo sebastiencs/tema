@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, LengthPercentage,
-    Size, Style,
+    LengthPercentageAuto, Size, Style,
 };
 
 use crate::{
@@ -10,7 +10,7 @@ use crate::{
     audio::AudioState,
     config::{
         AnimationStyle, BarPosition, LauncherLayout, ShellConfig, SwitcherAnimation, SwitcherStyle,
-        ThemePreset,
+        ThemePreset, WallpaperMode,
     },
     dbus::DbusSnapshot,
     ddc::DdcSnapshot,
@@ -19,9 +19,9 @@ use crate::{
 
 use super::{
     widgets::{
-        card_row, grouped_card, kv_row, row_with_control, section_group, section_header_row,
-        segmented_pills, select_row, setting_header, slider_block, text_node, theme_swatch_card,
-        toggle_switch,
+        card_row, ghost_button, grouped_card, growing_column, kv_row, pill_button,
+        row_with_control, section_group, section_header_row, segmented_pills, select_row,
+        setting_header, slider_block, text_node, theme_swatch_card, toggle_switch,
     },
     CompositorUiData, DesktopUiData, DropdownId, DropdownOption, DropdownRegistry, HoverTarget,
     SettingsAction, SettingsPage, SettingsSlider, BAR_HEIGHT_MAX, BAR_HEIGHT_MIN, BAR_RADIUS_MAX,
@@ -222,6 +222,88 @@ pub(super) fn build_page_content_with_options(
                 s,
             );
 
+            let is_theme_default_wp =
+                config.wallpaper == WallpaperMode::for_preset(config.theme.preset);
+            let (wp_title, wp_sub) = if is_theme_default_wp {
+                ("Theme Default", "Follows the active theme preset gradient".to_string())
+            } else {
+                match &config.wallpaper {
+                    WallpaperMode::Image(path) => ("Custom Image", path.display().to_string()),
+                    WallpaperMode::Directory(path) => {
+                        ("Wallpaper Folder", path.display().to_string())
+                    }
+                    WallpaperMode::Gradient(_) => {
+                        ("Custom Gradient", "Configured in config.kdl".to_string())
+                    }
+                }
+            };
+            let mut wp_controls = vec![
+                pill_button(
+                    theme,
+                    "Image...",
+                    false,
+                    Some(SettingsAction::PickWallpaperImage),
+                    hovered,
+                    s,
+                    border_w,
+                    &mut next_hit_id,
+                    hits,
+                ),
+                pill_button(
+                    theme,
+                    "Folder...",
+                    false,
+                    Some(SettingsAction::PickWallpaperDirectory),
+                    hovered,
+                    s,
+                    border_w,
+                    &mut next_hit_id,
+                    hits,
+                ),
+            ];
+            if !is_theme_default_wp {
+                wp_controls.push(ghost_button(
+                    theme,
+                    "Reset",
+                    false,
+                    Some(SettingsAction::ResetWallpaperDefault),
+                    hovered,
+                    s,
+                    &mut next_hit_id,
+                    hits,
+                ));
+            }
+            let wp_controls_row = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    flex_shrink: 0.0,
+                    gap: Size {
+                        width: LengthPercentage::length(8.0 * s),
+                        height: LengthPercentage::ZERO,
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(wp_controls),
+            };
+            let mut wp_sub_node = text_node(&wp_sub, theme, 11.5 * s, false, theme.muted);
+            wp_sub_node.style.max_size = Size {
+                width: LengthPercentageAuto::length(340.0 * s),
+                height: LengthPercentageAuto::auto(),
+            };
+            let wp_left = growing_column(
+                vec![text_node(wp_title, theme, 13.0 * s, true, theme.text), wp_sub_node],
+                3.0 * s,
+            );
+            let wallpaper_section = section_group(
+                section_header_row(theme, "Wallpaper", None, s),
+                grouped_card(theme, vec![card_row(vec![wp_left, wp_controls_row], s)], s, border_w),
+                s,
+            );
+
             let anim_pills = segmented_pills(
                 theme,
                 &[
@@ -289,7 +371,7 @@ pub(super) fn build_page_content_with_options(
                 s,
             );
 
-            vec![theme_section, motion_section]
+            vec![theme_section, wallpaper_section, motion_section]
         }
         SettingsPage::Bar => {
             let pos_pills = segmented_pills(

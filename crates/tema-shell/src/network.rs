@@ -39,8 +39,55 @@ pub const NM_DEVICE_TYPE_ETHERNET: u32 = 1;
 /// NetworkManager `DeviceType` value for Wi-Fi devices (`NM_DEVICE_TYPE_WIFI`).
 pub const NM_DEVICE_TYPE_WIFI: u32 = 2;
 
-/// NetworkManager `DeviceState` value for activated devices (`NM_DEVICE_STATE_ACTIVATED`).
+/// NetworkManager `DeviceState` values (`NMDeviceState`).
+pub const NM_DEVICE_STATE_DISCONNECTED: u32 = 30;
+pub const NM_DEVICE_STATE_PREPARE: u32 = 40;
+pub const NM_DEVICE_STATE_CONFIG: u32 = 50;
+pub const NM_DEVICE_STATE_NEED_AUTH: u32 = 60;
+pub const NM_DEVICE_STATE_IP_CONFIG: u32 = 70;
+pub const NM_DEVICE_STATE_IP_CHECK: u32 = 80;
+pub const NM_DEVICE_STATE_SECONDARIES: u32 = 90;
 pub const NM_DEVICE_STATE_ACTIVATED: u32 = 100;
+pub const NM_DEVICE_STATE_DEACTIVATING: u32 = 110;
+pub const NM_DEVICE_STATE_FAILED: u32 = 120;
+
+/// Live connection progress stage reported by NetworkManager for a Wi-Fi device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WifiConnectionStage {
+    Connecting,
+    Preparing,
+    Configuring,
+    Authenticating,
+    ObtainingIp,
+    CheckingIp,
+}
+
+impl WifiConnectionStage {
+    /// Map a NetworkManager `NMDeviceState` value to an in-progress connection stage.
+    pub fn from_nm_device_state(state: u32) -> Option<Self> {
+        match state {
+            NM_DEVICE_STATE_PREPARE => Some(Self::Preparing),
+            NM_DEVICE_STATE_CONFIG => Some(Self::Configuring),
+            NM_DEVICE_STATE_NEED_AUTH => Some(Self::Authenticating),
+            NM_DEVICE_STATE_IP_CONFIG => Some(Self::ObtainingIp),
+            NM_DEVICE_STATE_IP_CHECK => Some(Self::CheckingIp),
+            NM_DEVICE_STATE_SECONDARIES => Some(Self::Connecting),
+            _ => None,
+        }
+    }
+
+    /// Human-readable status label for UI progress pills and subtitles.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "Connecting…",
+            Self::Preparing => "Preparing…",
+            Self::Configuring => "Configuring…",
+            Self::Authenticating => "Authenticating…",
+            Self::ObtainingIp => "Obtaining IP…",
+            Self::CheckingIp => "Checking IP…",
+        }
+    }
+}
 
 /// NetworkManager IP4Config D-Bus interface name.
 pub const NM_IP4CONFIG_IFACE: &str = "org.freedesktop.NetworkManager.IP4Config";
@@ -217,6 +264,8 @@ pub struct WifiState {
     pub saved_ssids: Vec<String>,
     pub access_points: Vec<WifiAccessPoint>,
     pub scanning: bool,
+    pub connecting_ssid: Option<String>,
+    pub connecting_stage: Option<WifiConnectionStage>,
     pub last_error: Option<String>,
     pub active_details: Option<ActiveNetworkDetails>,
     pub wired: WiredState,

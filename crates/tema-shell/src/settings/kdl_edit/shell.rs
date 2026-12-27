@@ -6,7 +6,7 @@ use crate::config::{
     AnimationStyle, BarPosition, CriticalBatteryAction, GeoCoord, LauncherLayout, LidCloseAction,
     LockScreenNotificationMode, NotificationAppMode, NotificationAppRule, NotificationMonitor,
     NotificationPosition, NotificationSoundPreset, SwitcherAnimation, SwitcherStyle,
-    TemperatureUnit, ThemePreset, WindSpeedUnit,
+    TemperatureUnit, ThemePreset, WallpaperMode, WindSpeedUnit,
 };
 
 use super::{
@@ -21,6 +21,7 @@ use super::{
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShellSettingsPatch {
     pub theme_preset: Option<ThemePreset>,
+    pub wallpaper: Option<Option<WallpaperMode>>,
     pub bar_position: Option<BarPosition>,
     pub bar_height: Option<u32>,
     pub bar_radius: Option<u32>,
@@ -363,6 +364,7 @@ fn shell_patch_has_weather(patch: &ShellSettingsPatch) -> bool {
 
 fn shell_patch_has_upserts(patch: &ShellSettingsPatch) -> bool {
     patch.theme_preset.is_some()
+        || matches!(patch.wallpaper, Some(Some(_)))
         || patch.bar_position.is_some()
         || patch.bar_height.is_some()
         || patch.bar_radius.is_some()
@@ -580,6 +582,36 @@ fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, i
     if let Some(preset) = patch.theme_preset {
         let node = find_or_append_top_node(doc, "theme", indent);
         upsert_property(node, "preset", KdlValue::String(theme_preset_str(preset).into()));
+    }
+
+    if let Some(wallpaper_opt) = &patch.wallpaper {
+        match wallpaper_opt {
+            None => {
+                doc.nodes_mut()
+                    .retain(|n| !n.name().value().eq_ignore_ascii_case("wallpaper"));
+            }
+            Some(WallpaperMode::Image(path)) => {
+                let node = find_or_append_top_node(doc, "wallpaper", indent);
+                node.clear_children();
+                upsert_property(node, "mode", KdlValue::String("image".into()));
+                upsert_property(
+                    node,
+                    "path",
+                    KdlValue::String(path.to_string_lossy().into_owned()),
+                );
+            }
+            Some(WallpaperMode::Directory(path)) => {
+                let node = find_or_append_top_node(doc, "wallpaper", indent);
+                node.clear_children();
+                upsert_property(node, "mode", KdlValue::String("directory".into()));
+                upsert_property(
+                    node,
+                    "path",
+                    KdlValue::String(path.to_string_lossy().into_owned()),
+                );
+            }
+            Some(WallpaperMode::Gradient(_)) => {}
+        }
     }
 
     if patch.bar_position.is_some() || patch.bar_height.is_some() || patch.bar_radius.is_some() {

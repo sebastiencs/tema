@@ -7,7 +7,7 @@ use taffy::{
 
 use crate::{
     config::ThemeConfig,
-    network::WifiState,
+    network::{WifiConnectionStage, WifiState},
     ui::layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
     vpn::{
         MullvadConnectionState, MullvadCountry, MullvadQuantumMode, TailscaleBackendState,
@@ -27,8 +27,9 @@ use super::{
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-pub(super) fn scanning_indicator(
+pub(super) fn spinner_pill(
     theme: &ThemeConfig,
+    label: &str,
     spinner_frame: u8,
     s: f32,
     border_w: f32,
@@ -63,9 +64,18 @@ pub(super) fn scanning_indicator(
         hit_id: None,
         content: UiContent::Container(vec![
             mono_text_node(glyph, theme, 11.5 * s, true, theme.highlight),
-            text_node("Scanning…", theme, 11.0 * s, true, theme.highlight),
+            text_node(label, theme, 11.0 * s, true, theme.highlight),
         ]),
     }
+}
+
+pub(super) fn scanning_indicator(
+    theme: &ThemeConfig,
+    spinner_frame: u8,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    spinner_pill(theme, "Scanning…", spinner_frame, s, border_w)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -73,6 +83,7 @@ pub(super) fn build_wifi_ap_rows(
     theme: &ThemeConfig,
     wifi: &WifiState,
     hovered: Option<&HoverTarget>,
+    spinner_frame: u8,
     s: f32,
     border_w: f32,
     next_hit_id: &mut u64,
@@ -97,7 +108,13 @@ pub(super) fn build_wifi_ap_rows(
         );
 
         let mut controls = Vec::new();
-        if ap.active {
+        let is_connecting_this = wifi.connecting_ssid.as_deref() == Some(ap.ssid.as_str());
+        if is_connecting_this {
+            let stage = wifi
+                .connecting_stage
+                .unwrap_or(WifiConnectionStage::Connecting);
+            controls.push(spinner_pill(theme, stage.label(), spinner_frame, s, border_w));
+        } else if ap.active {
             controls.push(status_pill(
                 theme,
                 "Connected",
@@ -119,15 +136,20 @@ pub(super) fn build_wifi_ap_rows(
                 hits,
             ));
         } else {
-            controls.push(pill_button(
-                theme,
-                "Connect",
-                false,
+            let action = if wifi.connecting_ssid.is_some() {
+                None
+            } else {
                 Some(SettingsAction::ConnectWifi {
                     ssid: ap.ssid.clone(),
                     secured: ap.secured,
                     saved: ap.saved,
-                }),
+                })
+            };
+            controls.push(pill_button(
+                theme,
+                "Connect",
+                false,
+                action,
                 hovered,
                 s,
                 border_w,
@@ -159,12 +181,14 @@ pub(super) fn build_wifi_ap_list_node(
     theme: &ThemeConfig,
     wifi: &WifiState,
     hovered: Option<&HoverTarget>,
+    spinner_frame: u8,
     s: f32,
     border_w: f32,
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> UiNode {
-    let rows = build_wifi_ap_rows(theme, wifi, hovered, s, border_w, next_hit_id, hits);
+    let rows =
+        build_wifi_ap_rows(theme, wifi, hovered, spinner_frame, s, border_w, next_hit_id, hits);
     let mut children = Vec::with_capacity(rows.len().saturating_mul(2));
     for (idx, row) in rows.into_iter().enumerate() {
         if idx > 0 {
@@ -223,6 +247,11 @@ pub(super) fn build_wifi_page(
     } else {
         let status_subtitle = if !wifi.enabled {
             "Wi-Fi is turned off".to_string()
+        } else if let Some(ssid) = &wifi.connecting_ssid {
+            let stage = wifi
+                .connecting_stage
+                .unwrap_or(WifiConnectionStage::Connecting);
+            format!("{} {ssid}", stage.label())
         } else if let Some(ssid) = &wifi.active_ssid {
             format!("Connected to {ssid}")
         } else {
@@ -324,7 +353,16 @@ pub(super) fn build_wifi_page(
                 content: UiContent::Container(Vec::new()),
             });
         } else {
-            net_rows = build_wifi_ap_rows(theme, wifi, hovered, s, border_w, next_hit_id, hits);
+            net_rows = build_wifi_ap_rows(
+                theme,
+                wifi,
+                hovered,
+                spinner_frame,
+                s,
+                border_w,
+                next_hit_id,
+                hits,
+            );
         }
 
         cards.push(section_group(

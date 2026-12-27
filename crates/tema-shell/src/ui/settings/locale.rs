@@ -19,14 +19,270 @@ use super::{
     DropdownId, DropdownOption, DropdownRegistry, HoverTarget, LocaleCategory, SettingsAction,
 };
 
+struct FormatPreset {
+    label: &'static str,
+    example: &'static str,
+    candidates: &'static [&'static str],
+}
+
+const TIME_PRESETS: &[FormatPreset] = &[
+    FormatPreset {
+        label: "ISO 8601",
+        example: "2026-12-27 23:45",
+        candidates: &["en_DK.UTF-8", "sv_SE.UTF-8", "en_CA.UTF-8", "lt_LT.UTF-8"],
+    },
+    FormatPreset {
+        label: "European (24h)",
+        example: "27/12/2026 23:45",
+        candidates: &["fr_FR.UTF-8", "en_GB.UTF-8", "es_ES.UTF-8", "it_IT.UTF-8", "nl_NL.UTF-8"],
+    },
+    FormatPreset {
+        label: "US (12h)",
+        example: "12/27/2026 11:45 PM",
+        candidates: &["en_US.UTF-8"],
+    },
+    FormatPreset {
+        label: "German (24h)",
+        example: "27.12.2026 23:45",
+        candidates: &["de_DE.UTF-8", "de_AT.UTF-8", "de_CH.UTF-8"],
+    },
+    FormatPreset {
+        label: "Japanese",
+        example: "2026年12月27日 23:45",
+        candidates: &["ja_JP.UTF-8"],
+    },
+];
+
+const NUMERIC_PRESETS: &[FormatPreset] = &[
+    FormatPreset {
+        label: "1,234.56",
+        example: "US / UK",
+        candidates: &["en_US.UTF-8", "en_GB.UTF-8", "en_CA.UTF-8", "en_AU.UTF-8"],
+    },
+    FormatPreset {
+        label: "1 234,56",
+        example: "France / ISO",
+        candidates: &["fr_FR.UTF-8", "sv_SE.UTF-8", "fi_FI.UTF-8", "pl_PL.UTF-8"],
+    },
+    FormatPreset {
+        label: "1.234,56",
+        example: "Germany / Europe",
+        candidates: &["de_DE.UTF-8", "es_ES.UTF-8", "it_IT.UTF-8", "nl_NL.UTF-8"],
+    },
+    FormatPreset {
+        label: "1'234.56",
+        example: "Switzerland",
+        candidates: &["de_CH.UTF-8", "fr_CH.UTF-8", "it_CH.UTF-8"],
+    },
+];
+
+const MONETARY_PRESETS: &[FormatPreset] = &[
+    FormatPreset {
+        label: "Euro (€)",
+        example: "1 234,56 €",
+        candidates: &[
+            "fr_FR.UTF-8",
+            "de_DE.UTF-8",
+            "en_IE.UTF-8",
+            "es_ES.UTF-8",
+            "it_IT.UTF-8",
+            "nl_NL.UTF-8",
+        ],
+    },
+    FormatPreset {
+        label: "US Dollar ($)",
+        example: "$1,234.56",
+        candidates: &["en_US.UTF-8"],
+    },
+    FormatPreset {
+        label: "British Pound (£)",
+        example: "£1,234.56",
+        candidates: &["en_GB.UTF-8"],
+    },
+    FormatPreset {
+        label: "Swiss Franc (CHF)",
+        example: "CHF 1'234.56",
+        candidates: &["fr_CH.UTF-8", "de_CH.UTF-8"],
+    },
+    FormatPreset {
+        label: "Canadian Dollar (CA$)",
+        example: "$1,234.56",
+        candidates: &["en_CA.UTF-8", "fr_CA.UTF-8"],
+    },
+    FormatPreset {
+        label: "Japanese Yen (¥)",
+        example: "¥1,235",
+        candidates: &["ja_JP.UTF-8"],
+    },
+    FormatPreset {
+        label: "Australian Dollar (A$)",
+        example: "$1,234.56",
+        candidates: &["en_AU.UTF-8"],
+    },
+];
+
+fn language_name(code: &str) -> Option<&'static str> {
+    match code {
+        "ar" => Some("Arabic"),
+        "bg" => Some("Bulgarian"),
+        "ca" => Some("Catalan"),
+        "cs" => Some("Czech"),
+        "da" => Some("Danish"),
+        "de" => Some("German"),
+        "el" => Some("Greek"),
+        "en" => Some("English"),
+        "es" => Some("Spanish"),
+        "et" => Some("Estonian"),
+        "eu" => Some("Basque"),
+        "fa" => Some("Persian"),
+        "fi" => Some("Finnish"),
+        "fr" => Some("French"),
+        "ga" => Some("Irish"),
+        "he" => Some("Hebrew"),
+        "hi" => Some("Hindi"),
+        "hr" => Some("Croatian"),
+        "hu" => Some("Hungarian"),
+        "id" => Some("Indonesian"),
+        "is" => Some("Icelandic"),
+        "it" => Some("Italian"),
+        "ja" => Some("Japanese"),
+        "ko" => Some("Korean"),
+        "lt" => Some("Lithuanian"),
+        "lv" => Some("Latvian"),
+        "ms" => Some("Malay"),
+        "nb" | "no" => Some("Norwegian"),
+        "nl" => Some("Dutch"),
+        "pl" => Some("Polish"),
+        "pt" => Some("Portuguese"),
+        "ro" => Some("Romanian"),
+        "ru" => Some("Russian"),
+        "sk" => Some("Slovak"),
+        "sl" => Some("Slovenian"),
+        "sr" => Some("Serbian"),
+        "sv" => Some("Swedish"),
+        "th" => Some("Thai"),
+        "tr" => Some("Turkish"),
+        "uk" => Some("Ukrainian"),
+        "vi" => Some("Vietnamese"),
+        "zh" => Some("Chinese"),
+        _ => None,
+    }
+}
+
+fn region_name(code: &str) -> Option<&'static str> {
+    match code {
+        "AE" => Some("UAE"),
+        "AR" => Some("Argentina"),
+        "AT" => Some("Austria"),
+        "AU" => Some("Australia"),
+        "BE" => Some("Belgium"),
+        "BG" => Some("Bulgaria"),
+        "BR" => Some("Brazil"),
+        "CA" => Some("Canada"),
+        "CH" => Some("Switzerland"),
+        "CL" => Some("Chile"),
+        "CN" => Some("China"),
+        "CO" => Some("Colombia"),
+        "CZ" => Some("Czechia"),
+        "DE" => Some("Germany"),
+        "DK" => Some("Denmark"),
+        "EE" => Some("Estonia"),
+        "EG" => Some("Egypt"),
+        "ES" => Some("Spain"),
+        "FI" => Some("Finland"),
+        "FR" => Some("France"),
+        "GB" => Some("United Kingdom"),
+        "GR" => Some("Greece"),
+        "HK" => Some("Hong Kong"),
+        "HR" => Some("Croatia"),
+        "HU" => Some("Hungary"),
+        "ID" => Some("Indonesia"),
+        "IE" => Some("Ireland"),
+        "IL" => Some("Israel"),
+        "IN" => Some("India"),
+        "IS" => Some("Iceland"),
+        "IT" => Some("Italy"),
+        "JP" => Some("Japan"),
+        "KR" => Some("South Korea"),
+        "LT" => Some("Lithuania"),
+        "LU" => Some("Luxembourg"),
+        "LV" => Some("Latvia"),
+        "MX" => Some("Mexico"),
+        "MY" => Some("Malaysia"),
+        "NL" => Some("Netherlands"),
+        "NO" => Some("Norway"),
+        "NZ" => Some("New Zealand"),
+        "PH" => Some("Philippines"),
+        "PL" => Some("Poland"),
+        "PT" => Some("Portugal"),
+        "RO" => Some("Romania"),
+        "RS" => Some("Serbia"),
+        "RU" => Some("Russia"),
+        "SA" => Some("Saudi Arabia"),
+        "SE" => Some("Sweden"),
+        "SG" => Some("Singapore"),
+        "SI" => Some("Slovenia"),
+        "SK" => Some("Slovakia"),
+        "TH" => Some("Thailand"),
+        "TR" => Some("Turkey"),
+        "TW" => Some("Taiwan"),
+        "UA" => Some("Ukraine"),
+        "US" => Some("United States"),
+        "VN" => Some("Vietnam"),
+        "ZA" => Some("South Africa"),
+        _ => None,
+    }
+}
+
+fn format_locale_display_name(loc: &str) -> (String, Option<String>) {
+    let trimmed = loc.trim();
+    if trimmed.eq_ignore_ascii_case("C")
+        || trimmed.eq_ignore_ascii_case("C.UTF-8")
+        || trimmed.eq_ignore_ascii_case("POSIX")
+    {
+        return ("POSIX (Default)".to_string(), Some(trimmed.to_string()));
+    }
+    let (base_with_enc, modifier) = trimmed
+        .split_once('@')
+        .map_or((trimmed, None), |(b, m)| (b, Some(m)));
+    let base = base_with_enc.split('.').next().unwrap_or(base_with_enc);
+    let (lang_code, region_code) = base
+        .split_once('_')
+        .map_or((base, None), |(l, r)| (l, Some(r)));
+    let Some(lang) = language_name(lang_code) else {
+        return (trimmed.to_string(), None);
+    };
+    let mut label = match region_code.and_then(region_name) {
+        Some(region) => format!("{lang} ({region})"),
+        None => match region_code {
+            Some(r) if !r.is_empty() => format!("{lang} ({r})"),
+            _ => lang.to_string(),
+        },
+    };
+    if let Some(m) = modifier.filter(|m| !m.is_empty()) {
+        label.push_str(&format!(" [{m}]"));
+    }
+    (label, Some(trimmed.to_string()))
+}
+
+fn resolve_preset_locale(candidates: &[&str], available: &[String]) -> Option<String> {
+    for candidate in candidates {
+        if let Some(found) = available.iter().find(|l| l.eq_ignore_ascii_case(candidate)) {
+            return Some(found.clone());
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
-fn build_category_row(
+fn build_preset_category_row(
     title: &str,
     subtitle: &str,
     category: LocaleCategory,
     dropdown_id: DropdownId,
     current: Option<&str>,
     available_locales: &[String],
+    presets: &[FormatPreset],
     open_dropdown: Option<DropdownId>,
     hovered: Option<&HoverTarget>,
     theme: &ThemeConfig,
@@ -37,36 +293,53 @@ fn build_category_row(
     dropdowns: &mut DropdownRegistry,
 ) -> UiNode {
     let active_val = current.map(str::trim).filter(|v| !v.is_empty());
-    let current_label = active_val.unwrap_or("Same as Language");
+    let mut current_label: Option<String> = None;
+    let mut matched_preset = false;
 
-    let mut options = Vec::with_capacity(available_locales.len() + 2);
+    let mut options = Vec::with_capacity(presets.len() + 2);
     options.push(DropdownOption {
         label: "Same as Language".to_string(),
         subtitle: None,
         selected: active_val.is_none(),
         action: SettingsAction::SetLocaleCategory { category, value: None },
     });
-    for loc in available_locales {
+
+    for preset in presets {
+        let matches_active =
+            active_val.is_some_and(|v| preset.candidates.iter().any(|c| c.eq_ignore_ascii_case(v)));
+        let Some(locale_val) = resolve_preset_locale(preset.candidates, available_locales)
+            .or_else(|| matches_active.then(|| active_val.unwrap().to_string()))
+        else {
+            continue;
+        };
+        if matches_active {
+            matched_preset = true;
+            current_label = Some(preset.label.to_string());
+        }
         options.push(DropdownOption {
-            label: loc.clone(),
-            subtitle: None,
-            selected: active_val == Some(loc.as_str()),
-            action: SettingsAction::SetLocaleCategory { category, value: Some(loc.clone()) },
+            label: preset.label.to_string(),
+            subtitle: Some(format!("{} ({locale_val})", preset.example)),
+            selected: matches_active,
+            action: SettingsAction::SetLocaleCategory { category, value: Some(locale_val) },
         });
     }
-    if let Some(val) = active_val.filter(|v| !available_locales.iter().any(|l| l == v)) {
+
+    if let Some(val) = active_val.filter(|_| !matched_preset) {
+        let (friendly, sub) = format_locale_display_name(val);
+        current_label = Some(friendly.clone());
         options.push(DropdownOption {
-            label: val.to_string(),
-            subtitle: None,
+            label: friendly,
+            subtitle: sub,
             selected: true,
             action: SettingsAction::SetLocaleCategory { category, value: Some(val.to_string()) },
         });
     }
 
+    let button_label = current_label.as_deref().unwrap_or("Same as Language");
     select_row(
         title,
         Some(subtitle),
-        current_label,
+        button_label,
         dropdown_id,
         options,
         open_dropdown,
@@ -284,30 +557,44 @@ pub(super) fn build_locale_page(
     }
 
     if locale.available {
-        let current_lang = if locale.lang.is_empty() { "Not set" } else { locale.lang.as_str() };
-        let mut lang_options: Vec<DropdownOption> = locale
+        let current_lang_display = if locale.lang.is_empty() {
+            "Not set".to_string()
+        } else {
+            format_locale_display_name(&locale.lang).0
+        };
+        let mut lang_entries: Vec<(bool, String, Option<String>, String)> = locale
             .available_locales
             .iter()
-            .map(|loc| DropdownOption {
-                label: loc.clone(),
-                subtitle: None,
-                selected: locale.lang == *loc,
-                action: SettingsAction::SetLocaleLang(loc.clone()),
+            .map(|loc| {
+                let (label, subtitle) = format_locale_display_name(loc);
+                let is_known = subtitle.is_some();
+                (is_known, label, subtitle, loc.clone())
             })
             .collect();
         if !locale.lang.is_empty() && !locale.available_locales.iter().any(|l| l == &locale.lang) {
-            lang_options.push(DropdownOption {
-                label: locale.lang.clone(),
-                subtitle: None,
-                selected: true,
-                action: SettingsAction::SetLocaleLang(locale.lang.clone()),
-            });
+            let (label, subtitle) = format_locale_display_name(&locale.lang);
+            let is_known = subtitle.is_some();
+            lang_entries.push((is_known, label, subtitle, locale.lang.clone()));
         }
+        lang_entries.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        let lang_options: Vec<DropdownOption> = lang_entries
+            .into_iter()
+            .map(|(_, label, subtitle, loc)| DropdownOption {
+                label,
+                subtitle,
+                selected: locale.lang == loc,
+                action: SettingsAction::SetLocaleLang(loc),
+            })
+            .collect();
 
         let lang_row = select_row(
             "System Language",
             Some("Primary display language for applications and menus"),
-            current_lang,
+            &current_lang_display,
             DropdownId::LocaleLang,
             lang_options,
             open_dropdown,
@@ -319,13 +606,14 @@ pub(super) fn build_locale_page(
             hits,
             dropdowns,
         );
-        let time_row = build_category_row(
+        let time_row = build_preset_category_row(
             "Date & Time",
             "Formatting for dates, times, and calendar conventions",
             LocaleCategory::Time,
             DropdownId::LocaleTime,
             locale.lc_time.as_deref(),
             &locale.available_locales,
+            TIME_PRESETS,
             open_dropdown,
             hovered,
             theme,
@@ -335,13 +623,14 @@ pub(super) fn build_locale_page(
             hits,
             dropdowns,
         );
-        let numeric_row = build_category_row(
+        let numeric_row = build_preset_category_row(
             "Numbers",
             "Decimal separator and digit grouping",
             LocaleCategory::Numeric,
             DropdownId::LocaleNumeric,
             locale.lc_numeric.as_deref(),
             &locale.available_locales,
+            NUMERIC_PRESETS,
             open_dropdown,
             hovered,
             theme,
@@ -351,13 +640,14 @@ pub(super) fn build_locale_page(
             hits,
             dropdowns,
         );
-        let monetary_row = build_category_row(
+        let monetary_row = build_preset_category_row(
             "Currency",
             "Currency symbol and monetary formatting",
             LocaleCategory::Monetary,
             DropdownId::LocaleMonetary,
             locale.lc_monetary.as_deref(),
             &locale.available_locales,
+            MONETARY_PRESETS,
             open_dropdown,
             hovered,
             theme,
@@ -539,7 +829,8 @@ mod tests {
 
         let lang_opts = &dropdowns[&DropdownId::LocaleLang];
         assert!(lang_opts.iter().any(|o| {
-            o.label == "fr_FR.UTF-8"
+            o.label == "French (France)"
+                && o.subtitle.as_deref() == Some("fr_FR.UTF-8")
                 && o.selected
                 && o.action == SettingsAction::SetLocaleLang("fr_FR.UTF-8".to_string())
         }));
@@ -555,7 +846,7 @@ mod tests {
                     }
         }));
         assert!(time_opts.iter().any(|o| {
-            o.label == "de_DE.UTF-8"
+            o.label == "German (24h)"
                 && o.selected
                 && o.action
                     == SettingsAction::SetLocaleCategory {
@@ -596,10 +887,12 @@ mod tests {
             &mut hits2,
         );
         let texts2 = collect_all_texts(&nodes2);
-        assert!(texts2.iter().any(|t| t == "ja_JP.UTF-8"));
-        assert!(dropdowns2[&DropdownId::LocaleLang]
-            .iter()
-            .any(|o| o.label == "ja_JP.UTF-8" && o.selected));
+        assert!(texts2.iter().any(|t| t == "Japanese (Japan)"));
+        assert!(dropdowns2[&DropdownId::LocaleLang].iter().any(|o| {
+            o.label == "Japanese (Japan)"
+                && o.subtitle.as_deref() == Some("ja_JP.UTF-8")
+                && o.selected
+        }));
     }
 
     #[test]

@@ -221,13 +221,32 @@ pub enum WallpaperMode {
     Directory(PathBuf),
 }
 
+impl WallpaperMode {
+    /// Return the default gradient wallpaper harmonized with `preset`.
+    pub fn for_preset(preset: ThemePreset) -> Self {
+        match preset {
+            ThemePreset::ClearNavy => Self::Gradient(vec![
+                Rgba::rgb(0x16, 0x3D, 0x57),
+                Rgba::rgb(0x0E, 0x24, 0x36),
+                Rgba::rgb(0x0A, 0x14, 0x1E),
+            ]),
+            ThemePreset::GraphiteIce => Self::Gradient(vec![
+                Rgba::rgb(0x2A, 0x30, 0x3A),
+                Rgba::rgb(0x1B, 0x1F, 0x26),
+                Rgba::rgb(0x11, 0x13, 0x18),
+            ]),
+            ThemePreset::TokyoNight => Self::Gradient(vec![
+                Rgba::rgb(0x2B, 0x30, 0x56),
+                Rgba::rgb(0x1D, 0x20, 0x38),
+                Rgba::rgb(0x13, 0x14, 0x21),
+            ]),
+        }
+    }
+}
+
 impl Default for WallpaperMode {
     fn default() -> Self {
-        Self::Gradient(vec![
-            Rgba::rgb(0x16, 0x3D, 0x57),
-            Rgba::rgb(0x0E, 0x24, 0x36),
-            Rgba::rgb(0x0A, 0x14, 0x1E),
-        ])
+        Self::for_preset(ThemePreset::ClearNavy)
     }
 }
 
@@ -874,12 +893,16 @@ fn parse_kdl_document(source: &str) -> Result<KdlDocument, ConfigError> {
 }
 
 fn apply_shell_nodes(doc: &KdlDocument, config: &mut ShellConfig) -> Result<(), ConfigError> {
+    let mut has_wallpaper = false;
     for node in doc.nodes() {
         let name = normalize_key(node.name().value());
         match name.as_str() {
             "bar" => parse_bar_node(node, &mut config.bar)?,
             "theme" => parse_theme_node(node, &mut config.theme)?,
-            "wallpaper" => config.wallpaper = parse_wallpaper_node(node)?,
+            "wallpaper" => {
+                config.wallpaper = parse_wallpaper_node(node)?;
+                has_wallpaper = true;
+            }
             "output" => config.outputs.push(parse_output_node(node)?),
             "animations" => parse_animations_node(node, &mut config.animations)?,
             "launcher" => parse_launcher_node(node, &mut config.launcher)?,
@@ -900,6 +923,10 @@ fn apply_shell_nodes(doc: &KdlDocument, config: &mut ShellConfig) -> Result<(), 
                 });
             }
         }
+    }
+
+    if !has_wallpaper {
+        config.wallpaper = WallpaperMode::for_preset(config.theme.preset);
     }
 
     Ok(())
