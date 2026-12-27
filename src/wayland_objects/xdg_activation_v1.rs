@@ -101,10 +101,29 @@ impl WaylandObject for XdgActivationV1 {
                 }
                 let _ = crate::window_switcher::cancel(state, dispatcher);
                 if let Some(workspace_id) = state.root_surface_workspace(focus.surface) {
-                    if state.activate_workspace(workspace_id) {
+                    let switched = state.activate_workspace(workspace_id);
+                    if switched {
                         crate::input::pointer_lock::release_pointer_capture(
                             state, dispatcher, seat,
                         );
+                    }
+                    let target_window = state.window_for_root(focus.surface);
+                    let other_fullscreen: Vec<_> = state
+                        .managed_window_states()
+                        .filter_map(|(candidate, managed)| {
+                            (managed.workspace_id == workspace_id
+                                && managed.fullscreen
+                                && Some(candidate) != target_window)
+                                .then_some(candidate)
+                        })
+                        .collect();
+                    let mut exited_fullscreen = false;
+                    for candidate in other_fullscreen {
+                        if state.set_window_fullscreen(candidate, false) {
+                            exited_fullscreen = true;
+                        }
+                    }
+                    if switched || exited_fullscreen {
                         let opened = state.relayout_dirty_workspaces();
                         if !opened.is_empty() {
                             crate::drm::kick_visual_animation_pump(dispatcher);
@@ -1033,6 +1052,72 @@ mod tests {
         assert!(!state.workspace_is_urgent(active));
         assert_eq!(workspace_state_changed(&dispatcher), 0);
         assert!(!state.pending_layout.workspace);
+        assert_eq!(
+            state.seats.seat0.keyboard_focus(),
+            Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id))
+        );
+    }
+
+    #[test]
+    fn activation_exits_other_fullscreen_window_on_target_workspace() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let (_active, inactive) = output_workspaces(&mut state);
+        let requester_surface_id = WlSurfaceId::from(90u32);
+        let target_surface_id = WlSurfaceId::from(91u32);
+        let blocker_surface_id = WlSurfaceId::from(92u32);
+        let requester_object_id =
+            insert_mapped_surface(&mut state, &mut client, requester_surface_id, 900);
+        let target_object_id =
+            insert_mapped_surface(&mut state, &mut client, target_surface_id, 901);
+        let _blocker_object_id =
+            insert_mapped_surface(&mut state, &mut client, blocker_surface_id, 902);
+        let target = client.resolve(target_surface_id, &state).unwrap();
+        let blocker = client.resolve(blocker_surface_id, &state).unwrap();
+        let target_window = crate::test_support::insert_window(&mut state, target);
+        let blocker_window = crate::test_support::insert_window(&mut state, blocker);
+        assert!(state.assign_window_to_workspace(target_window, inactive));
+        assert!(state.assign_window_to_workspace(blocker_window, inactive));
+        assert!(state.set_window_fullscreen(blocker_window, true));
+        assert!(
+            state
+                .managed_window_state(blocker_window)
+                .unwrap()
+                .fullscreen
+        );
+
+        let manager_id = XdgActivationV1Id::from(93u32);
+        let token_id = XdgActivationTokenV1Id::from(94u32);
+        let seat_id = WlSeatId::from(95u32);
+        insert_manager(&mut state, &mut client, manager_id);
+        insert_seat(&mut state, &mut client, seat_id);
+        let serial = press_for_serial(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            requester_surface_id,
+            requester_object_id,
+        );
+        let token = issue_token(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            manager_id,
+            token_id,
+            seat_id,
+            requester_surface_id,
+            serial,
+        );
+
+        activate(&mut state, &mut client, &mut dispatcher, manager_id, &token, target_surface_id);
+
+        assert!(state.workspace_is_active(inactive));
+        assert!(
+            !state
+                .managed_window_state(blocker_window)
+                .unwrap()
+                .fullscreen
+        );
         assert_eq!(
             state.seats.seat0.keyboard_focus(),
             Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id))
