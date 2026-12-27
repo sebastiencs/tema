@@ -455,7 +455,7 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
                 .get(NM_DEVICE_IFACE_NAME, "State")
                 .await
                 .ok()
-                .and_then(|v| u32::try_from(&*v).ok())
+                .and_then(|v| u32::try_from(unwrap_variant(&v)).ok())
                 .unwrap_or(0);
             (ap, state)
         }
