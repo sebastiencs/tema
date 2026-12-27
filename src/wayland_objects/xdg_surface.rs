@@ -1184,15 +1184,14 @@ impl WaylandObject for XdgSurface {
                         let parent_surface = parent_surface_id.try_ref(state).unwrap();
                         !parent_surface.surface_gone(state)
                             && (parent_surface.is_toplevel_parent()
-                                || (parent_surface.is_popup_parent()
-                                    && parent_surface.popup_has_explicit_grab(client, state)))
+                                || parent_surface.is_popup_parent())
                     };
                     if !valid_parent {
                         this.rref(state).send_wm_base_error(
                             client,
                             dispatcher,
                             xdg_wm_base::Error::InvalidPopupParent,
-                            "popup parent must be a toplevel or a grabbing popup",
+                            "popup parent must be a toplevel or a popup",
                         );
                         return Ok(());
                     }
@@ -5301,6 +5300,148 @@ mod tests {
             vec![(2, xdg_wm_base::Error::InvalidPopupParent as u32)]
         );
         assert!(client.resolve(XdgPopupId::from(30), &state).is_none());
+    }
+
+    #[test]
+    fn get_popup_accepts_non_grabbing_popup_parent() {
+        use std::collections::VecDeque;
+
+        use crate::{
+            clients::{Arguments, RawRequest},
+            protocol_generated::XdgPositionerId,
+            wayland_objects::xdg_positioner::XdgPositioner,
+        };
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+
+        // Toplevel root.
+        let (root_wl, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(10), client.client_id(), 6),
+        );
+        let (root_xdg, _) = client.insert_object(
+            &mut state,
+            XdgSurface::new(
+                XdgSurfaceId::from(11),
+                Resolved::new(client.client_id(), XdgWmBaseId::from(2), ObjectId::from(2usize)),
+                root_wl,
+                7,
+            ),
+        );
+        // Complete xdg_positioner.
+        let (positioner, _) =
+            client.insert_object(&mut state, XdgPositioner::new(XdgPositionerId::from(20)));
+        // First (non-grabbing) popup surface.
+        let (popup1_wl, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(12), client.client_id(), 6),
+        );
+        let (popup1_xdg, _) = client.insert_object(
+            &mut state,
+            XdgSurface::new(
+                XdgSurfaceId::from(13),
+                Resolved::new(client.client_id(), XdgWmBaseId::from(2), ObjectId::from(2usize)),
+                popup1_wl,
+                7,
+            ),
+        );
+        // Nested popup surface parented to the non-grabbing popup.
+        let (popup2_wl, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(14), client.client_id(), 6),
+        );
+        let (popup2_xdg, _) = client.insert_object(
+            &mut state,
+            XdgSurface::new(
+                XdgSurfaceId::from(15),
+                Resolved::new(client.client_id(), XdgWmBaseId::from(2), ObjectId::from(2usize)),
+                popup2_wl,
+                7,
+            ),
+        );
+
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        // Assign toplevel role to root_xdg (request_id 1 = get_toplevel).
+        client_dispatcher.set_requester_object_id_for_tests(11.into());
+        client
+            .dispatch_request_for_tests(
+                root_xdg.wayland_id(),
+                &mut state,
+                RawRequest {
+                    object_id: 11,
+                    request_id: 1,
+                    arguments: Arguments::from_words(VecDeque::from([30])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        // Set positioner size (request_id 1) and anchor rect (request_id 2).
+        client_dispatcher.set_requester_object_id_for_tests(20.into());
+        client
+            .dispatch_request_for_tests(
+                positioner.wayland_id(),
+                &mut state,
+                RawRequest {
+                    object_id: 20,
+                    request_id: 1,
+                    arguments: Arguments::from_words(VecDeque::from([100, 50])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        client
+            .dispatch_request_for_tests(
+                positioner.wayland_id(),
+                &mut state,
+                RawRequest {
+                    object_id: 20,
+                    request_id: 2,
+                    arguments: Arguments::from_words(VecDeque::from([0, 0, 10, 10])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        // Create popup1 (id 31) parented to root_xdg (11) without calling grab.
+        client_dispatcher.set_requester_object_id_for_tests(13.into());
+        client
+            .dispatch_request_for_tests(
+                popup1_xdg.wayland_id(),
+                &mut state,
+                RawRequest {
+                    object_id: 13,
+                    request_id: 2,
+                    arguments: Arguments::from_words(VecDeque::from([31, 11, 20])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        assert!(!popup1_xdg
+            .rref(&state)
+            .popup_has_explicit_grab(&client, &state));
+        // Create popup2 (id 32) parented to non-grabbing popup1_xdg (13).
+        client_dispatcher.set_requester_object_id_for_tests(15.into());
+        client
+            .dispatch_request_for_tests(
+                popup2_xdg.wayland_id(),
+                &mut state,
+                RawRequest {
+                    object_id: 15,
+                    request_id: 2,
+                    arguments: Arguments::from_words(VecDeque::from([32, 13, 20])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        drop(client_dispatcher);
+
+        assert!(queued_protocol_errors(&dispatcher).is_empty());
+        assert!(client.resolve(XdgPopupId::from(32), &state).is_some());
     }
 
     #[test]

@@ -189,16 +189,7 @@ impl XdgPopup {
                 let parent_surface = parent_surface_id.rref(state);
                 let parent_geometry = parent_surface.parent_geometry(client, state);
                 let parent_wl = parent_surface.wl_surface();
-                let parent_wl_root = parent_wl
-                    .try_ref(state)
-                    .map(|s| s.root_position())
-                    .unwrap_or((0, 0));
-                let bounds = RectI {
-                    x: 0,
-                    y: 0,
-                    width: parent_geometry.width,
-                    height: parent_geometry.height,
-                };
+                let bounds = constraint_bounds_for_parent(state, parent_wl, parent_geometry);
                 let Some(mut geometry) = self.positioner.geometry_in_bounds(bounds) else {
                     return self.current_geometry;
                 };
@@ -211,12 +202,8 @@ impl XdgPopup {
                     return self.positioner.geometry().unwrap_or(self.current_geometry);
                 };
                 let parent_geometry = parent_layer_surface.popup_anchor_geometry(state);
-                let bounds = RectI {
-                    x: 0,
-                    y: 0,
-                    width: parent_geometry.width,
-                    height: parent_geometry.height,
-                };
+                let parent_wl = parent_layer_surface.surface();
+                let bounds = constraint_bounds_for_parent(state, parent_wl, parent_geometry);
                 let Some(mut geometry) = self.positioner.geometry_in_bounds(bounds) else {
                     return self.current_geometry;
                 };
@@ -234,6 +221,53 @@ impl XdgPopup {
         self.map_requested = false;
         self.explicit_grab = false;
         self.send_event(xdg_popup::Event::PopupDone, dispatcher);
+    }
+}
+
+/// Output logical bounds expressed in the parent's window-geometry-local
+/// coordinate system (falling back to `parent_geometry` when no output exists).
+fn constraint_bounds_for_parent(
+    state: &State,
+    parent_wl: Resolved<crate::protocol_generated::WlSurfaceId>,
+    parent_geometry: RectI,
+) -> RectI {
+    let fallback = RectI {
+        x: 0,
+        y: 0,
+        width: parent_geometry.width,
+        height: parent_geometry.height,
+    };
+    let Some(parent_origin) = state.surface_scene_origin(parent_wl) else {
+        return fallback;
+    };
+    let parent_global_x = parent_origin.0.saturating_add(parent_geometry.x);
+    let parent_global_y = parent_origin.1.saturating_add(parent_geometry.y);
+    let parent_global_rect = RectI {
+        x: parent_global_x,
+        y: parent_global_y,
+        width: parent_geometry.width,
+        height: parent_geometry.height,
+    };
+    let output_id = state
+        .primary_output_for_rect(parent_global_rect, None)
+        .or_else(|| state.output_at_point(parent_global_x, parent_global_y))
+        .or_else(|| state.active_output_id());
+    let Some(output_bounds) = output_id.and_then(|id| {
+        state
+            .outputs
+            .try_get(id)
+            .and_then(|output| output.logical_bounds())
+    }) else {
+        return fallback;
+    };
+    if output_bounds.is_empty() {
+        return fallback;
+    }
+    RectI {
+        x: output_bounds.x.saturating_sub(parent_global_x),
+        y: output_bounds.y.saturating_sub(parent_global_y),
+        width: output_bounds.width,
+        height: output_bounds.height,
     }
 }
 
@@ -325,9 +359,6 @@ impl WaylandObject for XdgPopup {
                             );
                             return Ok(());
                         }
-                        let parent_surface = parent_surface_id.ref_mut(state);
-                        fallback_focus = Some(SurfaceFocus::new(parent_surface.wl_surface()));
-                        parent_surface.remove_popup_child(this);
                     }
                     PopupParent::LayerSurface(parent_surface_id) => {
                         let not_topmost = {
@@ -344,6 +375,30 @@ impl WaylandObject for XdgPopup {
                             );
                             return Ok(());
                         }
+                    }
+                    PopupParent::None | PopupParent::Gone => {}
+                }
+                let popup_wl = xdg_surface
+                    .try_ref(state)
+                    .map(|surface| surface.wl_surface());
+                let (old_bounds, output_membership) = if let Some(wl) = popup_wl {
+                    state.mark_root_geometry_dirty_for_surface(wl);
+                    let bounds = state.surface_scene_bounds(wl);
+                    let outputs = wl
+                        .try_ref(state)
+                        .map(|surface| surface.output_membership_ids())
+                        .unwrap_or_default();
+                    (bounds, outputs)
+                } else {
+                    (None, Vec::new())
+                };
+                match live_parent {
+                    PopupParent::XdgSurface(parent_surface_id) => {
+                        let parent_surface = parent_surface_id.ref_mut(state);
+                        fallback_focus = Some(SurfaceFocus::new(parent_surface.wl_surface()));
+                        parent_surface.remove_popup_child(this);
+                    }
+                    PopupParent::LayerSurface(parent_surface_id) => {
                         let parent_surface = parent_surface_id.ref_mut(state);
                         fallback_focus = Some(SurfaceFocus::new(parent_surface.surface()));
                         parent_surface.remove_popup_child(this);
@@ -360,6 +415,12 @@ impl WaylandObject for XdgPopup {
                     dispatcher,
                     this.wayland_id().into(),
                 );
+                crate::drm::request_outputs(state, output_membership, dispatcher);
+                if let Some(bounds) = old_bounds {
+                    crate::drm::request_outputs_for_rect(state, bounds, dispatcher);
+                } else {
+                    crate::drm::request_active_output(state, dispatcher);
+                }
             }
             Grab { seat, serial } => {
                 if this.rref(state).map_requested {
@@ -521,5 +582,302 @@ mod tests {
         assert!(!granted);
         assert!(state.seats.seat0.popup_grab_client().is_none());
         assert!(state.seats.tombstone_is_pristine());
+    }
+
+    #[test]
+    fn nested_popup_flips_left_against_output_bounds_at_right_edge() {
+        use std::collections::VecDeque;
+
+        use {
+            super::RectI,
+            crate::{
+                clients::{Arguments, Client, RawRequest},
+                protocol_generated::{xdg_positioner, XdgPositionerId, XdgSurfaceId, XdgWmBaseId},
+                test_support::test_output_drm0_wh,
+                wayland_objects::{
+                    wl_surface::WlSurface,
+                    xdg_positioner::{PositionerState, XdgPositioner},
+                    xdg_surface::XdgSurface,
+                },
+            },
+        };
+
+        let mut state = state_for_tests();
+        state.insert_output(test_output_drm0_wh(2560, 1440));
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+
+        // Root toplevel at (0, 0).
+        let (root_wl, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(10), client.client_id(), 6),
+        );
+        let (root_xdg, _) = client.insert_object(
+            &mut state,
+            XdgSurface::new(
+                XdgSurfaceId::from(11),
+                Resolved::new(client.client_id(), XdgWmBaseId::from(2), ObjectId::from(2usize)),
+                root_wl,
+                7,
+            ),
+        );
+        root_wl.ref_mut(&mut state).set_xdg_surface_impl(root_xdg);
+
+        // Parent popup (320x600) pinned to the right edge of the 2560px output (x = 2230).
+        let (popup1_wl, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(12), client.client_id(), 6),
+        );
+        let (popup1_xdg, _) = client.insert_object(
+            &mut state,
+            XdgSurface::new(
+                XdgSurfaceId::from(13),
+                Resolved::new(client.client_id(), XdgWmBaseId::from(2), ObjectId::from(2usize)),
+                popup1_wl,
+                7,
+            ),
+        );
+        popup1_wl
+            .ref_mut(&mut state)
+            .set_xdg_surface_impl(popup1_xdg);
+        let (positioner, _) =
+            client.insert_object(&mut state, XdgPositioner::new(XdgPositionerId::from(20)));
+
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        // Assign toplevel role to root_xdg.
+        client_dispatcher.set_requester_object_id_for_tests(11.into());
+        client
+            .dispatch_request_for_tests(
+                root_xdg.wayland_id(),
+                &mut state,
+                RawRequest {
+                    object_id: 11,
+                    request_id: 1,
+                    arguments: Arguments::from_words(VecDeque::from([29])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        // Complete positioner for popup1.
+        client_dispatcher.set_requester_object_id_for_tests(20.into());
+        client
+            .dispatch_request_for_tests(
+                positioner.wayland_id(),
+                &mut state,
+                RawRequest {
+                    object_id: 20,
+                    request_id: 1,
+                    arguments: Arguments::from_words(VecDeque::from([320, 600])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        client
+            .dispatch_request_for_tests(
+                positioner.wayland_id(),
+                &mut state,
+                RawRequest {
+                    object_id: 20,
+                    request_id: 2,
+                    arguments: Arguments::from_words(VecDeque::from([2230, 60, 1, 1])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        // Create popup1 (id 30) parented to root_xdg (11).
+        client_dispatcher.set_requester_object_id_for_tests(13.into());
+        client
+            .dispatch_request_for_tests(
+                popup1_xdg.wayland_id(),
+                &mut state,
+                RawRequest {
+                    object_id: 13,
+                    request_id: 2,
+                    arguments: Arguments::from_words(VecDeque::from([30, 11, 20])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        drop(client_dispatcher);
+
+        let popup1_id = client.resolve(XdgPopupId::from(30), &state).unwrap();
+        popup1_id
+            .ref_mut(&mut state)
+            .apply_acked_configure(RectI::new(2230, 60, 320, 600).unwrap());
+        popup1_xdg
+            .ref_mut(&mut state)
+            .test_set_current_window_geometry(Some(RectI::new(0, 0, 320, 600).unwrap()));
+
+        // Nested submenu (260x300) anchored on the right of popup1 with FlipX.
+        let (popup2_wl, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(14), client.client_id(), 6),
+        );
+        let (popup2_xdg, _) = client.insert_object(
+            &mut state,
+            XdgSurface::new(
+                XdgSurfaceId::from(15),
+                Resolved::new(client.client_id(), XdgWmBaseId::from(2), ObjectId::from(2usize)),
+                popup2_wl,
+                7,
+            ),
+        );
+        let popup2_pos = PositionerState {
+            size: Some((260, 300)),
+            anchor_rect: Some(RectI::new(0, 200, 320, 32).unwrap()),
+            anchor: xdg_positioner::Anchor::TopRight,
+            gravity: xdg_positioner::Gravity::BottomRight,
+            constraint_adjustment: xdg_positioner::ConstraintAdjustment::FlipX as u32,
+            offset: (0, 0),
+            reactive: false,
+            parent_size: None,
+            parent_configure: None,
+        };
+        let popup2 =
+            super::XdgPopup::new(XdgPopupId::from(31), popup2_xdg, Some(popup1_xdg), popup2_pos, 7);
+
+        let geometry = popup2.computed_geometry(&client, &state);
+        assert_eq!(geometry, RectI::new(-260, 200, 260, 300).unwrap());
+    }
+
+    #[test]
+    fn destroy_popup_requests_output_redraw() {
+        use std::collections::VecDeque;
+
+        use crate::{
+            clients::{Arguments, Client, RawRequest},
+            protocol_generated::{XdgPositionerId, XdgSurfaceId, XdgWmBaseId},
+            scheduler::OutputSchedulerAction,
+            test_support::test_output_drm0_wh,
+            wayland_objects::{
+                wl_surface::WlSurface, xdg_positioner::XdgPositioner, xdg_surface::XdgSurface,
+            },
+        };
+
+        let mut state = state_for_tests();
+        state.insert_output(test_output_drm0_wh(2560, 1440));
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+
+        let (root_wl, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(10), client.client_id(), 6),
+        );
+        let (root_xdg, _) = client.insert_object(
+            &mut state,
+            XdgSurface::new(
+                XdgSurfaceId::from(11),
+                Resolved::new(client.client_id(), XdgWmBaseId::from(2), ObjectId::from(2usize)),
+                root_wl,
+                7,
+            ),
+        );
+        root_wl.ref_mut(&mut state).set_xdg_surface_impl(root_xdg);
+
+        let (popup_wl, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(12), client.client_id(), 6),
+        );
+        let (popup_xdg, _) = client.insert_object(
+            &mut state,
+            XdgSurface::new(
+                XdgSurfaceId::from(13),
+                Resolved::new(client.client_id(), XdgWmBaseId::from(2), ObjectId::from(2usize)),
+                popup_wl,
+                7,
+            ),
+        );
+        popup_wl.ref_mut(&mut state).set_xdg_surface_impl(popup_xdg);
+        let (positioner, _) =
+            client.insert_object(&mut state, XdgPositioner::new(XdgPositionerId::from(20)));
+
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        client_dispatcher.set_requester_object_id_for_tests(11.into());
+        client
+            .dispatch_request_for_tests(
+                root_xdg.wayland_id(),
+                &mut state,
+                RawRequest {
+                    object_id: 11,
+                    request_id: 1,
+                    arguments: Arguments::from_words(VecDeque::from([29])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        client_dispatcher.set_requester_object_id_for_tests(20.into());
+        client
+            .dispatch_request_for_tests(
+                positioner.wayland_id(),
+                &mut state,
+                RawRequest {
+                    object_id: 20,
+                    request_id: 1,
+                    arguments: Arguments::from_words(VecDeque::from([200, 100])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        client
+            .dispatch_request_for_tests(
+                positioner.wayland_id(),
+                &mut state,
+                RawRequest {
+                    object_id: 20,
+                    request_id: 2,
+                    arguments: Arguments::from_words(VecDeque::from([100, 100, 10, 10])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        client_dispatcher.set_requester_object_id_for_tests(13.into());
+        client
+            .dispatch_request_for_tests(
+                popup_xdg.wayland_id(),
+                &mut state,
+                RawRequest {
+                    object_id: 13,
+                    request_id: 2,
+                    arguments: Arguments::from_words(VecDeque::from([30, 11, 20])),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        drop(client_dispatcher);
+
+        // Fresh dispatcher so we only observe actions queued by xdg_popup.destroy.
+        let mut destroy_dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut destroy_dispatcher);
+        client_dispatcher.set_requester_object_id_for_tests(30.into());
+        let popup_id = client.resolve(XdgPopupId::from(30), &state).unwrap();
+        client
+            .dispatch_request_for_tests(
+                popup_id.wayland_id(),
+                &mut state,
+                RawRequest {
+                    object_id: 30,
+                    request_id: 0,
+                    arguments: Arguments::from_words(VecDeque::new()),
+                    fds: None,
+                },
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        drop(client_dispatcher);
+
+        assert!(
+            destroy_dispatcher.test_count_queued_action::<OutputSchedulerAction>(
+                |action| matches!(action, OutputSchedulerAction::RequestFrame { .. })
+            ) > 0,
+            "xdg_popup.destroy must request an output redraw"
+        );
     }
 }
