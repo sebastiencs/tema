@@ -264,6 +264,16 @@ impl TemaIpcClient {
         }
     }
 
+    pub fn toggle_monocle(&self, output: Option<&str>) -> Result<(), String> {
+        self.send_request(&Request::ToggleMonocle { output: output.map(str::to_string) })
+            .map(|_| ())
+    }
+
+    pub fn cycle_monocle(&self, output: Option<&str>, reverse: bool) -> Result<(), String> {
+        self.send_request(&Request::CycleMonocle { output: output.map(str::to_string), reverse })
+            .map(|_| ())
+    }
+
     fn connect_and_subscribe(&mut self) -> Result<UnixStream, String> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .map_err(|err| format!("connect failed: {err}"))?;
@@ -1290,6 +1300,65 @@ mod tests {
             done_rx.recv().expect("recv req 3"),
             Request::SetOutputPower { output: None, on: false }
         );
+
+        server.join().expect("server thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_sends_toggle_and_cycle_monocle_requests() {
+        let dir = unique_temp_dir("ipc-monocle");
+        let sock_path = dir.join("tema.ipc.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock listener");
+        let (done_tx, done_rx) = mpsc::channel::<(String, Request)>();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut cmd_stream, _) = listener.accept().expect("accept cmd");
+                let mut line = String::new();
+                BufReader::new(&mut cmd_stream)
+                    .read_line(&mut line)
+                    .expect("read request line");
+                let trimmed = line.trim().to_string();
+                let req = serde_json::from_str::<Request>(&trimmed).expect("parse request");
+                cmd_stream
+                    .write_all(&encode_line(&Reply::Ok(Response::Done)))
+                    .expect("write cmd reply");
+                cmd_stream.flush().expect("flush cmd reply");
+                done_tx.send((trimmed, req)).expect("send recorded request");
+            }
+        });
+
+        let client = TemaIpcClient::new(sock_path);
+
+        client
+            .toggle_monocle(Some("DP-1"))
+            .expect("toggle_monocle(Some)");
+        let (raw, req) = done_rx.recv().expect("recv req 1");
+        assert_eq!(raw, r#"{"request":"toggle_monocle","output":"DP-1"}"#);
+        assert_eq!(req, Request::ToggleMonocle { output: Some("DP-1".to_string()) });
+
+        client.toggle_monocle(None).expect("toggle_monocle(None)");
+        let (raw, req) = done_rx.recv().expect("recv req 2");
+        assert_eq!(raw, r#"{"request":"toggle_monocle"}"#);
+        assert_eq!(req, Request::ToggleMonocle { output: None });
+
+        client
+            .cycle_monocle(Some("eDP-1"), false)
+            .expect("cycle_monocle(Some, false)");
+        let (raw, req) = done_rx.recv().expect("recv req 3");
+        assert_eq!(raw, r#"{"request":"cycle_monocle","output":"eDP-1"}"#);
+        assert_eq!(
+            req,
+            Request::CycleMonocle { output: Some("eDP-1".to_string()), reverse: false }
+        );
+
+        client
+            .cycle_monocle(None, true)
+            .expect("cycle_monocle(None, true)");
+        let (raw, req) = done_rx.recv().expect("recv req 4");
+        assert_eq!(raw, r#"{"request":"cycle_monocle","reverse":true}"#);
+        assert_eq!(req, Request::CycleMonocle { output: None, reverse: true });
 
         server.join().expect("server thread");
         let _ = std::fs::remove_dir_all(&dir);

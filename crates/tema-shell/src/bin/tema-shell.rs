@@ -24917,6 +24917,28 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         }
                                         _ => {}
                                     }
+                                } else if matches!(action, Some(BarAction::MonocleIndicator)) {
+                                    match button {
+                                        wl_pointer::BTN_LEFT => {
+                                            if let Err(e) = tema_ipc
+                                                .cycle_monocle(output_name.as_deref(), false)
+                                            {
+                                                log::warn!(
+                                                    "cycle_monocle({output_name:?}) failed: {e}"
+                                                );
+                                            }
+                                        }
+                                        wl_pointer::BTN_RIGHT => {
+                                            if let Err(e) =
+                                                tema_ipc.toggle_monocle(output_name.as_deref())
+                                            {
+                                                log::warn!(
+                                                    "toggle_monocle({output_name:?}) failed: {e}"
+                                                );
+                                            }
+                                        }
+                                        _ => {}
+                                    }
                                 } else if button == wl_pointer::BTN_LEFT {
                                     if let Some(action) = action {
                                         match action {
@@ -24927,6 +24949,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     );
                                                 }
                                             }
+                                            BarAction::MonocleIndicator => {}
                                             BarAction::ToggleStats => {
                                                 if polkit_modal.is_some()
                                                     || pinentry_modal.is_some()

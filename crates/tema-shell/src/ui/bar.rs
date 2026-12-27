@@ -40,6 +40,7 @@ const MEDIA_ART_SENTINEL: HitId = HitId(u64::MAX - 2_000_000);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BarAction {
     SwitchWorkspace(u32),
+    MonocleIndicator,
     ToggleStats,
     ToggleDrives,
     ToggleControlCenter,
@@ -810,7 +811,7 @@ impl BarView {
         let badge_pad_x = 6.0 * scale;
         let border_width = (1.0 * scale).max(1.0);
 
-        (1..=badge_count)
+        let mut nodes: Vec<UiNode> = (1..=badge_count)
             .map(|idx| {
                 let hit_id = HitId(*next_hit_id);
                 *next_hit_id += 1;
@@ -900,7 +901,72 @@ impl BarView {
                     }]),
                 }
             })
-            .collect()
+            .collect();
+
+        let active_monocle = output_workspaces
+            .iter()
+            .find(|ws| (ws.active || ws.focused) && ws.monocle);
+        if let Some(ws) = active_monocle {
+            let hit_id = HitId(*next_hit_id);
+            *next_hit_id += 1;
+            active_ids.insert(hit_id);
+            self.hit_actions.insert(hit_id, BarAction::MonocleIndicator);
+
+            let hover_t = self
+                .hover_anims
+                .get(&hit_id)
+                .map(MotionFloat::value)
+                .unwrap_or(0.0);
+            let fill = lerp_rgba(Rgba::new(0, 0, 0, 0), config.theme.highlight, hover_t * 0.25);
+
+            nodes.push(UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::CENTER,
+                    justify_content: JustifyContent::CENTER,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size { width: Dimension::auto(), height: Dimension::length(badge_h) },
+                    padding: taffy::Rect {
+                        left: LengthPercentage::length(badge_pad_x),
+                        right: LengthPercentage::length(badge_pad_x),
+                        top: LengthPercentage::ZERO,
+                        bottom: LengthPercentage::ZERO,
+                    },
+                    border: taffy::Rect {
+                        left: LengthPercentage::length(border_width),
+                        right: LengthPercentage::length(border_width),
+                        top: LengthPercentage::length(border_width),
+                        bottom: LengthPercentage::length(border_width),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(RoundedRectStyle {
+                    fill,
+                    radius: badge_radius,
+                    border_width,
+                    border_color: config.theme.highlight,
+                    shadow_radius: 0.0,
+                    shadow_offset_y: 0.0,
+                    shadow_color: Rgba::new(0, 0, 0, 0),
+                }),
+                hit_id: Some(hit_id),
+                content: UiContent::Container(vec![UiNode {
+                    style: Style::default(),
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Text(TextSpec {
+                        text: monocle_badge_label(ws.monocle_index, ws.monocle_count),
+                        font_family: config.theme.font.clone(),
+                        font_size_px: 12.0 * scale,
+                        bold: true,
+                        color: config.theme.highlight,
+                    }),
+                }]),
+            });
+        }
+
+        nodes
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1261,6 +1327,14 @@ impl BarView {
                 })
             }
         }
+    }
+}
+
+fn monocle_badge_label(monocle_index: u32, monocle_count: u32) -> String {
+    if monocle_count > 0 {
+        format!("M {monocle_index}/{monocle_count}")
+    } else {
+        "M".to_string()
     }
 }
 
@@ -2884,5 +2958,101 @@ mod tests {
             }
             other => panic!("expected Text op, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn monocle_indicator_pill_appears_only_when_active_workspace_is_monocle() {
+        assert_eq!(monocle_badge_label(1, 3), "M 1/3");
+        assert_eq!(monocle_badge_label(0, 0), "M");
+
+        let config = ShellConfig::default();
+        let mut bar_cfg = config.bar_for_output(Some("eDP-1"));
+        bar_cfg.left = vec![BarModule::Workspaces {
+            count: Some(3),
+            preview_enabled: false,
+            preview_live: false,
+            card_width: 248,
+        }];
+        bar_cfg.center.clear();
+        bar_cfg.right.clear();
+
+        let mut text = TextEngine::new();
+        let mut bar = BarView::new();
+
+        // Active workspace is not monocle (even if another output's active workspace is) -> no MonocleIndicator.
+        let mut other_monocle = make_workspace(2, &["HDMI-A-1"], true, true, 2);
+        other_monocle.monocle = true;
+        other_monocle.monocle_index = 1;
+        other_monocle.monocle_count = 2;
+        let tema_no_monocle = TemaState {
+            workspaces: vec![make_workspace(1, &["eDP-1"], true, false, 1), other_monocle],
+            ..Default::default()
+        };
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema_no_monocle, 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(bar.last_layout().hit_rects.len(), 3);
+        assert!(bar
+            .last_layout()
+            .hit_rects
+            .iter()
+            .all(|hr| bar.action_for_hit(hr.id) != Some(BarAction::MonocleIndicator)));
+
+        // Active workspace on eDP-1 enters monocle with 3 windows -> MonocleIndicator pill appended.
+        let mut active_monocle = make_workspace(1, &["eDP-1"], true, true, 3);
+        active_monocle.monocle = true;
+        active_monocle.monocle_index = 1;
+        active_monocle.monocle_count = 3;
+        let tema_monocle = TemaState {
+            workspaces: vec![active_monocle.clone()],
+            ..Default::default()
+        };
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema_monocle, 1280.0, 38.0, 1.0, &mut text);
+        let out = bar.last_layout();
+        assert_eq!(out.hit_rects.len(), 4);
+        assert_eq!(bar.action_for_hit(out.hit_rects[3].id), Some(BarAction::MonocleIndicator));
+
+        let last_rect = out
+            .draw_ops
+            .iter()
+            .rev()
+            .find_map(|op| match op {
+                DrawOp::RoundedRect { style, .. } => Some(style),
+                _ => None,
+            })
+            .expect("monocle pill RoundedRect");
+        assert_eq!(last_rect.border_color, config.theme.highlight);
+
+        let expected_1_3 = text.shape_line("M 1/3", &config.theme.font, 12.0, true, None);
+        let last_text = out
+            .draw_ops
+            .iter()
+            .rev()
+            .find_map(|op| match op {
+                DrawOp::Text { shaped, color, .. } => Some((shaped, *color)),
+                _ => None,
+            })
+            .expect("monocle pill Text");
+        assert_eq!(last_text.1, config.theme.highlight);
+        assert!((last_text.0.width - expected_1_3.width).abs() < 1e-3);
+
+        // Empty monocle workspace renders "M".
+        active_monocle.windows = 0;
+        active_monocle.monocle_index = 0;
+        active_monocle.monocle_count = 0;
+        let tema_empty_monocle =
+            TemaState { workspaces: vec![active_monocle], ..Default::default() };
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema_empty_monocle, 1280.0, 38.0, 1.0, &mut text);
+        let expected_m = text.shape_line("M", &config.theme.font, 12.0, true, None);
+        let last_text = bar
+            .last_layout()
+            .draw_ops
+            .iter()
+            .rev()
+            .find_map(|op| match op {
+                DrawOp::Text { shaped, color, .. } => Some((shaped, *color)),
+                _ => None,
+            })
+            .expect("empty monocle pill Text");
+        assert_eq!(last_text.1, config.theme.highlight);
+        assert!((last_text.0.width - expected_m.width).abs() < 1e-3);
     }
 }
