@@ -88,6 +88,7 @@ pub struct TailscaleState {
     pub peers: Vec<TailscalePeer>,
     pub profiles: Vec<TailscaleProfile>,
     pub current_profile_id: Option<String>,
+    pub busy_op: Option<crate::network::VpnBusyOp>,
     pub last_error: Option<String>,
 }
 

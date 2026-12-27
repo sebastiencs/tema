@@ -10124,6 +10124,182 @@ mod tests {
     }
 
     #[test]
+    fn wifi_page_vpn_and_tunnel_progress_spinners_and_disables_competing_actions() {
+        use crate::{
+            network::{VpnBusyOp, VpnConnection},
+            vpn::{
+                MullvadConnectionState, MullvadState, TailscaleBackendState, TailscaleState,
+                VpnServicesState, WarpConnectionState, WarpState,
+            },
+        };
+
+        let config = ShellConfig::default();
+
+        // 1. NM VPN busy_vpn renders spinner pill and disables competing Connect/Disconnect actions.
+        let wifi_busy = WifiState {
+            nm_available: true,
+            vpns: vec![
+                VpnConnection {
+                    name: "Work VPN".to_string(),
+                    uuid: "uuid-work".to_string(),
+                    active: false,
+                    connection_path: "/org/freedesktop/NetworkManager/Settings/10".to_string(),
+                    active_path: None,
+                    vpn_type: "OpenVPN".to_string(),
+                    autoconnect: false,
+                    ipv4: None,
+                },
+                VpnConnection {
+                    name: "Backup VPN".to_string(),
+                    uuid: "uuid-backup".to_string(),
+                    active: true,
+                    connection_path: "/org/freedesktop/NetworkManager/Settings/11".to_string(),
+                    active_path: Some(
+                        "/org/freedesktop/NetworkManager/ActiveConnection/55".to_string(),
+                    ),
+                    vpn_type: "WireGuard".to_string(),
+                    autoconnect: true,
+                    ipv4: Some("10.9.0.2/24".to_string()),
+                },
+            ],
+            busy_vpn: Some((
+                "/org/freedesktop/NetworkManager/Settings/10".to_string(),
+                VpnBusyOp::Connecting,
+            )),
+            ..Default::default()
+        };
+        let vpn_busy = VpnServicesState {
+            tailscale: TailscaleState {
+                available: true,
+                backend_state: TailscaleBackendState::Starting,
+                want_running: true,
+                busy_op: Some(VpnBusyOp::Connecting),
+                ..Default::default()
+            },
+            mullvad: MullvadState {
+                installed: true,
+                state: MullvadConnectionState::Connecting,
+                ..Default::default()
+            },
+            warp: WarpState {
+                installed: true,
+                state: WarpConnectionState::Connecting,
+                ..Default::default()
+            },
+        };
+
+        let mut hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi_busy,
+            &vpn_busy,
+            None,
+            1.0,
+            1.0,
+            None,
+            1, // frame 1 => "⠙"
+            None,
+            false,
+            &mut next_hit_id,
+            &mut hits,
+        );
+        let mut labels = Vec::new();
+        for node in &nodes {
+            collect_texts(node, &mut labels);
+        }
+        assert!(labels.iter().any(|t| t == "⠙"), "expected animated spinner glyph: {labels:?}");
+        assert!(
+            labels.iter().any(|t| t == "Connecting…"),
+            "expected NM VPN / Tailscale Connecting… spinner label: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|t| t == "Connecting"),
+            "expected Mullvad / WARP Connecting spinner label: {labels:?}"
+        );
+        assert!(
+            !hits.values().any(|a| matches!(
+                a,
+                SettingsAction::ConnectVpn(_) | SettingsAction::DisconnectVpn(_)
+            )),
+            "competing NM VPN Connect/Disconnect actions must be disabled while busy_vpn is set: {hits:?}"
+        );
+
+        // 2. NM VPN Disconnecting + Tailscale Disconnecting + Mullvad Disconnecting render spinner pills.
+        let wifi_disconnecting = WifiState {
+            nm_available: true,
+            vpns: vec![VpnConnection {
+                name: "Backup VPN".to_string(),
+                uuid: "uuid-backup".to_string(),
+                active: true,
+                connection_path: "/org/freedesktop/NetworkManager/Settings/11".to_string(),
+                active_path: Some(
+                    "/org/freedesktop/NetworkManager/ActiveConnection/55".to_string(),
+                ),
+                vpn_type: "WireGuard".to_string(),
+                autoconnect: true,
+                ipv4: Some("10.9.0.2/24".to_string()),
+            }],
+            busy_vpn: Some((
+                "/org/freedesktop/NetworkManager/Settings/11".to_string(),
+                VpnBusyOp::Disconnecting,
+            )),
+            ..Default::default()
+        };
+        let vpn_disconnecting = VpnServicesState {
+            tailscale: TailscaleState {
+                available: true,
+                backend_state: TailscaleBackendState::Running,
+                want_running: false,
+                busy_op: Some(VpnBusyOp::Disconnecting),
+                ..Default::default()
+            },
+            mullvad: MullvadState {
+                installed: true,
+                state: MullvadConnectionState::Disconnecting,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut disc_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let disc_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi_disconnecting,
+            &vpn_disconnecting,
+            None,
+            1.0,
+            1.0,
+            None,
+            2, // frame 2 => "⠹"
+            None,
+            false,
+            &mut next_hit_id,
+            &mut disc_hits,
+        );
+        let mut disc_labels = Vec::new();
+        for node in &disc_nodes {
+            collect_texts(node, &mut disc_labels);
+        }
+        assert!(disc_labels.iter().any(|t| t == "⠹"), "expected spinner glyph: {disc_labels:?}");
+        assert!(
+            disc_labels.iter().any(|t| t == "Disconnecting…"),
+            "expected Disconnecting… spinner label: {disc_labels:?}"
+        );
+        assert!(
+            disc_labels.iter().any(|t| t == "Disconnecting"),
+            "expected Mullvad Disconnecting spinner label: {disc_labels:?}"
+        );
+        assert!(
+            !disc_hits
+                .values()
+                .any(|a| matches!(a, SettingsAction::DisconnectVpn(_))),
+            "DisconnectVpn should be replaced by spinner_pill while disconnecting: {disc_hits:?}"
+        );
+    }
+
+    #[test]
     fn dropdown_popover_toggles_selects_option_and_dismisses_on_escape_or_outside_click() {
         let mut view = SettingsView::new();
         assert_eq!(view.open_dropdown_id(), None);

@@ -15,7 +15,7 @@ use {
     super::{extract_bytes, extract_str, unwrap_variant, update_snapshot, DbusSnapshot},
     crate::network::{
         ap_is_secured, decode_ssid, dedup_and_sort_aps, format_ipv4_nm_u32, format_vpn_type,
-        run_command_with_timeout, ActiveNetworkDetails, NetworkCommand, VpnConnection,
+        run_command_with_timeout, ActiveNetworkDetails, NetworkCommand, VpnBusyOp, VpnConnection,
         WifiAccessPoint, WifiConnectionStage, WifiState, WiredState, NM_ACTIVE_CONN_IFACE,
         NM_AP_IFACE, NM_DEST, NM_DEVICE_IFACE, NM_DEVICE_STATE_ACTIVATED, NM_DEVICE_STATE_FAILED,
         NM_DEVICE_TYPE_ETHERNET, NM_DEVICE_TYPE_WIFI, NM_IFACE, NM_IP4CONFIG_IFACE, NM_PATH,
@@ -409,6 +409,7 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
                 active_details: None,
                 wired,
                 vpns,
+                busy_vpn: None,
             },
             0,
         );
@@ -431,6 +432,7 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
                 active_details: None,
                 wired,
                 vpns,
+                busy_vpn: None,
             },
             0,
         );
@@ -550,6 +552,7 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
             active_details,
             wired,
             vpns,
+            busy_vpn: None,
         },
         wifi_dev_state,
     )
@@ -644,6 +647,19 @@ pub(super) async fn refresh_wifi(
                 next.connecting_stage = None;
             }
         }
+        next.busy_vpn = snap.wifi.busy_vpn.as_ref().and_then(|(key, op)| {
+            if !next.nm_available {
+                return None;
+            }
+            let vpn = next.vpns.iter().find(|vpn| {
+                vpn.connection_path == *key || vpn.active_path.as_deref() == Some(key.as_str())
+            })?;
+            let reached = match op {
+                VpnBusyOp::Connecting => vpn.active,
+                VpnBusyOp::Disconnecting => !vpn.active,
+            };
+            (!reached).then(|| (key.clone(), *op))
+        });
         next.last_error = if let Some(err) = connect_failed_err {
             Some(err)
         } else if (next.active_ssid.is_some() && next.active_ssid != snap.wifi.active_ssid)
@@ -992,6 +1008,11 @@ pub(super) async fn handle_network_command(
             }
         }
         NetworkCommand::ConnectVpn(conn_path) => {
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                snap.wifi.busy_vpn = Some((conn_path.clone(), VpnBusyOp::Connecting));
+                snap.wifi.last_error = None;
+                true
+            });
             if let Some(conn) = system_conn {
                 match ObjectPath::try_from(conn_path.as_str()) {
                     Ok(path) => {
@@ -1022,6 +1043,18 @@ pub(super) async fn handle_network_command(
             }
         }
         NetworkCommand::DisconnectVpn(active_path) => {
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                let key = snap
+                    .wifi
+                    .vpns
+                    .iter()
+                    .find(|vpn| vpn.active_path.as_deref() == Some(active_path.as_str()))
+                    .map(|vpn| vpn.connection_path.clone())
+                    .unwrap_or_else(|| active_path.clone());
+                snap.wifi.busy_vpn = Some((key, VpnBusyOp::Disconnecting));
+                snap.wifi.last_error = None;
+                true
+            });
             if let Some(conn) = system_conn {
                 match ObjectPath::try_from(active_path.as_str()) {
                     Ok(path) => {
