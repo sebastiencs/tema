@@ -357,6 +357,7 @@ fn scale_2bit(value: u32) -> u8 {
 pub(super) fn vk_format(fourcc: DrmFourcc) -> vk::Format {
     match fourcc {
         DrmFourcc::Argb8888 | DrmFourcc::Xrgb8888 => vk::Format::B8G8R8A8_UNORM,
+        DrmFourcc::Abgr8888 | DrmFourcc::Xbgr8888 => vk::Format::R8G8B8A8_UNORM,
         // Low 10 bits are blue. The X variants swizzle alpha to ONE on the view.
         DrmFourcc::Argb2101010 | DrmFourcc::Xrgb2101010 => vk::Format::A2R10G10B10_UNORM_PACK32,
         // Low 10 bits are red.
@@ -420,6 +421,16 @@ mod tests {
         super::{expand_packed_readback, vk_format},
         crate::kms::DrmFourcc,
     };
+
+    #[test]
+    fn eight_bit_abgr_and_xbgr_use_r8g8b8a8_unorm() {
+        assert_eq!(vk_format(DrmFourcc::Abgr8888), vk::Format::R8G8B8A8_UNORM);
+        assert_eq!(vk_format(DrmFourcc::Xbgr8888), vk::Format::R8G8B8A8_UNORM);
+        assert_eq!(vk_format(DrmFourcc::Argb8888), vk::Format::B8G8R8A8_UNORM);
+        assert_eq!(vk_format(DrmFourcc::Xrgb8888), vk::Format::B8G8R8A8_UNORM);
+        assert_ne!(vk_format(DrmFourcc::Abgr8888), vk_format(DrmFourcc::Argb8888));
+        assert_ne!(vk_format(DrmFourcc::Xbgr8888), vk_format(DrmFourcc::Xrgb8888));
+    }
 
     #[test]
     fn ten_bit_formats_use_packed_unorm_with_the_drm_channel_order() {
