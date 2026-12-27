@@ -1584,11 +1584,16 @@ fn transition_workspace_pose(
     animations: &crate::animation_config::AnimationsConfig,
     transition: WorkspaceGroupTransition,
     workspace_id: WorkspaceId,
+    scale_for_swipe: bool,
 ) -> (f64, crate::visual_animation::UnitValue) {
     let (mut offset, mut alpha) = transition.normalized_offset_and_alpha(workspace_id);
     let side_anim = transition_side_animation(animations, transition, workspace_id);
-    if !side_anim.slides() && !transition.from_swipe() {
-        offset = 0.0;
+    if !transition.from_swipe() {
+        if !side_anim.slides() {
+            offset = 0.0;
+        } else if scale_for_swipe {
+            offset *= side_anim.slide_fraction();
+        }
     }
     if !side_anim.fades() {
         alpha = crate::visual_animation::UnitValue::ONE;
@@ -2467,8 +2472,12 @@ impl State {
             Some(to) => {
                 let transition = match existing_transition {
                     Some(existing) => {
-                        let (start_offset, start_alpha) =
-                            transition_workspace_pose(&self.config.animations, existing, from);
+                        let (start_offset, start_alpha) = transition_workspace_pose(
+                            &self.config.animations,
+                            existing,
+                            from,
+                            true,
+                        );
                         WorkspaceGroupTransition::tracking_interrupted(
                             from,
                             to,
@@ -2664,8 +2673,8 @@ impl State {
             .unwrap_or(0);
         let side_anim =
             transition_side_animation(&self.config.animations, transition, workspace_id);
-        let uses_slide = side_anim.slides() || transition.from_swipe();
-        let divider_px = if uses_slide && !transition.is_rubberband() {
+        let slide_fraction = if transition.from_swipe() { 1.0 } else { side_anim.slide_fraction() };
+        let divider_px = if slide_fraction >= 1.0 && !transition.is_rubberband() {
             WORKSPACE_DIVIDER_LOGICAL_PX
         } else {
             0
@@ -2674,8 +2683,11 @@ impl State {
         if !side_anim.fades() {
             motion.alpha = u8::MAX;
         }
-        if !uses_slide {
+        if slide_fraction <= 0.0 {
             motion.translation_x = 0;
+        } else if slide_fraction < 1.0 {
+            motion.translation_x =
+                (f64::from(motion.translation_x) * slide_fraction).round() as i32;
         }
         motion
     }
@@ -2698,13 +2710,15 @@ impl State {
             transition,
             transition.from_workspace(),
         )
-        .slides();
+        .slide_fraction()
+            >= 1.0;
         let to_slides = transition_side_animation(
             &self.config.animations,
             transition,
             transition.to_workspace(),
         )
-        .slides();
+        .slide_fraction()
+            >= 1.0;
         if !from_slides && !to_slides && !transition.from_swipe() {
             return None;
         }
@@ -2759,7 +2773,7 @@ impl State {
         group.transition = Some(match group.transition {
             Some(existing) => {
                 let (start_offset, start_alpha) =
-                    transition_workspace_pose(&self.config.animations, existing, previous);
+                    transition_workspace_pose(&self.config.animations, existing, previous, false);
                 WorkspaceGroupTransition::interrupted(
                     previous,
                     next,
@@ -11184,5 +11198,142 @@ mod tests {
         );
         let rb_motion = state.workspace_motion_for_output(output_id, Some(workspaces[0]));
         assert_eq!(rb_motion.translation_x, 500);
+    }
+
+    #[test]
+    fn partial_slidefade_scales_translation_and_hides_divider() {
+        let mut state = state_for_tests();
+        state.config.animations.set_workspace_duration_msec(200);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::WorkspacesIn);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::WorkspacesOut);
+        state.config.animations.set_workspace_style(
+            crate::animation_config::AnimationStyle::SlideFade { percent: 20 },
+        );
+        let output_id = state.insert_output(crate::test_support::test_output_drm0_wh(1000, 600));
+        let output_bounds = state.output_bounds(output_id).unwrap();
+        let workspaces = group_workspaces(&state, output_id);
+
+        assert!(state.activate_workspace(workspaces[1]));
+        let now = Instant::now();
+        state.advance_visual_animations(now);
+        state.advance_visual_animations(now + Duration::from_millis(100));
+
+        let outgoing = state.workspace_motion_for_output(output_id, Some(workspaces[0]));
+        let incoming = state.workspace_motion_for_output(output_id, Some(workspaces[1]));
+        assert_eq!(outgoing.translation_x, -100);
+        assert_eq!(incoming.translation_x, 100);
+        assert!(outgoing.alpha < u8::MAX);
+        assert!(incoming.alpha < u8::MAX);
+        assert_eq!(state.workspace_divider_rect_for_output(output_id, output_bounds), None);
+    }
+
+    #[test]
+    fn zero_percent_slidefade_behaves_like_fade() {
+        let mut state = state_for_tests();
+        state.config.animations.set_workspace_duration_msec(200);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::WorkspacesIn);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::WorkspacesOut);
+        state
+            .config
+            .animations
+            .set_workspace_style(crate::animation_config::AnimationStyle::SlideFade { percent: 0 });
+        let output_id = state.insert_output(crate::test_support::test_output_drm0_wh(1000, 600));
+        let output_bounds = state.output_bounds(output_id).unwrap();
+        let workspaces = group_workspaces(&state, output_id);
+
+        assert!(state.activate_workspace(workspaces[1]));
+        let now = Instant::now();
+        state.advance_visual_animations(now);
+        state.advance_visual_animations(now + Duration::from_millis(100));
+
+        let outgoing = state.workspace_motion_for_output(output_id, Some(workspaces[0]));
+        let incoming = state.workspace_motion_for_output(output_id, Some(workspaces[1]));
+        assert_eq!(outgoing.translation_x, 0);
+        assert_eq!(incoming.translation_x, 0);
+        assert!(outgoing.alpha < u8::MAX);
+        assert!(incoming.alpha < u8::MAX);
+        assert_eq!(state.workspace_divider_rect_for_output(output_id, output_bounds), None);
+    }
+
+    #[test]
+    fn tracked_swipe_ignores_partial_slidefade_scale() {
+        let mut state = state_for_tests();
+        state.config.animations.set_workspace_duration_msec(200);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::WorkspacesIn);
+        state
+            .config
+            .animations
+            .set_linear(crate::animation_config::AnimationNode::WorkspacesOut);
+        state.config.animations.set_workspace_style(
+            crate::animation_config::AnimationStyle::SlideFade { percent: 20 },
+        );
+        let output_id = state.insert_output(crate::test_support::test_output_drm0_wh(1000, 600));
+        let output_bounds = state.output_bounds(output_id).unwrap();
+        let workspaces = group_workspaces(&state, output_id);
+
+        // Fresh tracked swipe uses full-width travel with the 16 px divider present.
+        let swipe = state
+            .begin_workspace_swipe(SeatId::SEAT0, WorkspaceTransitionDirection::Next)
+            .unwrap();
+        state.set_workspace_swipe_progress(
+            swipe,
+            crate::visual_animation::UnitValue::saturating_from_ratio(1, 2),
+        );
+        let outgoing = state.workspace_motion_for_output(output_id, Some(swipe.from));
+        let incoming = state.workspace_motion_for_output(output_id, Some(swipe.to));
+        assert_eq!(outgoing.translation_x, -508);
+        assert_eq!(incoming.translation_x, 508);
+        let divider = state
+            .workspace_divider_rect_for_output(output_id, output_bounds)
+            .expect("tracked swipe should produce a divider even when SlideFade is 20%");
+        assert_eq!(divider.width, WORKSPACE_DIVIDER_LOGICAL_PX);
+
+        state.settle_workspace_swipe(swipe, false);
+        let t0 = Instant::now();
+        state.advance_visual_animations(t0);
+        state.advance_visual_animations(t0 + Duration::from_millis(200));
+
+        // Interrupting an in-progress SlideFade { percent: 20 } transition with a swipe starts
+        // the swipe from the scaled partial-slide visual offset rather than jumping to 50%.
+        assert!(state.activate_workspace(workspaces[1]));
+        let t1 = t0 + Duration::from_millis(200);
+        state.advance_visual_animations(t1);
+        state.advance_visual_animations(t1 + Duration::from_millis(100));
+        let pre_swipe = state.workspace_motion_for_output(output_id, Some(workspaces[1]));
+        assert_eq!(pre_swipe.translation_x, 100);
+
+        let interrupted_swipe = state
+            .begin_workspace_swipe(SeatId::SEAT0, WorkspaceTransitionDirection::Next)
+            .unwrap();
+        assert_eq!(interrupted_swipe.from, workspaces[1]);
+        let swipe_start =
+            state.workspace_motion_for_output(output_id, Some(interrupted_swipe.from));
+        assert_eq!(
+            swipe_start.translation_x,
+            (0.1_f64 * f64::from(1000 + WORKSPACE_DIVIDER_LOGICAL_PX)).round() as i32
+        );
+        assert_eq!(swipe_start.alpha, pre_swipe.alpha);
+        state.set_workspace_swipe_progress(
+            interrupted_swipe,
+            crate::visual_animation::UnitValue::saturating_from_ratio(1, 2),
+        );
+        assert!(state
+            .workspace_divider_rect_for_output(output_id, output_bounds)
+            .is_some());
     }
 }
