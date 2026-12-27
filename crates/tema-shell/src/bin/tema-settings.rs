@@ -3241,7 +3241,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         let scanning_active = (window.view.active_page() == SettingsPage::Wifi
             && (dbus_snap.wifi.scanning || dbus_snap.wifi.connecting_ssid.is_some()))
             || (window.view.active_page() == SettingsPage::Bluetooth
-                && dbus_snap.bluetooth.discovering)
+                && (dbus_snap.bluetooth.discovering || dbus_snap.bluetooth.busy_device.is_some()))
             || (window.view.active_page() == SettingsPage::Printers
                 && (dbus_snap.printers.busy
                     || dbus_snap.printers.discovering

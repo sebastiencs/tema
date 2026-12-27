@@ -3842,7 +3842,7 @@ mod tests {
     use crate::{
         audio::AudioDevice,
         battery::{BatteryState, BatteryStatus},
-        bluetooth::{BluetoothDevice, BluetoothState},
+        bluetooth::{BluetoothBusyOp, BluetoothDevice, BluetoothState},
         config::{BarConfig, BarModule},
         network::{WifiAccessPoint, WifiState},
         settings::default_apps::{DefaultAppCandidate, DefaultAppsState},
@@ -5588,6 +5588,108 @@ mod tests {
             assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
+    }
+
+    #[test]
+    fn bluetooth_page_shows_spinner_and_disables_actions_while_device_busy() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Bluetooth);
+        view.set_spinner_frame(2);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let busy_path = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".to_string();
+        let bt = BluetoothState {
+            available: true,
+            powered: true,
+            discovering: false,
+            adapter_path: Some("/org/bluez/hci0".to_string()),
+            devices: vec![
+                BluetoothDevice {
+                    object_path: "/org/bluez/hci0/dev_11_22_33_44_55_66".to_string(),
+                    address: "11:22:33:44:55:66".to_string(),
+                    name: "WH-1000XM5".to_string(),
+                    icon: Some("audio-headphones".to_string()),
+                    paired: true,
+                    trusted: true,
+                    connected: true,
+                    battery_pct: Some(85),
+                },
+                BluetoothDevice {
+                    object_path: busy_path.clone(),
+                    address: "AA:BB:CC:DD:EE:FF".to_string(),
+                    name: "Keychron K3".to_string(),
+                    icon: Some("input-keyboard".to_string()),
+                    paired: true,
+                    trusted: false,
+                    connected: false,
+                    battery_pct: None,
+                },
+                BluetoothDevice {
+                    object_path: "/org/bluez/hci0/dev_00_11_22_33_44_55".to_string(),
+                    address: "00:11:22:33:44:55".to_string(),
+                    name: "Nearby Speaker".to_string(),
+                    icon: None,
+                    paired: false,
+                    trusted: false,
+                    connected: false,
+                    battery_pct: None,
+                },
+            ],
+            busy_device: Some((busy_path, BluetoothBusyOp::Connecting)),
+            ..Default::default()
+        };
+
+        let mut direct_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let nodes = bluetooth::build_bluetooth_page(
+            &config.theme,
+            &bt,
+            None,
+            1.0,
+            1.0,
+            2,
+            &mut next_hit_id,
+            &mut direct_hits,
+        );
+        let mut labels = Vec::new();
+        for node in &nodes {
+            collect_texts(node, &mut labels);
+        }
+        assert!(labels.iter().any(|t| t == "Connecting…"), "missing spinner label: {labels:?}");
+        assert!(labels.iter().any(|t| t == "⠹"), "missing spinner glyph: {labels:?}");
+
+        let dbus = DbusSnapshot { bluetooth: bt, ..Default::default() };
+        let status = SettingsStatus::default();
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+
+        for action in direct_hits.values().chain(view.content_hits.values()) {
+            assert!(
+                !matches!(
+                    action,
+                    SettingsAction::ConnectBluetooth(_)
+                        | SettingsAction::DisconnectBluetooth(_)
+                        | SettingsAction::PairBluetooth(_)
+                        | SettingsAction::SetBluetoothTrusted { .. }
+                        | SettingsAction::RemoveBluetooth(_)
+                ),
+                "unexpected device action while busy: {action:?}"
+            );
+        }
+        assert!(hit_center(&view, &SettingsAction::ToggleBluetooth(false)).is_some());
+        assert!(hit_center(&view, &SettingsAction::ToggleBluetoothScan).is_some());
     }
 
     #[test]

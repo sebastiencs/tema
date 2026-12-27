@@ -16,7 +16,7 @@ use zbus::{
 use {
     super::{extract_str, update_snapshot, DbusSnapshot},
     crate::bluetooth::{
-        sort_bt_devices, BluetoothCommand, BluetoothDevice, BluetoothPairingKind,
+        sort_bt_devices, BluetoothBusyOp, BluetoothCommand, BluetoothDevice, BluetoothPairingKind,
         BluetoothPairingPrompt, BluetoothState, BLUEZ_ADAPTER_IFACE, BLUEZ_AGENT_MANAGER_IFACE,
         BLUEZ_AGENT_MANAGER_PATH, BLUEZ_AGENT_PATH, BLUEZ_BATTERY_IFACE, BLUEZ_DEST,
         BLUEZ_DEVICE_IFACE, BLUEZ_ROOT_PATH,
@@ -489,6 +489,7 @@ async fn fetch_bluetooth_state(conn: &Connection) -> BluetoothState {
         devices,
         last_error: None,
         pending_pairing: None,
+        busy_device: None,
     }
 }
 
@@ -560,6 +561,19 @@ pub(super) async fn refresh_bluetooth(
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
         next.last_error = if !next.powered { None } else { snap.bluetooth.last_error.clone() };
         next.pending_pairing = snap.bluetooth.pending_pairing.clone();
+        next.busy_device = if next.available && next.powered {
+            snap.bluetooth.busy_device.as_ref().and_then(|(path, op)| {
+                let dev = next.devices.iter().find(|d| &d.object_path == path)?;
+                let done = match op {
+                    BluetoothBusyOp::Connecting => dev.connected,
+                    BluetoothBusyOp::Pairing => dev.paired,
+                    BluetoothBusyOp::Disconnecting => !dev.connected,
+                };
+                (!done).then(|| (path.clone(), *op))
+            })
+        } else {
+            None
+        };
         if snap.bluetooth != next {
             snap.bluetooth = next;
             true
@@ -636,12 +650,15 @@ pub(super) async fn handle_bluetooth_command(
             }
         }
         BluetoothCommand::Connect(path) => {
+            set_bt_busy(snapshot, wakeup_write_fd, &path, BluetoothBusyOp::Connecting);
             cmd_error = call_bt_device_method(system_conn, &path, "Connect").await;
         }
         BluetoothCommand::Disconnect(path) => {
+            set_bt_busy(snapshot, wakeup_write_fd, &path, BluetoothBusyOp::Disconnecting);
             cmd_error = call_bt_device_method(system_conn, &path, "Disconnect").await;
         }
         BluetoothCommand::Pair(path) => {
+            set_bt_busy(snapshot, wakeup_write_fd, &path, BluetoothBusyOp::Pairing);
             cmd_error = call_bt_device_method(system_conn, &path, "Pair").await;
         }
         BluetoothCommand::SetTrusted { path, trusted } => {
@@ -729,6 +746,24 @@ pub(super) async fn handle_bluetooth_command(
         next.pending_pairing = snap.bluetooth.pending_pairing.clone();
         if snap.bluetooth != next {
             snap.bluetooth = next;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn set_bt_busy(
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    path: &str,
+    op: BluetoothBusyOp,
+) {
+    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        let next_busy = Some((path.to_string(), op));
+        if snap.bluetooth.busy_device != next_busy || snap.bluetooth.last_error.is_some() {
+            snap.bluetooth.busy_device = next_busy;
+            snap.bluetooth.last_error = None;
             true
         } else {
             false
