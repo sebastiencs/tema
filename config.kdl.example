@@ -216,6 +216,7 @@ binds {
     "Super+Space" { toggle-floating; }
     "Super+F" { toggle-fullscreen; }
     // "Super+M" { toggle-maximize; }
+    // "Super+M" { toggle-monocle; }
     // Restore (or give back) compositor shortcuts when a VM or remote desktop grabbed them.
     "Super+Shift+Escape" { toggle-shortcuts-inhibit; }
     // Turn every output off. A key press, click, scroll, touch or pointer motion

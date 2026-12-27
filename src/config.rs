@@ -909,6 +909,7 @@ pub enum CompositorAction {
     ToggleFloating,
     ToggleFullscreen,
     ToggleMaximize,
+    ToggleMonocle,
     /// Flip the keyboard-shortcuts inhibitor of the focused surface. Never inhibited.
     ToggleShortcutsInhibit,
     /// Turn every enabled output off (DPMS). A press or pointer motion turns them back on.
@@ -3764,6 +3765,11 @@ pub fn execute_action_with_mods(
                 }
             }
         }
+        CompositorAction::ToggleMonocle => {
+            if let Some(workspace_id) = active_workspace_for_seat(state, seat) {
+                toggle_monocle_workspace(state, dispatcher, seat, workspace_id);
+            }
+        }
         CompositorAction::ToggleShortcutsInhibit => {
             crate::wayland_objects::zwp_keyboard_shortcuts_inhibitor_v1::toggle_focused(
                 state, dispatcher, seat,
@@ -3884,6 +3890,14 @@ fn compositor_action_from_file(
             index,
             brightness,
             CompositorAction::ToggleMaximize,
+        ),
+        "toggle-monocle" => unit_action(
+            description,
+            &action,
+            command,
+            index,
+            brightness,
+            CompositorAction::ToggleMonocle,
         ),
         "toggle-shortcuts-inhibit" => unit_action(
             description,
@@ -4274,6 +4288,114 @@ pub(crate) fn require_workspace_index(
     workspace_id
 }
 
+pub(crate) fn active_workspace_for_seat(
+    state: &State,
+    seat: crate::seats::SeatId,
+) -> Option<WorkspaceId> {
+    let output_id = state.active_output_id_for_seat(seat)?;
+    state.active_workspace_for_output(output_id)
+}
+
+/// Toggle monocle layout on `workspace_id`, seeding `monocle_window` from the
+/// seat's focused mapped window on that workspace when enabling.
+pub(crate) fn toggle_monocle_workspace(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    workspace_id: WorkspaceId,
+) {
+    let Some(current) = state
+        .workspaces
+        .try_get(workspace_id)
+        .map(|ws| ws.layout.monocle)
+    else {
+        return;
+    };
+    let enabled = !current;
+    let initial = if enabled {
+        focused_managed_root(state, seat)
+            .filter(|&window| {
+                state
+                    .managed_window_state(window)
+                    .is_some_and(|managed| managed.workspace_id == workspace_id && managed.mapped)
+            })
+            .map(|window| state.monocle_root_for_window(workspace_id, window))
+            .or_else(|| state.active_monocle_root(workspace_id))
+    } else {
+        None
+    };
+    if let Some(workspace) = state.workspaces.try_get_mut(workspace_id) {
+        workspace.layout.set_monocle(enabled);
+        if enabled {
+            workspace.layout.set_monocle_window(initial);
+        }
+    }
+    let outputs = state.workspace_output_ids(workspace_id);
+    if !outputs.is_empty() {
+        request_outputs(state, outputs, dispatcher);
+    }
+    crate::input::focus::refresh_pointer_focus_only(state, dispatcher, seat);
+    state.schedule_workspace_reconcile(dispatcher);
+    crate::ipc::mark_dirty(state, dispatcher);
+}
+
+/// Step `monocle_window` forward or backward around `workspace_id`'s stable
+/// monocle ring without permuting tiled split slots or floating z-order.
+pub(crate) fn cycle_monocle_workspace(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    workspace_id: WorkspaceId,
+    reverse: bool,
+) {
+    let Some(workspace) = state.workspaces.try_get(workspace_id) else {
+        return;
+    };
+    if !workspace.layout.monocle
+        || workspace.layout.fullscreen.is_some()
+        || workspace.layout.maximized.is_some()
+    {
+        return;
+    }
+    let ring = state.workspace_monocle_ring(workspace_id);
+    if ring.len() < 2 {
+        return;
+    }
+    let cur_idx = state
+        .active_monocle_root(workspace_id)
+        .and_then(|active| ring.iter().position(|&w| w == active))
+        .unwrap_or(0);
+    let next_idx =
+        if reverse { (cur_idx + ring.len() - 1) % ring.len() } else { (cur_idx + 1) % ring.len() };
+    let target = ring[next_idx];
+    if let Some(workspace) = state.workspaces.try_get_mut(workspace_id) {
+        workspace.layout.set_monocle_window(Some(target));
+    }
+    let Some(target_root) = state.window_root_surface(target) else {
+        return;
+    };
+    if state.seats[seat]
+        .keyboard_focus()
+        .map(|focus| focus.surface)
+        != Some(target_root)
+    {
+        crate::input::pointer_lock::release_pointer_capture(state, dispatcher, seat);
+    }
+    let outputs = state.workspace_output_ids(workspace_id);
+    if !outputs.is_empty() {
+        request_outputs(state, outputs, dispatcher);
+    }
+    state.schedule_workspace_reconcile(dispatcher);
+    crate::input::set_keyboard_focus(
+        state,
+        dispatcher,
+        seat,
+        Some(crate::input::SurfaceFocus::new(target_root)),
+    );
+    crate::input::focus::refresh_pointer_focus_only(state, dispatcher, seat);
+    crate::ipc::mark_dirty(state, dispatcher);
+}
+
 enum FocusCycle {
     Next,
     Previous,
@@ -4311,6 +4433,16 @@ fn cycle_focused_workspace(
         return;
     };
     if workspace.layout.fullscreen.is_some() || workspace.layout.maximized.is_some() {
+        return;
+    }
+    if workspace.layout.monocle {
+        cycle_monocle_workspace(
+            state,
+            dispatcher,
+            seat,
+            workspace_id,
+            matches!(cycle, FocusCycle::Previous),
+        );
         return;
     }
     let mut tiled = workspace.layout.tiled_windows();
@@ -8025,6 +8157,193 @@ mod tests {
         );
         assert_eq!(scene_orders(&state, first).0, vec![first, second, third]);
         assert_eq!(keyboard_surface(&state), Some(third));
+    }
+
+    #[test]
+    fn toggle_monocle_parses_and_toggles_empty_and_populated_workspace() {
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::parse_for_test(
+            r#"
+            binds {
+                "Super+M" { toggle-monocle; }
+            }
+            "#,
+            &xkb,
+        )
+        .unwrap();
+        let actions: Vec<_> = config
+            .bindings
+            .into_iter()
+            .map(|binding| binding.action)
+            .collect();
+        assert_eq!(actions, vec![CompositorAction::ToggleMonocle]);
+        assert!(RuntimeConfig::parse_for_test(
+            r#"
+                binds {
+                    "Super+M" { toggle-monocle "extra"; }
+                }
+                "#,
+            &xkb,
+        )
+        .is_err());
+
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 100, 100));
+        let workspace_id = active_workspace_for_seat(&state, crate::seats::SeatId::SEAT0).unwrap();
+        let mut dispatcher = Dispatcher::default();
+
+        assert!(
+            !state
+                .workspaces
+                .try_get(workspace_id)
+                .unwrap()
+                .layout
+                .monocle
+        );
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleMonocle,
+        );
+        {
+            let layout = &state.workspaces.try_get(workspace_id).unwrap().layout;
+            assert!(layout.monocle);
+            assert_eq!(layout.monocle_window, None);
+        }
+        assert!(output_frame_requested(&dispatcher, output));
+
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleMonocle,
+        );
+        assert!(
+            !state
+                .workspaces
+                .try_get(workspace_id)
+                .unwrap()
+                .layout
+                .monocle
+        );
+
+        let s1 = add_root(&mut state, 41);
+        let s2 = add_root(&mut state, 42);
+        for surface in [s1, s2] {
+            place_tiled(&mut state, surface);
+            state.managed_window_mut(surface).unwrap().mapped = true;
+        }
+        state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(s2));
+
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleMonocle,
+        );
+        {
+            let layout = &state.workspaces.try_get(workspace_id).unwrap().layout;
+            assert!(layout.monocle);
+            assert_eq!(layout.monocle_window, state.window_for_root(s2));
+        }
+
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleMonocle,
+        );
+        assert!(
+            !state
+                .workspaces
+                .try_get(workspace_id)
+                .unwrap()
+                .layout
+                .monocle
+        );
+    }
+
+    #[test]
+    fn focus_cycle_in_monocle_walks_tiled_and_floating_without_permuting_splits() {
+        let mut state = state_for_tests();
+        let t1 = focus_managed_root(&mut state);
+        let t2 = add_root(&mut state, 42);
+        let f1 = add_root(&mut state, 43);
+        let f2 = add_root(&mut state, 44);
+        for surface in [t1, t2] {
+            place_tiled(&mut state, surface);
+            state.managed_window_mut(surface).unwrap().mapped = true;
+        }
+        for surface in [f1, f2] {
+            place_floating(&mut state, surface);
+            state.managed_window_mut(surface).unwrap().mapped = true;
+        }
+        let workspace_id = state.root_surface_workspace(t1).unwrap();
+        let initial_tiled = scene_orders(&state, t1).0;
+        let initial_floating = scene_orders(&state, t1).1;
+        assert_eq!(initial_tiled, vec![t1, t2]);
+        assert_eq!(initial_floating, vec![f1, f2]);
+
+        let mut dispatcher = Dispatcher::default();
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleMonocle,
+        );
+        assert_eq!(
+            state
+                .workspaces
+                .try_get(workspace_id)
+                .unwrap()
+                .layout
+                .monocle_window,
+            state.window_for_root(t1)
+        );
+
+        for expected in [t2, f1, f2, t1] {
+            execute_action(
+                &mut state,
+                &mut dispatcher,
+                crate::seats::SeatId::SEAT0,
+                CompositorAction::FocusNext,
+            );
+            assert_eq!(keyboard_surface(&state), Some(expected));
+            assert_eq!(
+                state
+                    .workspaces
+                    .try_get(workspace_id)
+                    .unwrap()
+                    .layout
+                    .monocle_window,
+                state.window_for_root(expected)
+            );
+            assert_eq!(scene_orders(&state, t1).0, initial_tiled);
+            assert_eq!(scene_orders(&state, t1).1, initial_floating);
+        }
+
+        for expected in [f2, f1, t2, t1] {
+            execute_action(
+                &mut state,
+                &mut dispatcher,
+                crate::seats::SeatId::SEAT0,
+                CompositorAction::FocusPrevious,
+            );
+            assert_eq!(keyboard_surface(&state), Some(expected));
+            assert_eq!(
+                state
+                    .workspaces
+                    .try_get(workspace_id)
+                    .unwrap()
+                    .layout
+                    .monocle_window,
+                state.window_for_root(expected)
+            );
+            assert_eq!(scene_orders(&state, t1).0, initial_tiled);
+            assert_eq!(scene_orders(&state, t1).1, initial_floating);
+        }
     }
 
     fn group_workspaces(state: &State, output: OutputId) -> Vec<crate::state::WorkspaceId> {

@@ -1974,6 +1974,7 @@ fn parse_action_block(node: &KdlNode, ctx: &str) -> anyhow::Result<ActionFile> {
         | "toggle-floating"
         | "toggle-fullscreen"
         | "toggle-maximize"
+        | "toggle-monocle"
         | "toggle-shortcuts-inhibit"
         | "power-off-outputs"
         | "power-on-outputs"
@@ -4122,6 +4123,19 @@ mod tests {
         assert_eq!(entry.brightness, None);
 
         assert!(parse_config_file("binds { Super+M { toggle-maximize \"extra\"; }; }").is_err());
+    }
+
+    #[test]
+    fn parses_toggle_monocle_action() {
+        let parsed = parse_config_file("binds { Super+M { toggle-monocle; }; }")
+            .expect("toggle-monocle binding should parse");
+        let entry = parsed.bindings.get("Super+M").expect("Super+M binding");
+        assert_eq!(entry.action, "toggle-monocle");
+        assert_eq!(entry.command, None);
+        assert_eq!(entry.index, None);
+        assert_eq!(entry.brightness, None);
+
+        assert!(parse_config_file("binds { Super+M { toggle-monocle \"extra\"; }; }").is_err());
     }
 
     #[test]
