@@ -12633,7 +12633,7 @@ fn reload_config(
             let theme_changed = new_config.theme != config.theme;
             *config = new_config;
             if theme_changed {
-                theme_export::export_gtk_colors(&config.theme);
+                theme_export::export_desktop_theme(&config.theme);
             }
             dbus.send_notification(NotificationCommand::SetPolicy(NotificationPolicy::from(
                 &config.notifications,
@@ -15451,7 +15451,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             ShellConfig::default()
         }
     };
-    theme_export::export_gtk_colors(&config.theme);
+    theme_export::export_desktop_theme(&config.theme);
 
     let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
     let mut wallpapers = Vec::new();
