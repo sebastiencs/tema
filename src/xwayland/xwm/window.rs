@@ -160,6 +160,7 @@ pub(super) struct XWindow {
     pub(super) props: props::WindowProps,
     pub(super) managed: Option<Managed>,
     pub(super) props_outstanding: usize,
+    pub(super) initial_props_requested: bool,
     pub(super) props_loaded: bool,
     /// Client pid from X-Resource. `None` until a reply names one.
     pub(super) pid: Option<u32>,
@@ -276,6 +277,7 @@ impl Wm {
                 props: props::WindowProps::default(),
                 managed: None,
                 props_outstanding: 0,
+                initial_props_requested: false,
                 props_loaded: false,
                 pid: None,
             },

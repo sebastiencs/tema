@@ -192,6 +192,9 @@ impl Wm {
     ) -> Result<(), WmFailure> {
         let WmPhase::Ready(ready) = &self.phase else { return Ok(()) };
         let atoms = ready.atoms;
+        if let Some(tracked) = self.windows.get_mut(&window) {
+            tracked.initial_props_requested = true;
+        }
         for (property, ty) in loads(&atoms) {
             self.fetch(window, property, ty, ctx)?;
         }
@@ -245,7 +248,7 @@ impl Wm {
             false
         } else {
             tracked.props_outstanding -= 1;
-            tracked.props_outstanding == 0
+            tracked.initial_props_requested && tracked.props_outstanding == 0
         };
         if atom == atoms._NET_WM_SYNC_REQUEST_COUNTER && old_counter != new_counter {
             self.reset_sync_state(window, true, ctx.dispatcher)?;

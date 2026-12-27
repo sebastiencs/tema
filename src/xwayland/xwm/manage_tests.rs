@@ -3823,3 +3823,97 @@ fn window_rule_mode_maximized_fullscreen_and_workspace_follow_for_x11_window() {
     assert!(state.window_is_fullscreen(fullscreen.window));
     assert!(!state.window_is_maximized(fullscreen.window));
 }
+
+#[test]
+fn early_property_notify_before_pair_does_not_skip_wm_class_for_window_rules() {
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    add_output(&mut state);
+    state
+        .config
+        .window_rules
+        .push(crate::window_rules::WindowRule {
+            app_id: Some("Emacs".to_string()),
+            title: None,
+            mode: Some(crate::window_rules::WindowRuleMode::Maximized),
+            center: None,
+            size: None,
+            workspace: None,
+        });
+
+    let window = Window(0x60);
+    let serial = 99u64;
+    let ready = atoms(&wm);
+
+    // 1. Window is created and updates one property (e.g. _NET_WM_NAME) BEFORE pairing.
+    deliver(&mut wm, &mut state, &mut dispatcher, &surfaces, created(window, 30, 40, 800, 600, 0));
+    deliver(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        Event::PropertyNotify(crate::x11::PropertyNotify {
+            send_event: false,
+            sequence: 0,
+            window,
+            atom: ready._NET_WM_NAME,
+            time: 0,
+            state: crate::x11::PropertyState(0),
+        }),
+    );
+    reply(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        window,
+        ready._NET_WM_NAME,
+        Ok(text(ready.UTF8_STRING, b"config.kdl - GNU Emacs")),
+    );
+
+    // 2. Window maps and pairs with a Wayland surface. It must wait for the full
+    //    `load_properties` batch (including WM_CLASS) before entering managed state.
+    deliver(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        Event::MapNotify(MapNotify {
+            send_event: false,
+            sequence: 0,
+            event: Window(0x100),
+            window,
+            override_redirect: 0,
+        }),
+    );
+    let surface = buffered_x_root(&mut state, 99, serial, 800, 600);
+    surfaces.apply(SurfaceEvent::SerialAssigned { serial, surface });
+    deliver(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &surfaces,
+        serial_message(window, ready.WL_SURFACE_SERIAL, serial),
+    );
+    assert!(
+        state.window_for_root(surface).is_none(),
+        "window must not enter managed state before initial load_properties batch completes"
+    );
+
+    // 3. Complete the initial 13-property batch with WM_CLASS = "emacs\0Emacs\0".
+    for (property, _) in props::loads(&ready) {
+        let value = if property == ready._NET_WM_NAME {
+            Ok(text(ready.UTF8_STRING, b"config.kdl - GNU Emacs"))
+        } else if property == ready.WM_CLASS {
+            Ok(text(ready.UTF8_STRING, b"emacs\0Emacs\0"))
+        } else {
+            Ok(blank())
+        };
+        reply(&mut wm, &mut state, &mut dispatcher, &surfaces, window, property, value);
+    }
+
+    let id = state.window_for_root(surface).expect("managed window");
+    assert!(
+        state.window_is_maximized(id),
+        "window-rule app-id=\"Emacs\" mode=\"maximized\" must apply once WM_CLASS is loaded"
+    );
+}
