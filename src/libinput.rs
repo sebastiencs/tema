@@ -29,6 +29,7 @@ use crate::{
         self, record_real_input, InputTime, PointerAxisChange, PointerScrollDirection,
         PointerScrollFrame, PointerScrollSource,
     },
+    smooth_scroll::{scale_wheel_axis, SmoothScrollAction, SmoothScrollImpulse},
     state::{InputId, State},
     udev::UdevAction,
 };
@@ -120,6 +121,19 @@ impl Libinput {
             .unwrap_or(crate::seats::SeatId::SEAT0)
     }
 
+    fn scroll_settings_for_device(&self, state: &State, device: &input::Device) -> (f64, bool) {
+        self.inputs
+            .iter()
+            .find_map(|input_id| {
+                state
+                    .inputs
+                    .try_get(*input_id)
+                    .filter(|input| input.device.as_ref() == Some(device))
+                    .map(|input| (input.scroll_factor, input.smooth_scroll))
+            })
+            .unwrap_or((crate::config::DEFAULT_SCROLL_FACTOR, false))
+    }
+
     fn dispatch_poll_libinput(&mut self, dispatcher: &mut Dispatcher) {
         let poll_op_id = RingId::fresh();
         self.poll_op_id = Some(poll_op_id);
@@ -162,6 +176,7 @@ impl Libinput {
                 continue;
             };
             if input.pointer && state.seats.contains(input.seat) {
+                dispatcher.dispatch(SmoothScrollAction::ClearSeat(input.seat));
                 if crate::seats::pointer_device_removed(state, dispatcher, input.seat) {
                     // Its cursor disappears (Phase 12 stops drawing it): repaint there.
                     let position = state.seats[input.seat].pointer_position();
@@ -210,7 +225,8 @@ impl Libinput {
                         .map(str::to_string)
                 }),
         };
-        apply_device_config(&mut device, &info, &state.config.input);
+        let (scroll_factor, smooth_scroll) =
+            apply_device_config(&mut device, &info, &state.config.input);
         let pointer = device.has_capability(input::DeviceCapability::Pointer);
         let keyboard = device.has_capability(input::DeviceCapability::Keyboard);
         let seat = crate::seats::seat_for_device(state, dispatcher, &info);
@@ -234,6 +250,8 @@ impl Libinput {
             pointer,
             keyboard,
             seat,
+            scroll_factor,
+            smooth_scroll,
         });
         self.inputs.insert(input_id);
     }
@@ -245,7 +263,9 @@ pub(crate) fn apply_input_config(state: &mut State) {
     for input_id in input_ids {
         let input = &mut state.inputs[input_id];
         if let Some(device) = input.device.as_mut() {
-            apply_device_config(device, &input.info, &config);
+            let (scroll_factor, smooth_scroll) = apply_device_config(device, &input.info, &config);
+            input.scroll_factor = scroll_factor;
+            input.smooth_scroll = smooth_scroll;
         }
     }
 }
@@ -277,7 +297,7 @@ fn apply_device_config(
     device: &mut input::Device,
     info: &crate::config::InputDeviceInfo,
     config: &crate::config::InputConfig,
-) {
+) -> (f64, bool) {
     let is_touchpad = device.config_tap_finger_count() > 0;
     let resolved = config.resolve_for_device(info, is_touchpad);
 
@@ -500,6 +520,13 @@ fn apply_device_config(
             device.config_middle_emulation_set_enabled(middle),
         );
     }
+
+    (
+        resolved
+            .scroll_factor
+            .unwrap_or(crate::config::DEFAULT_SCROLL_FACTOR),
+        resolved.smooth_scroll.unwrap_or(false),
+    )
 }
 
 #[derive(Debug)]
@@ -568,6 +595,7 @@ impl Model for Libinput {
                 // and a synthetic pause release, which never reaches this loop, does not.
                 if !state.session_active {
                     self.drain_events();
+                    dispatcher.dispatch(SmoothScrollAction::ClearAll);
                     return Ok(());
                 }
                 if let Err(error) = self.dispatch() {
@@ -658,28 +686,43 @@ impl Model for Libinput {
                             PointerEvent::ScrollWheel(wheel) => {
                                 record_real_input(state, dispatcher, seat);
                                 crate::output_power::wake_on_input(state, dispatcher);
-                                deliver_wheel_scroll(state, dispatcher, seat, &wheel)
+                                let (scroll_factor, smooth_scroll) =
+                                    self.scroll_settings_for_device(state, &wheel.device());
+                                deliver_wheel_scroll(
+                                    state,
+                                    dispatcher,
+                                    seat,
+                                    &wheel,
+                                    scroll_factor,
+                                    smooth_scroll,
+                                );
                             }
                             PointerEvent::ScrollFinger(finger) => {
                                 record_real_input(state, dispatcher, seat);
                                 crate::output_power::wake_on_input(state, dispatcher);
+                                let (scroll_factor, _) =
+                                    self.scroll_settings_for_device(state, &finger.device());
                                 deliver_smooth_scroll(
                                     state,
                                     dispatcher,
                                     seat,
                                     PointerScrollSource::Finger,
                                     &finger,
+                                    scroll_factor,
                                 );
                             }
                             PointerEvent::ScrollContinuous(continuous) => {
                                 record_real_input(state, dispatcher, seat);
                                 crate::output_power::wake_on_input(state, dispatcher);
+                                let (scroll_factor, _) =
+                                    self.scroll_settings_for_device(state, &continuous.device());
                                 deliver_smooth_scroll(
                                     state,
                                     dispatcher,
                                     seat,
                                     PointerScrollSource::Continuous,
                                     &continuous,
+                                    scroll_factor,
                                 );
                             }
                             // libinput emits the deprecated axis event in addition to the
@@ -845,6 +888,8 @@ pub struct Input {
     pointer: bool,
     keyboard: bool,
     seat: crate::seats::SeatId,
+    scroll_factor: f64,
+    smooth_scroll: bool,
 }
 
 impl Input {
@@ -875,7 +920,16 @@ impl Input {
         keyboard: bool,
         seat: crate::seats::SeatId,
     ) -> Self {
-        Self { device: None, devnum: 0, info, pointer, keyboard, seat }
+        Self {
+            device: None,
+            devnum: 0,
+            info,
+            pointer,
+            keyboard,
+            seat,
+            scroll_factor: crate::config::DEFAULT_SCROLL_FACTOR,
+            smooth_scroll: false,
+        }
     }
 }
 
@@ -1077,21 +1131,83 @@ fn deliver_gesture(
     }
 }
 
+fn scale_libinput_axis(axis: LibinputScrollAxis, scroll_factor: f64) -> LibinputScrollAxis {
+    if axis.value == 0.0 {
+        return axis;
+    }
+    match axis.value120 {
+        Some(v120) => {
+            let (value, value120) = scale_wheel_axis(axis.value, v120, scroll_factor);
+            LibinputScrollAxis { value, value120: Some(value120) }
+        }
+        None => LibinputScrollAxis { value: axis.value * scroll_factor, value120: None },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_wheel_axes(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    time: InputTime,
+    natural_scroll: bool,
+    vertical: Option<LibinputScrollAxis>,
+    horizontal: Option<LibinputScrollAxis>,
+    scroll_factor: f64,
+    smooth_scroll: bool,
+) {
+    let vertical = vertical.map(|axis| scale_libinput_axis(axis, scroll_factor));
+    let horizontal = horizontal.map(|axis| scale_libinput_axis(axis, scroll_factor));
+    if smooth_scroll {
+        let to_impulse = |axis: &LibinputScrollAxis| {
+            (axis.value != 0.0).then_some(SmoothScrollImpulse {
+                value: axis.value,
+                value120: axis.value120.unwrap_or(0.0),
+            })
+        };
+        let vertical_impulse = vertical.as_ref().and_then(to_impulse);
+        let horizontal_impulse = horizontal.as_ref().and_then(to_impulse);
+        if vertical_impulse.is_some() || horizontal_impulse.is_some() {
+            dispatcher.dispatch(SmoothScrollAction::Enqueue {
+                seat,
+                time,
+                natural_scroll,
+                vertical: vertical_impulse,
+                horizontal: horizontal_impulse,
+            });
+            return;
+        }
+    }
+    deliver_pointer_scroll(
+        state,
+        dispatcher,
+        seat,
+        time,
+        PointerScrollSource::Wheel,
+        natural_scroll,
+        vertical,
+        horizontal,
+    );
+}
+
 fn deliver_wheel_scroll(
     state: &mut State,
     dispatcher: &mut Dispatcher,
     seat: crate::seats::SeatId,
     event: &input::event::pointer::PointerScrollWheelEvent,
+    scroll_factor: f64,
+    smooth_scroll: bool,
 ) {
-    deliver_pointer_scroll(
+    deliver_wheel_axes(
         state,
         dispatcher,
         seat,
         InputTime::from_usec(event.time_usec()),
-        PointerScrollSource::Wheel,
         event.device().config_scroll_natural_scroll_enabled(),
         wheel_axis(event, Axis::Vertical),
         wheel_axis(event, Axis::Horizontal),
+        scroll_factor,
+        smooth_scroll,
     );
 }
 
@@ -1101,6 +1217,7 @@ fn deliver_smooth_scroll<E>(
     seat: crate::seats::SeatId,
     source: PointerScrollSource,
     event: &E,
+    scroll_factor: f64,
 ) where
     E: PointerScrollEvent + PointerEventTrait + EventTrait,
 {
@@ -1111,8 +1228,8 @@ fn deliver_smooth_scroll<E>(
         InputTime::from_usec(event.time_usec()),
         source,
         event.device().config_scroll_natural_scroll_enabled(),
-        smooth_axis(event, Axis::Vertical),
-        smooth_axis(event, Axis::Horizontal),
+        smooth_axis(event, Axis::Vertical).map(|axis| scale_libinput_axis(axis, scroll_factor)),
+        smooth_axis(event, Axis::Horizontal).map(|axis| scale_libinput_axis(axis, scroll_factor)),
     );
 }
 
@@ -1178,9 +1295,18 @@ fn set_logger(libinput: &input::Libinput) {
 #[cfg(test)]
 mod tests {
     use {
-        super::{pointer_scroll_frame, LibinputScrollAxis},
-        crate::seat::{
-            PointerAxisChange, PointerScrollDirection, PointerScrollFrame, PointerScrollSource,
+        super::{
+            deliver_wheel_axes, pointer_scroll_frame, scale_libinput_axis, LibinputScrollAxis,
+        },
+        crate::{
+            runner::Dispatcher,
+            seat::{
+                InputTime, PointerAxisChange, PointerScrollDirection, PointerScrollFrame,
+                PointerScrollSource,
+            },
+            seats::SeatId,
+            smooth_scroll::SmoothScrollAction,
+            test_support::state_for_tests,
         },
     };
 
@@ -1292,6 +1418,73 @@ mod tests {
     #[test]
     fn an_event_with_no_reported_axis_is_dropped() {
         assert!(frame(PointerScrollSource::Wheel, false, None, None).is_none());
+    }
+
+    #[test]
+    fn wheel_scroll_applies_scroll_factor_to_value_and_value120() {
+        let scaled = scale_libinput_axis(axis(15.0, Some(120.0)), 0.5);
+        let frame = frame(PointerScrollSource::Wheel, false, Some(scaled), None)
+            .expect("scaled wheel frame");
+        assert_eq!(
+            frame.vertical,
+            Some(PointerAxisChange::Scroll {
+                value: 7.5,
+                discrete: None,
+                value120: Some(60),
+                relative_direction: Some(PointerScrollDirection::Identical),
+            })
+        );
+        assert!(frame.horizontal.is_none());
+    }
+
+    #[test]
+    fn smooth_scroll_axis_preserves_zero_stop_when_scaled() {
+        let scaled = scale_libinput_axis(axis(0.0, None), 2.5);
+        let frame = frame(PointerScrollSource::Finger, false, Some(scaled), None)
+            .expect("scaled stop frame");
+        assert_eq!(frame.vertical, Some(PointerAxisChange::Stop));
+        assert!(frame.horizontal.is_none());
+    }
+
+    #[test]
+    fn wheel_scroll_with_smooth_scroll_enqueues_smooth_scroll_action() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+
+        deliver_wheel_axes(
+            &mut state,
+            &mut dispatcher,
+            SeatId::SEAT0,
+            InputTime::from_msec(42),
+            true,
+            Some(axis(15.0, Some(120.0))),
+            None,
+            0.5,
+            true,
+        );
+
+        let mut enqueued = Vec::new();
+        dispatcher.test_for_each_queued_action::<SmoothScrollAction>(|action| {
+            if let SmoothScrollAction::Enqueue {
+                seat,
+                time,
+                natural_scroll,
+                vertical,
+                horizontal,
+            } = action
+            {
+                enqueued.push((*seat, time.msec(), *natural_scroll, *vertical, *horizontal));
+            }
+        });
+        assert_eq!(enqueued.len(), 1);
+        let (seat, time_msec, natural_scroll, vertical, horizontal) = enqueued[0];
+        assert_eq!(seat, SeatId::SEAT0);
+        assert_eq!(time_msec, 42);
+        assert!(natural_scroll);
+        let vertical = vertical.expect("vertical impulse");
+        assert_eq!(vertical.value, 7.5);
+        assert_eq!(vertical.value120, 60.0);
+        assert!(horizontal.is_none());
     }
 }
 
