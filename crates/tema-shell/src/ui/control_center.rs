@@ -15,7 +15,7 @@ use crate::{
     dbus::DbusSnapshot,
     ddc::DdcSnapshot,
     ipc::TemaState,
-    network::WifiState,
+    network::{WifiConnectionStage, WifiState},
     notifications::{Notification, Urgency},
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
     screenshot::{ScreenshotMode, SCREENSHOT_DELAY_OPTIONS},
@@ -46,6 +46,7 @@ const MAX_AUDIO_SOURCES: usize = 2;
 const MAX_WIFI_APS: usize = 3;
 const MAX_BT_DEVICES: usize = 3;
 const MAX_NOTIFICATION_HISTORY: usize = 3;
+const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// Collapsible inline drawer inside [`ControlCenterView`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -116,6 +117,7 @@ struct ControlCenterLayoutCacheKey {
     ddc: DdcSnapshot,
     tema: TemaState,
     expanded: Option<ControlCenterDrawer>,
+    spinner_frame: u8,
     screenshot_delay_secs: u8,
     recording_active: bool,
     slider_override: Option<(ControlCenterSlider, u8)>,
@@ -130,6 +132,7 @@ pub struct ControlCenterView {
     opened: bool,
     open_anim: MotionFloat,
     expanded: Option<ControlCenterDrawer>,
+    spinner_frame: u8,
     screenshot_delay_secs: u8,
     recording_active: bool,
     last_layout: LayoutOutput,
@@ -158,6 +161,7 @@ impl ControlCenterView {
             opened: false,
             open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
             expanded: None,
+            spinner_frame: 0,
             screenshot_delay_secs: 0,
             recording_active: false,
             last_layout: LayoutOutput::default(),
@@ -206,6 +210,22 @@ impl ControlCenterView {
     /// Currently expanded inline drawer, if any.
     pub fn expanded_drawer(&self) -> Option<ControlCenterDrawer> {
         self.expanded
+    }
+
+    /// Update the active braille spinner frame index for Wi-Fi and Bluetooth progress indicators.
+    pub fn set_spinner_frame(&mut self, frame: u8) {
+        self.spinner_frame = frame;
+    }
+
+    /// Whether the Control Center is open and its expanded drawer has an active async operation.
+    pub fn has_active_progress(&self, dbus: &DbusSnapshot) -> bool {
+        self.open_anim.target() > 0.0
+            && ((self.expanded == Some(ControlCenterDrawer::Wifi)
+                && dbus.wifi.available
+                && (dbus.wifi.scanning || dbus.wifi.connecting_ssid.is_some()))
+                || (self.expanded == Some(ControlCenterDrawer::Bluetooth)
+                    && dbus.bluetooth.available
+                    && (dbus.bluetooth.discovering || dbus.bluetooth.busy_device.is_some())))
     }
 
     /// Compute the preferred logical height for the current state, drawers, and sections.
@@ -336,6 +356,7 @@ impl ControlCenterView {
             ddc: ddc.clone(),
             tema: tema.clone(),
             expanded: self.expanded,
+            spinner_frame: if self.has_active_progress(dbus) { self.spinner_frame } else { 0 },
             screenshot_delay_secs: self.screenshot_delay_secs,
             recording_active: self.recording_active,
             slider_override: self.slider_override.map(|o| (o.slider, o.pct)),
@@ -392,6 +413,7 @@ impl ControlCenterView {
                     sections.push(build_wifi_drawer(
                         theme,
                         &dbus.wifi,
+                        self.spinner_frame,
                         &mut next_hit_id,
                         &mut self.base_hit_actions,
                         s,
@@ -402,6 +424,7 @@ impl ControlCenterView {
                     sections.push(build_bluetooth_drawer(
                         theme,
                         &dbus.bluetooth,
+                        self.spinner_frame,
                         &mut next_hit_id,
                         &mut self.base_hit_actions,
                         s,
@@ -1668,7 +1691,7 @@ fn build_list_row(
     left_label: String,
     right_label: Option<String>,
     active: bool,
-    hit_id: HitId,
+    hit_id: Option<HitId>,
     row_height: f32,
     s: f32,
     border_w: f32,
@@ -1705,7 +1728,7 @@ fn build_list_row(
             ..Default::default()
         },
         background: UiBackground::RoundedRect(rounded_style(fill, 7.0 * s, border_w, border)),
-        hit_id: Some(hit_id),
+        hit_id,
         content: UiContent::Container(children),
     }
 }
@@ -1781,14 +1804,25 @@ fn build_drawer_header(
 fn build_wifi_drawer(
     theme: &ThemeConfig,
     wifi: &WifiState,
+    spinner_frame: u8,
     next_hit_id: &mut u64,
     hit_actions: &mut HashMap<HitId, ControlCenterAction>,
     s: f32,
     border_w: f32,
 ) -> UiNode {
+    let spinner_glyph = SPINNER_FRAMES[spinner_frame as usize % SPINNER_FRAMES.len()];
+    let scan_label =
+        if wifi.scanning { format!("{spinner_glyph} Scan") } else { "Scan".to_string() };
     let scan_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ScanWifi);
-    let mut children =
-        vec![build_drawer_header(theme, "WI-FI NETWORKS", "Scan", false, scan_hit, s, border_w)];
+    let mut children = vec![build_drawer_header(
+        theme,
+        "WI-FI NETWORKS",
+        &scan_label,
+        wifi.scanning,
+        scan_hit,
+        s,
+        border_w,
+    )];
 
     if !wifi.enabled {
         children.push(UiNode {
@@ -1836,15 +1870,31 @@ fn build_wifi_drawer(
         });
     } else {
         for ap in wifi.access_points.iter().take(MAX_WIFI_APS) {
-            let action = if ap.active {
-                ControlCenterAction::DisconnectWifi
+            let is_connecting_this = wifi.connecting_ssid.as_deref() == Some(ap.ssid.as_str());
+            let hit_id = if is_connecting_this || (!ap.active && wifi.connecting_ssid.is_some()) {
+                None
             } else {
-                ControlCenterAction::ConnectWifi(ap.ssid.clone())
+                let action = if ap.active {
+                    ControlCenterAction::DisconnectWifi
+                } else {
+                    ControlCenterAction::ConnectWifi(ap.ssid.clone())
+                };
+                Some(alloc_hit_id(next_hit_id, hit_actions, action))
             };
-            let hit_id = alloc_hit_id(next_hit_id, hit_actions, action);
-            let prefix = if ap.active { "● " } else { "○ " };
+            let prefix = if is_connecting_this {
+                format!("{spinner_glyph} ")
+            } else if ap.active {
+                "● ".to_string()
+            } else {
+                "○ ".to_string()
+            };
             let left = format!("{prefix}{}", sanitize_and_truncate(&ap.ssid, 22));
-            let right = if ap.secured {
+            let right = if is_connecting_this {
+                let stage = wifi
+                    .connecting_stage
+                    .unwrap_or(WifiConnectionStage::Connecting);
+                stage.label().to_string()
+            } else if ap.secured {
                 format!("{}% [*]", ap.strength)
             } else {
                 format!("{}%", ap.strength)
@@ -1853,7 +1903,7 @@ fn build_wifi_drawer(
                 theme,
                 left,
                 Some(right),
-                ap.active,
+                ap.active || is_connecting_this,
                 hit_id,
                 22.0 * s,
                 s,
@@ -1868,16 +1918,20 @@ fn build_wifi_drawer(
 fn build_bluetooth_drawer(
     theme: &ThemeConfig,
     bt: &BluetoothState,
+    spinner_frame: u8,
     next_hit_id: &mut u64,
     hit_actions: &mut HashMap<HitId, ControlCenterAction>,
     s: f32,
     border_w: f32,
 ) -> UiNode {
+    let spinner_glyph = SPINNER_FRAMES[spinner_frame as usize % SPINNER_FRAMES.len()];
+    let scan_label =
+        if bt.discovering { format!("{spinner_glyph} Stop") } else { "Scan".to_string() };
     let scan_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ToggleBtDiscovery);
     let mut children = vec![build_drawer_header(
         theme,
         "BLUETOOTH DEVICES",
-        if bt.discovering { "Stop" } else { "Scan" },
+        &scan_label,
         bt.discovering,
         scan_hit,
         s,
@@ -1937,22 +1991,42 @@ fn build_bluetooth_drawer(
             });
         } else {
             for dev in visible_devices {
-                let action = if dev.connected {
-                    ControlCenterAction::DisconnectBluetooth(dev.object_path.clone())
+                let busy_op = bt
+                    .busy_device
+                    .as_ref()
+                    .and_then(|(path, op)| (path == &dev.object_path).then_some(*op));
+                let hit_id = if bt.busy_device.is_some() {
+                    None
                 } else {
-                    ControlCenterAction::ConnectBluetooth(dev.object_path.clone())
+                    let action = if dev.connected {
+                        ControlCenterAction::DisconnectBluetooth(dev.object_path.clone())
+                    } else {
+                        ControlCenterAction::ConnectBluetooth(dev.object_path.clone())
+                    };
+                    Some(alloc_hit_id(next_hit_id, hit_actions, action))
                 };
-                let hit_id = alloc_hit_id(next_hit_id, hit_actions, action);
-                let prefix = if dev.connected { "● " } else { "○ " };
+                let prefix = if busy_op.is_some() {
+                    format!("{spinner_glyph} ")
+                } else if dev.connected {
+                    "● ".to_string()
+                } else {
+                    "○ ".to_string()
+                };
                 let display =
                     if dev.name.is_empty() { dev.address.as_str() } else { dev.name.as_str() };
                 let left = format!("{prefix}{}", sanitize_and_truncate(display, 22));
-                let right = if dev.connected { "Connected" } else { "Paired" }.to_string();
+                let right = if let Some(op) = busy_op {
+                    op.label().to_string()
+                } else if dev.connected {
+                    "Connected".to_string()
+                } else {
+                    "Paired".to_string()
+                };
                 children.push(build_list_row(
                     theme,
                     left,
                     Some(right),
-                    dev.connected,
+                    dev.connected || busy_op.is_some(),
                     hit_id,
                     22.0 * s,
                     s,
@@ -2332,7 +2406,16 @@ fn build_audio_device_group(
             if dev.description.is_empty() { dev.name.as_str() } else { dev.description.as_str() };
         let prefix = if is_active { "● " } else { "○ " };
         let title = format!("{prefix}{}", sanitize_and_truncate(display, 32));
-        rows.push(build_list_row(theme, title, None, is_active, hit_id, 22.0 * s, s, border_w));
+        rows.push(build_list_row(
+            theme,
+            title,
+            None,
+            is_active,
+            Some(hit_id),
+            22.0 * s,
+            s,
+            border_w,
+        ));
     }
 
     UiNode {
@@ -2900,9 +2983,9 @@ mod tests {
     use {
         super::*,
         crate::{
-            battery::BatteryState, ddc::DdcDisplay, network::WifiAccessPoint,
-            notifications::NotificationState, storage::RemovableDrive, system::BrightnessState,
-            ui::layout::DrawOp,
+            battery::BatteryState, bluetooth::BluetoothBusyOp, ddc::DdcDisplay,
+            network::WifiAccessPoint, notifications::NotificationState, storage::RemovableDrive,
+            system::BrightnessState, ui::layout::DrawOp,
         },
     };
 
@@ -4293,5 +4376,165 @@ mod tests {
         assert!(view.brightness_track_rect().is_some());
         assert_eq!(view.ddc_track_rects().len(), 6);
         assert_all_ops_in_bounds(&view, phys_w, capped_h as f32);
+    }
+
+    #[test]
+    fn control_center_has_active_progress_and_idle_cache_stability() {
+        let config = ShellConfig::default();
+        let audio = sample_audio();
+        let mut dbus = sample_dbus(true, false);
+        let ddc = DdcSnapshot::default();
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+        let phys_w = CC_LOGICAL_W as f32;
+
+        // Collapsed view never reports active progress, even when scanning/busy.
+        dbus.wifi.scanning = true;
+        dbus.bluetooth.discovering = true;
+        assert!(!view.has_active_progress(&dbus));
+
+        // Idle layout does not bust cache when spinner_frame changes.
+        dbus.wifi.scanning = false;
+        dbus.bluetooth.discovering = false;
+        view.set_expanded(Some(ControlCenterDrawer::Wifi));
+        assert!(!view.has_active_progress(&dbus));
+        let phys_h = view.preferred_height(&audio, &dbus, &ddc) as f32;
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
+        assert_eq!(view.layout_recompute_count, 1);
+        view.set_spinner_frame(3);
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
+        assert_eq!(view.layout_recompute_count, 1);
+
+        // Active Wi-Fi scanning or connecting enables progress and updates layout per frame.
+        dbus.wifi.scanning = true;
+        assert!(view.has_active_progress(&dbus));
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
+        assert_eq!(view.layout_recompute_count, 2);
+
+        dbus.wifi.scanning = false;
+        dbus.wifi.connecting_ssid = Some("Home5G".to_string());
+        assert!(view.has_active_progress(&dbus));
+
+        // Switching to Bluetooth drawer checks bt.discovering / bt.busy_device.
+        view.set_expanded(Some(ControlCenterDrawer::Bluetooth));
+        assert!(!view.has_active_progress(&dbus));
+        dbus.bluetooth.discovering = true;
+        assert!(view.has_active_progress(&dbus));
+        dbus.bluetooth.discovering = false;
+        dbus.bluetooth.busy_device =
+            Some(("/org/bluez/hci0/dev_AA_BB".to_string(), BluetoothBusyOp::Connecting));
+        assert!(view.has_active_progress(&dbus));
+
+        // Closing Control Center disables active progress immediately.
+        view.set_open(false, AnimationStyle::Smooth, Instant::now());
+        assert!(!view.has_active_progress(&dbus));
+    }
+
+    #[test]
+    fn control_center_wifi_drawer_renders_spinner_stage_and_disables_competing_hits() {
+        let config = ShellConfig::default();
+        let audio = sample_audio();
+        let mut dbus = sample_dbus(true, false);
+        dbus.wifi.scanning = true;
+        dbus.wifi.connecting_ssid = Some("Home5G".to_string());
+        dbus.wifi.connecting_stage = Some(WifiConnectionStage::Authenticating);
+        let ddc = DdcSnapshot::default();
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+        view.set_expanded(Some(ControlCenterDrawer::Wifi));
+        view.set_spinner_frame(2);
+
+        let phys_w = CC_LOGICAL_W as f32;
+        let phys_h = view.preferred_height(&audio, &dbus, &ddc) as f32;
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
+        assert_all_ops_in_bounds(&view, phys_w, phys_h);
+
+        let mut hit_id = FIRST_BUTTON_HIT_ID;
+        let mut hits = HashMap::new();
+        let drawer =
+            build_wifi_drawer(&config.theme, &dbus.wifi, 2, &mut hit_id, &mut hits, 1.0, 1.0);
+        let mut texts = Vec::new();
+        collect_node_texts(&drawer, &mut texts);
+
+        let glyph = SPINNER_FRAMES[2];
+        assert!(
+            texts.iter().any(|t| t == &format!("{glyph} Scan")),
+            "expected animated Scan header in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == &format!("{glyph} Home5G")),
+            "expected spinner prefix on connecting SSID in {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "Authenticating…"), "expected stage label in {texts:?}");
+
+        // Connecting AP and other non-active APs must have no ConnectWifi hit actions.
+        assert!(!view
+            .hit_actions
+            .values()
+            .any(|a| matches!(a, ControlCenterAction::ConnectWifi(_))));
+        // Active connected AP keeps DisconnectWifi, and Scan remains clickable.
+        let (dc_x, dc_y) = hit_center_for(&view, &ControlCenterAction::DisconnectWifi);
+        assert_eq!(view.hit_test(dc_x, dc_y), Some(ControlCenterAction::DisconnectWifi));
+        let (scan_x, scan_y) = hit_center_for(&view, &ControlCenterAction::ScanWifi);
+        assert_eq!(view.hit_test(scan_x, scan_y), Some(ControlCenterAction::ScanWifi));
+    }
+
+    #[test]
+    fn control_center_bluetooth_drawer_renders_busy_device_and_disables_hits() {
+        let config = ShellConfig::default();
+        let audio = sample_audio();
+        let mut dbus = sample_dbus(true, false);
+        dbus.bluetooth.discovering = true;
+        dbus.bluetooth.busy_device =
+            Some(("/org/bluez/hci0/dev_AA_BB".to_string(), BluetoothBusyOp::Connecting));
+        let ddc = DdcSnapshot::default();
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+        view.set_expanded(Some(ControlCenterDrawer::Bluetooth));
+        view.set_spinner_frame(4);
+
+        let phys_w = CC_LOGICAL_W as f32;
+        let phys_h = view.preferred_height(&audio, &dbus, &ddc) as f32;
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
+        assert_all_ops_in_bounds(&view, phys_w, phys_h);
+
+        let mut hit_id = FIRST_BUTTON_HIT_ID;
+        let mut hits = HashMap::new();
+        let drawer = build_bluetooth_drawer(
+            &config.theme,
+            &dbus.bluetooth,
+            4,
+            &mut hit_id,
+            &mut hits,
+            1.0,
+            1.0,
+        );
+        let mut texts = Vec::new();
+        collect_node_texts(&drawer, &mut texts);
+
+        let glyph = SPINNER_FRAMES[4];
+        assert!(
+            texts.iter().any(|t| t == &format!("{glyph} Stop")),
+            "expected animated Stop header in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == &format!("{glyph} Keychron K2")),
+            "expected spinner prefix on busy Bluetooth device in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Connecting…"),
+            "expected Connecting… label in {texts:?}"
+        );
+
+        // No Bluetooth device row should emit ConnectBluetooth or DisconnectBluetooth while busy.
+        assert!(!view.hit_actions.values().any(|a| matches!(
+            a,
+            ControlCenterAction::ConnectBluetooth(_) | ControlCenterAction::DisconnectBluetooth(_)
+        )));
+        let (scan_x, scan_y) = hit_center_for(&view, &ControlCenterAction::ToggleBtDiscovery);
+        assert_eq!(view.hit_test(scan_x, scan_y), Some(ControlCenterAction::ToggleBtDiscovery));
     }
 }

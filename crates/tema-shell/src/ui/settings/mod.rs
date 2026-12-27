@@ -3842,7 +3842,7 @@ mod tests {
     use crate::{
         audio::AudioDevice,
         battery::{BatteryState, BatteryStatus},
-        bluetooth::{BluetoothDevice, BluetoothState},
+        bluetooth::{BluetoothBusyOp, BluetoothDevice, BluetoothState},
         config::{BarConfig, BarModule},
         network::{WifiAccessPoint, WifiState},
         settings::default_apps::{DefaultAppCandidate, DefaultAppsState},
@@ -5588,6 +5588,108 @@ mod tests {
             assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
             assert_eq!(view.hit_test(cx, cy), Some(target));
         }
+    }
+
+    #[test]
+    fn bluetooth_page_shows_spinner_and_disables_actions_while_device_busy() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Bluetooth);
+        view.set_spinner_frame(2);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let busy_path = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".to_string();
+        let bt = BluetoothState {
+            available: true,
+            powered: true,
+            discovering: false,
+            adapter_path: Some("/org/bluez/hci0".to_string()),
+            devices: vec![
+                BluetoothDevice {
+                    object_path: "/org/bluez/hci0/dev_11_22_33_44_55_66".to_string(),
+                    address: "11:22:33:44:55:66".to_string(),
+                    name: "WH-1000XM5".to_string(),
+                    icon: Some("audio-headphones".to_string()),
+                    paired: true,
+                    trusted: true,
+                    connected: true,
+                    battery_pct: Some(85),
+                },
+                BluetoothDevice {
+                    object_path: busy_path.clone(),
+                    address: "AA:BB:CC:DD:EE:FF".to_string(),
+                    name: "Keychron K3".to_string(),
+                    icon: Some("input-keyboard".to_string()),
+                    paired: true,
+                    trusted: false,
+                    connected: false,
+                    battery_pct: None,
+                },
+                BluetoothDevice {
+                    object_path: "/org/bluez/hci0/dev_00_11_22_33_44_55".to_string(),
+                    address: "00:11:22:33:44:55".to_string(),
+                    name: "Nearby Speaker".to_string(),
+                    icon: None,
+                    paired: false,
+                    trusted: false,
+                    connected: false,
+                    battery_pct: None,
+                },
+            ],
+            busy_device: Some((busy_path, BluetoothBusyOp::Connecting)),
+            ..Default::default()
+        };
+
+        let mut direct_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let nodes = bluetooth::build_bluetooth_page(
+            &config.theme,
+            &bt,
+            None,
+            1.0,
+            1.0,
+            2,
+            &mut next_hit_id,
+            &mut direct_hits,
+        );
+        let mut labels = Vec::new();
+        for node in &nodes {
+            collect_texts(node, &mut labels);
+        }
+        assert!(labels.iter().any(|t| t == "Connecting…"), "missing spinner label: {labels:?}");
+        assert!(labels.iter().any(|t| t == "⠹"), "missing spinner glyph: {labels:?}");
+
+        let dbus = DbusSnapshot { bluetooth: bt, ..Default::default() };
+        let status = SettingsStatus::default();
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+
+        for action in direct_hits.values().chain(view.content_hits.values()) {
+            assert!(
+                !matches!(
+                    action,
+                    SettingsAction::ConnectBluetooth(_)
+                        | SettingsAction::DisconnectBluetooth(_)
+                        | SettingsAction::PairBluetooth(_)
+                        | SettingsAction::SetBluetoothTrusted { .. }
+                        | SettingsAction::RemoveBluetooth(_)
+                ),
+                "unexpected device action while busy: {action:?}"
+            );
+        }
+        assert!(hit_center(&view, &SettingsAction::ToggleBluetooth(false)).is_some());
+        assert!(hit_center(&view, &SettingsAction::ToggleBluetoothScan).is_some());
     }
 
     #[test]
@@ -10121,6 +10223,182 @@ mod tests {
         assert!(connecting_hits
             .values()
             .any(|a| *a == SettingsAction::WarpDisconnect));
+    }
+
+    #[test]
+    fn wifi_page_vpn_and_tunnel_progress_spinners_and_disables_competing_actions() {
+        use crate::{
+            network::{VpnBusyOp, VpnConnection},
+            vpn::{
+                MullvadConnectionState, MullvadState, TailscaleBackendState, TailscaleState,
+                VpnServicesState, WarpConnectionState, WarpState,
+            },
+        };
+
+        let config = ShellConfig::default();
+
+        // 1. NM VPN busy_vpn renders spinner pill and disables competing Connect/Disconnect actions.
+        let wifi_busy = WifiState {
+            nm_available: true,
+            vpns: vec![
+                VpnConnection {
+                    name: "Work VPN".to_string(),
+                    uuid: "uuid-work".to_string(),
+                    active: false,
+                    connection_path: "/org/freedesktop/NetworkManager/Settings/10".to_string(),
+                    active_path: None,
+                    vpn_type: "OpenVPN".to_string(),
+                    autoconnect: false,
+                    ipv4: None,
+                },
+                VpnConnection {
+                    name: "Backup VPN".to_string(),
+                    uuid: "uuid-backup".to_string(),
+                    active: true,
+                    connection_path: "/org/freedesktop/NetworkManager/Settings/11".to_string(),
+                    active_path: Some(
+                        "/org/freedesktop/NetworkManager/ActiveConnection/55".to_string(),
+                    ),
+                    vpn_type: "WireGuard".to_string(),
+                    autoconnect: true,
+                    ipv4: Some("10.9.0.2/24".to_string()),
+                },
+            ],
+            busy_vpn: Some((
+                "/org/freedesktop/NetworkManager/Settings/10".to_string(),
+                VpnBusyOp::Connecting,
+            )),
+            ..Default::default()
+        };
+        let vpn_busy = VpnServicesState {
+            tailscale: TailscaleState {
+                available: true,
+                backend_state: TailscaleBackendState::Starting,
+                want_running: true,
+                busy_op: Some(VpnBusyOp::Connecting),
+                ..Default::default()
+            },
+            mullvad: MullvadState {
+                installed: true,
+                state: MullvadConnectionState::Connecting,
+                ..Default::default()
+            },
+            warp: WarpState {
+                installed: true,
+                state: WarpConnectionState::Connecting,
+                ..Default::default()
+            },
+        };
+
+        let mut hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi_busy,
+            &vpn_busy,
+            None,
+            1.0,
+            1.0,
+            None,
+            1, // frame 1 => "⠙"
+            None,
+            false,
+            &mut next_hit_id,
+            &mut hits,
+        );
+        let mut labels = Vec::new();
+        for node in &nodes {
+            collect_texts(node, &mut labels);
+        }
+        assert!(labels.iter().any(|t| t == "⠙"), "expected animated spinner glyph: {labels:?}");
+        assert!(
+            labels.iter().any(|t| t == "Connecting…"),
+            "expected NM VPN / Tailscale Connecting… spinner label: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|t| t == "Connecting"),
+            "expected Mullvad / WARP Connecting spinner label: {labels:?}"
+        );
+        assert!(
+            !hits.values().any(|a| matches!(
+                a,
+                SettingsAction::ConnectVpn(_) | SettingsAction::DisconnectVpn(_)
+            )),
+            "competing NM VPN Connect/Disconnect actions must be disabled while busy_vpn is set: {hits:?}"
+        );
+
+        // 2. NM VPN Disconnecting + Tailscale Disconnecting + Mullvad Disconnecting render spinner pills.
+        let wifi_disconnecting = WifiState {
+            nm_available: true,
+            vpns: vec![VpnConnection {
+                name: "Backup VPN".to_string(),
+                uuid: "uuid-backup".to_string(),
+                active: true,
+                connection_path: "/org/freedesktop/NetworkManager/Settings/11".to_string(),
+                active_path: Some(
+                    "/org/freedesktop/NetworkManager/ActiveConnection/55".to_string(),
+                ),
+                vpn_type: "WireGuard".to_string(),
+                autoconnect: true,
+                ipv4: Some("10.9.0.2/24".to_string()),
+            }],
+            busy_vpn: Some((
+                "/org/freedesktop/NetworkManager/Settings/11".to_string(),
+                VpnBusyOp::Disconnecting,
+            )),
+            ..Default::default()
+        };
+        let vpn_disconnecting = VpnServicesState {
+            tailscale: TailscaleState {
+                available: true,
+                backend_state: TailscaleBackendState::Running,
+                want_running: false,
+                busy_op: Some(VpnBusyOp::Disconnecting),
+                ..Default::default()
+            },
+            mullvad: MullvadState {
+                installed: true,
+                state: MullvadConnectionState::Disconnecting,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut disc_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let disc_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi_disconnecting,
+            &vpn_disconnecting,
+            None,
+            1.0,
+            1.0,
+            None,
+            2, // frame 2 => "⠹"
+            None,
+            false,
+            &mut next_hit_id,
+            &mut disc_hits,
+        );
+        let mut disc_labels = Vec::new();
+        for node in &disc_nodes {
+            collect_texts(node, &mut disc_labels);
+        }
+        assert!(disc_labels.iter().any(|t| t == "⠹"), "expected spinner glyph: {disc_labels:?}");
+        assert!(
+            disc_labels.iter().any(|t| t == "Disconnecting…"),
+            "expected Disconnecting… spinner label: {disc_labels:?}"
+        );
+        assert!(
+            disc_labels.iter().any(|t| t == "Disconnecting"),
+            "expected Mullvad Disconnecting spinner label: {disc_labels:?}"
+        );
+        assert!(
+            !disc_hits
+                .values()
+                .any(|a| matches!(a, SettingsAction::DisconnectVpn(_))),
+            "DisconnectVpn should be replaced by spinner_pill while disconnecting: {disc_hits:?}"
+        );
     }
 
     #[test]

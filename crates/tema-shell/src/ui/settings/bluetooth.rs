@@ -17,6 +17,7 @@ use super::{
         mono_text_node, pill_button, rounded_style, section_group, section_header_row,
         setting_header, status_pill, text_node, toggle_switch, uniform_padding,
     },
+    wifi::spinner_pill,
     HoverTarget, SettingsAction,
 };
 
@@ -185,6 +186,12 @@ pub(super) fn build_bluetooth_page(
                     s,
                 );
 
+                let busy_op = bt
+                    .busy_device
+                    .as_ref()
+                    .and_then(|(p, op)| (p == &dev.object_path).then_some(*op));
+                let any_busy = bt.busy_device.is_some();
+
                 let mut controls = Vec::new();
                 if let Some(pct) = dev.battery_pct {
                     controls.push(status_pill(
@@ -197,7 +204,9 @@ pub(super) fn build_bluetooth_page(
                         border_w,
                     ));
                 }
-                if dev.connected {
+                if let Some(op) = busy_op {
+                    controls.push(spinner_pill(theme, op.label(), spinner_frame, s, border_w));
+                } else if dev.connected {
                     controls.push(status_pill(
                         theme,
                         "Connected",
@@ -211,7 +220,8 @@ pub(super) fn build_bluetooth_page(
                         theme,
                         "Disconnect",
                         false,
-                        Some(SettingsAction::DisconnectBluetooth(dev.object_path.clone())),
+                        (!any_busy)
+                            .then(|| SettingsAction::DisconnectBluetooth(dev.object_path.clone())),
                         hovered,
                         s,
                         border_w,
@@ -223,7 +233,8 @@ pub(super) fn build_bluetooth_page(
                         theme,
                         "Connect",
                         false,
-                        Some(SettingsAction::ConnectBluetooth(dev.object_path.clone())),
+                        (!any_busy)
+                            .then(|| SettingsAction::ConnectBluetooth(dev.object_path.clone())),
                         hovered,
                         s,
                         border_w,
@@ -235,7 +246,7 @@ pub(super) fn build_bluetooth_page(
                         theme,
                         "Pair",
                         false,
-                        Some(SettingsAction::PairBluetooth(dev.object_path.clone())),
+                        (!any_busy).then(|| SettingsAction::PairBluetooth(dev.object_path.clone())),
                         hovered,
                         s,
                         border_w,
@@ -249,7 +260,7 @@ pub(super) fn build_bluetooth_page(
                         theme,
                         if dev.trusted { "Untrust" } else { "Trust" },
                         false,
-                        Some(SettingsAction::SetBluetoothTrusted {
+                        (!any_busy).then(|| SettingsAction::SetBluetoothTrusted {
                             path: dev.object_path.clone(),
                             trusted: !dev.trusted,
                         }),
@@ -262,7 +273,8 @@ pub(super) fn build_bluetooth_page(
                         theme,
                         "Remove",
                         true,
-                        Some(SettingsAction::RemoveBluetooth(dev.object_path.clone())),
+                        (!any_busy)
+                            .then(|| SettingsAction::RemoveBluetooth(dev.object_path.clone())),
                         hovered,
                         s,
                         next_hit_id,

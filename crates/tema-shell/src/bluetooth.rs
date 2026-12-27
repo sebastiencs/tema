@@ -59,6 +59,24 @@ pub struct BluetoothDevice {
     pub battery_pct: Option<u8>,
 }
 
+/// In-flight BlueZ device operation for UI progress feedback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BluetoothBusyOp {
+    Connecting,
+    Pairing,
+    Disconnecting,
+}
+
+impl BluetoothBusyOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "Connecting…",
+            Self::Pairing => "Pairing…",
+            Self::Disconnecting => "Disconnecting…",
+        }
+    }
+}
+
 /// Snapshot of BlueZ adapter and known device state.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BluetoothState {
@@ -69,6 +87,7 @@ pub struct BluetoothState {
     pub devices: Vec<BluetoothDevice>,
     pub last_error: Option<String>,
     pub pending_pairing: Option<BluetoothPairingPrompt>,
+    pub busy_device: Option<(String, BluetoothBusyOp)>,
 }
 
 /// Bluetooth command dispatched to the background D-Bus runtime.

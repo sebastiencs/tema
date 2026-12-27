@@ -15645,6 +15645,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut next_sample_at = boot_now + Duration::from_millis(stats_interval_ms(&config));
     let mut next_media_progress_at: Option<Instant> = None;
     let mut next_media_refresh_at: Option<Instant> = None;
+    let mut cc_spinner_frame: u8 = 0;
+    let mut cc_spinner_next = Instant::now();
+    let mut cc_wifi_refresh_next = Instant::now();
 
     let mut bars = Vec::new();
     let mut backdrop = PopupBackdrop::new();
@@ -16055,6 +16058,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             } else {
                 timeout_ms = timeout_ms.min(500);
             }
+        }
+        if control_center
+            .as_ref()
+            .is_some_and(|cc| !cc.closing && cc.view.has_active_progress(&dbus_snap))
+        {
+            timeout_ms = timeout_ms.min(ms_until_deadline(cc_spinner_next, now));
         }
         if !pending_startup_events.is_empty() {
             timeout_ms = 0;
@@ -16905,6 +16914,43 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             if next_media_refresh_at.is_some_and(|d| now >= d) {
                 next_media_refresh_at = Some(now + MEDIA_POSITION_REFRESH);
                 dbus.send_media(MediaCommand::RefreshPosition);
+            }
+        }
+        if let Some(cc) = control_center
+            .as_mut()
+            .filter(|cc| !cc.closing && cc.view.has_active_progress(&dbus_snap))
+        {
+            if now >= cc_spinner_next {
+                cc_spinner_frame = cc_spinner_frame.wrapping_add(1);
+                cc.view.set_spinner_frame(cc_spinner_frame);
+                cc_spinner_next = now + Duration::from_millis(90);
+                cc.dirty = true;
+                if !cc.host.frame_pending {
+                    if let Some((w, h)) = cc.host.configured {
+                        let audio_state = audio.state();
+                        present_control_center(
+                            &mut client,
+                            gpu.as_mut(),
+                            cc,
+                            &config,
+                            &audio_state,
+                            &dbus_snap,
+                            &ddc_snap,
+                            tema_ipc.state(),
+                            None,
+                            w,
+                            h,
+                            cc.view.has_active_animations(),
+                        )?;
+                    }
+                }
+            }
+            if cc.view.expanded_drawer() == Some(ControlCenterDrawer::Wifi)
+                && dbus_snap.wifi.connecting_ssid.is_some()
+                && now >= cc_wifi_refresh_next
+            {
+                dbus.send_network(NetworkCommand::Refresh);
+                cc_wifi_refresh_next = now + Duration::from_millis(500);
             }
         }
         if let Some(recorder) = active_recorder.as_ref() {

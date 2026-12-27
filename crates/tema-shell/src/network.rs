@@ -230,6 +230,22 @@ pub fn run_command_with_timeout(
     Ok((status.success(), out, err))
 }
 
+/// In-flight VPN connect/disconnect operation for UI progress feedback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VpnBusyOp {
+    Connecting,
+    Disconnecting,
+}
+
+impl VpnBusyOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "Connecting…",
+            Self::Disconnecting => "Disconnecting…",
+        }
+    }
+}
+
 /// Saved or active NetworkManager VPN / WireGuard profile.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VpnConnection {
@@ -270,6 +286,7 @@ pub struct WifiState {
     pub active_details: Option<ActiveNetworkDetails>,
     pub wired: WiredState,
     pub vpns: Vec<VpnConnection>,
+    pub busy_vpn: Option<(String, VpnBusyOp)>,
 }
 
 /// Wi-Fi command dispatched to the background D-Bus runtime.
@@ -516,6 +533,9 @@ mod tests {
             }
         );
         assert!(state.vpns.is_empty());
+        assert_eq!(state.busy_vpn, None);
+        assert_eq!(VpnBusyOp::Connecting.label(), "Connecting…");
+        assert_eq!(VpnBusyOp::Disconnecting.label(), "Disconnecting…");
         assert_eq!(
             ActiveNetworkDetails::default(),
             ActiveNetworkDetails { ipv4: None, gateway: None, dns: Vec::new(), mac: None }

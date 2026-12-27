@@ -535,7 +535,14 @@ pub(super) fn build_wifi_page(
                 );
 
                 let mut controls = Vec::new();
-                if let (true, Some(active_path)) = (vpn.active, vpn.active_path.as_ref()) {
+                let vpn_busy_op = wifi.busy_vpn.as_ref().and_then(|(key, op)| {
+                    (key == &vpn.connection_path
+                        || vpn.active_path.as_deref() == Some(key.as_str()))
+                    .then_some(*op)
+                });
+                if let Some(op) = vpn_busy_op {
+                    controls.push(spinner_pill(theme, op.label(), spinner_frame, s, border_w));
+                } else if let (true, Some(active_path)) = (vpn.active, vpn.active_path.as_ref()) {
                     controls.push(status_pill(
                         theme,
                         "Connected",
@@ -549,7 +556,9 @@ pub(super) fn build_wifi_page(
                         theme,
                         "Disconnect",
                         false,
-                        Some(SettingsAction::DisconnectVpn(active_path.clone())),
+                        wifi.busy_vpn
+                            .is_none()
+                            .then(|| SettingsAction::DisconnectVpn(active_path.clone())),
                         hovered,
                         s,
                         border_w,
@@ -561,7 +570,9 @@ pub(super) fn build_wifi_page(
                         theme,
                         "Connect",
                         false,
-                        Some(SettingsAction::ConnectVpn(vpn.connection_path.clone())),
+                        wifi.busy_vpn
+                            .is_none()
+                            .then(|| SettingsAction::ConnectVpn(vpn.connection_path.clone())),
                         hovered,
                         s,
                         border_w,
@@ -683,15 +694,19 @@ pub(super) fn build_wifi_page(
             ),
             s,
         );
-        let status_badge = status_pill(
-            theme,
-            ts.backend_state.label(),
-            pill_fg,
-            pill_fill,
-            pill_border,
-            s,
-            border_w,
-        );
+        let status_badge = if let Some(op) = ts.busy_op {
+            spinner_pill(theme, op.label(), spinner_frame, s, border_w)
+        } else {
+            status_pill(
+                theme,
+                ts.backend_state.label(),
+                pill_fg,
+                pill_fill,
+                pill_border,
+                s,
+                border_w,
+            )
+        };
         let toggle = toggle_switch(
             theme,
             is_running,
@@ -1030,8 +1045,14 @@ pub(super) fn build_wifi_page(
             ),
             s,
         );
-        let status_badge =
-            status_pill(theme, mv.state.label(), pill_fg, pill_fill, pill_border, s, border_w);
+        let status_badge = if matches!(
+            mv.state,
+            MullvadConnectionState::Connecting | MullvadConnectionState::Disconnecting
+        ) {
+            spinner_pill(theme, mv.state.label(), spinner_frame, s, border_w)
+        } else {
+            status_pill(theme, mv.state.label(), pill_fg, pill_fill, pill_border, s, border_w)
+        };
         let toggle_action = if is_active {
             SettingsAction::MullvadDisconnect
         } else {
@@ -1201,8 +1222,11 @@ pub(super) fn build_wifi_page(
             ),
             s,
         );
-        let status_badge =
-            status_pill(theme, warp.state.label(), pill_fg, pill_fill, pill_border, s, border_w);
+        let status_badge = if warp.state == WarpConnectionState::Connecting {
+            spinner_pill(theme, warp.state.label(), spinner_frame, s, border_w)
+        } else {
+            status_pill(theme, warp.state.label(), pill_fg, pill_fill, pill_border, s, border_w)
+        };
         let toggle_action =
             if is_active { SettingsAction::WarpDisconnect } else { SettingsAction::WarpConnect };
         let toggle =
