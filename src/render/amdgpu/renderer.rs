@@ -292,6 +292,8 @@ impl AmdGpuRenderer {
             sample_formats: sample_format_list(&[
                 DrmFourcc::Argb8888,
                 DrmFourcc::Xrgb8888,
+                DrmFourcc::Abgr8888,
+                DrmFourcc::Xbgr8888,
                 DrmFourcc::Argb2101010,
                 DrmFourcc::Xrgb2101010,
                 DrmFourcc::Abgr2101010,
@@ -2040,6 +2042,14 @@ mod tests {
                 },
                 FormatSupport {
                     fourcc: DrmFourcc::Xrgb8888,
+                    modifiers: sample_4bpp_mods.clone()
+                },
+                FormatSupport {
+                    fourcc: DrmFourcc::Abgr8888,
+                    modifiers: sample_4bpp_mods.clone()
+                },
+                FormatSupport {
+                    fourcc: DrmFourcc::Xbgr8888,
                     modifiers: sample_4bpp_mods.clone()
                 },
                 FormatSupport {
