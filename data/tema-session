@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+
+export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-wayland}"
+export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-tema}"
+export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-tema}"
+
+# Scrub any leftover X11 variables from a prior bspwm session in this boot.
+systemctl --user unset-environment \
+    DISPLAY GDK_SCALE GDK_DPI_SCALE QT_AUTO_SCREEN_SCALE_FACTOR \
+    2>/dev/null || true
+
+# Forward the greetd/PAM login session vars required by tema (src/dbus.rs reads XDG_SESSION_ID).
+SESSION_VARS="XDG_SEAT XDG_VTNR XDG_SESSION_ID XDG_SESSION_CLASS XDG_SESSION_DESKTOP XDG_SESSION_TYPE XDG_CURRENT_DESKTOP"
+systemctl --user import-environment $SESSION_VARS
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment --systemd $SESSION_VARS 2>/dev/null || true
+fi
+
+cleanup() {
+    trap - EXIT INT TERM HUP
+    systemctl --user stop tema.service 2>/dev/null || true
+    systemctl --user unset-environment $SESSION_VARS WAYLAND_DISPLAY DISPLAY TEMA_SOCK 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM HUP
+
+if ! systemctl --user cat tema.service >/dev/null 2>&1; then
+    systemctl --user daemon-reload 2>/dev/null || true
+fi
+systemctl --user reset-failed tema.service 2>/dev/null || true
+systemctl --user start --wait tema.service

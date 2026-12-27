@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=Tema
 Comment=Tema Wayland Compositor
-Exec=systemd-cat -t tema env RUST_LOG=warn /usr/local/bin/tema
+Exec=/usr/local/bin/tema-session
 Type=Application
 DesktopNames=tema

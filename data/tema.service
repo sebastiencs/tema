@@ -1,0 +1,13 @@
+[Unit]
+Description=Tema Wayland Compositor
+Wants=graphical-session-pre.target
+After=graphical-session-pre.target
+Before=graphical-session.target
+
+[Service]
+Type=simple
+Slice=session.slice
+SyslogIdentifier=tema
+Environment=RUST_LOG=warn
+SuccessExitStatus=129 130 143
+ExecStart=/usr/local/bin/tema

@@ -33,6 +33,8 @@ ALL_BINS := $(BINS) $(PORTAL_BIN)
 
 PORTAL_DATA_DIR := $(CURDIR)/data/portal
 SESSION_FILE := $(CURDIR)/data/tema.desktop
+SESSION_LAUNCHER := $(CURDIR)/data/tema-session
+SESSION_SERVICE := $(CURDIR)/data/tema.service
 
 ifeq ($(PROFILE),release)
 CARGO_PROFILE_FLAG := --release
@@ -117,6 +119,7 @@ install:
 	@for bin in $(BINS); do \
 		install -m 755 "$(TARGET_DIR)/$$bin" "$(DESTDIR)$(BINDIR)/$$bin"; \
 	done
+	install -m 755 "$(SESSION_LAUNCHER)" "$(DESTDIR)$(BINDIR)/tema-session"
 	install -m 755 "$(TARGET_DIR)/$(PORTAL_BIN)" "$(DESTDIR)$(LIBEXECDIR)/$(PORTAL_BIN)"
 	install -m 644 "$(PORTAL_DATA_DIR)/tema.portal" \
 		"$(DESTDIR)$(DATADIR)/xdg-desktop-portal/portals/tema.portal"
@@ -129,11 +132,15 @@ install:
 		"$(PORTAL_DATA_DIR)/xdg-desktop-portal-tema.service" \
 		> "$(DESTDIR)$(SYSTEMD_USER_DIR)/xdg-desktop-portal-tema.service"
 	sed "s|/usr/local/bin/tema|$(BINDIR)/tema|g" \
+		"$(SESSION_SERVICE)" \
+		> "$(DESTDIR)$(SYSTEMD_USER_DIR)/tema.service"
+	sed "s|/usr/local/bin/tema-session|$(BINDIR)/tema-session|g" \
 		"$(SESSION_FILE)" \
 		> "$(DESTDIR)$(DATADIR)/wayland-sessions/tema.desktop"
 	chmod 644 \
 		"$(DESTDIR)$(DATADIR)/dbus-1/services/org.freedesktop.impl.portal.desktop.tema.service" \
 		"$(DESTDIR)$(DATADIR)/wayland-sessions/tema.desktop" \
+		"$(DESTDIR)$(SYSTEMD_USER_DIR)/tema.service" \
 		"$(DESTDIR)$(SYSTEMD_USER_DIR)/xdg-desktop-portal-tema.service"
 
 uninstall:
@@ -141,9 +148,11 @@ uninstall:
 		rm -f "$(DESTDIR)$(BINDIR)/$$bin"; \
 	done
 	rm -f \
+		"$(DESTDIR)$(BINDIR)/tema-session" \
 		"$(DESTDIR)$(LIBEXECDIR)/$(PORTAL_BIN)" \
 		"$(DESTDIR)$(DATADIR)/xdg-desktop-portal/portals/tema.portal" \
 		"$(DESTDIR)$(DATADIR)/xdg-desktop-portal/tema-portals.conf" \
 		"$(DESTDIR)$(DATADIR)/dbus-1/services/org.freedesktop.impl.portal.desktop.tema.service" \
 		"$(DESTDIR)$(DATADIR)/wayland-sessions/tema.desktop" \
+		"$(DESTDIR)$(SYSTEMD_USER_DIR)/tema.service" \
 		"$(DESTDIR)$(SYSTEMD_USER_DIR)/xdg-desktop-portal-tema.service"
