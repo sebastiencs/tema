@@ -134,12 +134,58 @@ impl PowerPolicyEngine {
         self.capabilities = caps;
     }
 
-    /// Update configuration (e.g. after config reload) and reconcile the `logind` lid inhibitor.
+    /// Update configuration (e.g. after config reload) and reconcile the `logind` lid inhibitor
+    /// and any active critical-battery countdown or pending critical action.
     pub fn set_config(&mut self, config: PowerConfig, upower: UpowerRootState) -> Vec<PowerEffect> {
         self.config = config;
         let mut effects = Vec::new();
         self.sync_inhibit(&mut effects, upower);
+        match self.resolve_critical_action() {
+            None => {
+                self.critical_countdown = None;
+                if self
+                    .pending_action
+                    .is_some_and(|p| p.origin == PendingOrigin::CriticalBattery)
+                {
+                    self.pending_action = None;
+                }
+                if self.battery_alert_active {
+                    self.battery_alert_active = false;
+                    effects.push(PowerEffect::DismissBatteryAlert);
+                }
+            }
+            Some(new_action) => {
+                if let Some(ref mut cd) = self.critical_countdown {
+                    if cd.2 != new_action {
+                        cd.2 = new_action;
+                        effects.push(PowerEffect::ShowBatteryAlert(
+                            BatteryAlertKind::CriticalCountdown {
+                                percent: cd.3,
+                                seconds_remaining: cd.1,
+                                action: new_action,
+                            },
+                        ));
+                    }
+                }
+                if let Some(ref mut p) = self.pending_action {
+                    if p.origin == PendingOrigin::CriticalBattery {
+                        p.action = new_action;
+                    }
+                }
+            }
+        }
         effects
+    }
+
+    fn resolve_critical_action(&self) -> Option<PowerAction> {
+        let requested = match self.config.critical_battery_action {
+            CriticalBatteryAction::Ignore => return None,
+            CriticalBatteryAction::Suspend => PowerAction::Suspend,
+            CriticalBatteryAction::Hibernate => PowerAction::Hibernate,
+            CriticalBatteryAction::HybridSleep => PowerAction::HybridSleep,
+            CriticalBatteryAction::PowerOff => PowerAction::PowerOff,
+        };
+        Some(resolve_power_action(requested, self.capabilities))
     }
 
     /// Process updated UPower root state (`LidIsPresent`, `LidIsClosed`, `OnBattery`).
@@ -225,7 +271,10 @@ impl PowerPolicyEngine {
         let mut effects = Vec::new();
 
         if !battery.is_present
-            || matches!(battery.status, BatteryStatus::Charging | BatteryStatus::Full)
+            || matches!(
+                battery.status,
+                BatteryStatus::Charging | BatteryStatus::Full | BatteryStatus::PendingCharge
+            )
         {
             self.low_fired = false;
             self.critical_fired = false;
@@ -245,7 +294,11 @@ impl PowerPolicyEngine {
             return effects;
         }
 
-        if battery.status != BatteryStatus::Discharging || !battery.percentage.is_finite() {
+        if !matches!(
+            battery.status,
+            BatteryStatus::Discharging | BatteryStatus::PendingDischarge | BatteryStatus::Empty
+        ) || !battery.percentage.is_finite()
+        {
             return effects;
         }
 
@@ -270,21 +323,12 @@ impl PowerPolicyEngine {
         }
 
         let percent_u8 = pct.round().clamp(0.0, 100.0) as u8;
-        let requested_action = match self.config.critical_battery_action {
-            CriticalBatteryAction::Ignore => None,
-            CriticalBatteryAction::Suspend => Some(PowerAction::Suspend),
-            CriticalBatteryAction::Hibernate => Some(PowerAction::Hibernate),
-            CriticalBatteryAction::HybridSleep => Some(PowerAction::HybridSleep),
-            CriticalBatteryAction::PowerOff => Some(PowerAction::PowerOff),
-        };
-
         if pct <= action_thresh && !self.action_fired && !self.countdown_cancelled {
-            if let Some(requested) = requested_action {
+            if let Some(action) = self.resolve_critical_action() {
                 self.low_fired = true;
                 self.critical_fired = true;
                 self.action_fired = true;
                 self.battery_alert_active = true;
-                let action = resolve_power_action(requested, self.capabilities);
                 let deadline = now + Duration::from_secs(CRITICAL_COUNTDOWN_SECS);
                 let secs = CRITICAL_COUNTDOWN_SECS as u8;
                 self.critical_countdown = Some((deadline, secs, action, percent_u8));
@@ -1201,5 +1245,132 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn pending_charge_cancels_critical_countdown_and_empty_triggers_action() {
+        let t0 = Instant::now();
+        let mut engine = PowerPolicyEngine::new(PowerConfig::default());
+
+        // Reaching action threshold while discharging starts countdown.
+        assert_eq!(
+            engine.on_battery_update(&battery(true, BatteryStatus::Discharging, 5.0), false, t0),
+            vec![PowerEffect::ShowBatteryAlert(BatteryAlertKind::CriticalCountdown {
+                percent: 5,
+                seconds_remaining: 30,
+                action: PowerAction::Suspend,
+            })]
+        );
+        assert!(engine.next_deadline().is_some());
+
+        // Plugging in AC with charge threshold (PendingCharge) cancels countdown and clears latches.
+        assert_eq!(
+            engine.on_battery_update(&battery(true, BatteryStatus::PendingCharge, 5.0), false, t0),
+            vec![PowerEffect::DismissBatteryAlert]
+        );
+        assert_eq!(engine.next_deadline(), None);
+        assert_eq!(engine.tick(t0 + Duration::from_secs(CRITICAL_COUNTDOWN_SECS)), Vec::new());
+
+        // PendingDischarge also evaluates low/critical thresholds normally.
+        assert_eq!(
+            engine.on_battery_update(
+                &battery(true, BatteryStatus::PendingDischarge, 15.0),
+                false,
+                t0,
+            ),
+            vec![PowerEffect::ShowBatteryAlert(BatteryAlertKind::Low { percent: 15 })]
+        );
+
+        // Reset via PendingCharge, then UPower Empty triggers critical countdown immediately.
+        assert_eq!(
+            engine.on_battery_update(&battery(true, BatteryStatus::PendingCharge, 15.0), false, t0),
+            vec![PowerEffect::DismissBatteryAlert]
+        );
+        assert_eq!(
+            engine.on_battery_update(&battery(true, BatteryStatus::Empty, 2.0), false, t0),
+            vec![PowerEffect::ShowBatteryAlert(BatteryAlertKind::CriticalCountdown {
+                percent: 2,
+                seconds_remaining: 30,
+                action: PowerAction::Suspend,
+            })]
+        );
+    }
+
+    #[test]
+    fn set_config_ignore_cancels_active_critical_countdown() {
+        let t0 = Instant::now();
+        let upower = UpowerRootState::default();
+        let mut engine = PowerPolicyEngine::new(PowerConfig::default());
+        engine.set_capabilities(PowerCapabilities {
+            can_suspend: true,
+            can_hibernate: true,
+            can_hybrid_sleep: true,
+        });
+
+        // Start a critical countdown for Suspend.
+        assert_eq!(
+            engine.on_battery_update(&battery(true, BatteryStatus::Discharging, 5.0), false, t0),
+            vec![PowerEffect::ShowBatteryAlert(BatteryAlertKind::CriticalCountdown {
+                percent: 5,
+                seconds_remaining: 30,
+                action: PowerAction::Suspend,
+            })]
+        );
+
+        // Changing critical_battery_action to PowerOff updates the active countdown toast in place.
+        let poweroff_cfg = PowerConfig {
+            critical_battery_action: CriticalBatteryAction::PowerOff,
+            ..PowerConfig::default()
+        };
+        assert_eq!(
+            engine.set_config(poweroff_cfg, upower),
+            vec![PowerEffect::ShowBatteryAlert(BatteryAlertKind::CriticalCountdown {
+                percent: 5,
+                seconds_remaining: 30,
+                action: PowerAction::PowerOff,
+            })]
+        );
+
+        // Changing critical_battery_action to Ignore cancels the active countdown and dismisses alert.
+        let ignore_cfg = PowerConfig {
+            critical_battery_action: CriticalBatteryAction::Ignore,
+            ..PowerConfig::default()
+        };
+        assert_eq!(engine.set_config(ignore_cfg, upower), vec![PowerEffect::DismissBatteryAlert]);
+        assert_eq!(engine.next_deadline(), None);
+        assert_eq!(engine.tick(t0 + Duration::from_secs(CRITICAL_COUNTDOWN_SECS)), Vec::new());
+
+        // Pending critical action waiting for session lock is also updated/cancelled by set_config.
+        let mut pending_engine = PowerPolicyEngine::new(PowerConfig::default());
+        pending_engine.set_capabilities(PowerCapabilities {
+            can_suspend: true,
+            can_hibernate: true,
+            can_hybrid_sleep: true,
+        });
+        assert_eq!(
+            pending_engine.on_battery_update(
+                &battery(true, BatteryStatus::Discharging, 5.0),
+                false,
+                t0,
+            ),
+            vec![PowerEffect::ShowBatteryAlert(BatteryAlertKind::CriticalCountdown {
+                percent: 5,
+                seconds_remaining: 30,
+                action: PowerAction::Suspend,
+            })]
+        );
+        assert_eq!(
+            pending_engine.tick(t0 + Duration::from_secs(CRITICAL_COUNTDOWN_SECS)),
+            vec![PowerEffect::DismissBatteryAlert, PowerEffect::SpawnLockScreen]
+        );
+        // Switching to Hibernate updates pending_action; switching to Ignore clears it.
+        let hibernate_cfg = PowerConfig {
+            critical_battery_action: CriticalBatteryAction::Hibernate,
+            ..PowerConfig::default()
+        };
+        assert_eq!(pending_engine.set_config(hibernate_cfg, upower), Vec::new());
+        assert_eq!(pending_engine.set_config(ignore_cfg, upower), Vec::new());
+        assert_eq!(pending_engine.next_deadline(), None);
+        assert_eq!(pending_engine.on_session_lock_changed(true), Vec::new());
     }
 }

@@ -16,7 +16,10 @@ pub enum BatteryStatus {
     Unknown,
     Charging,
     Discharging,
+    Empty,
     Full,
+    PendingCharge,
+    PendingDischarge,
 }
 
 /// Snapshot of UPower `DisplayDevice` battery state.
@@ -34,7 +37,10 @@ pub fn status_from_upower_u32(code: u32) -> BatteryStatus {
     match code {
         1 => BatteryStatus::Charging,
         2 => BatteryStatus::Discharging,
+        3 => BatteryStatus::Empty,
         4 => BatteryStatus::Full,
+        5 => BatteryStatus::PendingCharge,
+        6 => BatteryStatus::PendingDischarge,
         _ => BatteryStatus::Unknown,
     }
 }
@@ -100,8 +106,10 @@ mod tests {
         assert_eq!(status_from_upower_u32(0), BatteryStatus::Unknown);
         assert_eq!(status_from_upower_u32(1), BatteryStatus::Charging);
         assert_eq!(status_from_upower_u32(2), BatteryStatus::Discharging);
-        assert_eq!(status_from_upower_u32(3), BatteryStatus::Unknown);
+        assert_eq!(status_from_upower_u32(3), BatteryStatus::Empty);
         assert_eq!(status_from_upower_u32(4), BatteryStatus::Full);
+        assert_eq!(status_from_upower_u32(5), BatteryStatus::PendingCharge);
+        assert_eq!(status_from_upower_u32(6), BatteryStatus::PendingDischarge);
         assert_eq!(status_from_upower_u32(99), BatteryStatus::Unknown);
 
         let absent = BatteryState::default();
