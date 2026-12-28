@@ -672,6 +672,7 @@ pub enum SettingsAction {
     SetPortalCameraDenied(bool),
     RevokeScreencastTokens,
     RefreshPermissions,
+    RefreshFirmware,
     RefreshFirmwareMetadata,
     InstallFirmwareUpdates,
     InstallFirmwareDevice(String),

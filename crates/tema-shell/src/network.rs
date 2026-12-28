@@ -300,12 +300,12 @@ pub fn format_vpn_type(conn_type: Option<&str>, service_type: Option<&str>) -> S
 }
 
 /// Run a subprocess with bounded wall-clock timeout, draining stdout/stderr without deadlock
-/// and killing + reaping on timeout.
-pub fn run_command_with_timeout(
+/// and killing + reaping on timeout, returning `(exit_code, stdout, stderr)`.
+pub fn run_command_with_timeout_code(
     program: &str,
     args: &[&str],
     timeout: Duration,
-) -> Result<(bool, String, String), String> {
+) -> Result<(Option<i32>, String, String), String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -358,7 +358,18 @@ pub fn run_command_with_timeout(
 
     let out = stdout_handle.join().unwrap_or_default();
     let err = stderr_handle.join().unwrap_or_default();
-    Ok((status.success(), out, err))
+    Ok((status.code(), out, err))
+}
+
+/// Run a subprocess with bounded wall-clock timeout, draining stdout/stderr without deadlock
+/// and killing + reaping on timeout.
+pub fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(bool, String, String), String> {
+    let (code, out, err) = run_command_with_timeout_code(program, args, timeout)?;
+    Ok((code == Some(0), out, err))
 }
 
 /// In-flight VPN connect/disconnect operation for UI progress feedback.

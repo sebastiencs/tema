@@ -1013,6 +1013,7 @@ fn apply_shell_action(
         | SettingsAction::SetPortalCameraDenied(_)
         | SettingsAction::RevokeScreencastTokens
         | SettingsAction::RefreshPermissions
+        | SettingsAction::RefreshFirmware
         | SettingsAction::RefreshFirmwareMetadata
         | SettingsAction::InstallFirmwareUpdates
         | SettingsAction::InstallFirmwareDevice(_)
@@ -1595,6 +1596,7 @@ fn apply_compositor_action(
         | SettingsAction::SetPortalCameraDenied(_)
         | SettingsAction::RevokeScreencastTokens
         | SettingsAction::RefreshPermissions
+        | SettingsAction::RefreshFirmware
         | SettingsAction::RefreshFirmwareMetadata
         | SettingsAction::InstallFirmwareUpdates
         | SettingsAction::InstallFirmwareDevice(_)
@@ -2746,6 +2748,7 @@ fn firewall_command_for_action(action: &SettingsAction) -> Option<FirewallComman
 
 fn firmware_action_to_command(action: &SettingsAction) -> Option<FirmwareCommand> {
     match action {
+        SettingsAction::RefreshFirmware => Some(FirmwareCommand::Refresh),
         SettingsAction::RefreshFirmwareMetadata => Some(FirmwareCommand::RefreshMetadata),
         SettingsAction::InstallFirmwareUpdates => {
             Some(FirmwareCommand::InstallUpdates { device_id: None })
@@ -4089,7 +4092,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                         window.layout_dirty = true;
                                     }
                                 }
-                                act @ (SettingsAction::RefreshFirmwareMetadata
+                                act @ (SettingsAction::RefreshFirmware
+                                | SettingsAction::RefreshFirmwareMetadata
                                 | SettingsAction::InstallFirmwareUpdates
                                 | SettingsAction::InstallFirmwareDevice(_)) => {
                                     if let Some(cmd) = firmware_action_to_command(&act) {
@@ -5710,6 +5714,10 @@ mod tests {
 
     #[test]
     fn firmware_action_maps_to_expected_command() {
+        assert_eq!(
+            firmware_action_to_command(&SettingsAction::RefreshFirmware),
+            Some(FirmwareCommand::Refresh)
+        );
         assert_eq!(
             firmware_action_to_command(&SettingsAction::RefreshFirmwareMetadata),
             Some(FirmwareCommand::RefreshMetadata)

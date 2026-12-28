@@ -1,9 +1,11 @@
+#[cfg(test)]
+use std::process::Output;
 use std::{
     collections::HashMap,
     os::fd::OwnedFd,
-    process::{Command, Output},
     sync::{Arc, Mutex},
     thread,
+    time::Duration,
 };
 
 use zbus::{
@@ -22,6 +24,7 @@ pub(super) const FWUPD_IFACE_NAME: InterfaceName<'static> =
 
 const FWUPD_DEVICE_FLAG_UPDATABLE: u64 = 1u64 << 1;
 const FWUPD_DEVICE_FLAG_NEEDS_REBOOT: u64 = 1u64 << 8;
+const FWUPDMGR_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Available firmware release metadata parsed from `org.freedesktop.fwupd.GetUpgrades`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,14 +177,15 @@ pub fn build_fwupdmgr_args(cmd: &FirmwareCommand) -> Option<Vec<String>> {
     }
 }
 
-fn parse_fwupdmgr_output(cmd: &FirmwareCommand, out: &Output) -> (Option<String>, bool) {
-    let code = out.status.code();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-
-    if matches!(code, Some(0) | Some(2)) {
+fn parse_fwupdmgr_text(
+    cmd: &FirmwareCommand,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> (Option<String>, bool) {
+    if matches!(exit_code, Some(0) | Some(2)) {
         let mentions_reboot = matches!(cmd, FirmwareCommand::InstallUpdates { .. })
-            && code == Some(0)
+            && exit_code == Some(0)
             && (stdout.to_ascii_lowercase().contains("reboot")
                 || stdout.to_ascii_lowercase().contains("restart")
                 || stderr.to_ascii_lowercase().contains("reboot")
@@ -192,11 +196,23 @@ fn parse_fwupdmgr_output(cmd: &FirmwareCommand, out: &Output) -> (Option<String>
             stderr.trim().to_string()
         } else if !stdout.trim().is_empty() {
             stdout.trim().to_string()
+        } else if let Some(code) = exit_code {
+            format!("fwupdmgr exited with status {code}")
         } else {
-            format!("fwupdmgr exited with status {}", out.status)
+            "fwupdmgr terminated by signal".to_string()
         };
         (Some(err_msg), false)
     }
+}
+
+#[cfg(test)]
+fn parse_fwupdmgr_output(cmd: &FirmwareCommand, out: &Output) -> (Option<String>, bool) {
+    parse_fwupdmgr_text(
+        cmd,
+        out.status.code(),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    )
 }
 
 pub(super) async fn setup_fwupd_stream(conn: &zbus::Connection) -> Option<PropertiesChangedStream> {
@@ -303,6 +319,7 @@ fn apply_fwupd_devices_error(
         snap.firmware.status_label.clear();
         if matches!(cmd, FirmwareCommand::Refresh) {
             snap.firmware.available = false;
+            snap.firmware.last_error = Some(dbus_error);
         } else {
             snap.firmware.reboot_required |= cmd_mentions_reboot;
             snap.firmware.last_error = op_error.or(Some(dbus_error));
@@ -333,14 +350,19 @@ pub(super) async fn execute_fwupd_command(
     let mut cmd_mentions_reboot = false;
 
     if let Some(args) = build_fwupdmgr_args(&cmd) {
-        match Command::new("fwupdmgr").args(&args).output() {
-            Ok(out) => {
-                let (err, mentions_reboot) = parse_fwupdmgr_output(&cmd, &out);
+        let args_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match crate::network::run_command_with_timeout_code(
+            "fwupdmgr",
+            &args_refs,
+            FWUPDMGR_TIMEOUT,
+        ) {
+            Ok((exit_code, stdout, stderr)) => {
+                let (err, mentions_reboot) = parse_fwupdmgr_text(&cmd, exit_code, &stdout, &stderr);
                 op_error = err;
                 cmd_mentions_reboot = mentions_reboot;
             }
             Err(err) => {
-                op_error = Some(format!("fwupdmgr failed: {err}"));
+                op_error = Some(err);
             }
         }
     }
@@ -392,9 +414,7 @@ pub(super) async fn execute_fwupd_command(
     }
 
     update_snapshot(snapshot, wakeup_fd, |snap| {
-        let reboot_required = snap.firmware.reboot_required
-            || devices.iter().any(|d| d.needs_reboot)
-            || cmd_mentions_reboot;
+        let reboot_required = devices.iter().any(|d| d.needs_reboot) || cmd_mentions_reboot;
         snap.firmware.initialized = true;
         snap.firmware.available = true;
         snap.firmware.busy = false;
@@ -582,6 +602,54 @@ mod tests {
         );
         assert_eq!(err.as_deref(), Some("Polkit authorization failed"));
         assert!(!reboot);
+    }
+
+    #[test]
+    fn parse_fwupdmgr_text_handles_success_nothing_to_do_reboot_and_errors() {
+        let install_all = FirmwareCommand::InstallUpdates { device_id: None };
+        let refresh_meta = FirmwareCommand::RefreshMetadata;
+
+        // Exit 0 on InstallUpdates detects reboot/restart in stdout or stderr.
+        assert_eq!(
+            parse_fwupdmgr_text(
+                &install_all,
+                Some(0),
+                "Successfully installed; reboot required",
+                ""
+            ),
+            (None, true)
+        );
+        assert_eq!(
+            parse_fwupdmgr_text(&install_all, Some(0), "", "Please restart your system"),
+            (None, true)
+        );
+        // RefreshMetadata never sets reboot_required even if output mentions reboot.
+        assert_eq!(
+            parse_fwupdmgr_text(&refresh_meta, Some(0), "Metadata updated (no reboot)", ""),
+            (None, false)
+        );
+        // Exit code 2 ("nothing to do") is non-fatal and does not request reboot.
+        assert_eq!(
+            parse_fwupdmgr_text(&install_all, Some(2), "Devices already up to date; reboot", ""),
+            (None, false)
+        );
+        // Non-zero exit falls back from stderr -> stdout -> numeric status -> signal.
+        assert_eq!(
+            parse_fwupdmgr_text(&install_all, Some(1), "stdout msg", "  stderr err \n"),
+            (Some("stderr err".to_string()), false)
+        );
+        assert_eq!(
+            parse_fwupdmgr_text(&install_all, Some(3), "  stdout err \n", "   "),
+            (Some("stdout err".to_string()), false)
+        );
+        assert_eq!(
+            parse_fwupdmgr_text(&install_all, Some(127), "", ""),
+            (Some("fwupdmgr exited with status 127".to_string()), false)
+        );
+        assert_eq!(
+            parse_fwupdmgr_text(&install_all, None, "", ""),
+            (Some("fwupdmgr terminated by signal".to_string()), false)
+        );
     }
 
     #[test]
