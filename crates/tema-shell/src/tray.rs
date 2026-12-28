@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use zbus::{OwnedVariant, Variant};
 
-const MAX_DBUSMENU_DEPTH: usize = 8;
+pub const MAX_DBUSMENU_DEPTH: usize = 8;
 
 /// Snapshot of a single registered `StatusNotifierItem`.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,7 +45,20 @@ pub struct MenuItem {
     pub is_separator: bool,
     pub toggle_type: Option<String>,
     pub toggle_state: i32,
+    pub icon_name: Option<String>,
+    pub icon_data: Option<Arc<[u8]>>,
+    pub shortcut: Option<String>,
+    pub children_display: Option<String>,
     pub children: Vec<MenuItem>,
+}
+
+impl MenuItem {
+    /// Returns `true` when this item represents a submenu parent (either has parsed children
+    /// or advertises `children-display == "submenu"` for lazy population).
+    pub fn is_submenu(&self) -> bool {
+        !self.is_separator
+            && (!self.children.is_empty() || self.children_display.as_deref() == Some("submenu"))
+    }
 }
 
 /// Commands dispatched from the UI thread to the D-Bus runtime for tray actions.
@@ -101,6 +114,56 @@ fn unwrap_variant<'a, 'b>(mut v: &'a Variant<'b>) -> &'a Variant<'b> {
     v
 }
 
+fn format_shortcut_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mapped = match trimmed.to_ascii_lowercase().as_str() {
+        "control" | "ctrl" => "Ctrl".to_string(),
+        "alt" => "Alt".to_string(),
+        "shift" => "Shift".to_string(),
+        "super" | "meta" => "Super".to_string(),
+        "return" | "enter" => "Enter".to_string(),
+        "escape" | "esc" => "Esc".to_string(),
+        "space" => "Space".to_string(),
+        "backspace" => "Backspace".to_string(),
+        "delete" | "del" => "Del".to_string(),
+        "tab" => "Tab".to_string(),
+        _ if trimmed.chars().count() == 1 => trimmed.to_ascii_uppercase(),
+        _ => trimmed.to_string(),
+    };
+    Some(mapped)
+}
+
+fn parse_dbusmenu_shortcut(v: &Variant<'_>) -> Option<String> {
+    let Variant::Array(chords) = unwrap_variant(v) else {
+        return None;
+    };
+    for chord in chords.iter() {
+        let Variant::Array(keys) = unwrap_variant(chord) else {
+            continue;
+        };
+        let parts: Vec<String> = keys
+            .iter()
+            .filter_map(|k| <&str>::try_from(unwrap_variant(k)).ok())
+            .filter_map(format_shortcut_token)
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join("+"));
+        }
+    }
+    None
+}
+
+fn parse_dbusmenu_icon_data(v: &Variant<'_>) -> Option<Arc<[u8]>> {
+    let bytes = unwrap_variant(v)
+        .try_to_owned()
+        .ok()
+        .and_then(|ov| Vec::<u8>::try_from(ov).ok())?;
+    (!bytes.is_empty()).then(|| Arc::from(bytes.into_boxed_slice()))
+}
+
 fn parse_dbusmenu_node_depth(
     id: i32,
     props: &HashMap<String, OwnedVariant>,
@@ -139,6 +202,26 @@ fn parse_dbusmenu_node_depth(
         .and_then(|v| i32::try_from(unwrap_variant(v)).ok())
         .unwrap_or(-1);
 
+    let icon_name = props
+        .get("icon-name")
+        .and_then(|v| <&str>::try_from(unwrap_variant(v)).ok())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let icon_data = props
+        .get("icon-data")
+        .and_then(|v| parse_dbusmenu_icon_data(v));
+
+    let shortcut = props
+        .get("shortcut")
+        .and_then(|v| parse_dbusmenu_shortcut(v));
+
+    let children_display = props
+        .get("children-display")
+        .and_then(|v| <&str>::try_from(unwrap_variant(v)).ok())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     let parsed_children = if depth < MAX_DBUSMENU_DEPTH {
         children
             .iter()
@@ -156,6 +239,10 @@ fn parse_dbusmenu_node_depth(
         is_separator,
         toggle_type,
         toggle_state,
+        icon_name,
+        icon_data,
+        shortcut,
+        children_display,
         children: parsed_children,
     }
 }
@@ -323,5 +410,89 @@ mod tests {
             reached += 1;
         }
         assert_eq!(reached, MAX_DBUSMENU_DEPTH);
+    }
+
+    fn make_shortcut_variant(chords: Vec<Vec<&str>>) -> Variant<'static> {
+        let elem_sig = Signature::from_bytes(b"as").unwrap();
+        let mut outer = Array::new(&elem_sig);
+        for chord in chords {
+            let mut inner = Array::new(&Signature::Str);
+            for key in chord {
+                inner
+                    .append(Variant::Str(Str::from(key.to_owned())))
+                    .unwrap();
+            }
+            outer.append(Variant::Array(inner)).unwrap();
+        }
+        Variant::Array(outer)
+    }
+
+    #[test]
+    fn tray_parses_icon_name_icon_data_shortcut_and_submenu_flag() {
+        let mut props: HashMap<String, OwnedVariant> = HashMap::new();
+        props.insert(
+            "icon-name".to_string(),
+            OwnedVariant::try_from(Variant::from("media-playback-start")).unwrap(),
+        );
+        props.insert(
+            "icon-data".to_string(),
+            OwnedVariant::try_from(Variant::from(vec![0x89u8, b'P', b'N', b'G'])).unwrap(),
+        );
+        props.insert(
+            "shortcut".to_string(),
+            OwnedVariant::try_from(make_shortcut_variant(vec![vec!["Control", "q"]])).unwrap(),
+        );
+        props.insert(
+            "children-display".to_string(),
+            OwnedVariant::try_from(Variant::from("submenu")).unwrap(),
+        );
+
+        let item = parse_dbusmenu_node(1, &props, &[]);
+        assert_eq!(item.icon_name.as_deref(), Some("media-playback-start"));
+        assert_eq!(item.icon_data.as_deref(), Some(&[0x89u8, b'P', b'N', b'G'][..]));
+        assert_eq!(item.shortcut.as_deref(), Some("Ctrl+Q"));
+        assert_eq!(item.children_display.as_deref(), Some("submenu"));
+        assert!(item.is_submenu());
+
+        // Empty icon-name, empty icon-data, empty shortcut chord, and multi-modifier shortcut.
+        let mut empty_props: HashMap<String, OwnedVariant> = HashMap::new();
+        empty_props
+            .insert("icon-name".to_string(), OwnedVariant::try_from(Variant::from("")).unwrap());
+        empty_props.insert(
+            "icon-data".to_string(),
+            OwnedVariant::try_from(Variant::from(Vec::<u8>::new())).unwrap(),
+        );
+        empty_props.insert(
+            "shortcut".to_string(),
+            OwnedVariant::try_from(make_shortcut_variant(vec![vec![]])).unwrap(),
+        );
+        let empty_item = parse_dbusmenu_node(2, &empty_props, &[]);
+        assert_eq!(empty_item.icon_name, None);
+        assert_eq!(empty_item.icon_data, None);
+        assert_eq!(empty_item.shortcut, None);
+        assert!(!empty_item.is_submenu());
+
+        let mut multi_shortcut_props: HashMap<String, OwnedVariant> = HashMap::new();
+        multi_shortcut_props.insert(
+            "shortcut".to_string(),
+            OwnedVariant::try_from(make_shortcut_variant(vec![vec!["Control", "Shift", "s"]]))
+                .unwrap(),
+        );
+        let multi_item = parse_dbusmenu_node(3, &multi_shortcut_props, &[]);
+        assert_eq!(multi_item.shortcut.as_deref(), Some("Ctrl+Shift+S"));
+
+        // Separator with children-display="submenu" is not a submenu.
+        let mut sep_props: HashMap<String, OwnedVariant> = HashMap::new();
+        sep_props.insert(
+            "type".to_string(),
+            OwnedVariant::try_from(Variant::from("separator")).unwrap(),
+        );
+        sep_props.insert(
+            "children-display".to_string(),
+            OwnedVariant::try_from(Variant::from("submenu")).unwrap(),
+        );
+        let sep_item = parse_dbusmenu_node(4, &sep_props, &[]);
+        assert!(sep_item.is_separator);
+        assert!(!sep_item.is_submenu());
     }
 }
