@@ -145,7 +145,7 @@ async fn query_login1_can(conn: &Connection, method: &str) -> bool {
     let Ok(res) = reply.body().deserialize::<String>() else {
         return false;
     };
-    matches!(res.as_str(), "yes" | "challenge")
+    res.as_str() == "yes"
 }
 
 pub async fn query_power_capabilities(conn: &zbus::Connection) -> PowerCapabilities {
@@ -686,9 +686,15 @@ pub(super) async fn handle_system_command(
             };
             let Some(conn) = system_conn else {
                 log::warn!("login1 {method} skipped: system D-Bus unavailable");
+                record_power_error(
+                    snapshot,
+                    wakeup,
+                    action,
+                    "system D-Bus unavailable".to_string(),
+                );
                 return;
             };
-            if let Err(err) = conn
+            match conn
                 .call_method(
                     Some(LOGIN1_DEST),
                     LOGIN1_MANAGER_PATH,
@@ -698,7 +704,15 @@ pub(super) async fn handle_system_command(
                 )
                 .await
             {
-                log::warn!("login1 Manager.{method}(false) failed: {err}");
+                Ok(_) => {
+                    update_snapshot(snapshot, wakeup, |snap| {
+                        snap.last_power_error.take().is_some()
+                    });
+                }
+                Err(err) => {
+                    log::warn!("login1 Manager.{method}(false) failed: {err}");
+                    record_power_error(snapshot, wakeup, action, err.to_string());
+                }
             }
         }
         SystemCommand::PowerWithFlags { action, skip_inhibitors } => {
@@ -844,6 +858,35 @@ mod tests {
             let snap = snapshot.lock().unwrap();
             assert!(!snap.datetime.available);
             assert_eq!(snap.datetime.last_error, Some("System D-Bus unavailable".to_string()));
+        }
+        assert!(drain_fd(&read_fd) > 0);
+    }
+
+    #[test]
+    fn power_command_records_error_when_system_dbus_unavailable() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let wake = Some(Arc::new(write_fd));
+        let mut lid_inhibitor = None;
+
+        zbus::block_on(handle_system_command(
+            None,
+            None,
+            &snapshot,
+            wake.as_ref(),
+            true,
+            &mut lid_inhibitor,
+            SystemCommand::Power(PowerAction::Suspend),
+        ));
+
+        {
+            let snap = snapshot.lock().unwrap();
+            let err = snap
+                .last_power_error
+                .as_ref()
+                .expect("last_power_error should be set");
+            assert_eq!(err.1, PowerAction::Suspend);
+            assert_eq!(err.2, "system D-Bus unavailable");
         }
         assert!(drain_fd(&read_fd) > 0);
     }

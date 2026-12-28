@@ -27,7 +27,7 @@ use crate::{
     },
     polkit::{PolkitCommand, PolkitHelperEvent, PolkitState},
     printers::{PrinterCommand, PrintersState},
-    storage::{StorageCommand, StorageOpFeedback, StorageState},
+    storage::{StorageCommand, StorageFeedbackKind, StorageOpFeedback, StorageState},
     system::{
         apply_upower_root_properties, BrightnessState, DateTimeState, PowerAction,
         PowerProfileState, SystemCommand,
@@ -1040,6 +1040,8 @@ async fn run_dbus_loop(
                         system_interactive_conn.as_ref(),
                         storage_tx.as_ref(),
                         &snapshot,
+                        wakeup_write_fd.as_deref(),
+                        &mut storage_feedback_seq,
                         storage_cmd,
                     );
                 }
@@ -1439,6 +1441,8 @@ async fn run_dbus_loop(
                     system_interactive_conn.as_ref(),
                     storage_tx.as_ref(),
                     &snapshot,
+                    wakeup_write_fd.as_deref(),
+                    &mut storage_feedback_seq,
                     storage_cmd,
                 );
             }
@@ -2192,6 +2196,8 @@ fn dispatch_storage_command(
     system_conn: Option<&Connection>,
     storage_tx: Option<&async_channel::Sender<storage::StorageLoopEvent>>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    storage_feedback_seq: &mut u64,
     cmd: StorageCommand,
 ) {
     if !daemon {
@@ -2199,6 +2205,29 @@ fn dispatch_storage_command(
         return;
     }
     let (Some(sys), Some(tx)) = (system_conn, storage_tx) else {
+        if matches!(cmd, StorageCommand::Refresh) {
+            return;
+        }
+        *storage_feedback_seq += 1;
+        let seq = *storage_feedback_seq;
+        update_snapshot(snapshot, wakeup_write_fd, |snap| {
+            let Some((err_obj, err_name)) = storage::storage_command_error_target(
+                &cmd,
+                &snap.storage.drives,
+                &snap.storage.volumes,
+            ) else {
+                return false;
+            };
+            snap.storage.push_feedback(StorageOpFeedback {
+                seq,
+                kind: StorageFeedbackKind::Error {
+                    object_path: err_obj,
+                    target_name: err_name,
+                    message: "System D-Bus unavailable".to_string(),
+                },
+            });
+            true
+        });
         return;
     };
     let (drives, volumes) = snapshot

@@ -1571,16 +1571,22 @@ fn module_text_spec(
                 return None;
             }
             let pct = dbus.battery.percentage.round().clamp(0.0, 100.0) as u32;
-            let icon =
-                if matches!(dbus.battery.status, BatteryStatus::Charging | BatteryStatus::Full) {
-                    "\u{f0e7}"
-                } else {
-                    "\u{f240}"
-                };
+            let icon = if matches!(
+                dbus.battery.status,
+                BatteryStatus::Charging | BatteryStatus::Full | BatteryStatus::PendingCharge
+            ) {
+                "\u{f0e7}"
+            } else {
+                "\u{f240}"
+            };
             let label = format!("{icon} {pct}%");
             let color = if dbus.battery.percentage <= *warn_below as f64
-                && dbus.battery.status == BatteryStatus::Discharging
-            {
+                && matches!(
+                    dbus.battery.status,
+                    BatteryStatus::Discharging
+                        | BatteryStatus::PendingDischarge
+                        | BatteryStatus::Empty
+                ) {
                 config.theme.danger
             } else {
                 config.theme.text

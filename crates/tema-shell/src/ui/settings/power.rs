@@ -48,6 +48,9 @@ pub(super) fn build_power_page(
                 Some(t) => format!("Discharging · {t} remaining"),
                 None => "Discharging".to_string(),
             },
+            BatteryStatus::PendingCharge => "Plugged in, not charging".to_string(),
+            BatteryStatus::PendingDischarge => "Discharging".to_string(),
+            BatteryStatus::Empty => "Empty".to_string(),
             BatteryStatus::Full => "Full".to_string(),
             BatteryStatus::Unknown => "Status unknown".to_string(),
         };
