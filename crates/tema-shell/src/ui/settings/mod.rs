@@ -455,6 +455,8 @@ pub enum SettingsAction {
         saved: bool,
     },
     DisconnectWifi,
+    CancelWifiConnect,
+    DismissWifiError,
     ForgetWifi(String),
     ConnectVpn(String),
     DisconnectVpn(String),
@@ -2629,6 +2631,7 @@ impl SettingsView {
         let wifi_list_height_px = if self.active_page == SettingsPage::Wifi
             && dbus.wifi.available
             && dbus.wifi.enabled
+            && !dbus.wifi.hardware_blocked
             && !dbus.wifi.access_points.is_empty()
         {
             let inner_w =
@@ -5015,6 +5018,251 @@ mod tests {
             assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
             assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
             assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+    }
+
+    #[test]
+    fn wifi_page_allows_switching_aps_and_cancelling_while_connecting() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Wifi);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let wifi = WifiState {
+            available: true,
+            enabled: true,
+            device_path: Some("/org/freedesktop/NetworkManager/Devices/1".to_string()),
+            active_ssid: Some("HomeNet".to_string()),
+            connecting_ssid: Some("Cafe".to_string()),
+            connecting_stage: Some(crate::network::WifiConnectionStage::Authenticating),
+            saved_ssids: vec!["Cafe".to_string(), "HomeNet".to_string()],
+            access_points: vec![
+                WifiAccessPoint {
+                    ssid: "HomeNet".to_string(),
+                    strength: 92,
+                    secured: true,
+                    active: true,
+                    saved: true,
+                    security: crate::network::WifiSecurity::Wpa3Sae,
+                    ..Default::default()
+                },
+                WifiAccessPoint {
+                    ssid: "Cafe".to_string(),
+                    strength: 75,
+                    secured: true,
+                    active: false,
+                    saved: true,
+                    security: crate::network::WifiSecurity::WpaPsk,
+                    ..Default::default()
+                },
+                WifiAccessPoint {
+                    ssid: "CorpNet".to_string(),
+                    strength: 55,
+                    secured: true,
+                    active: false,
+                    saved: false,
+                    security: crate::network::WifiSecurity::WpaPsk,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut direct_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &crate::vpn::VpnServicesState::default(),
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            false,
+            &mut next_hit_id,
+            &mut direct_hits,
+        );
+        let mut labels = Vec::new();
+        for node in &nodes {
+            collect_texts(node, &mut labels);
+        }
+        for expected in [
+            "Cafe — Authenticating…",
+            "Authenticating…",
+            "Cancel",
+            "92% · WPA3 · Saved",
+            "75% · WPA2 · Saved",
+            "55% · WPA2",
+        ] {
+            assert!(labels.iter().any(|t| t == expected), "missing label {expected:?}: {labels:?}");
+        }
+        assert_eq!(
+            labels.iter().filter(|t| t.as_str() == "Forget").count(),
+            1,
+            "Forget should be hidden on the connecting AP: {labels:?}"
+        );
+
+        let dbus = DbusSnapshot { wifi, ..Default::default() };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            920,
+            640,
+            1.0,
+        );
+
+        for target in [
+            SettingsAction::CancelWifiConnect,
+            SettingsAction::DisconnectWifi,
+            SettingsAction::ForgetWifi("HomeNet".to_string()),
+            SettingsAction::ConnectWifi {
+                ssid: "CorpNet".to_string(),
+                secured: true,
+                saved: false,
+            },
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+        assert!(
+            hit_center(&view, &SettingsAction::ForgetWifi("Cafe".to_string())).is_none(),
+            "Forget hit target must not be emitted while connecting to Cafe"
+        );
+    }
+
+    #[test]
+    fn wifi_page_shows_hardware_rfkill_and_dismissible_error() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Wifi);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let wifi = WifiState {
+            available: true,
+            enabled: true,
+            hardware_blocked: true,
+            last_error: Some("Authentication failed for \"Cafe\"".to_string()),
+            access_points: vec![WifiAccessPoint {
+                ssid: "HomeNet".to_string(),
+                strength: 80,
+                secured: true,
+                active: false,
+                saved: true,
+                security: crate::network::WifiSecurity::WpaPsk,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mut direct_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &crate::vpn::VpnServicesState::default(),
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            false,
+            &mut next_hit_id,
+            &mut direct_hits,
+        );
+        let mut labels = Vec::new();
+        for node in &nodes {
+            collect_texts(node, &mut labels);
+        }
+        for expected in [
+            "Wi-Fi disabled by hardware switch (rfkill)",
+            "HW Off",
+            "Network Error",
+            "Dismiss",
+            "Authentication failed for \"Cafe\"",
+        ] {
+            assert!(labels.iter().any(|t| t == expected), "missing label {expected:?}: {labels:?}");
+        }
+        assert!(!labels.iter().any(|t| t == "Available Networks"));
+        assert!(!labels.iter().any(|t| t == "HomeNet"));
+
+        let dbus = DbusSnapshot { wifi, ..Default::default() };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &SettingsStatus::default(),
+            920,
+            640,
+            1.0,
+        );
+        assert!(view.wifi_list_rect.is_none(), "rfkill must hide Wi-Fi list slot");
+        assert!(
+            hit_center(&view, &SettingsAction::ToggleWifi(false)).is_none(),
+            "toggle switch must be replaced by HW Off pill under rfkill"
+        );
+        let (dx, dy) = hit_center(&view, &SettingsAction::DismissWifiError)
+            .expect("missing DismissWifiError hit rect");
+        assert_eq!(view.hit_test(dx, dy), Some(SettingsAction::DismissWifiError));
+
+        // Verify unmanaged, unavailable, and disconnecting subtitles.
+        for (state_override, stage_override, expected_sub) in [
+            (
+                crate::network::NM_DEVICE_STATE_UNMANAGED,
+                None,
+                "Adapter unmanaged by NetworkManager",
+            ),
+            (crate::network::NM_DEVICE_STATE_UNAVAILABLE, None, "Wi-Fi adapter unavailable"),
+            (
+                crate::network::NM_DEVICE_STATE_DEACTIVATING,
+                Some(crate::network::WifiConnectionStage::Disconnecting),
+                "Disconnecting…",
+            ),
+        ] {
+            let st_wifi = WifiState {
+                available: true,
+                enabled: true,
+                device_state: state_override,
+                connecting_stage: stage_override,
+                ..Default::default()
+            };
+            let mut st_hits = HashMap::new();
+            let mut st_next = 1;
+            let st_nodes = wifi::build_wifi_page(
+                &config.theme,
+                &st_wifi,
+                &crate::vpn::VpnServicesState::default(),
+                None,
+                1.0,
+                1.0,
+                None,
+                0,
+                None,
+                false,
+                &mut st_next,
+                &mut st_hits,
+            );
+            let mut st_labels = Vec::new();
+            for node in &st_nodes {
+                collect_texts(node, &mut st_labels);
+            }
+            assert!(
+                st_labels.iter().any(|t| t == expected_sub),
+                "missing subtitle {expected_sub:?}: {st_labels:?}"
+            );
         }
     }
 

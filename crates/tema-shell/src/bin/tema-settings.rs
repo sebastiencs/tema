@@ -41,7 +41,7 @@ use tema_shell::{
     },
     ipc::TemaIpcClient,
     launcher::desktop,
-    network::NetworkCommand,
+    network::{validate_wpa_psk, NetworkCommand},
     printers::PrinterCommand,
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, SwapchainError,
@@ -892,6 +892,8 @@ fn apply_shell_action(
         | SettingsAction::ScanWifi
         | SettingsAction::ConnectWifi { .. }
         | SettingsAction::DisconnectWifi
+        | SettingsAction::CancelWifiConnect
+        | SettingsAction::DismissWifiError
         | SettingsAction::ForgetWifi(_)
         | SettingsAction::ConnectVpn(_)
         | SettingsAction::DisconnectVpn(_)
@@ -1422,6 +1424,8 @@ fn apply_compositor_action(
         | SettingsAction::ScanWifi
         | SettingsAction::ConnectWifi { .. }
         | SettingsAction::DisconnectWifi
+        | SettingsAction::CancelWifiConnect
+        | SettingsAction::DismissWifiError
         | SettingsAction::ForgetWifi(_)
         | SettingsAction::ConnectVpn(_)
         | SettingsAction::DisconnectVpn(_)
@@ -2091,6 +2095,12 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
         SettingsAction::DisconnectWifi => {
             dbus.send_network(NetworkCommand::Disconnect);
         }
+        SettingsAction::CancelWifiConnect => {
+            dbus.send_network(NetworkCommand::CancelConnect);
+        }
+        SettingsAction::DismissWifiError => {
+            dbus.send_network(NetworkCommand::ClearError);
+        }
         SettingsAction::ForgetWifi(ssid) => {
             dbus.send_network(NetworkCommand::ForgetSsid(ssid));
         }
@@ -2251,14 +2261,12 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
         }
         SettingsAction::SubmitWifiPassword => {
             if let Some((ssid, password)) = window.view.wifi_password_credentials() {
-                if password.is_empty() {
-                    window
-                        .view
-                        .set_modal_error(Some("Passphrase cannot be empty".into()));
-                } else {
-                    dbus.send_network(NetworkCommand::ConnectWithPassword { ssid, password });
-                    window.view.close_modal();
+                if let Err(msg) = validate_wpa_psk(&password) {
+                    window.view.set_modal_error(Some(msg.into()));
+                    return;
                 }
+                dbus.send_network(NetworkCommand::ConnectWithPassword { ssid, password });
+                window.view.close_modal();
             }
         }
         SettingsAction::CancelModal => {
@@ -3286,7 +3294,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         }
         if window.view.active_page() == SettingsPage::Wifi
             && dbus_snap.wifi.connecting_ssid.is_some()
-            && now.saturating_duration_since(last_wifi_connect_poll) >= Duration::from_millis(500)
+            && now.saturating_duration_since(last_wifi_connect_poll) >= Duration::from_secs(2)
         {
             dbus.send_network(NetworkCommand::Refresh);
             last_wifi_connect_poll = now;
@@ -3793,6 +3801,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::ScanWifi
                                 | SettingsAction::ConnectWifi { .. }
                                 | SettingsAction::DisconnectWifi
+                                | SettingsAction::CancelWifiConnect
+                                | SettingsAction::DismissWifiError
                                 | SettingsAction::ForgetWifi(_)
                                 | SettingsAction::ConnectVpn(_)
                                 | SettingsAction::DisconnectVpn(_)

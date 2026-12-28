@@ -2,12 +2,14 @@ use std::collections::HashMap;
 
 use taffy::{
     prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, FlexWrap,
-    LengthPercentage, Size, Style,
+    JustifyContent, LengthPercentage, Size, Style,
 };
 
 use crate::{
     config::ThemeConfig,
-    network::{WifiConnectionStage, WifiState},
+    network::{
+        WifiConnectionStage, WifiState, NM_DEVICE_STATE_UNAVAILABLE, NM_DEVICE_STATE_UNMANAGED,
+    },
     ui::layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
     vpn::{
         MullvadConnectionState, MullvadCountry, MullvadQuantumMode, TailscaleBackendState,
@@ -91,9 +93,8 @@ pub(super) fn build_wifi_ap_rows(
 ) -> Vec<UiNode> {
     let mut net_rows = Vec::new();
     for ap in &wifi.access_points {
-        let security_label = if ap.secured { "Secured" } else { "Open" };
         let saved_suffix = if ap.saved { " · Saved" } else { "" };
-        let subtitle = format!("{}% · {security_label}{saved_suffix}", ap.strength);
+        let subtitle = format!("{}% · {}{saved_suffix}", ap.strength, ap.security.label());
 
         let left_col = icon_leading(
             icon_badge("\u{f05a9}", theme, ap.active, s, border_w),
@@ -114,6 +115,17 @@ pub(super) fn build_wifi_ap_rows(
                 .connecting_stage
                 .unwrap_or(WifiConnectionStage::Connecting);
             controls.push(spinner_pill(theme, stage.label(), spinner_frame, s, border_w));
+            controls.push(pill_button(
+                theme,
+                "Cancel",
+                false,
+                Some(SettingsAction::CancelWifiConnect),
+                hovered,
+                s,
+                border_w,
+                next_hit_id,
+                hits,
+            ));
         } else if ap.active {
             controls.push(status_pill(
                 theme,
@@ -136,20 +148,15 @@ pub(super) fn build_wifi_ap_rows(
                 hits,
             ));
         } else {
-            let action = if wifi.connecting_ssid.is_some() {
-                None
-            } else {
-                Some(SettingsAction::ConnectWifi {
-                    ssid: ap.ssid.clone(),
-                    secured: ap.secured,
-                    saved: ap.saved,
-                })
-            };
             controls.push(pill_button(
                 theme,
                 "Connect",
                 false,
-                action,
+                Some(SettingsAction::ConnectWifi {
+                    ssid: ap.ssid.clone(),
+                    secured: ap.secured,
+                    saved: ap.saved,
+                }),
                 hovered,
                 s,
                 border_w,
@@ -158,7 +165,7 @@ pub(super) fn build_wifi_ap_rows(
             ));
         }
 
-        if ap.saved {
+        if ap.saved && !is_connecting_this {
             controls.push(ghost_button(
                 theme,
                 "Forget",
@@ -245,40 +252,66 @@ pub(super) fn build_wifi_page(
         );
         cards.push(grouped_card(theme, vec![row], s, border_w));
     } else {
-        let status_subtitle = if !wifi.enabled {
+        let status_subtitle = if wifi.hardware_blocked {
+            "Wi-Fi disabled by hardware switch (rfkill)".to_string()
+        } else if !wifi.enabled {
             "Wi-Fi is turned off".to_string()
+        } else if wifi.device_state == NM_DEVICE_STATE_UNMANAGED {
+            "Adapter unmanaged by NetworkManager".to_string()
+        } else if wifi.device_state == NM_DEVICE_STATE_UNAVAILABLE {
+            "Wi-Fi adapter unavailable".to_string()
+        } else if wifi.connecting_stage == Some(WifiConnectionStage::Disconnecting) {
+            "Disconnecting…".to_string()
         } else if let Some(ssid) = &wifi.connecting_ssid {
             let stage = wifi
                 .connecting_stage
                 .unwrap_or(WifiConnectionStage::Connecting);
-            format!("{} {ssid}", stage.label())
+            format!("{ssid} — {}", stage.label())
         } else if let Some(ssid) = &wifi.active_ssid {
             format!("Connected to {ssid}")
         } else {
             "Not connected".to_string()
         };
 
-        let wifi_toggle = toggle_switch(
-            theme,
-            wifi.enabled,
-            SettingsAction::ToggleWifi(!wifi.enabled),
-            hovered,
-            s,
-            border_w,
-            next_hit_id,
-            hits,
-        );
+        let right_control = if wifi.hardware_blocked {
+            status_pill(
+                theme,
+                "HW Off",
+                theme.muted,
+                fade_rgba(theme.muted, 0.14),
+                theme.muted,
+                s,
+                border_w,
+            )
+        } else {
+            toggle_switch(
+                theme,
+                wifi.enabled,
+                SettingsAction::ToggleWifi(!wifi.enabled),
+                hovered,
+                s,
+                border_w,
+                next_hit_id,
+                hits,
+            )
+        };
         let row = card_row(
             vec![
                 icon_leading(
-                    icon_badge("\u{f05a9}", theme, wifi.enabled, s, border_w),
+                    icon_badge(
+                        "\u{f05a9}",
+                        theme,
+                        wifi.enabled && !wifi.hardware_blocked,
+                        s,
+                        border_w,
+                    ),
                     growing_column(
                         vec![setting_header(theme, "Wi-Fi", Some(&status_subtitle), s)],
                         0.0,
                     ),
                     s,
                 ),
-                wifi_toggle,
+                right_control,
             ],
             s,
         );
@@ -286,6 +319,31 @@ pub(super) fn build_wifi_page(
     }
 
     if let Some(err) = &wifi.last_error {
+        let error_header = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SPACE_BETWEEN,
+                align_items: AlignItems::CENTER,
+                size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![
+                text_node("Network Error", theme, 12.0 * s, true, theme.danger),
+                ghost_button(
+                    theme,
+                    "Dismiss",
+                    false,
+                    Some(SettingsAction::DismissWifiError),
+                    hovered,
+                    s,
+                    next_hit_id,
+                    hits,
+                ),
+            ]),
+        };
         cards.push(UiNode {
             style: Style {
                 display: Display::Flex,
@@ -308,13 +366,13 @@ pub(super) fn build_wifi_page(
             )),
             hit_id: None,
             content: UiContent::Container(vec![
-                text_node("Network Error", theme, 12.0 * s, true, theme.danger),
+                error_header,
                 text_node(err, theme, 11.5 * s, false, theme.text),
             ]),
         });
     }
 
-    if wifi.available && wifi.enabled {
+    if wifi.available && wifi.enabled && !wifi.hardware_blocked {
         let header_trailing = if wifi.scanning {
             scanning_indicator(theme, spinner_frame, s, border_w)
         } else {
