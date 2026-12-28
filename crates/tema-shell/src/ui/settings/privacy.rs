@@ -108,8 +108,10 @@ pub(super) fn build_privacy_page(
         desktop_rows.push(card_row(
             vec![row_with_control(
                 theme,
-                "Portal Camera Access (sandboxed apps)",
-                Some("Controls default camera permission for portal/Flatpak apps"),
+                "Portal Camera Access (host apps)",
+                Some(
+                    "Controls camera permission for unsandboxed host apps using xdg-desktop-portal",
+                ),
                 camera_toggle,
                 s,
             )],
@@ -335,43 +337,30 @@ fn build_app_permissions_card(
     ));
 
     for entry in entries {
-        let pills = segmented_pills_opt(
-            theme,
-            &[
-                (
-                    "Allow",
-                    entry.decision == PermissionDecision::Allow,
-                    (!busy).then(|| SettingsAction::SetAppPermission {
-                        app_id: entry.app_id.clone(),
-                        category: entry.category,
-                        decision: PermissionDecision::Allow,
-                    }),
-                ),
-                (
-                    "Ask",
-                    entry.decision == PermissionDecision::Ask,
-                    (!busy).then(|| SettingsAction::SetAppPermission {
-                        app_id: entry.app_id.clone(),
-                        category: entry.category,
-                        decision: PermissionDecision::Ask,
-                    }),
-                ),
-                (
-                    "Deny",
-                    entry.decision == PermissionDecision::Deny,
-                    (!busy).then(|| SettingsAction::SetAppPermission {
-                        app_id: entry.app_id.clone(),
-                        category: entry.category,
-                        decision: PermissionDecision::Deny,
-                    }),
-                ),
-            ],
-            hovered,
-            s,
-            border_w,
-            next_hit_id,
-            hits,
-        );
+        let make_option = |label: &'static str, decision: PermissionDecision| {
+            (
+                label,
+                entry.decision == decision,
+                (!busy).then(|| SettingsAction::SetAppPermission {
+                    app_id: entry.app_id.clone(),
+                    category: entry.category,
+                    decision,
+                }),
+            )
+        };
+        let options = if entry.category == PermissionCategory::Notifications {
+            vec![
+                make_option("Allow", PermissionDecision::Allow),
+                make_option("Deny", PermissionDecision::Deny),
+            ]
+        } else {
+            vec![
+                make_option("Allow", PermissionDecision::Allow),
+                make_option("Ask", PermissionDecision::Ask),
+                make_option("Deny", PermissionDecision::Deny),
+            ]
+        };
+        let pills = segmented_pills_opt(theme, &options, hovered, s, border_w, next_hit_id, hits);
         rows.push(card_row(
             vec![row_with_control(theme, entry.category.label(), None, pills, s)],
             s,
@@ -474,7 +463,7 @@ mod tests {
         assert!(texts.iter().any(|t| t == "No input device"));
         assert!(!texts
             .iter()
-            .any(|t| t == "Portal Camera Access (sandboxed apps)"));
+            .any(|t| t == "Portal Camera Access (host apps)"));
         assert!(!texts.iter().any(|t| t == "Saved Screen-Share Sessions"));
         assert!(!texts.iter().any(|t| t == "App Permissions"));
         assert!(hits
@@ -579,7 +568,7 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Revoke Saved Sessions"));
         assert!(texts
             .iter()
-            .any(|t| t == "Portal Camera Access (sandboxed apps)"));
+            .any(|t| t == "Portal Camera Access (host apps)"));
         assert!(texts.iter().any(|t| t == "Camera"));
         assert!(texts.iter().any(|t| t == "Microphone"));
         assert!(texts.iter().any(|t| t == "Location"));
@@ -695,5 +684,76 @@ mod tests {
         assert!(!hits
             .values()
             .any(|a| matches!(a, SettingsAction::SetAppPermission { .. })));
+    }
+
+    #[test]
+    fn privacy_page_omits_ask_for_notifications_and_labels_host_camera() {
+        let config = ShellConfig::default();
+        let audio = AudioState::default();
+        let desktop = DesktopUiData::default();
+        let permissions = PermissionsState {
+            initialized: true,
+            available: true,
+            busy: false,
+            portal_camera_denied: false,
+            entries: vec![AppPermissionEntry {
+                app_id: "org.example.NotifyApp".to_string(),
+                category: PermissionCategory::Notifications,
+                decision: PermissionDecision::Allow,
+            }],
+            screencast_token_ids: Vec::new(),
+            last_error: None,
+        };
+
+        let mut hits = HashMap::new();
+        let mut next_hit_id = 1000;
+        let nodes = build_privacy_page(
+            &config,
+            &permissions,
+            &audio,
+            &desktop,
+            None,
+            1.0,
+            1.0,
+            &mut next_hit_id,
+            &mut hits,
+        );
+        let texts = collect_all_texts(&nodes);
+
+        assert!(texts
+            .iter()
+            .any(|t| t == "Portal Camera Access (host apps)"));
+        assert!(texts.iter().any(|t| {
+            t == "Controls camera permission for unsandboxed host apps using xdg-desktop-portal"
+        }));
+        assert!(texts.iter().any(|t| t == "Notifications"));
+        assert!(texts.iter().any(|t| t == "Allow"));
+        assert!(texts.iter().any(|t| t == "Deny"));
+        assert!(!texts.iter().any(|t| t == "Ask"));
+
+        assert!(hits.values().any(|a| {
+            *a == SettingsAction::SetAppPermission {
+                app_id: "org.example.NotifyApp".to_string(),
+                category: PermissionCategory::Notifications,
+                decision: PermissionDecision::Allow,
+            }
+        }));
+        assert!(hits.values().any(|a| {
+            *a == SettingsAction::SetAppPermission {
+                app_id: "org.example.NotifyApp".to_string(),
+                category: PermissionCategory::Notifications,
+                decision: PermissionDecision::Deny,
+            }
+        }));
+        assert!(!hits.values().any(|a| {
+            matches!(
+                a,
+                SettingsAction::SetAppPermission {
+                    category: PermissionCategory::Notifications,
+                    decision: PermissionDecision::Ask,
+                    ..
+                }
+            )
+        }));
     }
 }
