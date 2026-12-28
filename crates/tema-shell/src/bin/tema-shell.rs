@@ -4423,8 +4423,12 @@ fn next_brightness_flush_deadline(
     Some(last_sent.map_or_else(Instant::now, |t| t + BRIGHTNESS_DRAG_THROTTLE))
 }
 
+fn step_clamped_pct_max(current: u8, delta: i8, max: u8) -> u8 {
+    (i16::from(current) + i16::from(delta)).clamp(0, i16::from(max)) as u8
+}
+
 fn step_clamped_pct(current: u8, delta: i8) -> u8 {
-    (i16::from(current) + i16::from(delta)).clamp(0, 100) as u8
+    step_clamped_pct_max(current, delta, 100)
 }
 
 fn finish_control_center_slider_drag(
@@ -25442,7 +25446,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     if let Some((node_id, actual_pct)) = target {
                                         let scroll_now = Instant::now();
                                         let cur = ap.view.displayed_slider_pct(slider, actual_pct);
-                                        let next_pct = step_clamped_pct(cur, delta);
+                                        let next_pct = step_clamped_pct_max(cur, delta, 150);
                                         ap.view.set_slider_optimistic(slider, next_pct, scroll_now);
                                         audio.send(AudioCommand::SetVolume {
                                             node_id,
@@ -31061,6 +31065,9 @@ mod tests {
         assert_eq!(step_clamped_pct(0, -5), 0);
         assert_eq!(step_clamped_pct(98, 5), 100);
         assert_eq!(step_clamped_pct(50, 5), 55);
+        assert_eq!(step_clamped_pct_max(0, -5, 150), 0);
+        assert_eq!(step_clamped_pct_max(135, 5, 150), 140);
+        assert_eq!(step_clamped_pct_max(148, 5, 150), 150);
     }
 
     #[test]

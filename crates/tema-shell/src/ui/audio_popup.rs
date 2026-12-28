@@ -26,6 +26,7 @@ pub const AUDIO_POPUP_MAX_LOGICAL_H: u32 = AUDIO_POPUP_LOGICAL_H;
 
 const OPEN_DURATION: Duration = Duration::from_millis(180);
 const CLOSE_DURATION: Duration = Duration::from_millis(130);
+const MAX_VOLUME_PCT: u8 = 150;
 
 const HIT_BODY_SLOT: HitId = HitId(u64::MAX - 1);
 const BODY_UNBOUNDED_HEIGHT_LOGICAL: f32 = 4096.0;
@@ -227,11 +228,12 @@ impl AudioPopupView {
 
     /// Begin dragging `slider` at initial clamped percentage `pct`.
     pub fn begin_slider_drag(&mut self, slider: AudioPopupSlider, pct: u8) {
-        self.slider_override = Some(SliderOverride { slider, pct: pct.min(100), expires_at: None });
+        self.slider_override =
+            Some(SliderOverride { slider, pct: pct.min(MAX_VOLUME_PCT), expires_at: None });
     }
 
     /// Update the active slider drag from pointer physical X coordinate.
-    /// Clamps to `0..=100` against the slider's laid-out track rect (ignoring Y drift)
+    /// Clamps to `0..=150` against the slider's laid-out track rect (ignoring Y drift)
     /// and returns `Some((slider, pct))` only when the percentage changed.
     pub fn update_slider_drag(&mut self, phys_x: f32) -> Option<(AudioPopupSlider, u8)> {
         let ov = self
@@ -265,16 +267,16 @@ impl AudioPopupView {
     pub fn set_slider_optimistic(&mut self, slider: AudioPopupSlider, pct: u8, now: Instant) {
         self.slider_override = Some(SliderOverride {
             slider,
-            pct: pct.min(100),
+            pct: pct.min(MAX_VOLUME_PCT),
             expires_at: Some(now + SLIDER_SETTLE_HOLD),
         });
     }
 
-    /// Displayed slider percentage (`ov.pct` if active override matches `slider`, else `actual.min(100)`).
+    /// Displayed slider percentage (`ov.pct` if active override matches `slider`, else `actual.min(MAX_VOLUME_PCT)`).
     pub fn displayed_slider_pct(&self, slider: AudioPopupSlider, actual: u8) -> u8 {
         match self.slider_override {
             Some(ov) if ov.slider == slider => ov.pct,
-            _ => actual.min(100),
+            _ => actual.min(MAX_VOLUME_PCT),
         }
     }
 
@@ -304,7 +306,7 @@ impl AudioPopupView {
             return true;
         };
         if let Some(exp) = ov.expires_at {
-            if actual.min(100) == ov.pct || now >= exp {
+            if actual.min(MAX_VOLUME_PCT) == ov.pct || now >= exp {
                 self.slider_override = None;
                 return true;
             }
@@ -467,7 +469,7 @@ impl AudioPopupView {
                         rect.height,
                         |id, actual| match slider_override {
                             Some(ov) if ov.slider == AudioPopupSlider::Stream(id) => ov.pct,
-                            _ => actual.min(100),
+                            _ => actual.min(MAX_VOLUME_PCT),
                         },
                         &mut next_hit_id,
                         &mut self.hit_actions,
@@ -628,7 +630,11 @@ fn slider_pct_for_x(rect: RectF, phys_x: f32) -> Option<u8> {
         return None;
     }
     let ratio = ((phys_x - rect.x) / rect.width).clamp(0.0, 1.0);
-    Some((ratio * 100.0).round().clamp(0.0, 100.0) as u8)
+    Some(
+        (ratio * MAX_VOLUME_PCT as f32)
+            .round()
+            .clamp(0.0, MAX_VOLUME_PCT as f32) as u8,
+    )
 }
 
 fn alloc_hit_id(
@@ -1005,8 +1011,8 @@ fn build_pill_slider(
     s: f32,
     border_w: f32,
 ) -> UiNode {
-    let clamped_pct = pct.min(100);
-    let clamped = (clamped_pct as f32) / 100.0;
+    let clamped_pct = pct.min(MAX_VOLUME_PCT);
+    let clamped = (clamped_pct as f32) / (MAX_VOLUME_PCT as f32);
     let enabled = hit_id.is_some();
     let icon_inside_fill = enabled && clamped_pct >= icon_inside_threshold;
     let radius = track_h * 0.5;
@@ -1732,7 +1738,7 @@ mod tests {
         );
         assert_eq!(
             view.hit_test(out_rect.x + out_rect.width * 0.5, out_rect.y + out_rect.height * 0.5),
-            Some(AudioPopupAction::SetSinkVolume(50))
+            Some(AudioPopupAction::SetSinkVolume(75))
         );
 
         let (bt_x, bt_y) =
@@ -1773,7 +1779,7 @@ mod tests {
         );
         assert_eq!(
             view.hit_test(in_rect.x + in_rect.width * 0.25, in_rect.y + in_rect.height * 0.5),
-            Some(AudioPopupAction::SetSourceVolume(25))
+            Some(AudioPopupAction::SetSourceVolume(38))
         );
         let (usb_x, usb_y) =
             hit_center_for(&view, &AudioPopupAction::SelectSource("alsa_input.usb".into()));
@@ -1811,7 +1817,7 @@ mod tests {
         );
         assert_eq!(
             view.hit_test(s30_rect.x + s30_rect.width * 0.8, s30_rect.y + s30_rect.height * 0.5),
-            Some(AudioPopupAction::SetStreamVolume { node_id: 30, volume_pct: 80 })
+            Some(AudioPopupAction::SetStreamVolume { node_id: 30, volume_pct: 120 })
         );
 
         // Empty Output/Input states disable slider hit_id and omit header mute pill.
@@ -1839,7 +1845,8 @@ mod tests {
 
         let track = slider_rect_for(&view, AudioPopupSlider::Output);
         assert_eq!(view.displayed_slider_pct(AudioPopupSlider::Output, 65), 65);
-        assert_eq!(view.displayed_slider_pct(AudioPopupSlider::Output, 135), 100);
+        assert_eq!(view.displayed_slider_pct(AudioPopupSlider::Output, 135), 135);
+        assert_eq!(view.displayed_slider_pct(AudioPopupSlider::Output, 180), 150);
 
         // Begin drag at 65%, update with clamping, deduplication, and Y-drift tolerance.
         view.begin_slider_drag(AudioPopupSlider::Output, 65);
@@ -1848,14 +1855,14 @@ mod tests {
         assert_eq!(view.displayed_slider_pct(AudioPopupSlider::Output, 65), 65);
         assert_eq!(view.displayed_slider_pct(AudioPopupSlider::Input, 80), 80);
 
-        assert_eq!(view.update_slider_drag(track.x + track.width * 0.65), None);
+        assert_eq!(view.update_slider_drag(track.x + track.width * (65.0 / 150.0)), None);
         assert_eq!(view.update_slider_drag(track.x - 40.0), Some((AudioPopupSlider::Output, 0)));
         assert_eq!(
             view.update_slider_drag(track.x + track.width + 40.0),
-            Some((AudioPopupSlider::Output, 100))
+            Some((AudioPopupSlider::Output, 150))
         );
         assert_eq!(
-            view.update_slider_drag(track.x + track.width * 0.42),
+            view.update_slider_drag(track.x + track.width * (42.0 / 150.0)),
             Some((AudioPopupSlider::Output, 42))
         );
         assert_eq!(view.displayed_slider_pct(AudioPopupSlider::Output, 65), 42);
@@ -2010,5 +2017,53 @@ mod tests {
         assert!(view.step_animations(t1 + Duration::from_millis(130)));
         assert!(view.is_fully_closed());
         assert_eq!(view.open_progress(), 0.0);
+    }
+
+    #[test]
+    fn audio_popup_preserves_overdrive_volume_up_to_150() {
+        let config = ShellConfig::default();
+        let mut audio = sample_audio();
+        audio.sinks[0].volume_pct = 150;
+        audio.streams[0].volume_pct = 135;
+        let mut text = TextEngine::new();
+        let mut view = AudioPopupView::new();
+
+        assert_eq!(view.displayed_slider_pct(AudioPopupSlider::Output, 135), 135);
+        assert_eq!(view.displayed_slider_pct(AudioPopupSlider::Output, 150), 150);
+        assert_eq!(view.displayed_slider_pct(AudioPopupSlider::Output, 200), 150);
+
+        let w = AUDIO_POPUP_LOGICAL_W as f32;
+        let h = view.preferred_logical_height(&audio) as f32;
+        view.layout(&config, &audio, BarPosition::Bottom, w, h, 1.0, &mut text);
+        assert_all_ops_in_bounds(&view, w, h);
+
+        let track = slider_rect_for(&view, AudioPopupSlider::Output);
+        assert_eq!(slider_pct_for_x(track, track.x), Some(0));
+        assert_eq!(slider_pct_for_x(track, track.x + track.width), Some(150));
+        assert_eq!(slider_pct_for_x(track, track.x + track.width * (135.0 / 150.0)), Some(135));
+
+        let pill = build_pill_slider(
+            &config.theme,
+            Some(HitId(1)),
+            200,
+            config.theme.highlight,
+            GLYPH_SPEAKER,
+            24.0,
+            16.0,
+            11.5,
+            16,
+            1.0,
+            1.0,
+        );
+        let fill_w = match &pill.content {
+            UiContent::Container(children) => children[0].style.size.width,
+            _ => panic!("expected slider container"),
+        };
+        assert_eq!(fill_w, Dimension::percent(1.0));
+
+        let t0 = Instant::now();
+        view.set_slider_optimistic(AudioPopupSlider::Stream(30), 135, t0);
+        assert!(view.reconcile_slider_overrides(&audio, t0 + Duration::from_millis(10)));
+        assert_eq!(view.slider_override_deadline(), None);
     }
 }
