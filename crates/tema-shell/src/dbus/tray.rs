@@ -9,7 +9,7 @@ use zbus::{
     fdo::{PropertiesProxy, RequestNameFlags},
     names::InterfaceName,
     object_server::SignalEmitter,
-    Connection, OwnedVariant, Variant,
+    Connection, MatchRule, OwnedVariant, Variant,
 };
 
 use {
@@ -359,6 +359,154 @@ pub(super) async fn remove_vanished_tray_items(
     }
 }
 
+pub(super) async fn setup_sni_signal_stream(conn: &Connection) -> Option<zbus::MessageStream> {
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(SNI_IFACE)
+        .build()
+        .ok()?;
+    zbus::MessageStream::for_match_rule(rule, conn, None)
+        .await
+        .ok()
+}
+
+pub(super) async fn setup_dbusmenu_signal_stream(conn: &Connection) -> Option<zbus::MessageStream> {
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(DBUSMENU_IFACE)
+        .build()
+        .ok()?;
+    zbus::MessageStream::for_match_rule(rule, conn, None)
+        .await
+        .ok()
+}
+
+pub(super) fn is_relevant_sni_signal(member: &str) -> bool {
+    matches!(
+        member,
+        "NewIcon"
+            | "NewAttentionIcon"
+            | "NewOverlayIcon"
+            | "NewStatus"
+            | "NewTitle"
+            | "NewToolTip"
+            | "NewMenu"
+    )
+}
+
+pub(super) fn is_relevant_dbusmenu_signal(member: &str) -> bool {
+    matches!(member, "LayoutUpdated" | "ItemsPropertiesUpdated")
+}
+
+fn resolve_registered_sni_target(
+    items: &[TrayItem],
+    owner_senders: &HashMap<(String, String), String>,
+    sender: &str,
+    object_path: &str,
+) -> Option<(String, String)> {
+    items
+        .iter()
+        .find(|item| {
+            item.object_path == object_path
+                && (item.bus_name == sender
+                    || owner_senders
+                        .get(&(item.bus_name.clone(), item.object_path.clone()))
+                        .is_some_and(|s| s == sender))
+        })
+        .map(|item| (item.bus_name.clone(), item.object_path.clone()))
+}
+
+pub(super) async fn refresh_sni_item_from_signal(
+    conn: &Connection,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    owner_senders: &HashMap<(String, String), String>,
+    sender: &str,
+    object_path: &str,
+) {
+    let target = {
+        let guard = snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        resolve_registered_sni_target(&guard.tray.items, owner_senders, sender, object_path)
+    };
+    let Some((bus_name, obj_path)) = target else {
+        return;
+    };
+
+    let Some(item) = fetch_sni_item(conn, &bus_name, &obj_path).await else {
+        return;
+    };
+
+    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        if let Some(existing) = snap
+            .tray
+            .items
+            .iter_mut()
+            .find(|i| i.bus_name == bus_name && i.object_path == obj_path)
+        {
+            if *existing != item {
+                *existing = item;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    });
+}
+
+pub(super) async fn handle_dbusmenu_signal(
+    conn: &Connection,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    owner_senders: &HashMap<(String, String), String>,
+    sender: &str,
+    object_path: &str,
+) {
+    let target = {
+        let guard = snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.tray.open_menu.as_ref().and_then(|menu| {
+            let matches_path = menu.menu_path == object_path;
+            let matches_sender = menu.bus_name == sender
+                || guard.tray.items.iter().any(|item| {
+                    item.bus_name == menu.bus_name
+                        && owner_senders
+                            .get(&(item.bus_name.clone(), item.object_path.clone()))
+                            .is_some_and(|s| s == sender)
+                });
+            if matches_path && matches_sender {
+                Some((menu.bus_name.clone(), menu.menu_path.clone()))
+            } else {
+                None
+            }
+        })
+    };
+    let Some((menu_bus_name, menu_path)) = target else {
+        return;
+    };
+
+    let Some(menu) = fetch_open_tray_menu(conn, &menu_bus_name, &menu_path, false).await else {
+        return;
+    };
+
+    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        if let Some(current) = snap.tray.open_menu.as_ref() {
+            if current.bus_name == menu_bus_name
+                && current.menu_path == menu_path
+                && *current != menu
+            {
+                snap.tray.open_menu = Some(menu);
+                return true;
+            }
+        }
+        false
+    });
+}
+
 async fn fetch_open_tray_menu(
     conn: &Connection,
     bus_name: &str,
@@ -579,5 +727,74 @@ mod tests {
 
         props.insert("Status".to_string(), OwnedVariant::from(Str::from("Active")));
         assert!(!parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props).passive);
+    }
+
+    #[test]
+    fn sni_and_dbusmenu_signal_member_filters() {
+        for member in [
+            "NewIcon",
+            "NewAttentionIcon",
+            "NewOverlayIcon",
+            "NewStatus",
+            "NewTitle",
+            "NewToolTip",
+            "NewMenu",
+        ] {
+            assert!(is_relevant_sni_signal(member), "expected {member} to match");
+        }
+        assert!(!is_relevant_sni_signal("XAyatanaNewLabel"));
+        assert!(!is_relevant_sni_signal("UnknownSignal"));
+
+        assert!(is_relevant_dbusmenu_signal("LayoutUpdated"));
+        assert!(is_relevant_dbusmenu_signal("ItemsPropertiesUpdated"));
+        assert!(!is_relevant_dbusmenu_signal("ItemActivationRequested"));
+    }
+
+    #[test]
+    fn resolve_registered_sni_target_matches_unique_and_well_known_senders() {
+        let make_item = |bus_name: &str, object_path: &str| TrayItem {
+            service: format!("{bus_name}{object_path}"),
+            bus_name: bus_name.to_string(),
+            object_path: object_path.to_string(),
+            id: String::new(),
+            title: String::new(),
+            icon_name: String::new(),
+            icon_theme_path: None,
+            icon_pixmap: None,
+            menu_path: None,
+            passive: false,
+        };
+
+        let items = vec![
+            make_item(":1.42", "/StatusNotifierItem"),
+            make_item("org.example.Tray", "/org/example/Item"),
+        ];
+        let mut owner_senders = HashMap::new();
+        owner_senders.insert(
+            ("org.example.Tray".to_string(), "/org/example/Item".to_string()),
+            ":1.99".to_string(),
+        );
+
+        // Matches when bus_name == sender directly.
+        assert_eq!(
+            resolve_registered_sni_target(&items, &owner_senders, ":1.42", "/StatusNotifierItem"),
+            Some((":1.42".to_string(), "/StatusNotifierItem".to_string()))
+        );
+
+        // Matches well-known bus_name via owner_senders unique sender.
+        assert_eq!(
+            resolve_registered_sni_target(&items, &owner_senders, ":1.99", "/org/example/Item"),
+            Some(("org.example.Tray".to_string(), "/org/example/Item".to_string()))
+        );
+
+        // Rejects mismatched object path or unregistered sender.
+        assert_eq!(
+            resolve_registered_sni_target(&items, &owner_senders, ":1.42", "/OtherPath"),
+            None
+        );
+        assert_eq!(
+            resolve_registered_sni_target(&items, &owner_senders, ":1.77", "/org/example/Item"),
+            None
+        );
     }
 }
