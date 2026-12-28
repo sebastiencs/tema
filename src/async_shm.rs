@@ -706,7 +706,6 @@ mod tests {
         fs::File,
         os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         rc::Rc,
-        sync::Arc,
     };
 
     use {
@@ -730,7 +729,8 @@ mod tests {
             key,
             tag: 0,
             desc: ShmReadDesc {
-                backing: ShmReadBacking::Fd { fd: Arc::new(dummy_fd()), offset: 0, length: 4 },
+                backing: crate::wayland_objects::wl_shm_pool::shared_memory_from_bytes(&[0u8; 4])
+                    .read_backing(0, 4),
                 width: 1,
                 height: 1,
                 stride: 4,
@@ -1186,7 +1186,7 @@ mod tests {
         let (fd, shm) = create_memfd(&src_bytes, false);
         let backing = shm.read_backing(0, 64);
         drop(shm);
-        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 8) }, 0);
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 0) }, 0);
 
         let worker = CpuWorker::new(1).unwrap();
         let mut dst = vec![0u8; 64];

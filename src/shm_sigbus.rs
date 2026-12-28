@@ -122,6 +122,7 @@ extern "C" fn on_sigbus(
                         && addr >= start
                         && addr - start < len
                     {
+                        mapping.faulted.store(true, Ordering::Release);
                         let flags = libc::MAP_FIXED
                             | libc::MAP_PRIVATE
                             | libc::MAP_ANONYMOUS
@@ -150,7 +151,6 @@ extern "C" fn on_sigbus(
                         if replaced == libc::MAP_FAILED {
                             break;
                         }
-                        mapping.faulted.store(true, Ordering::Release);
                         *libc::__errno_location() = errno;
                         return;
                     }
