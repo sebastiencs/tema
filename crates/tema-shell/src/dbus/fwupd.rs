@@ -23,7 +23,7 @@ pub(super) const FWUPD_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(FWUPD_IFACE);
 
 const FWUPD_DEVICE_FLAG_UPDATABLE: u64 = 1u64 << 1;
-const FWUPD_DEVICE_FLAG_NEEDS_REBOOT: u64 = 1u64 << 8;
+const FWUPD_UPDATE_STATE_NEEDS_REBOOT: u64 = 4;
 const FWUPDMGR_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Available firmware release metadata parsed from `org.freedesktop.fwupd.GetUpgrades`.
@@ -83,6 +83,10 @@ pub fn fwupd_status_label(code: u32) -> &'static str {
         8 => "Downloading",
         9 => "Reading device",
         10 => "Erasing",
+        11 => "Waiting for authentication",
+        12 => "Device busy",
+        13 => "Shutting down",
+        14 => "Waiting for user",
         _ => "Working",
     }
 }
@@ -108,6 +112,10 @@ pub fn parse_fwupd_device(dict: &HashMap<String, OwnedVariant>) -> Option<Firmwa
     let vendor = extract_non_empty_str(dict, "Vendor").unwrap_or_default();
     let current_version = extract_non_empty_str(dict, "Version").unwrap_or_default();
     let flags = dict.get("Flags").and_then(|v| extract_u64(v)).unwrap_or(0);
+    let update_state = dict
+        .get("UpdateState")
+        .and_then(|v| extract_u64(v))
+        .unwrap_or(0);
 
     Some(FirmwareDevice {
         device_id,
@@ -115,7 +123,7 @@ pub fn parse_fwupd_device(dict: &HashMap<String, OwnedVariant>) -> Option<Firmwa
         vendor,
         current_version,
         updatable: (flags & FWUPD_DEVICE_FLAG_UPDATABLE) != 0,
-        needs_reboot: (flags & FWUPD_DEVICE_FLAG_NEEDS_REBOOT) != 0,
+        needs_reboot: update_state == FWUPD_UPDATE_STATE_NEEDS_REBOOT,
         available_update: None,
     })
 }
@@ -328,6 +336,21 @@ fn apply_fwupd_devices_error(
     });
 }
 
+async fn query_pending_reboot(conn: &zbus::Connection) -> bool {
+    let Ok(proxy) = PropertiesProxy::builder(conn)
+        .destination(FWUPD_DEST)
+        .path(FWUPD_PATH)
+        .build()
+        .await
+    else {
+        return false;
+    };
+    let Ok(val) = proxy.get(FWUPD_IFACE_NAME, "PendingReboot").await else {
+        return false;
+    };
+    bool::try_from(unwrap_variant(&val)).unwrap_or(false)
+}
+
 pub(super) async fn execute_fwupd_command(
     conn: Option<zbus::Connection>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
@@ -413,8 +436,11 @@ pub(super) async fn execute_fwupd_command(
         }
     }
 
+    let pending_reboot = query_pending_reboot(conn).await;
+
     update_snapshot(snapshot, wakeup_fd, |snap| {
-        let reboot_required = devices.iter().any(|d| d.needs_reboot) || cmd_mentions_reboot;
+        let reboot_required =
+            pending_reboot || devices.iter().any(|d| d.needs_reboot) || cmd_mentions_reboot;
         snap.firmware.initialized = true;
         snap.firmware.available = true;
         snap.firmware.busy = false;
@@ -458,13 +484,14 @@ mod tests {
 
     #[test]
     fn parse_device_and_release_extract_flags_and_versions() {
-        let flags = FWUPD_DEVICE_FLAG_UPDATABLE | FWUPD_DEVICE_FLAG_NEEDS_REBOOT;
+        let flags = FWUPD_DEVICE_FLAG_UPDATABLE;
         let device_dict = HashMap::from([
             ("DeviceId".to_string(), str_var("abc123")),
             ("Name".to_string(), str_var("System Firmware")),
             ("Vendor".to_string(), str_var("Framework")),
             ("Version".to_string(), str_var("03.05")),
             ("Flags".to_string(), OwnedVariant::from(flags)),
+            ("UpdateState".to_string(), OwnedVariant::from(4u32)),
         ]);
 
         let parsed = parse_fwupd_device(&device_dict).expect("valid device should parse");
@@ -515,6 +542,44 @@ mod tests {
 
         let rel_missing_ver = HashMap::from([("Summary".to_string(), str_var("No version"))]);
         assert_eq!(parse_fwupd_release(&rel_missing_ver), None);
+    }
+
+    #[test]
+    fn parse_device_needs_reboot_uses_update_state_not_capability_flag() {
+        let capability_only = HashMap::from([
+            ("DeviceId".to_string(), str_var("uefi-cap")),
+            ("Name".to_string(), str_var("System Firmware")),
+            ("Flags".to_string(), OwnedVariant::from(FWUPD_DEVICE_FLAG_UPDATABLE | (1u64 << 8))),
+        ]);
+        let parsed = parse_fwupd_device(&capability_only).expect("valid device should parse");
+        assert!(parsed.updatable);
+        assert!(!parsed.needs_reboot);
+
+        let non_reboot_state = HashMap::from([
+            ("DeviceId".to_string(), str_var("uefi-success")),
+            ("Name".to_string(), str_var("System Firmware")),
+            ("Flags".to_string(), OwnedVariant::from(1u64 << 8)),
+            ("UpdateState".to_string(), OwnedVariant::from(2u32)),
+        ]);
+        let parsed = parse_fwupd_device(&non_reboot_state).expect("valid device should parse");
+        assert!(!parsed.needs_reboot);
+
+        let needs_reboot_u64 = HashMap::from([
+            ("DeviceId".to_string(), str_var("uefi-reboot")),
+            ("Name".to_string(), str_var("System Firmware")),
+            ("UpdateState".to_string(), OwnedVariant::from(4u64)),
+        ]);
+        let parsed = parse_fwupd_device(&needs_reboot_u64).expect("valid device should parse");
+        assert!(parsed.needs_reboot);
+    }
+
+    #[test]
+    fn fwupd_status_label_covers_codes_11_to_14() {
+        assert_eq!(fwupd_status_label(11), "Waiting for authentication");
+        assert_eq!(fwupd_status_label(12), "Device busy");
+        assert_eq!(fwupd_status_label(13), "Shutting down");
+        assert_eq!(fwupd_status_label(14), "Waiting for user");
+        assert_eq!(fwupd_status_label(15), "Working");
     }
 
     #[test]
