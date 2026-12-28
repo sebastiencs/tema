@@ -12859,7 +12859,7 @@ fn sync_open_tray_menu(
         popup_h,
         anchor_flags,
         0,
-        zwlr_layer_surface_v1::KB_NONE,
+        zwlr_layer_surface_v1::KB_EXCLUSIVE,
     ) {
         Ok(ids) => ids,
         Err(err) => {
@@ -25755,6 +25755,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     )?;
                                 }
                             }
+                        } else if let Some(menu) = tray_menu_popup
+                            .as_mut()
+                            .filter(|m| m.host.surface_id() == surface_id && !m.closing)
+                        {
+                            if menu.view.scroll_by((value as f32) * 2.5) {
+                                if let Some((w, h)) = menu.host.configured {
+                                    present_tray_menu(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        menu,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        menu.view.has_active_animations(),
+                                    )?;
+                                }
+                            }
                         }
                     }
                 }
@@ -26137,6 +26155,91 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             gpu.as_mut(),
                             &config,
                         )?;
+                        continue;
+                    }
+                    if tray_menu_popup.as_ref().is_some_and(|m| !m.closing) {
+                        if pressed {
+                            match keysym {
+                                0xff1b => {
+                                    request_close_tray_menu(
+                                        &mut tray_menu_popup,
+                                        &mut backdrop,
+                                        &polkit_modal,
+                                        &pinentry_modal,
+                                        &anr_modal,
+                                        &luks_modal,
+                                        &control_center,
+                                        &launcher_popup,
+                                        &audio_popup,
+                                        &calendar_popup,
+                                        &clipboard_popup,
+                                        &emoji_popup,
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        &config,
+                                        &dbus,
+                                        &mut pending_tray_menu_anchor,
+                                        true,
+                                        Instant::now(),
+                                    )?;
+                                }
+                                0xff52 | 0xff54 => {
+                                    let delta = if keysym == 0xff52 { -1 } else { 1 };
+                                    if let Some(menu) = tray_menu_popup.as_mut() {
+                                        if menu.view.move_selection(&menu.items, delta).is_some() {
+                                            if let Some((w, h)) = menu.host.configured {
+                                                present_tray_menu(
+                                                    &mut client,
+                                                    gpu.as_mut(),
+                                                    menu,
+                                                    &config,
+                                                    None,
+                                                    w,
+                                                    h,
+                                                    menu.view.has_active_animations(),
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                }
+                                0xff0d | 0xff8d | 0x0020 => {
+                                    let activate = tray_menu_popup.as_ref().and_then(|m| {
+                                        m.view
+                                            .focused_item_id()
+                                            .map(|id| (m.bus_name.clone(), m.menu_path.clone(), id))
+                                    });
+                                    if let Some((bus_name, menu_path, id)) = activate {
+                                        dbus.send_tray(TrayCommand::ClickMenuItem {
+                                            bus_name,
+                                            menu_path,
+                                            id,
+                                        });
+                                        request_close_tray_menu(
+                                            &mut tray_menu_popup,
+                                            &mut backdrop,
+                                            &polkit_modal,
+                                            &pinentry_modal,
+                                            &anr_modal,
+                                            &luks_modal,
+                                            &control_center,
+                                            &launcher_popup,
+                                            &audio_popup,
+                                            &calendar_popup,
+                                            &clipboard_popup,
+                                            &emoji_popup,
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            &config,
+                                            &dbus,
+                                            &mut pending_tray_menu_anchor,
+                                            false,
+                                            Instant::now(),
+                                        )?;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         continue;
                     }
                     log::info!("key: keysym=0x{keysym:04x} utf8={utf8:?} pressed={pressed}");
@@ -32472,5 +32575,44 @@ mod tests {
             luks_cursor_shape(&luks_view, &luks_pw, lk_default.0, lk_default.1),
             wp_cursor_shape_device_v1::SHAPE_DEFAULT
         );
+    }
+
+    #[test]
+    fn tray_menu_margins_compensates_for_shadow_padding_and_clamps_card_within_bar() {
+        let pad = TRAY_MENU_SHADOW_PAD_LOGICAL as i32;
+        assert_eq!(pad, 14);
+
+        let (anchor, top_m, bottom_m, left_m) =
+            tray_menu_margins(BarPosition::Top, 36, 1920, 1000.0, 228);
+        assert_eq!(anchor, Anchor::LEFT | Anchor::TOP);
+        assert_eq!(top_m, POPUP_BAR_GAP - pad);
+        assert_eq!(bottom_m, 0);
+        assert_eq!(left_m, 900 - pad);
+
+        let (anchor, top_m, bottom_m, left_m) =
+            tray_menu_margins(BarPosition::Bottom, 40, 1920, 1000.0, 228);
+        assert_eq!(anchor, Anchor::LEFT | Anchor::BOTTOM);
+        assert_eq!(top_m, 0);
+        assert_eq!(bottom_m, POPUP_BAR_GAP - pad);
+        assert_eq!(left_m, 900 - pad);
+
+        // Left edge clamps visual card to 8px, yielding left_margin = 8 - 14 = -6.
+        let (_, _, _, left_m) = tray_menu_margins(BarPosition::Top, 36, 1920, 20.0, 228);
+        assert_eq!(left_m, 8 - pad);
+        assert_eq!(left_m, -6);
+
+        // Right edge clamps visual card within bar_width - 8 (card_w = 228 - 28 = 200).
+        let (_, _, _, left_m) = tray_menu_margins(BarPosition::Top, 36, 1920, 1910.0, 228);
+        assert_eq!(left_m, (1920 - 200 - 8) - pad);
+        assert_eq!(left_m + pad + 200, 1920 - 8);
+    }
+
+    #[test]
+    fn tray_menu_input_rect_and_max_card_height_clamp_cleanly() {
+        assert_eq!(tray_menu_input_rect((240, 300)), (14, 14, 212, 272));
+        assert_eq!(tray_menu_input_rect((10, 10)), (14, 14, 1, 1));
+
+        assert_eq!(max_tray_menu_card_height(1440, 38), 1069);
+        assert_eq!(max_tray_menu_card_height(200, 38), 180);
     }
 }
