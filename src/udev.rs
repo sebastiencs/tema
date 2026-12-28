@@ -5,8 +5,12 @@ use std::{
         unix::prelude::OsStrExt,
     },
     path::PathBuf,
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+/// Minimum interval between user-input-triggered connector probes for DRM devices
+/// waiting for a monitor to return.
+const INPUT_MONITOR_PROBE_COOLDOWN: Duration = Duration::from_secs(2);
 
 use nix::{
     fcntl::{
@@ -96,6 +100,8 @@ pub struct Udev {
     /// Live DRM devices whose last monitor was unplugged. They keep the session up
     /// until a monitor returns.
     awaiting_monitor: BTreeSet<libc::dev_t>,
+    /// Timestamp of the last input-triggered probe of `awaiting_monitor` devices.
+    last_input_probe: Option<Instant>,
     poll_op_id: Option<RingId>,
 }
 
@@ -162,10 +168,18 @@ pub enum UdevAction {
     InputLost {
         devnum: libc::dev_t,
     },
+    /// User input arrived while at least one DRM device is awaiting a monitor;
+    /// reprobe `awaiting_monitor` devices (rate-limited) so runtime-suspended GPUs
+    /// wake and detect reconnected monitors.
+    ProbeAwaitingMonitors,
     Stop,
 }
 
-impl ModelAction for UdevAction {}
+impl ModelAction for UdevAction {
+    fn coalesce(&self) -> bool {
+        matches!(self, Self::ProbeAwaitingMonitors)
+    }
+}
 
 impl Model for Udev {
     type Action = UdevAction;
@@ -276,7 +290,7 @@ impl Model for Udev {
                         self.retained_inputs.remove(&devnum);
                         self.parked.remove(&devnum);
                         self.awaiting_drm_resume.remove(&devnum);
-                        self.awaiting_monitor.remove(&devnum);
+                        self.remove_awaiting_monitor(devnum, state);
                         dispatcher.dispatch(LibinputAction::Quiesce { devnum: devnum as u64 });
                         if let Some(drm_id) = Self::find_drm_id_for_devnum(state, devnum) {
                             self.remove_drm_backend(drm_id, state, dispatcher);
@@ -368,6 +382,9 @@ impl Model for Udev {
                     self.parked.remove(&devnum);
                 }
             }
+            UdevAction::ProbeAwaitingMonitors => {
+                let _ = self.probe_awaiting_monitors_at(Instant::now(), state, dispatcher);
+            }
             UdevAction::Stop => self.shutdown_backends(state, dispatcher),
         }
         Ok(())
@@ -391,8 +408,63 @@ impl Udev {
             resumed_fds: BTreeMap::new(),
             awaiting_drm_resume: BTreeSet::new(),
             awaiting_monitor: BTreeSet::new(),
+            last_input_probe: None,
             poll_op_id: None,
         }))
+    }
+
+    fn insert_awaiting_monitor(&mut self, devnum: libc::dev_t, state: &mut State) {
+        self.awaiting_monitor.insert(devnum);
+        state.has_awaiting_drm_monitor = true;
+    }
+
+    fn remove_awaiting_monitor(&mut self, devnum: libc::dev_t, state: &mut State) {
+        self.awaiting_monitor.remove(&devnum);
+        if self.awaiting_monitor.is_empty() {
+            self.last_input_probe = None;
+            state.has_awaiting_drm_monitor = false;
+        }
+    }
+
+    fn probe_awaiting_monitors_at(
+        &mut self,
+        now: Instant,
+        state: &mut State,
+        dispatcher: &mut Dispatcher,
+    ) -> Vec<libc::dev_t> {
+        if self.awaiting_monitor.is_empty() {
+            self.last_input_probe = None;
+            state.has_awaiting_drm_monitor = false;
+            return Vec::new();
+        }
+        if !state.session_active || dispatcher.shutdown_requested() {
+            return Vec::new();
+        }
+        if self
+            .last_input_probe
+            .is_some_and(|last| now.saturating_duration_since(last) < INPUT_MONITOR_PROBE_COOLDOWN)
+        {
+            return Vec::new();
+        }
+        let devnums: Vec<libc::dev_t> = self
+            .awaiting_monitor
+            .iter()
+            .copied()
+            .filter(|&devnum| self.drm_change_allowed(devnum, state))
+            .collect();
+        if devnums.is_empty() {
+            return Vec::new();
+        }
+        self.last_input_probe = Some(now);
+        for &devnum in &devnums {
+            log::info!("probing awaiting DRM device {devnum} after user input");
+            self.handle_drm_change_for_devnum(devnum, state, dispatcher);
+        }
+        if self.awaiting_monitor.is_empty() {
+            self.last_input_probe = None;
+            state.has_awaiting_drm_monitor = false;
+        }
+        devnums
     }
 
     fn dispatch_poll(&mut self, dispatcher: &mut Dispatcher) {
@@ -542,7 +614,7 @@ impl Udev {
             .output_ids_for_backend(BackendOutputRef::new(drm_id))
             .is_empty()
         {
-            self.awaiting_monitor.insert(devnum);
+            self.insert_awaiting_monitor(devnum, state);
         }
         dispatcher.dispatch(UdevAction::FinalizeOutputRemoval {
             drm_id,
@@ -605,7 +677,7 @@ impl Udev {
         self.remove_output_node(output_id, state, dispatcher);
         if backend.is_some_and(|backend| state.output_ids_for_backend(backend).is_empty()) {
             log::info!("DRM device {devnum} has no monitor left; waiting for one");
-            self.awaiting_monitor.insert(devnum);
+            self.insert_awaiting_monitor(devnum, state);
         }
     }
 
@@ -631,7 +703,7 @@ impl Udev {
         if drm_output_ids.is_empty() {
             return;
         }
-        self.awaiting_monitor.remove(&devnum);
+        self.remove_awaiting_monitor(devnum, state);
         let output_ids = self.add_output_nodes(drm_id, drm_output_ids, state, dispatcher, None);
         sync_color_control_globals(state, dispatcher);
         crate::wayland_objects::zwp_linux_dmabuf_feedback_v1::refresh_dmabuf_feedback(
@@ -734,7 +806,7 @@ impl Udev {
         }
         let devnum = state.drm.try_get(drm_id).and_then(|drm| drm.devnum());
         if let Some(devnum) = devnum {
-            self.awaiting_monitor.remove(&devnum);
+            self.remove_awaiting_monitor(devnum, state);
         }
         if let Some(drm) = state.drm.try_get_mut(drm_id) {
             drm.disable_outputs();
@@ -1123,7 +1195,7 @@ impl Udev {
             .collect::<Vec<_>>();
         let fd = state.drm.get(drm_id).fd();
         dispatcher.start_model(drm_id, DrmReader::new(drm_id, fd));
-        self.record_drm_startup_outputs(devnum, !drm_output_ids.is_empty());
+        self.record_drm_startup_outputs(devnum, !drm_output_ids.is_empty(), state);
         if drm_output_ids.is_empty() {
             log::info!("DRM device {devnum} started with no connected monitor; waiting for one");
         } else {
@@ -1181,11 +1253,16 @@ impl Udev {
         Self::fatal_when(Self::bringup_decision(usable_output_count(state), self.initial_drm.len()))
     }
 
-    fn record_drm_startup_outputs(&mut self, devnum: libc::dev_t, has_outputs: bool) {
+    fn record_drm_startup_outputs(
+        &mut self,
+        devnum: libc::dev_t,
+        has_outputs: bool,
+        state: &mut State,
+    ) {
         if has_outputs {
-            self.awaiting_monitor.remove(&devnum);
+            self.remove_awaiting_monitor(devnum, state);
         } else {
-            self.awaiting_monitor.insert(devnum);
+            self.insert_awaiting_monitor(devnum, state);
         }
     }
 
@@ -1472,6 +1549,7 @@ mod tests {
             state::{BackendOutputRef, DrmId},
             test_support::{state_for_tests, test_output},
         },
+        std::time::Instant,
     };
 
     #[test]
@@ -2195,11 +2273,11 @@ mod tests {
         use crate::runner::{ModelFailure, ShutdownReason};
 
         let mut udev = Udev::new().expect("udev monitor");
-        let state = crate::test_support::state_for_tests();
+        let mut state = crate::test_support::state_for_tests();
         let devnum = 7;
         udev.initial_drm.insert(devnum);
 
-        udev.record_drm_startup_outputs(devnum, false);
+        udev.record_drm_startup_outputs(devnum, false, &mut state);
         udev.settle_initial_drm(devnum, &state)
             .expect("0-connector GPU keeps session alive waiting for hotplug");
         assert!(udev.awaiting_monitor.contains(&devnum));
@@ -2561,5 +2639,97 @@ mod tests {
             ModelFailure::Shutdown(ShutdownReason::Fatal { source: "drm", ref message })
                 if message == "no usable output"
         ));
+    }
+
+    #[test]
+    fn probe_awaiting_monitors_respects_cooldown_and_clears_when_empty() {
+        let mut udev = Udev::new().expect("udev monitor");
+        let mut state = state_for_tests();
+        state.session_active = true;
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        let t0 = Instant::now();
+
+        assert!(udev
+            .probe_awaiting_monitors_at(t0, &mut state, &mut dispatcher)
+            .is_empty());
+        assert_eq!(udev.last_input_probe, None);
+        assert!(!state.has_awaiting_drm_monitor);
+
+        udev.insert_awaiting_monitor(7, &mut state);
+        assert!(state.has_awaiting_drm_monitor);
+
+        assert_eq!(udev.probe_awaiting_monitors_at(t0, &mut state, &mut dispatcher), vec![7]);
+        assert_eq!(udev.last_input_probe, Some(t0));
+
+        assert!(udev
+            .probe_awaiting_monitors_at(
+                t0 + std::time::Duration::from_millis(500),
+                &mut state,
+                &mut dispatcher,
+            )
+            .is_empty());
+        assert_eq!(udev.last_input_probe, Some(t0));
+
+        let t1 = t0 + super::INPUT_MONITOR_PROBE_COOLDOWN;
+        assert_eq!(udev.probe_awaiting_monitors_at(t1, &mut state, &mut dispatcher), vec![7]);
+        assert_eq!(udev.last_input_probe, Some(t1));
+
+        udev.remove_awaiting_monitor(7, &mut state);
+        assert_eq!(udev.last_input_probe, None);
+        assert!(!state.has_awaiting_drm_monitor);
+    }
+
+    #[test]
+    fn probe_awaiting_monitors_skips_inactive_session_shutdown_and_disallowed_devices_without_burning_cooldown(
+    ) {
+        use crate::runner::ShutdownReason;
+
+        let mut udev = Udev::new().expect("udev monitor");
+        let mut state = state_for_tests();
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        let t0 = Instant::now();
+
+        udev.insert_awaiting_monitor(7, &mut state);
+
+        state.session_active = false;
+        assert!(udev
+            .probe_awaiting_monitors_at(t0, &mut state, &mut dispatcher)
+            .is_empty());
+        assert_eq!(udev.last_input_probe, None);
+
+        state.session_active = true;
+        let mut shutdown_dispatcher = crate::runner::Dispatcher::default();
+        shutdown_dispatcher.request_shutdown(ShutdownReason::Quit);
+        assert!(udev
+            .probe_awaiting_monitors_at(t0, &mut state, &mut shutdown_dispatcher)
+            .is_empty());
+        assert_eq!(udev.last_input_probe, None);
+
+        udev.awaiting_drm_resume.insert(7);
+        assert!(udev
+            .probe_awaiting_monitors_at(t0, &mut state, &mut dispatcher)
+            .is_empty());
+        assert_eq!(udev.last_input_probe, None);
+
+        udev.awaiting_drm_resume.remove(&7);
+        assert_eq!(udev.probe_awaiting_monitors_at(t0, &mut state, &mut dispatcher), vec![7]);
+    }
+
+    #[test]
+    fn probe_awaiting_monitors_action_coalesces_and_runs_through_model_process() {
+        use crate::runner::{Model, ModelAction};
+
+        assert!(super::UdevAction::ProbeAwaitingMonitors.coalesce());
+        assert!(!super::UdevAction::Event.coalesce());
+
+        let mut udev = Udev::new().expect("udev monitor");
+        let mut state = state_for_tests();
+        state.session_active = true;
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        udev.insert_awaiting_monitor(7, &mut state);
+        udev.process(&mut state, super::UdevAction::ProbeAwaitingMonitors, &mut dispatcher)
+            .expect("probing awaiting monitors succeeds");
+        assert!(udev.last_input_probe.is_some());
     }
 }

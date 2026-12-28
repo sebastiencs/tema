@@ -1442,6 +1442,9 @@ pub struct State {
     pub session_active: bool,
     /// After a failed power-on TEST_ONLY, input before this instant does not retry.
     pub output_power_retry_after: Option<Instant>,
+    /// `true` while at least one live DRM device has no connected monitor and is
+    /// waiting for hotplug (`!Udev::awaiting_monitor.is_empty()`).
+    pub has_awaiting_drm_monitor: bool,
     /// Live `ext_idle_notification_v1` objects. Destroying the manager does not clear this.
     pub idle_notifications: Vec<Resolved<ExtIdleNotificationV1Id>>,
     /// Shared linux-dmabuf format table. `None` until the first refresh.
@@ -1713,6 +1716,7 @@ impl State {
             drm_leases: Vec::new(),
             session_active: true,
             output_power_retry_after: None,
+            has_awaiting_drm_monitor: false,
             idle_notifications: Vec::new(),
             dmabuf_feedback: None,
             dmabuf_feedbacks: Vec::new(),
