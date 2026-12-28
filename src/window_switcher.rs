@@ -1,7 +1,10 @@
 use xkbcommon::xkb;
 
 use crate::{
-    capture, ipc, runner::Dispatcher, seats::SeatId, state::State,
+    capture, ipc,
+    runner::Dispatcher,
+    seats::SeatId,
+    state::{State, WorkspaceGroupId, WorkspaceId},
     wayland_objects::zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
     window::WindowId,
 };
@@ -11,8 +14,14 @@ pub(crate) struct WindowSwitcherSession {
     pub seat: SeatId,
     /// XKB modifier mask of non-Shift trigger modifiers (`0` = no modifier-release auto-commit).
     pub trigger_mods: u32,
-    /// Mapped windows in MRU order (newest first).
+    /// Mapped windows in spatial order: `[left_ws..., current_ws..., right_ws...]`.
     pub window_ids: Vec<WindowId>,
+    /// Index range within `window_ids` belonging to the triggering seat's active workspace.
+    pub center_range: std::ops::Range<usize>,
+    /// 1-based index of the triggering seat's active workspace (when grouped).
+    pub current_workspace_index: Option<u32>,
+    /// True when cycling spans all workspaces; false = `center_range` only.
+    pub include_other_workspaces: bool,
     /// Index into `window_ids`.
     pub selected: usize,
     /// Active output name on the triggering seat when the switcher opened.
@@ -35,8 +44,8 @@ impl WindowSwitcherSession {
                 .map(WindowId::as_u64)
                 .collect(),
             output: self.output.clone(),
-            current_workspace_index: None,
-            include_other_workspaces: false,
+            current_workspace_index: self.current_workspace_index,
+            include_other_workspaces: self.include_other_workspaces,
         }
     }
 }
@@ -75,6 +84,72 @@ pub(crate) fn mru_mapped_window_ids(state: &State, seat: SeatId) -> Vec<WindowId
     ordered
 }
 
+fn workspace_group_and_index(
+    state: &State,
+    workspace_id: WorkspaceId,
+) -> Option<(WorkspaceGroupId, u32)> {
+    let group_id = state.workspaces.try_get(workspace_id)?.group?;
+    let position = state
+        .workspace_groups
+        .try_get(group_id)?
+        .workspaces
+        .iter()
+        .position(|id| *id == workspace_id)?;
+    Some((group_id, u32::try_from(position + 1).unwrap_or(u32::MAX)))
+}
+
+fn spatial_window_ids(
+    state: &State,
+    seat: SeatId,
+) -> (Vec<WindowId>, std::ops::Range<usize>, Option<u32>) {
+    let mru = mru_mapped_window_ids(state, seat);
+    let current_ws = state
+        .active_output_id_for_seat(seat)
+        .and_then(|o| state.active_workspace_for_output(o));
+    let current_group_idx = current_ws.and_then(|ws| workspace_group_and_index(state, ws));
+
+    let mut left: Vec<(u32, usize, WindowId)> = Vec::new();
+    let mut center: Vec<WindowId> = Vec::new();
+    let mut right: Vec<(u32, usize, WindowId)> = Vec::new();
+
+    for (mru_rank, window) in mru.into_iter().enumerate() {
+        let ws_id = state.managed_window_state(window).map(|m| m.workspace_id);
+        if current_ws.is_some_and(|cur| ws_id == Some(cur)) {
+            center.push(window);
+            continue;
+        }
+        let ws_group_idx = ws_id.and_then(|ws| workspace_group_and_index(state, ws));
+        match (current_group_idx, ws_group_idx) {
+            (Some((cur_group, cur_idx)), Some((group_id, ws_idx)))
+                if group_id == cur_group && ws_idx < cur_idx =>
+            {
+                left.push((ws_idx, mru_rank, window));
+            }
+            (Some((cur_group, cur_idx)), Some((group_id, ws_idx)))
+                if group_id == cur_group && ws_idx > cur_idx =>
+            {
+                right.push((ws_idx, mru_rank, window));
+            }
+            _ => {
+                right.push((u32::MAX, mru_rank, window));
+            }
+        }
+    }
+
+    left.sort_by_key(|&(ws_idx, mru_rank, _)| (ws_idx, mru_rank));
+    right.sort_by_key(|&(ws_idx, mru_rank, _)| (ws_idx, mru_rank));
+
+    let center_start = left.len();
+    let center_end = center_start + center.len();
+    let mut window_ids = Vec::with_capacity(center_end + right.len());
+    window_ids.extend(left.into_iter().map(|(_, _, w)| w));
+    window_ids.extend(center);
+    window_ids.extend(right.into_iter().map(|(_, _, w)| w));
+
+    let current_workspace_index = current_group_idx.map(|(_, idx)| idx);
+    (window_ids, center_start..center_end, current_workspace_index)
+}
+
 pub(crate) fn strip_shift_modifier(state: &State, mods: u32) -> u32 {
     let shift_idx = state.xkb.keymap().mod_get_index(xkb::MOD_NAME_SHIFT);
     if shift_idx < u32::BITS {
@@ -98,22 +173,39 @@ pub(crate) fn open_or_step(
         if session.seat != seat || session.window_ids.is_empty() {
             return;
         }
-        let len = session.window_ids.len() as isize;
-        session.selected = (session.selected as isize + delta).rem_euclid(len) as usize;
+        if !session.include_other_workspaces && !session.center_range.is_empty() {
+            let start = session.center_range.start;
+            let len = session.center_range.len() as isize;
+            let rel = (session.selected.saturating_sub(start)) as isize;
+            session.selected = start + (rel + delta).rem_euclid(len) as usize;
+        } else {
+            let len = session.window_ids.len() as isize;
+            session.selected = (session.selected as isize + delta).rem_euclid(len) as usize;
+        }
         ipc::mark_dirty(state, dispatcher);
         return;
     }
 
-    let window_ids = mru_mapped_window_ids(state, seat);
+    let (window_ids, center_range, current_workspace_index) = spatial_window_ids(state, seat);
     if window_ids.is_empty() {
         return;
     }
+    let include_other_workspaces = center_range.len() < 2 && window_ids.len() > center_range.len();
     let selected = if window_ids.len() == 1 {
         0
-    } else if delta >= 0 {
-        1
+    } else if !include_other_workspaces {
+        if delta >= 0 {
+            center_range.start + 1
+        } else {
+            center_range.end - 1
+        }
     } else {
-        window_ids.len() - 1
+        let anchor = state
+            .focused_window_for_seat(seat)
+            .and_then(|w| window_ids.iter().position(|&id| id == w))
+            .unwrap_or(0);
+        let step = if delta >= 0 { 1 } else { -1 };
+        ((anchor as isize) + step).rem_euclid(window_ids.len() as isize) as usize
     };
     let output = state
         .active_output_id_for_seat(seat)
@@ -123,9 +215,36 @@ pub(crate) fn open_or_step(
         seat,
         trigger_mods: strip_shift_modifier(state, raw_trigger_mods),
         window_ids,
+        center_range,
+        current_workspace_index,
+        include_other_workspaces,
         selected,
         output,
     });
+    ipc::mark_dirty(state, dispatcher);
+}
+
+pub(crate) fn toggle_other_workspaces(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: SeatId,
+) {
+    let Some(session) = state.window_switcher.as_mut().filter(|s| s.seat == seat) else {
+        return;
+    };
+    if session.center_range.len() == session.window_ids.len() {
+        return;
+    }
+    if !session.include_other_workspaces {
+        session.include_other_workspaces = true;
+    } else if session.center_range.len() >= 2 {
+        session.include_other_workspaces = false;
+        if !session.center_range.contains(&session.selected) {
+            session.selected = session.center_range.start;
+        }
+    } else {
+        return;
+    }
     ipc::mark_dirty(state, dispatcher);
 }
 
@@ -168,8 +287,25 @@ pub(crate) fn prune_unmapped_window(
     session.window_ids.remove(idx);
     if session.window_ids.is_empty() {
         state.window_switcher = None;
-    } else if idx < session.selected {
+        ipc::mark_dirty(state, dispatcher);
+        return;
+    }
+    if idx < session.center_range.start {
+        session.center_range.start -= 1;
+        session.center_range.end -= 1;
+    } else if idx < session.center_range.end {
+        session.center_range.end -= 1;
+    }
+    if session.center_range.len() < 2 && session.window_ids.len() > session.center_range.len() {
+        session.include_other_workspaces = true;
+    }
+    if idx < session.selected {
         session.selected -= 1;
+    }
+    if !session.include_other_workspaces && !session.center_range.is_empty() {
+        session.selected = session
+            .selected
+            .clamp(session.center_range.start, session.center_range.end - 1);
     } else {
         session.selected = session.selected.min(session.window_ids.len() - 1);
     }
@@ -217,11 +353,14 @@ pub(crate) fn handle_key(
         xkb::keysyms::KEY_Return | xkb::keysyms::KEY_KP_Enter => {
             commit(state, dispatcher);
         }
-        xkb::keysyms::KEY_Tab | xkb::keysyms::KEY_Right | xkb::keysyms::KEY_Down => {
+        xkb::keysyms::KEY_Tab | xkb::keysyms::KEY_Right => {
             open_or_step(state, dispatcher, seat, 1, 0);
         }
-        xkb::keysyms::KEY_ISO_Left_Tab | xkb::keysyms::KEY_Left | xkb::keysyms::KEY_Up => {
+        xkb::keysyms::KEY_ISO_Left_Tab | xkb::keysyms::KEY_Left => {
             open_or_step(state, dispatcher, seat, -1, 0);
+        }
+        xkb::keysyms::KEY_space | xkb::keysyms::KEY_Down | xkb::keysyms::KEY_Up => {
+            toggle_other_workspaces(state, dispatcher, seat);
         }
         _ => {}
     }
@@ -259,6 +398,11 @@ mod tests {
     const KEY_ESC: u32 = 1;
     const KEY_LSHIFT: u32 = 42;
     const KEY_LALT: u32 = 56;
+    const KEY_SPACE: u32 = 57;
+    const KEY_UP: u32 = 103;
+    const KEY_LEFT: u32 = 105;
+    const KEY_RIGHT: u32 = 106;
+    const KEY_DOWN: u32 = 108;
 
     fn switcher_config(state: &State) -> RuntimeConfig {
         RuntimeConfig::parse_for_test(
@@ -347,6 +491,30 @@ mod tests {
                 SeatId::SEAT0,
                 Some(SurfaceFocus::new(root)),
             );
+        }
+
+        fn workspaces(&self) -> Vec<WorkspaceId> {
+            let output_id = self.state.active_output_id_for_seat(SeatId::SEAT0).unwrap();
+            let group_id = self.state.workspace_group_for_output(output_id).unwrap();
+            self.state.workspace_groups[group_id].workspaces.clone()
+        }
+
+        fn open_and_map_window_on(
+            &mut self,
+            base_id: u32,
+            workspace_id: WorkspaceId,
+        ) -> (WindowId, Resolved<WlSurfaceId>) {
+            let (window, root) = self.open_and_map_window(base_id);
+            if self.state.root_surface_workspace(root) != Some(workspace_id) {
+                assert!(self.state.assign_window_to_workspace(window, workspace_id));
+            }
+            assert_eq!(
+                self.state
+                    .managed_window_state(window)
+                    .map(|m| m.workspace_id),
+                Some(workspace_id)
+            );
+            (window, root)
         }
 
         fn key(&mut self, key: u32, pressed: bool, time: u32) {
@@ -576,5 +744,215 @@ mod tests {
         // Unmapping final window w2 closes the switcher cleanly.
         capture::unmap_window(&mut app.state, &mut app.dispatcher, w2);
         assert!(app.state.window_switcher.is_none());
+    }
+
+    #[test]
+    fn spatial_ordering_places_left_workspaces_left_and_right_workspaces_right() {
+        let mut app = TestApp::new();
+        let ws = app.workspaces();
+        let (w_ws1, r_ws1) = app.open_and_map_window_on(20, ws[0]);
+        let (w_ws2_a, r_ws2_a) = app.open_and_map_window_on(30, ws[1]);
+        let (w_ws2_b, r_ws2_b) = app.open_and_map_window_on(40, ws[1]);
+        let (w_ws3, r_ws3) = app.open_and_map_window_on(50, ws[2]);
+
+        app.focus(r_ws3);
+        app.focus(r_ws1);
+        assert!(app.state.activate_workspace(ws[1]));
+        app.focus(r_ws2_b);
+        app.focus(r_ws2_a);
+
+        app.key(KEY_LALT, true, 10);
+        app.key(KEY_TAB, true, 11);
+        let session = app.state.window_switcher.as_ref().unwrap();
+        assert_eq!(session.window_ids, vec![w_ws1, w_ws2_a, w_ws2_b, w_ws3]);
+        assert_eq!(session.center_range, 1..3);
+        assert_eq!(session.current_workspace_index, Some(2));
+        assert!(!session.include_other_workspaces);
+        assert_eq!(session.selected, 2);
+
+        let ipc = session.to_ipc_state();
+        assert_eq!(ipc.current_workspace_index, Some(2));
+        assert!(!ipc.include_other_workspaces);
+    }
+
+    #[test]
+    fn default_tab_cycles_current_workspace_and_space_or_arrows_unlock_all() {
+        let mut app = TestApp::new();
+        let ws = app.workspaces();
+        let (w_ws1, r_ws1) = app.open_and_map_window_on(20, ws[0]);
+        let (w_ws2_a, r_ws2_a) = app.open_and_map_window_on(30, ws[1]);
+        let (_w_ws2_b, r_ws2_b) = app.open_and_map_window_on(40, ws[1]);
+        let (w_ws3, r_ws3) = app.open_and_map_window_on(50, ws[2]);
+
+        app.focus(r_ws3);
+        app.focus(r_ws1);
+        assert!(app.state.activate_workspace(ws[1]));
+        app.focus(r_ws2_b);
+        app.focus(r_ws2_a);
+
+        // Opens on center_range (1..3), starting at selected = 2 (w_ws2_b).
+        app.key(KEY_LALT, true, 10);
+        app.key(KEY_TAB, true, 11);
+        app.key(KEY_TAB, false, 12);
+        assert_eq!(app.state.window_switcher.as_ref().unwrap().selected, 2);
+
+        // Tab and Left/Right wrap strictly within WS 2 (1 <-> 2).
+        app.key(KEY_TAB, true, 13);
+        app.key(KEY_TAB, false, 14);
+        assert_eq!(app.state.window_switcher.as_ref().unwrap().selected, 1);
+
+        app.key(KEY_LEFT, true, 15);
+        app.key(KEY_LEFT, false, 16);
+        assert_eq!(app.state.window_switcher.as_ref().unwrap().selected, 2);
+
+        app.key(KEY_RIGHT, true, 17);
+        app.key(KEY_RIGHT, false, 18);
+        assert_eq!(app.state.window_switcher.as_ref().unwrap().selected, 1);
+
+        // Space unlocks all workspaces so Tab / Left / Right reach WS 1 and WS 3.
+        app.key(KEY_SPACE, true, 19);
+        app.key(KEY_SPACE, false, 20);
+        assert!(
+            app.state
+                .window_switcher
+                .as_ref()
+                .unwrap()
+                .include_other_workspaces
+        );
+
+        app.key(KEY_LEFT, true, 21);
+        app.key(KEY_LEFT, false, 22);
+        assert_eq!(
+            app.state
+                .window_switcher
+                .as_ref()
+                .unwrap()
+                .selected_window(),
+            Some(w_ws1)
+        );
+
+        // Re-locking via Space snaps selected back to center_range.start (1 = w_ws2_a).
+        app.key(KEY_SPACE, true, 23);
+        app.key(KEY_SPACE, false, 24);
+        let session = app.state.window_switcher.as_ref().unwrap();
+        assert!(!session.include_other_workspaces);
+        assert_eq!(session.selected, 1);
+        assert_eq!(session.selected_window(), Some(w_ws2_a));
+
+        // Down unlocks, Tab steps to 2 then Right reaches WS 3, Up re-locks and snaps back.
+        app.key(KEY_DOWN, true, 25);
+        app.key(KEY_DOWN, false, 26);
+        assert!(
+            app.state
+                .window_switcher
+                .as_ref()
+                .unwrap()
+                .include_other_workspaces
+        );
+        app.key(KEY_TAB, true, 27);
+        app.key(KEY_TAB, false, 28);
+        app.key(KEY_RIGHT, true, 29);
+        app.key(KEY_RIGHT, false, 30);
+        assert_eq!(
+            app.state
+                .window_switcher
+                .as_ref()
+                .unwrap()
+                .selected_window(),
+            Some(w_ws3)
+        );
+
+        app.key(KEY_UP, true, 31);
+        app.key(KEY_UP, false, 32);
+        let session = app.state.window_switcher.as_ref().unwrap();
+        assert!(!session.include_other_workspaces);
+        assert_eq!(session.selected, 1);
+        assert_eq!(session.selected_window(), Some(w_ws2_a));
+    }
+
+    #[test]
+    fn single_window_on_current_workspace_auto_unlocks_other_workspaces() {
+        let mut app = TestApp::new();
+        let ws = app.workspaces();
+        let (w_ws1, r_ws1) = app.open_and_map_window_on(20, ws[0]);
+        let (w_ws2, r_ws2) = app.open_and_map_window_on(30, ws[1]);
+
+        app.focus(r_ws1);
+        assert!(app.state.activate_workspace(ws[1]));
+        app.focus(r_ws2);
+
+        app.key(KEY_LALT, true, 10);
+        app.key(KEY_TAB, true, 11);
+        app.key(KEY_TAB, false, 12);
+        let session = app.state.window_switcher.as_ref().unwrap();
+        assert_eq!(session.window_ids, vec![w_ws1, w_ws2]);
+        assert_eq!(session.center_range, 1..2);
+        assert_eq!(session.current_workspace_index, Some(2));
+        assert!(session.include_other_workspaces);
+        assert_eq!(session.selected, 0);
+        assert_eq!(session.selected_window(), Some(w_ws1));
+
+        // Space cannot re-lock while center_range has < 2 windows.
+        app.key(KEY_SPACE, true, 13);
+        app.key(KEY_SPACE, false, 14);
+        assert!(
+            app.state
+                .window_switcher
+                .as_ref()
+                .unwrap()
+                .include_other_workspaces
+        );
+
+        app.key(KEY_LALT, false, 15);
+        assert!(app.state.window_switcher.is_none());
+        assert_eq!(app.state.focused_window_for_seat(SeatId::SEAT0), Some(w_ws1));
+    }
+
+    #[test]
+    fn prune_unmapped_window_clamps_inside_center_range_and_auto_unlocks() {
+        let mut app = TestApp::new();
+        let ws = app.workspaces();
+        let (w_ws1, r_ws1) = app.open_and_map_window_on(20, ws[0]);
+        let (w_ws2_a, r_ws2_a) = app.open_and_map_window_on(30, ws[1]);
+        let (w_ws2_b, r_ws2_b) = app.open_and_map_window_on(40, ws[1]);
+        let (w_ws2_c, r_ws2_c) = app.open_and_map_window_on(50, ws[1]);
+        let (w_ws3, r_ws3) = app.open_and_map_window_on(60, ws[2]);
+
+        app.focus(r_ws3);
+        app.focus(r_ws1);
+        assert!(app.state.activate_workspace(ws[1]));
+        app.focus(r_ws2_c);
+        app.focus(r_ws2_b);
+        app.focus(r_ws2_a);
+
+        // Open switcher and advance to the last center window w_ws2_c (index 3).
+        app.key(KEY_LALT, true, 10);
+        app.key(KEY_TAB, true, 11);
+        app.key(KEY_TAB, false, 12);
+        app.key(KEY_TAB, true, 13);
+        app.key(KEY_TAB, false, 14);
+        let session = app.state.window_switcher.as_ref().unwrap();
+        assert_eq!(session.window_ids, vec![w_ws1, w_ws2_a, w_ws2_b, w_ws2_c, w_ws3]);
+        assert_eq!(session.center_range, 1..4);
+        assert!(!session.include_other_workspaces);
+        assert_eq!(session.selected, 3);
+
+        // Unmapping w_ws2_c clamps selected inside center_range (2 = w_ws2_b) without unlocking.
+        capture::unmap_window(&mut app.state, &mut app.dispatcher, w_ws2_c);
+        let session = app.state.window_switcher.as_ref().unwrap();
+        assert_eq!(session.window_ids, vec![w_ws1, w_ws2_a, w_ws2_b, w_ws3]);
+        assert_eq!(session.center_range, 1..3);
+        assert!(!session.include_other_workspaces);
+        assert_eq!(session.selected, 2);
+        assert_eq!(session.selected_window(), Some(w_ws2_b));
+
+        // Unmapping w_ws2_b drops center_range below 2 and auto-unlocks other workspaces.
+        capture::unmap_window(&mut app.state, &mut app.dispatcher, w_ws2_b);
+        let session = app.state.window_switcher.as_ref().unwrap();
+        assert_eq!(session.window_ids, vec![w_ws1, w_ws2_a, w_ws3]);
+        assert_eq!(session.center_range, 1..2);
+        assert!(session.include_other_workspaces);
+        assert_eq!(session.selected, 2);
+        assert_eq!(session.selected_window(), Some(w_ws3));
     }
 }

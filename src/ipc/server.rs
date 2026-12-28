@@ -1020,6 +1020,9 @@ mod tests {
             seat: crate::seats::SeatId::SEAT0,
             trigger_mods: 8,
             window_ids: vec![fixture.window],
+            center_range: 0..1,
+            current_workspace_index: Some(1),
+            include_other_workspaces: false,
             selected: 0,
             output: Some("DP-1".to_string()),
         });
@@ -1061,6 +1064,9 @@ mod tests {
             seat: crate::seats::SeatId::SEAT0,
             trigger_mods: 8,
             window_ids: vec![fixture.window],
+            center_range: 0..1,
+            current_workspace_index: Some(1),
+            include_other_workspaces: false,
             selected: 0,
             output: Some("DP-1".to_string()),
         });

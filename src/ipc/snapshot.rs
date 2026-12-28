@@ -530,6 +530,9 @@ mod tests {
             seat: crate::seats::SeatId::SEAT0,
             trigger_mods: 8,
             window_ids: vec![w1, w2],
+            center_range: 0..2,
+            current_workspace_index: Some(2),
+            include_other_workspaces: true,
             selected: 1,
             output: Some("DP-1".to_string()),
         });
@@ -539,8 +542,8 @@ mod tests {
             selected_id: Some(w2.as_u64()),
             window_ids: vec![w1.as_u64(), w2.as_u64()],
             output: Some("DP-1".to_string()),
-            current_workspace_index: None,
-            include_other_workspaces: false,
+            current_workspace_index: Some(2),
+            include_other_workspaces: true,
         };
         assert_eq!(snapshot.window_switcher, expected);
         assert_eq!(
