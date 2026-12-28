@@ -915,6 +915,10 @@ fn present_osd(
     Ok(())
 }
 
+fn should_suppress_osd_trigger(osd_enabled: bool, session_locked: bool, has_outputs: bool) -> bool {
+    !osd_enabled || is_overlay_suppressed_by_lock(session_locked) || !has_outputs
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_osd_after_trigger(
     osd: &mut OsdController,
@@ -926,7 +930,11 @@ fn sync_osd_after_trigger(
     gpu: Option<&mut GpuState>,
     now: Instant,
 ) -> Result<(), String> {
-    if !config.osd.enabled || is_overlay_suppressed_by_lock(tema.session_locked) {
+    if should_suppress_osd_trigger(
+        config.osd.enabled,
+        tema.session_locked,
+        !client.outputs().is_empty(),
+    ) {
         hide_osd_surface(osd, osd_surface.as_mut(), client);
         return Ok(());
     }
@@ -17988,8 +17996,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         let cfg_now = Instant::now();
                         let tick_outcome = osd.tick(cfg_now);
                         if osd.is_visible()
-                            && config.osd.enabled
-                            && !is_overlay_suppressed_by_lock(tema_ipc.state().session_locked)
+                            && !should_suppress_osd_trigger(
+                                config.osd.enabled,
+                                tema_ipc.state().session_locked,
+                                !client.outputs().is_empty(),
+                            )
                         {
                             let w = if width == 0 { OSD_LOGICAL_W } else { width };
                             let h = if height == 0 { OSD_LOGICAL_H } else { height };
@@ -18009,9 +18020,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 animating,
                             )?;
                         } else {
-                            osd.hide_immediately();
-                            surface.host.unmap(&mut client);
-                            surface.mapped = false;
+                            hide_osd_surface(&mut osd, Some(surface), &mut client);
                         }
                     }
                 }
@@ -31409,6 +31418,15 @@ mod tests {
             }),
             OsdPayload::Custom { label: "Caps Lock".to_string(), progress: Some(100) }
         );
+    }
+
+    #[test]
+    fn osd_trigger_suppression_respects_enabled_lock_and_outputs() {
+        assert!(should_suppress_osd_trigger(false, false, true));
+        assert!(should_suppress_osd_trigger(true, true, true));
+        assert!(should_suppress_osd_trigger(true, false, false));
+        assert!(should_suppress_osd_trigger(false, true, false));
+        assert!(!should_suppress_osd_trigger(true, false, true));
     }
 
     #[test]
