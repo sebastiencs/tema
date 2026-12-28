@@ -16,8 +16,8 @@ use crate::{
 use super::{
     widgets::{
         card_row, ghost_button, grouped_card, growing_column, icon_badge, icon_leading,
-        rounded_style, row_with_control, section_group, section_header_row, segmented_pills,
-        setting_header, status_pill, text_node, toggle_switch, uniform_padding,
+        rounded_style, row_with_control, section_group, section_header_row, segmented_pills_opt,
+        setting_header, status_pill, text_node, toggle_switch, toggle_switch_opt, uniform_padding,
     },
     DesktopUiData, HoverTarget, SettingsAction,
 };
@@ -93,10 +93,12 @@ pub(super) fn build_privacy_page(
 
     let mut desktop_rows = vec![mic_row, clipboard_row];
     if permissions.available {
-        let camera_toggle = toggle_switch(
+        let camera_toggle = toggle_switch_opt(
             theme,
             !permissions.portal_camera_denied,
-            SettingsAction::SetPortalCameraDenied(!permissions.portal_camera_denied),
+            (!permissions.busy).then_some(SettingsAction::SetPortalCameraDenied(
+                !permissions.portal_camera_denied,
+            )),
             hovered,
             s,
             border_w,
@@ -158,7 +160,16 @@ pub(super) fn build_privacy_page(
     }
 
     if let Some(err) = permissions.last_error.as_deref().filter(|e| !e.is_empty()) {
-        sections.push(build_error_banner(theme, err, hovered, s, border_w, next_hit_id, hits));
+        sections.push(build_error_banner(
+            theme,
+            err,
+            permissions.busy,
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        ));
     }
 
     if permissions.available {
@@ -173,7 +184,7 @@ pub(super) fn build_privacy_page(
                 theme,
                 "Revoke Saved Sessions",
                 true,
-                Some(SettingsAction::RevokeScreencastTokens),
+                (!permissions.busy).then_some(SettingsAction::RevokeScreencastTokens),
                 hovered,
                 s,
                 next_hit_id,
@@ -219,6 +230,7 @@ pub(super) fn build_privacy_page(
                     theme,
                     app_id,
                     &entries,
+                    permissions.busy,
                     desktop,
                     hovered,
                     s,
@@ -244,6 +256,7 @@ fn category_rank(category: PermissionCategory) -> usize {
 fn build_error_banner(
     theme: &ThemeConfig,
     err: &str,
+    busy: bool,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -254,7 +267,7 @@ fn build_error_banner(
         theme,
         "Retry",
         false,
-        Some(SettingsAction::RefreshPermissions),
+        (!busy).then_some(SettingsAction::RefreshPermissions),
         hovered,
         s,
         next_hit_id,
@@ -299,6 +312,7 @@ fn build_app_permissions_card(
     theme: &ThemeConfig,
     app_id: &str,
     entries: &[&AppPermissionEntry],
+    busy: bool,
     desktop: &DesktopUiData,
     hovered: Option<&HoverTarget>,
     s: f32,
@@ -321,35 +335,35 @@ fn build_app_permissions_card(
     ));
 
     for entry in entries {
-        let pills = segmented_pills(
+        let pills = segmented_pills_opt(
             theme,
             &[
                 (
                     "Allow",
                     entry.decision == PermissionDecision::Allow,
-                    SettingsAction::SetAppPermission {
+                    (!busy).then(|| SettingsAction::SetAppPermission {
                         app_id: entry.app_id.clone(),
                         category: entry.category,
                         decision: PermissionDecision::Allow,
-                    },
+                    }),
                 ),
                 (
                     "Ask",
                     entry.decision == PermissionDecision::Ask,
-                    SettingsAction::SetAppPermission {
+                    (!busy).then(|| SettingsAction::SetAppPermission {
                         app_id: entry.app_id.clone(),
                         category: entry.category,
                         decision: PermissionDecision::Ask,
-                    },
+                    }),
                 ),
                 (
                     "Deny",
                     entry.decision == PermissionDecision::Deny,
-                    SettingsAction::SetAppPermission {
+                    (!busy).then(|| SettingsAction::SetAppPermission {
                         app_id: entry.app_id.clone(),
                         category: entry.category,
                         decision: PermissionDecision::Deny,
-                    },
+                    }),
                 ),
             ],
             hovered,
@@ -627,5 +641,59 @@ mod tests {
         assert!(!empty_hits
             .values()
             .any(|a| *a == SettingsAction::RevokeScreencastTokens));
+    }
+
+    #[test]
+    fn privacy_page_disables_controls_while_busy() {
+        let config = ShellConfig::default();
+        let audio = AudioState::default();
+        let desktop = DesktopUiData::default();
+        let permissions = PermissionsState {
+            initialized: true,
+            available: true,
+            busy: true,
+            portal_camera_denied: false,
+            entries: vec![AppPermissionEntry {
+                app_id: "org.mozilla.firefox".to_string(),
+                category: PermissionCategory::Camera,
+                decision: PermissionDecision::Allow,
+            }],
+            screencast_token_ids: vec!["tok-1".to_string()],
+            last_error: Some("Transient timeout".to_string()),
+        };
+
+        let mut hits = HashMap::new();
+        let mut next_hit_id = 1000;
+        let nodes = build_privacy_page(
+            &config,
+            &permissions,
+            &audio,
+            &desktop,
+            None,
+            1.0,
+            1.0,
+            &mut next_hit_id,
+            &mut hits,
+        );
+        let texts = collect_all_texts(&nodes);
+
+        assert!(texts.iter().any(|t| t == "Revoke Saved Sessions"));
+        assert!(texts.iter().any(|t| t == "Retry"));
+        assert!(texts.iter().any(|t| t == "Allow"));
+        assert!(texts.iter().any(|t| t == "Ask"));
+        assert!(texts.iter().any(|t| t == "Deny"));
+
+        assert!(!hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::SetPortalCameraDenied(_))));
+        assert!(!hits
+            .values()
+            .any(|a| *a == SettingsAction::RevokeScreencastTokens));
+        assert!(!hits
+            .values()
+            .any(|a| *a == SettingsAction::RefreshPermissions));
+        assert!(!hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::SetAppPermission { .. })));
     }
 }

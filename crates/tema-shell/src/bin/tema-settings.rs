@@ -1127,6 +1127,14 @@ fn capture_live_display_patch(compositor: &CompositorUiData) -> CompositorSettin
         if let Some(mode) = mode {
             patch.output_modes.insert(o.name.clone(), mode);
         }
+
+        let scale = compositor
+            .settings
+            .output_scales
+            .get(&o.name)
+            .copied()
+            .unwrap_or(OutputScaleSetting::Auto);
+        patch.output_scales.insert(o.name.clone(), scale);
     }
     patch
 }
@@ -1155,18 +1163,23 @@ fn revert_pending_display_changes(
                 for (conn, enabled) in prior_patch.output_enabled {
                     compositor_ui.settings.output_enabled.insert(conn, enabled);
                 }
+                for (conn, scale) in prior_patch.output_scales {
+                    compositor_ui.settings.output_scales.insert(conn, scale);
+                }
             }
             *status = SettingsStatus {
                 message: Some("Display changes reverted".into()),
                 is_error: false,
             };
+            compositor_ui.display_revert_secs_left = None;
         }
         Err(err) => {
             log::warn!("failed to revert compositor config {}: {err}", tema_config_path.display());
             *status = SettingsStatus { message: Some(err.to_string()), is_error: true };
+            *pending_display_revert = Some((prior_patch, Instant::now() + Duration::from_secs(15)));
+            compositor_ui.display_revert_secs_left = Some(15);
         }
     }
-    compositor_ui.display_revert_secs_left = None;
     *dirty = true;
 }
 
@@ -4254,7 +4267,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 act @ (SettingsAction::SetOutputMode(_, _)
                                 | SettingsAction::SetOutputPosition(_, _, _)
                                 | SettingsAction::AlignOutputsSideBySide
-                                | SettingsAction::SetOutputEnabled(_, _)) => {
+                                | SettingsAction::SetOutputEnabled(_, _)
+                                | SettingsAction::SetOutputScale(_, _)) => {
                                     let prior_patch = if pending_display_revert.is_none() {
                                         Some(capture_live_display_patch(&compositor_ui))
                                     } else {
@@ -5204,6 +5218,93 @@ mod tests {
             Some((2000, 300))
         );
         assert_eq!(compositor.settings.output_enabled.get("HDMI-A-1").copied(), Some(true));
+    }
+
+    #[test]
+    fn display_revert_restores_scale_and_retains_patch_on_write_error() {
+        let dir = TempDir::new("display-revert-scale-err");
+        let tema_config_path = dir.path().join("tema.kdl");
+        fs::write(&tema_config_path, "output \"eDP-1\" {\n    scale 2\n}\n")
+            .expect("seed tema config");
+
+        let mut compositor = CompositorUiData {
+            settings: read_compositor_settings(&tema_config_path).expect("load tema config"),
+            outputs: vec![tema_shell::tema_ipc::Output {
+                name: "eDP-1".to_string(),
+                make: "BOE".to_string(),
+                model: "Panel".to_string(),
+                description: "Built-in".to_string(),
+                enabled: true,
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1600,
+                refresh_mhz: 120_000,
+                scale: 2.0,
+                active_workspace: None,
+                powered: true,
+                modes: Vec::new(),
+                mirror_of: None,
+                supersample: None,
+            }],
+            ipc_connected: false,
+            selected_output: None,
+            display_revert_secs_left: Some(15),
+        };
+        let mut status = SettingsStatus::default();
+        let mut dirty = false;
+
+        let prior = capture_live_display_patch(&compositor);
+        assert_eq!(
+            prior.output_scales.get("eDP-1").copied(),
+            Some(OutputScaleSetting::Factor(2.0))
+        );
+
+        assert!(apply_compositor_action(
+            SettingsAction::SetOutputScale("eDP-1".into(), OutputScaleSetting::Factor(1.5)),
+            &mut compositor,
+            &tema_config_path,
+            None,
+            &mut status,
+        ));
+        assert_eq!(
+            compositor.settings.output_scales.get("eDP-1").copied(),
+            Some(OutputScaleSetting::Factor(1.5))
+        );
+
+        let mut pending = Some((prior, Instant::now() + Duration::from_secs(15)));
+
+        // Point revert at a directory path so `edit_compositor_config_file` fails deterministically.
+        revert_pending_display_changes(
+            &mut pending,
+            &mut compositor,
+            dir.path(),
+            &mut status,
+            &mut dirty,
+        );
+        assert!(pending.is_some());
+        assert_eq!(compositor.display_revert_secs_left, Some(15));
+        assert!(status.is_error);
+        assert!(dirty);
+
+        // Retrying with the real config path succeeds and restores the original scale.
+        dirty = false;
+        revert_pending_display_changes(
+            &mut pending,
+            &mut compositor,
+            &tema_config_path,
+            &mut status,
+            &mut dirty,
+        );
+        assert!(pending.is_none());
+        assert_eq!(compositor.display_revert_secs_left, None);
+        assert!(!status.is_error);
+        assert_eq!(status.message.as_deref(), Some("Display changes reverted"));
+        assert!(dirty);
+        assert_eq!(
+            compositor.settings.output_scales.get("eDP-1").copied(),
+            Some(OutputScaleSetting::Factor(2.0))
+        );
     }
 
     #[test]

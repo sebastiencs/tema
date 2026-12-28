@@ -1064,9 +1064,9 @@ pub(super) fn keycaps_badge(theme: &ThemeConfig, combo: &str, s: f32, border_w: 
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn segmented_pills(
+pub(super) fn segmented_pills_opt(
     theme: &ThemeConfig,
-    options: &[(&str, bool, SettingsAction)],
+    options: &[(&str, bool, Option<SettingsAction>)],
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -1076,9 +1076,20 @@ pub(super) fn segmented_pills(
     let pills: Vec<UiNode> = options
         .iter()
         .map(|(label, active, action)| {
-            let is_hovered = is_action_hovered(hovered, action);
-            let hit_id = alloc_hit(next_hit_id, hits, action.clone());
-            let (fill, text_color) = if *active {
+            let (is_hovered, hit_id) = match action {
+                Some(act) => (
+                    is_action_hovered(hovered, act),
+                    Some(alloc_hit(next_hit_id, hits, act.clone())),
+                ),
+                None => (false, None),
+            };
+            let (fill, text_color) = if action.is_none() {
+                if *active {
+                    (fade_rgba(theme.highlight, 0.16), theme.muted)
+                } else {
+                    (zero_rgba(), theme.muted)
+                }
+            } else if *active {
                 (fade_rgba(theme.highlight, 0.28), theme.text)
             } else if is_hovered {
                 (fade_rgba(theme.text, 0.06), theme.text)
@@ -1112,7 +1123,7 @@ pub(super) fn segmented_pills(
                     0.0,
                     zero_rgba(),
                 )),
-                hit_id: Some(hit_id),
+                hit_id,
                 content: UiContent::Container(vec![text_node(
                     *label,
                     theme,
@@ -1148,6 +1159,23 @@ pub(super) fn segmented_pills(
         hit_id: None,
         content: UiContent::Container(pills),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn segmented_pills(
+    theme: &ThemeConfig,
+    options: &[(&str, bool, SettingsAction)],
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    let opt_options: Vec<(&str, bool, Option<SettingsAction>)> = options
+        .iter()
+        .map(|(label, active, action)| (*label, *active, Some(action.clone())))
+        .collect();
+    segmented_pills_opt(theme, &opt_options, hovered, s, border_w, next_hit_id, hits)
 }
 
 #[allow(clippy::too_many_arguments)]
