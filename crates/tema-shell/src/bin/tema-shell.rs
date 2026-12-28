@@ -14957,6 +14957,7 @@ fn sync_storage_events(
         match &fb.kind {
             StorageFeedbackKind::Mounted {
                 object_path,
+                crypto_backing_path,
                 drive_path,
                 label,
                 mount_point,
@@ -14983,8 +14984,8 @@ fn sync_storage_events(
                     ..Default::default()
                 };
                 device_rule_engine.dispatch(&config.devices.rules, &mount_ctx, session_locked, now);
-                if luks_modal_target.is_some_and(|(obj, drv, _)| {
-                    object_path == obj || (!drv.is_empty() && drive_path == drv)
+                if luks_modal_target.is_some_and(|(obj, _, _)| {
+                    object_path == obj || crypto_backing_path.as_deref() == Some(obj)
                 }) {
                     outcome = LuksFeedbackOutcome::Close;
                 }
@@ -15118,9 +15119,11 @@ fn sync_storage_events(
                     internal_toast_actions,
                 );
             }
-            StorageFeedbackKind::Error { target_name, message } => {
+            StorageFeedbackKind::Error { object_path, target_name, message } => {
                 if !matches!(outcome, LuksFeedbackOutcome::Close)
-                    && luks_modal_target.is_some_and(|(_, _, submitting)| submitting)
+                    && luks_modal_target.is_some_and(|(obj, _, submitting)| {
+                        submitting && object_path.as_deref().is_none_or(|p| p == obj)
+                    })
                 {
                     outcome = LuksFeedbackOutcome::Error(message.clone());
                 } else {

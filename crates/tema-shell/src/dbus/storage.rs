@@ -91,12 +91,66 @@ fn format_udisks_error(err: &zbus::Error) -> String {
     err.to_string()
 }
 
-fn object_path_fallback(path: &str) -> String {
+pub(super) fn object_path_fallback(path: &str) -> String {
     path.rsplit('/')
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or(path)
         .to_string()
+}
+
+fn classify_lock_error(
+    object_path: String,
+    target_name: String,
+    err: &zbus::Error,
+) -> StorageFeedbackKind {
+    let message = format_udisks_error(err);
+    if is_busy_udisks_error(err) {
+        StorageFeedbackKind::Busy { target_name, message }
+    } else {
+        StorageFeedbackKind::Error { object_path: Some(object_path), target_name, message }
+    }
+}
+
+fn volume_context(
+    object_path: &str,
+    drives: &[RemovableDrive],
+    volumes: &[RemovableVolume],
+) -> (String, String) {
+    let vol = volumes.iter().find(|v| v.object_path == object_path);
+    let drive_path = vol.map(|v| v.drive_path.clone()).unwrap_or_default();
+    let drive_name = drives
+        .iter()
+        .find(|d| d.object_path == drive_path)
+        .map(|d| d.display_name());
+    let label = vol
+        .map(|v| v.display_label(drive_name.as_deref()))
+        .unwrap_or_else(|| object_path_fallback(object_path));
+    (drive_path, label)
+}
+
+pub(super) fn storage_command_error_target(
+    cmd: &StorageCommand,
+    drives: &[RemovableDrive],
+    volumes: &[RemovableVolume],
+) -> Option<(Option<String>, String)> {
+    match cmd {
+        StorageCommand::Refresh => None,
+        StorageCommand::Mount { object_path, .. }
+        | StorageCommand::Unmount { object_path }
+        | StorageCommand::Unlock { object_path, .. } => {
+            let (_, label) = volume_context(object_path, drives, volumes);
+            Some((Some(object_path.clone()), label))
+        }
+        StorageCommand::PowerOffDrive { drive_path } => {
+            let drive_name = drives
+                .iter()
+                .find(|d| d.object_path == *drive_path)
+                .map(|d| d.display_name())
+                .unwrap_or_else(|| object_path_fallback(drive_path));
+            Some((Some(drive_path.clone()), drive_name))
+        }
+    }
 }
 
 fn empty_options() -> HashMap<&'static str, Variant<'static>> {
@@ -356,37 +410,31 @@ pub(super) fn spawn_storage_command(
     snapshot_volumes: Vec<RemovableVolume>,
     tx: async_channel::Sender<StorageLoopEvent>,
 ) {
+    let spawn_err_target = storage_command_error_target(&cmd, &snapshot_drives, &snapshot_volumes);
+    let tx_err = tx.clone();
     if let Err(err) = thread::Builder::new()
         .name("tema-udisks-op".to_string())
         .spawn(move || {
             zbus::block_on(async move {
                 let find_drive =
                     |drive_path: &str| snapshot_drives.iter().find(|d| d.object_path == drive_path);
-                let volume_context = |object_path: &str| {
-                    let vol = snapshot_volumes
-                        .iter()
-                        .find(|v| v.object_path == object_path);
-                    let drive_path = vol.map(|v| v.drive_path.clone()).unwrap_or_default();
-                    let drive_name = find_drive(&drive_path).map(|d| d.display_name());
-                    let label = vol
-                        .map(|v| v.display_label(drive_name.as_deref()))
-                        .unwrap_or_else(|| object_path_fallback(object_path));
-                    (drive_path, label)
-                };
 
                 let event = match cmd {
                     StorageCommand::Refresh => StorageLoopEvent::ObjectsChanged,
                     StorageCommand::Mount { object_path, open_after } => {
-                        let (drive_path, label) = volume_context(&object_path);
+                        let (drive_path, label) =
+                            volume_context(&object_path, &snapshot_drives, &snapshot_volumes);
                         let feedback = match call_udisks_mount(&conn, &object_path).await {
                             Ok(mount_point) => StorageFeedbackKind::Mounted {
                                 object_path,
+                                crypto_backing_path: None,
                                 drive_path,
                                 label,
                                 mount_point,
                                 open_after,
                             },
                             Err(err) => StorageFeedbackKind::Error {
+                                object_path: Some(object_path),
                                 target_name: label,
                                 message: format_udisks_error(&err),
                             },
@@ -394,7 +442,8 @@ pub(super) fn spawn_storage_command(
                         StorageLoopEvent::OpFinished(feedback)
                     }
                     StorageCommand::Unmount { object_path } => {
-                        let (_drive_path, label) = volume_context(&object_path);
+                        let (_drive_path, label) =
+                            volume_context(&object_path, &snapshot_drives, &snapshot_volumes);
                         let feedback = match call_udisks_unmount(&conn, &object_path).await {
                             Ok(()) => StorageFeedbackKind::Unmounted { object_path, label },
                             Err(err) if is_busy_udisks_error(&err) => StorageFeedbackKind::Busy {
@@ -402,6 +451,7 @@ pub(super) fn spawn_storage_command(
                                 message: format_udisks_error(&err),
                             },
                             Err(err) => StorageFeedbackKind::Error {
+                                object_path: Some(object_path),
                                 target_name: label,
                                 message: format_udisks_error(&err),
                             },
@@ -429,6 +479,7 @@ pub(super) fn spawn_storage_command(
                                         };
                                     }
                                     break 'eject StorageFeedbackKind::Error {
+                                        object_path: Some(vol.object_path.clone()),
                                         target_name,
                                         message: format_udisks_error(&err),
                                     };
@@ -450,15 +501,10 @@ pub(super) fn spawn_storage_command(
                                     )
                                     .await
                                 {
-                                    if is_busy_udisks_error(&err) {
-                                        break 'eject StorageFeedbackKind::Busy {
-                                            target_name: vol.display_label(Some(&drive_name)),
-                                            message: format_udisks_error(&err),
-                                        };
-                                    }
-                                    log::debug!(
-                                        "udisks2 Encrypted.Lock failed for {}: {err}",
-                                        vol.object_path
+                                    break 'eject classify_lock_error(
+                                        vol.object_path.clone(),
+                                        vol.display_label(Some(&drive_name)),
+                                        &err,
                                     );
                                 }
                             }
@@ -489,6 +535,7 @@ pub(super) fn spawn_storage_command(
                                         };
                                     }
                                     break 'eject StorageFeedbackKind::Error {
+                                        object_path: Some(drive_path),
                                         target_name: drive_name,
                                         message: format_udisks_error(&err),
                                     };
@@ -500,7 +547,8 @@ pub(super) fn spawn_storage_command(
                         StorageLoopEvent::OpFinished(feedback)
                     }
                     StorageCommand::Unlock { object_path, passphrase, mount_after, open_after } => {
-                        let (drive_path, label) = volume_context(&object_path);
+                        let (drive_path, label) =
+                            volume_context(&object_path, &snapshot_drives, &snapshot_volumes);
                         let unlock_res = conn
                             .call_method(
                                 Some(UDISKS_DEST),
@@ -520,12 +568,14 @@ pub(super) fn spawn_storage_command(
                                         match call_udisks_mount(&conn, &cleartext_path).await {
                                             Ok(mount_point) => StorageFeedbackKind::Mounted {
                                                 object_path: cleartext_path,
+                                                crypto_backing_path: Some(object_path),
                                                 drive_path,
                                                 label,
                                                 mount_point,
                                                 open_after,
                                             },
                                             Err(err) => StorageFeedbackKind::Error {
+                                                object_path: Some(object_path),
                                                 target_name: label,
                                                 message: format_udisks_error(&err),
                                             },
@@ -539,11 +589,13 @@ pub(super) fn spawn_storage_command(
                                     }
                                 }
                                 Err(err) => StorageFeedbackKind::Error {
+                                    object_path: Some(object_path),
                                     target_name: label,
                                     message: format_udisks_error(&err),
                                 },
                             },
                             Err(err) => StorageFeedbackKind::Error {
+                                object_path: Some(object_path),
                                 target_name: label,
                                 message: format_udisks_error(&err),
                             },
@@ -557,6 +609,14 @@ pub(super) fn spawn_storage_command(
         })
     {
         log::warn!("failed to spawn tema-udisks-op thread: {err}");
+        if let Some((err_obj, err_name)) = spawn_err_target {
+            let _ =
+                tx_err.send_blocking(StorageLoopEvent::OpFinished(StorageFeedbackKind::Error {
+                    object_path: err_obj,
+                    target_name: err_name,
+                    message: format!("Failed to start storage worker: {err}"),
+                }));
+        }
     }
 }
 
@@ -605,5 +665,51 @@ mod tests {
         let unrelated_err =
             zbus::Error::MethodError(other_name, Some("Permission denied".to_string()), dummy_msg);
         assert!(!is_busy_udisks_error(&unrelated_err));
+    }
+
+    #[test]
+    fn classify_lock_error_distinguishes_busy_from_hard_error() {
+        let dummy_msg = zbus::Message::method_call("/org/freedesktop/UDisks2", "Lock")
+            .build(&())
+            .expect("valid dummy message");
+
+        let busy_name = OwnedErrorName::try_from("org.freedesktop.UDisks2.Error.DeviceBusy")
+            .expect("valid error name");
+        let busy_err = zbus::Error::MethodError(
+            busy_name,
+            Some("Cleartext device is still in use".to_string()),
+            dummy_msg.clone(),
+        );
+        assert_eq!(
+            classify_lock_error(
+                "/org/freedesktop/UDisks2/block_devices/sdb1".to_string(),
+                "Vault".to_string(),
+                &busy_err,
+            ),
+            StorageFeedbackKind::Busy {
+                target_name: "Vault".to_string(),
+                message: "Cleartext device is still in use".to_string(),
+            }
+        );
+
+        let failed_name =
+            OwnedErrorName::try_from("org.freedesktop.UDisks2.Error.Failed").expect("valid name");
+        let hard_err = zbus::Error::MethodError(
+            failed_name,
+            Some("Not authorized to perform operation".to_string()),
+            dummy_msg,
+        );
+        assert_eq!(
+            classify_lock_error(
+                "/org/freedesktop/UDisks2/block_devices/sdb1".to_string(),
+                "Vault".to_string(),
+                &hard_err,
+            ),
+            StorageFeedbackKind::Error {
+                object_path: Some("/org/freedesktop/UDisks2/block_devices/sdb1".to_string()),
+                target_name: "Vault".to_string(),
+                message: "Not authorized to perform operation".to_string(),
+            }
+        );
     }
 }

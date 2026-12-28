@@ -81,6 +81,7 @@ impl RemovableVolume {
 pub enum StorageFeedbackKind {
     Mounted {
         object_path: String,
+        crypto_backing_path: Option<String>,
         drive_path: String,
         label: String,
         mount_point: String,
@@ -104,6 +105,7 @@ pub enum StorageFeedbackKind {
         message: String,
     },
     Error {
+        object_path: Option<String>,
         target_name: String,
         message: String,
     },
@@ -685,5 +687,44 @@ mod tests {
         let mut raw = String::from(secret);
         zeroize_string(&mut raw);
         assert!(raw.is_empty());
+    }
+
+    #[test]
+    fn storage_feedback_error_carries_object_path() {
+        let mut state = StorageState::default();
+        state.push_feedback(StorageOpFeedback {
+            seq: 1,
+            kind: StorageFeedbackKind::Error {
+                object_path: Some("/org/freedesktop/UDisks2/block_devices/sdb1".to_string()),
+                target_name: "Vault".to_string(),
+                message: "Wrong passphrase".to_string(),
+            },
+        });
+        state.push_feedback(StorageOpFeedback {
+            seq: 2,
+            kind: StorageFeedbackKind::Error {
+                object_path: None,
+                target_name: "Storage".to_string(),
+                message: "Global error".to_string(),
+            },
+        });
+
+        assert_eq!(state.recent_feedback.len(), 2);
+        assert_eq!(
+            state.recent_feedback[0].kind,
+            StorageFeedbackKind::Error {
+                object_path: Some("/org/freedesktop/UDisks2/block_devices/sdb1".to_string()),
+                target_name: "Vault".to_string(),
+                message: "Wrong passphrase".to_string(),
+            }
+        );
+        assert_eq!(
+            state.recent_feedback[1].kind,
+            StorageFeedbackKind::Error {
+                object_path: None,
+                target_name: "Storage".to_string(),
+                message: "Global error".to_string(),
+            }
+        );
     }
 }
