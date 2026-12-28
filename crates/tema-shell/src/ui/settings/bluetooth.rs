@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
 use taffy::{
-    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, LengthPercentage,
-    Size, Style,
+    prelude::TaffyZero, AlignItems, BoxSizing, Dimension, Display, FlexDirection, JustifyContent,
+    LengthPercentage, Size, Style,
 };
 
 use crate::{
-    bluetooth::BluetoothState,
+    bluetooth::{BluetoothBusyOp, BluetoothPowerState, BluetoothState},
     config::ThemeConfig,
     ui::layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
 };
@@ -15,7 +15,7 @@ use super::{
     widgets::{
         card_row, ghost_button, grouped_card, growing_column, icon_badge, icon_leading,
         mono_text_node, pill_button, rounded_style, section_group, section_header_row,
-        setting_header, status_pill, text_node, toggle_switch, uniform_padding,
+        setting_header, status_pill, text_node, toggle_switch_opt, uniform_padding,
     },
     wifi::spinner_pill,
     HoverTarget, SettingsAction,
@@ -64,7 +64,15 @@ pub(super) fn build_bluetooth_page(
     }
 
     let connected_count = bt.devices.iter().filter(|d| d.connected).count();
-    let status_subtitle = if !bt.powered {
+    let status_subtitle = if bt.power_state.is_blocked() {
+        "Blocked by hardware switch (rfkill)".to_string()
+    } else if bt.power_busy || bt.power_state.is_transitioning() {
+        if bt.power_state == BluetoothPowerState::Enabling || !bt.powered {
+            "Turning on…".to_string()
+        } else {
+            "Turning off…".to_string()
+        }
+    } else if !bt.powered {
         "Bluetooth is turned off".to_string()
     } else if connected_count == 1 {
         "1 device connected".to_string()
@@ -74,10 +82,11 @@ pub(super) fn build_bluetooth_page(
         "No devices connected".to_string()
     };
 
-    let bt_toggle = toggle_switch(
+    let bt_toggle = toggle_switch_opt(
         theme,
         bt.powered,
-        SettingsAction::ToggleBluetooth(!bt.powered),
+        (!bt.power_busy && !bt.power_state.is_blocked())
+            .then_some(SettingsAction::ToggleBluetooth(!bt.powered)),
         hovered,
         s,
         border_w,
@@ -98,9 +107,62 @@ pub(super) fn build_bluetooth_page(
         ],
         s,
     );
-    let mut cards = vec![grouped_card(theme, vec![master_row], s, border_w)];
+    let mut master_rows = vec![master_row];
+    if bt.powered {
+        let discoverable_toggle = toggle_switch_opt(
+            theme,
+            bt.discoverable,
+            (!bt.power_busy).then_some(SettingsAction::SetBluetoothDiscoverable(!bt.discoverable)),
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        );
+        master_rows.push(card_row(
+            vec![
+                growing_column(
+                    vec![setting_header(
+                        theme,
+                        "Discoverable",
+                        Some("Allow nearby devices to find this computer"),
+                        s,
+                    )],
+                    0.0,
+                ),
+                discoverable_toggle,
+            ],
+            s,
+        ));
+    }
+    let mut cards = vec![grouped_card(theme, master_rows, s, border_w)];
 
     if let Some(err) = bt.last_error.as_deref().filter(|e| !e.is_empty()) {
+        let error_header = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SPACE_BETWEEN,
+                align_items: AlignItems::CENTER,
+                size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![
+                text_node("Bluetooth Error", theme, 12.0 * s, true, theme.danger),
+                ghost_button(
+                    theme,
+                    "Dismiss",
+                    false,
+                    Some(SettingsAction::ClearBluetoothError),
+                    hovered,
+                    s,
+                    next_hit_id,
+                    hits,
+                ),
+            ]),
+        };
         cards.push(UiNode {
             style: Style {
                 display: Display::Flex,
@@ -123,7 +185,7 @@ pub(super) fn build_bluetooth_page(
             )),
             hit_id: None,
             content: UiContent::Container(vec![
-                text_node("Bluetooth Error", theme, 12.0 * s, true, theme.danger),
+                error_header,
                 text_node(err, theme, 11.5 * s, false, theme.text),
             ]),
         });
@@ -131,16 +193,10 @@ pub(super) fn build_bluetooth_page(
 
     if bt.powered {
         let scan_label = if bt.discovering { "Stop Scan" } else { "Scan" };
-        let scan_btn = ghost_button(
-            theme,
-            scan_label,
-            false,
-            Some(SettingsAction::ToggleBluetoothScan),
-            hovered,
-            s,
-            next_hit_id,
-            hits,
-        );
+        let scan_action = (!(bt.discovering && !bt.discovery_owned))
+            .then_some(SettingsAction::ToggleBluetoothScan);
+        let scan_btn =
+            ghost_button(theme, scan_label, false, scan_action, hovered, s, next_hit_id, hits);
         let header_trailing = if bt.discovering {
             super::wifi::controls_row(
                 vec![super::wifi::scanning_indicator(theme, spinner_frame, s, border_w), scan_btn],
@@ -150,8 +206,13 @@ pub(super) fn build_bluetooth_page(
             scan_btn
         };
         let mut dev_rows = Vec::new();
+        let visible_devices: Vec<_> = bt
+            .devices
+            .iter()
+            .filter(|d| d.paired || d.connected || d.has_name)
+            .collect();
 
-        if bt.devices.is_empty() {
+        if visible_devices.is_empty() {
             let empty_msg = if bt.discovering {
                 "Scanning for nearby Bluetooth devices…"
             } else {
@@ -160,7 +221,7 @@ pub(super) fn build_bluetooth_page(
             dev_rows
                 .push(card_row(vec![text_node(empty_msg, theme, 12.0 * s, false, theme.muted)], s));
         } else {
-            for dev in &bt.devices {
+            for dev in visible_devices {
                 let display_name = if dev.name.is_empty() { &dev.address } else { &dev.name };
                 let mut left_lines =
                     vec![text_node(display_name, theme, 13.0 * s, dev.connected, theme.text)];
@@ -206,6 +267,42 @@ pub(super) fn build_bluetooth_page(
                 }
                 if let Some(op) = busy_op {
                     controls.push(spinner_pill(theme, op.label(), spinner_frame, s, border_w));
+                    if matches!(op, BluetoothBusyOp::Connecting | BluetoothBusyOp::Pairing) {
+                        controls.push(ghost_button(
+                            theme,
+                            "Cancel",
+                            false,
+                            Some(SettingsAction::CancelBluetoothOp(dev.object_path.clone())),
+                            hovered,
+                            s,
+                            next_hit_id,
+                            hits,
+                        ));
+                    }
+                } else if dev.blocked {
+                    controls.push(status_pill(
+                        theme,
+                        "Blocked",
+                        theme.danger,
+                        fade_rgba(theme.danger, 0.18),
+                        theme.danger,
+                        s,
+                        border_w,
+                    ));
+                    controls.push(pill_button(
+                        theme,
+                        "Unblock",
+                        false,
+                        (!any_busy).then(|| SettingsAction::SetBluetoothBlocked {
+                            path: dev.object_path.clone(),
+                            blocked: false,
+                        }),
+                        hovered,
+                        s,
+                        border_w,
+                        next_hit_id,
+                        hits,
+                    ));
                 } else if dev.connected {
                     controls.push(status_pill(
                         theme,
@@ -255,7 +352,7 @@ pub(super) fn build_bluetooth_page(
                     ));
                 }
 
-                if dev.paired {
+                if dev.paired || dev.connected {
                     controls.push(ghost_button(
                         theme,
                         if dev.trusted { "Untrust" } else { "Trust" },

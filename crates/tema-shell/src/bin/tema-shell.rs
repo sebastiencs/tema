@@ -4458,6 +4458,11 @@ fn close_control_center(
     dbus: &DbusRuntime,
 ) {
     if let Some(mut cc) = control_center.take() {
+        if cc.view.expanded_drawer() == Some(ControlCenterDrawer::Bluetooth)
+            && dbus.snapshot().bluetooth.discovery_owned
+        {
+            dbus.send_bluetooth(BluetoothCommand::StopDiscovery);
+        }
         finish_control_center_slider_drag(&mut cc, dbus, Instant::now());
         cleanup_control_center(&mut cc, client);
         close_backdrop_if_idle(
@@ -4528,6 +4533,11 @@ fn request_close_control_center(
     };
     if cc.closing {
         return Ok(());
+    }
+    if cc.view.expanded_drawer() == Some(ControlCenterDrawer::Bluetooth)
+        && dbus.snapshot().bluetooth.discovery_owned
+    {
+        dbus.send_bluetooth(BluetoothCommand::StopDiscovery);
     }
     finish_control_center_slider_drag(cc, dbus, now);
     cc.closing = true;
@@ -11277,6 +11287,11 @@ fn toggle_control_center_with_drawer(
         if let Some(drawer) = initial_drawer {
             let cc = control_center.as_mut().expect("checked is_some_and");
             if cc.view.expanded_drawer() != Some(drawer) {
+                if cc.view.expanded_drawer() == Some(ControlCenterDrawer::Bluetooth)
+                    && dbus.snapshot().bluetooth.discovery_owned
+                {
+                    dbus.send_bluetooth(BluetoothCommand::StopDiscovery);
+                }
                 cc.view.set_expanded(Some(drawer));
                 if drawer == ControlCenterDrawer::Drives {
                     dbus.send_storage(StorageCommand::Refresh);
@@ -23595,7 +23610,18 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         match action {
                                             ControlCenterAction::ToggleDrawer(drawer) => {
                                                 if let Some(cc) = control_center.as_mut() {
+                                                    let prev_drawer = cc.view.expanded_drawer();
                                                     cc.view.toggle_drawer(drawer);
+                                                    if prev_drawer
+                                                        == Some(ControlCenterDrawer::Bluetooth)
+                                                        && cc.view.expanded_drawer()
+                                                            != Some(ControlCenterDrawer::Bluetooth)
+                                                        && dbus.snapshot().bluetooth.discovery_owned
+                                                    {
+                                                        dbus.send_bluetooth(
+                                                            BluetoothCommand::StopDiscovery,
+                                                        );
+                                                    }
                                                     match cc.view.expanded_drawer() {
                                                         Some(ControlCenterDrawer::Wifi) => {
                                                             dbus.send_network(
@@ -23697,6 +23723,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             }
                                             ControlCenterAction::DisconnectBluetooth(path) => {
                                                 dbus.send_bluetooth(BluetoothCommand::Disconnect(
+                                                    path,
+                                                ));
+                                            }
+                                            ControlCenterAction::CancelBluetoothOp(path) => {
+                                                dbus.send_bluetooth(BluetoothCommand::CancelOp(
                                                     path,
                                                 ));
                                             }

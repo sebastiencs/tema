@@ -10,7 +10,7 @@ use taffy::{
 
 use crate::{
     audio::{AudioDevice, AudioState},
-    bluetooth::{BluetoothDevice, BluetoothState},
+    bluetooth::{BluetoothBusyOp, BluetoothDevice, BluetoothState},
     config::{AnimationStyle, BarPosition, Rgba, ShellConfig, ThemeConfig, ThemePreset},
     dbus::DbusSnapshot,
     ddc::DdcSnapshot,
@@ -91,6 +91,7 @@ pub enum ControlCenterAction {
     ToggleBtDiscovery,
     ConnectBluetooth(String),
     DisconnectBluetooth(String),
+    CancelBluetoothOp(String),
     ToggleMute,
     SetVolumePct(u8),
     SelectSink(String),
@@ -250,8 +251,28 @@ impl ControlCenterView {
                 h += 44 + 28 * count + err_h;
             }
             Some(ControlCenterDrawer::Bluetooth) if dbus.bluetooth.available => {
-                let count = dbus.bluetooth.devices.len().min(MAX_BT_DEVICES).max(1) as u32;
-                h += 44 + 28 * count;
+                let count = if !dbus.bluetooth.powered {
+                    1
+                } else {
+                    dbus.bluetooth
+                        .devices
+                        .iter()
+                        .filter(|d| d.paired || d.connected)
+                        .count()
+                        .min(MAX_BT_DEVICES)
+                        .max(1) as u32
+                };
+                let err_h = if dbus
+                    .bluetooth
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|e| !e.is_empty())
+                {
+                    24
+                } else {
+                    0
+                };
+                h += 44 + 28 * count + err_h;
             }
             Some(ControlCenterDrawer::Audio) => {
                 let sinks = audio.sinks.len().min(MAX_AUDIO_SINKS) as u32;
@@ -1996,20 +2017,54 @@ fn build_bluetooth_drawer(
     border_w: f32,
 ) -> UiNode {
     let spinner_glyph = SPINNER_FRAMES[spinner_frame as usize % SPINNER_FRAMES.len()];
-    let scan_label =
-        if bt.discovering { format!("{spinner_glyph} Stop") } else { "Scan".to_string() };
-    let scan_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ToggleBtDiscovery);
+    let can_scan = bt.powered && !(bt.discovering && !bt.discovery_owned);
+    let scan_label = if bt.powered && bt.discovering {
+        format!("{spinner_glyph} Stop")
+    } else {
+        "Scan".to_string()
+    };
+    let scan_hit = can_scan
+        .then(|| alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ToggleBtDiscovery));
     let mut children = vec![build_drawer_header(
         theme,
         "BLUETOOTH DEVICES",
         &scan_label,
-        bt.discovering,
-        Some(scan_hit),
+        bt.powered && bt.discovering,
+        scan_hit,
         s,
         border_w,
     )];
 
+    if let Some(err) = bt.last_error.as_deref().filter(|e| !e.is_empty()) {
+        children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(20.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![text_node(
+                sanitize_and_truncate(err, 42),
+                theme,
+                9.0 * s,
+                false,
+                theme.danger,
+            )]),
+        });
+    }
+
     if !bt.powered {
+        let off_msg = if bt.power_state.is_blocked() {
+            "Bluetooth blocked (rfkill)"
+        } else {
+            "Bluetooth is turned off"
+        };
         children.push(UiNode {
             style: Style {
                 display: Display::Flex,
@@ -2024,7 +2079,7 @@ fn build_bluetooth_drawer(
             background: UiBackground::None,
             hit_id: None,
             content: UiContent::Container(vec![text_node(
-                "Bluetooth is turned off",
+                off_msg,
                 theme,
                 9.5 * s,
                 false,
@@ -2066,7 +2121,16 @@ fn build_bluetooth_drawer(
                     .busy_device
                     .as_ref()
                     .and_then(|(path, op)| (path == &dev.object_path).then_some(*op));
-                let hit_id = if bt.busy_device.is_some() {
+                let hit_id = if matches!(
+                    busy_op,
+                    Some(BluetoothBusyOp::Connecting | BluetoothBusyOp::Pairing)
+                ) {
+                    Some(alloc_hit_id(
+                        next_hit_id,
+                        hit_actions,
+                        ControlCenterAction::CancelBluetoothOp(dev.object_path.clone()),
+                    ))
+                } else if bt.busy_device.is_some() {
                     None
                 } else {
                     let action = if dev.connected {
@@ -2087,9 +2151,17 @@ fn build_bluetooth_drawer(
                     if dev.name.is_empty() { dev.address.as_str() } else { dev.name.as_str() };
                 let left = format!("{prefix}{}", sanitize_and_truncate(display, 22));
                 let right = if let Some(op) = busy_op {
-                    op.label().to_string()
+                    if matches!(op, BluetoothBusyOp::Connecting | BluetoothBusyOp::Pairing) {
+                        format!("{} Cancel", op.label())
+                    } else {
+                        op.label().to_string()
+                    }
                 } else if dev.connected {
-                    "Connected".to_string()
+                    if let Some(pct) = dev.battery_pct {
+                        format!("Connected · {pct}%")
+                    } else {
+                        "Connected".to_string()
+                    }
                 } else {
                     "Paired".to_string()
                 };
@@ -3109,9 +3181,9 @@ mod tests {
     use {
         super::*,
         crate::{
-            battery::BatteryState, bluetooth::BluetoothBusyOp, ddc::DdcDisplay,
-            network::WifiAccessPoint, notifications::NotificationState, storage::RemovableDrive,
-            system::BrightnessState, ui::layout::DrawOp,
+            battery::BatteryState, ddc::DdcDisplay, network::WifiAccessPoint,
+            notifications::NotificationState, storage::RemovableDrive, system::BrightnessState,
+            ui::layout::DrawOp,
         },
     };
 
@@ -4639,6 +4711,7 @@ mod tests {
         let audio = sample_audio();
         let mut dbus = sample_dbus(true, false);
         dbus.bluetooth.discovering = true;
+        dbus.bluetooth.discovery_owned = true;
         dbus.bluetooth.busy_device =
             Some(("/org/bluez/hci0/dev_AA_BB".to_string(), BluetoothBusyOp::Connecting));
         let ddc = DdcSnapshot::default();
@@ -4677,17 +4750,114 @@ mod tests {
             "expected spinner prefix on busy Bluetooth device in {texts:?}"
         );
         assert!(
-            texts.iter().any(|t| t == "Connecting…"),
-            "expected Connecting… label in {texts:?}"
+            texts.iter().any(|t| t == "Connecting… Cancel"),
+            "expected Connecting… Cancel label in {texts:?}"
         );
 
-        // No Bluetooth device row should emit ConnectBluetooth or DisconnectBluetooth while busy.
+        // Only CancelBluetoothOp for the busy device should be emitted; Connect/Disconnect remain disabled.
         assert!(!view.hit_actions.values().any(|a| matches!(
             a,
             ControlCenterAction::ConnectBluetooth(_) | ControlCenterAction::DisconnectBluetooth(_)
         )));
+        let cancel_action =
+            ControlCenterAction::CancelBluetoothOp("/org/bluez/hci0/dev_AA_BB".to_string());
+        let (cancel_x, cancel_y) = hit_center_for(&view, &cancel_action);
+        assert_eq!(view.hit_test(cancel_x, cancel_y), Some(cancel_action));
         let (scan_x, scan_y) = hit_center_for(&view, &ControlCenterAction::ToggleBtDiscovery);
         assert_eq!(view.hit_test(scan_x, scan_y), Some(ControlCenterAction::ToggleBtDiscovery));
+    }
+
+    #[test]
+    fn bluetooth_drawer_height_error_battery_and_cancel_action() {
+        let config = ShellConfig::default();
+        let audio = sample_audio();
+        let mut dbus = sample_dbus(true, false);
+        let ddc = DdcSnapshot::default();
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+        view.set_expanded(Some(ControlCenterDrawer::Bluetooth));
+
+        let phys_w = CC_LOGICAL_W as f32;
+
+        // Connected device battery % and last_error increases preferred_height by 24 px.
+        dbus.bluetooth.devices[0].battery_pct = Some(75);
+        let no_err_h = view.preferred_height(&audio, &dbus, &ddc);
+        let err_msg = "Connection failed: br-connection-page-timeout";
+        dbus.bluetooth.last_error = Some(err_msg.to_string());
+        let with_err_h = view.preferred_height(&audio, &dbus, &ddc);
+        assert_eq!(with_err_h, no_err_h + 24);
+
+        // Busy Pairing device emits CancelBluetoothOp and non-owned discovery disables ToggleBtDiscovery.
+        dbus.bluetooth.discovering = true;
+        dbus.bluetooth.discovery_owned = false;
+        dbus.bluetooth.busy_device =
+            Some(("/org/bluez/hci0/dev_AA_BB".to_string(), BluetoothBusyOp::Pairing));
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, with_err_h as f32, 1.0, &mut text);
+        assert_all_ops_in_bounds(&view, phys_w, with_err_h as f32);
+
+        assert!(!view
+            .hit_actions
+            .values()
+            .any(|a| *a == ControlCenterAction::ToggleBtDiscovery));
+        let cancel_action =
+            ControlCenterAction::CancelBluetoothOp("/org/bluez/hci0/dev_AA_BB".to_string());
+        let (cx, cy) = hit_center_for(&view, &cancel_action);
+        assert_eq!(view.hit_test(cx, cy), Some(cancel_action));
+
+        let mut hit_id = FIRST_BUTTON_HIT_ID;
+        let mut hits = HashMap::new();
+        let drawer = build_bluetooth_drawer(
+            &config.theme,
+            &dbus.bluetooth,
+            0,
+            &mut hit_id,
+            &mut hits,
+            1.0,
+            1.0,
+        );
+        let mut texts = Vec::new();
+        collect_node_texts(&drawer, &mut texts);
+        assert!(texts.iter().any(|t| t == "Connected · 75%"), "missing battery label in {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "Pairing… Cancel"),
+            "missing Pairing… Cancel in {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == &sanitize_and_truncate(err_msg, 42)),
+            "missing error row in {texts:?}"
+        );
+
+        // Powered off + rfkill: preferred_height uses 1 row even with paired devices, shows rfkill notice, disables scan.
+        dbus.bluetooth.powered = false;
+        dbus.bluetooth.power_state = crate::bluetooth::BluetoothPowerState::Blocked;
+        dbus.bluetooth.last_error = None;
+        let off_h = view.preferred_height(&audio, &dbus, &ddc);
+        assert_eq!(off_h, no_err_h - 28 * 2);
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, off_h as f32, 1.0, &mut text);
+        assert_all_ops_in_bounds(&view, phys_w, off_h as f32);
+        assert!(!view
+            .hit_actions
+            .values()
+            .any(|a| *a == ControlCenterAction::ToggleBtDiscovery));
+
+        let off_drawer = build_bluetooth_drawer(
+            &config.theme,
+            &dbus.bluetooth,
+            0,
+            &mut hit_id,
+            &mut hits,
+            1.0,
+            1.0,
+        );
+        let mut off_texts = Vec::new();
+        collect_node_texts(&off_drawer, &mut off_texts);
+        assert!(
+            off_texts.iter().any(|t| t == "Bluetooth blocked (rfkill)"),
+            "missing rfkill notice in {off_texts:?}"
+        );
     }
 
     #[test]

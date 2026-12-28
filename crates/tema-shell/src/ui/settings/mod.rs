@@ -502,6 +502,13 @@ pub enum SettingsAction {
         trusted: bool,
     },
     RemoveBluetooth(String),
+    CancelBluetoothOp(String),
+    SetBluetoothBlocked {
+        path: String,
+        blocked: bool,
+    },
+    SetBluetoothDiscoverable(bool),
+    ClearBluetoothError,
     ConfirmBluetoothPairing {
         request_id: u64,
         pin: Option<String>,
@@ -3856,7 +3863,7 @@ mod tests {
     use crate::{
         audio::AudioDevice,
         battery::{BatteryState, BatteryStatus},
-        bluetooth::{BluetoothBusyOp, BluetoothDevice, BluetoothState},
+        bluetooth::{BluetoothBusyOp, BluetoothDevice, BluetoothPowerState, BluetoothState},
         config::{BarConfig, BarModule},
         network::{WifiAccessPoint, WifiState},
         settings::default_apps::{DefaultAppCandidate, DefaultAppsState},
@@ -5805,6 +5812,7 @@ mod tests {
                     paired: false,
                     trusted: false,
                     connected: false,
+                    has_name: true,
                     battery_pct: None,
                     ..Default::default()
                 },
@@ -5831,6 +5839,8 @@ mod tests {
 
         for target in [
             SettingsAction::ToggleBluetooth(false),
+            SettingsAction::SetBluetoothDiscoverable(true),
+            SettingsAction::ClearBluetoothError,
             SettingsAction::ToggleBluetoothScan,
             SettingsAction::DisconnectBluetooth(
                 "/org/bluez/hci0/dev_11_22_33_44_55_66".to_string(),
@@ -5901,11 +5911,12 @@ mod tests {
                     paired: false,
                     trusted: false,
                     connected: false,
+                    has_name: true,
                     battery_pct: None,
                     ..Default::default()
                 },
             ],
-            busy_device: Some((busy_path, BluetoothBusyOp::Connecting)),
+            busy_device: Some((busy_path.clone(), BluetoothBusyOp::Connecting)),
             ..Default::default()
         };
 
@@ -5957,8 +5968,231 @@ mod tests {
                 "unexpected device action while busy: {action:?}"
             );
         }
+        assert!(hit_center(&view, &SettingsAction::CancelBluetoothOp(busy_path)).is_some());
         assert!(hit_center(&view, &SettingsAction::ToggleBluetooth(false)).is_some());
         assert!(hit_center(&view, &SettingsAction::ToggleBluetoothScan).is_some());
+    }
+
+    #[test]
+    fn bluetooth_page_shows_rfkill_cancel_dismiss_and_filters_unnamed_beacons() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Bluetooth);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let status = SettingsStatus::default();
+
+        // 1. Hardware rfkill blocks the power toggle and displays rfkill status.
+        let bt_rfkill = BluetoothState {
+            available: true,
+            powered: false,
+            power_state: BluetoothPowerState::Blocked,
+            ..Default::default()
+        };
+        let mut dummy_hits = HashMap::new();
+        let mut dummy_id = 1;
+        let rfkill_nodes = bluetooth::build_bluetooth_page(
+            &config.theme,
+            &bt_rfkill,
+            None,
+            1.0,
+            1.0,
+            0,
+            &mut dummy_id,
+            &mut dummy_hits,
+        );
+        let mut rfkill_texts = Vec::new();
+        for n in &rfkill_nodes {
+            collect_texts(n, &mut rfkill_texts);
+        }
+        assert!(
+            rfkill_texts
+                .iter()
+                .any(|t| t == "Blocked by hardware switch (rfkill)"),
+            "expected rfkill subtitle in {rfkill_texts:?}"
+        );
+        assert!(
+            !dummy_hits
+                .values()
+                .any(|a| matches!(a, SettingsAction::ToggleBluetooth(_))),
+            "power toggle should be disabled under rfkill"
+        );
+
+        // 2. Transitioning power_busy disables power & discoverable toggles.
+        let bt_turning_on = BluetoothState {
+            available: true,
+            powered: false,
+            power_state: BluetoothPowerState::Enabling,
+            power_busy: true,
+            ..Default::default()
+        };
+        dummy_hits.clear();
+        let enabling_nodes = bluetooth::build_bluetooth_page(
+            &config.theme,
+            &bt_turning_on,
+            None,
+            1.0,
+            1.0,
+            0,
+            &mut dummy_id,
+            &mut dummy_hits,
+        );
+        let mut enabling_texts = Vec::new();
+        for n in &enabling_nodes {
+            collect_texts(n, &mut enabling_texts);
+        }
+        assert!(enabling_texts.iter().any(|t| t == "Turning on…"));
+        assert!(!dummy_hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::ToggleBluetooth(_))));
+
+        // 3. Powered adapter: unnamed BLE beacon filtered, non-owned discovery disables Stop Scan,
+        //    Dismiss error, Discoverable toggle, Blocked/Unblock, connected-unpaired Trust/Remove,
+        //    and Cancel button on Pairing busy device.
+        let pairing_path = "/org/bluez/hci0/dev_11_11_11_11_11_11".to_string();
+        let blocked_path = "/org/bluez/hci0/dev_22_22_22_22_22_22".to_string();
+        let connected_unpaired_path = "/org/bluez/hci0/dev_33_33_33_33_33_33".to_string();
+        let bt = BluetoothState {
+            available: true,
+            powered: true,
+            power_state: BluetoothPowerState::On,
+            discovering: true,
+            discovery_owned: false,
+            discoverable: false,
+            last_error: Some("Adapter busy".to_string()),
+            busy_device: Some((pairing_path.clone(), BluetoothBusyOp::Pairing)),
+            devices: vec![
+                BluetoothDevice {
+                    object_path: "/org/bluez/hci0/dev_FF_EE_DD_CC_BB_AA".to_string(),
+                    address: "FF:EE:DD:CC:BB:AA".to_string(),
+                    name: "FF-EE-DD-CC-BB-AA".to_string(),
+                    paired: false,
+                    connected: false,
+                    has_name: false,
+                    ..Default::default()
+                },
+                BluetoothDevice {
+                    object_path: pairing_path.clone(),
+                    address: "11:11:11:11:11:11".to_string(),
+                    name: "Mouse".to_string(),
+                    paired: false,
+                    connected: false,
+                    has_name: true,
+                    ..Default::default()
+                },
+                BluetoothDevice {
+                    object_path: blocked_path.clone(),
+                    address: "22:22:22:22:22:22".to_string(),
+                    name: "Blocked Earbuds".to_string(),
+                    paired: true,
+                    blocked: true,
+                    has_name: true,
+                    ..Default::default()
+                },
+                BluetoothDevice {
+                    object_path: connected_unpaired_path.clone(),
+                    address: "33:33:33:33:33:33".to_string(),
+                    name: "Temp Speaker".to_string(),
+                    paired: false,
+                    connected: true,
+                    has_name: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut direct_hits = HashMap::new();
+        let mut next_id = 1;
+        let nodes = bluetooth::build_bluetooth_page(
+            &config.theme,
+            &bt,
+            None,
+            1.0,
+            1.0,
+            1,
+            &mut next_id,
+            &mut direct_hits,
+        );
+        let mut texts = Vec::new();
+        for n in &nodes {
+            collect_texts(n, &mut texts);
+        }
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t == "FF:EE:DD:CC:BB:AA" || t == "FF-EE-DD-CC-BB-AA"),
+            "unnamed BLE beacon should be filtered out: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "Blocked"));
+        assert!(texts.iter().any(|t| t == "Pairing…"));
+
+        let dbus = DbusSnapshot { bluetooth: bt, ..Default::default() };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+
+        assert!(hit_center(&view, &SettingsAction::ClearBluetoothError).is_some());
+        assert!(hit_center(&view, &SettingsAction::SetBluetoothDiscoverable(true)).is_some());
+        assert!(hit_center(&view, &SettingsAction::CancelBluetoothOp(pairing_path)).is_some());
+        assert!(
+            !view
+                .content_hits
+                .values()
+                .any(|a| matches!(a, SettingsAction::ToggleBluetoothScan)),
+            "Stop Scan should be disabled when another client owns discovery"
+        );
+        assert!(
+            !view
+                .content_hits
+                .values()
+                .any(|a| matches!(a, SettingsAction::SetBluetoothBlocked { .. })),
+            "Unblock should be disabled while another device is busy"
+        );
+
+        // Once no device is busy, blocked device emits Unblock and connected-unpaired emits Trust/Remove.
+        let mut bt_idle = dbus.bluetooth.clone();
+        bt_idle.busy_device = None;
+        let dbus_idle = DbusSnapshot { bluetooth: bt_idle, ..Default::default() };
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus_idle,
+            &AudioState::default(),
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+        assert!(hit_center(
+            &view,
+            &SettingsAction::SetBluetoothBlocked { path: blocked_path, blocked: false }
+        )
+        .is_some());
+        assert!(hit_center(
+            &view,
+            &SettingsAction::SetBluetoothTrusted {
+                path: connected_unpaired_path.clone(),
+                trusted: true
+            }
+        )
+        .is_some());
+        assert!(
+            hit_center(&view, &SettingsAction::RemoveBluetooth(connected_unpaired_path)).is_some()
+        );
     }
 
     #[test]

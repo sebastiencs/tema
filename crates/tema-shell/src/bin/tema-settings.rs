@@ -933,6 +933,10 @@ fn apply_shell_action(
         | SettingsAction::PairBluetooth(_)
         | SettingsAction::SetBluetoothTrusted { .. }
         | SettingsAction::RemoveBluetooth(_)
+        | SettingsAction::CancelBluetoothOp(_)
+        | SettingsAction::SetBluetoothBlocked { .. }
+        | SettingsAction::SetBluetoothDiscoverable(_)
+        | SettingsAction::ClearBluetoothError
         | SettingsAction::ConfirmBluetoothPairing { .. }
         | SettingsAction::CancelBluetoothPairing(_)
         | SettingsAction::SetDefaultAudioSink(_)
@@ -1465,6 +1469,10 @@ fn apply_compositor_action(
         | SettingsAction::PairBluetooth(_)
         | SettingsAction::SetBluetoothTrusted { .. }
         | SettingsAction::RemoveBluetooth(_)
+        | SettingsAction::CancelBluetoothOp(_)
+        | SettingsAction::SetBluetoothBlocked { .. }
+        | SettingsAction::SetBluetoothDiscoverable(_)
+        | SettingsAction::ClearBluetoothError
         | SettingsAction::ConfirmBluetoothPairing { .. }
         | SettingsAction::CancelBluetoothPairing(_)
         | SettingsAction::SetDefaultAudioSink(_)
@@ -2301,6 +2309,18 @@ fn handle_bluetooth_action(action: SettingsAction, dbus: &DbusRuntime, window: &
         }
         SettingsAction::RemoveBluetooth(path) => {
             dbus.send_bluetooth(BluetoothCommand::Remove(path));
+        }
+        SettingsAction::CancelBluetoothOp(path) => {
+            dbus.send_bluetooth(BluetoothCommand::CancelOp(path));
+        }
+        SettingsAction::SetBluetoothBlocked { path, blocked } => {
+            dbus.send_bluetooth(BluetoothCommand::SetBlocked { path, blocked });
+        }
+        SettingsAction::SetBluetoothDiscoverable(discoverable) => {
+            dbus.send_bluetooth(BluetoothCommand::SetDiscoverable(discoverable));
+        }
+        SettingsAction::ClearBluetoothError => {
+            dbus.send_bluetooth(BluetoothCommand::ClearError);
         }
         SettingsAction::ConfirmBluetoothPairing { request_id, pin } => {
             dbus.send_bluetooth(BluetoothCommand::RespondPairing {
@@ -3269,7 +3289,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 )
                 || dbus_snap.vpn.warp.state == WarpConnectionState::Connecting))
             || (window.view.active_page() == SettingsPage::Bluetooth
-                && (dbus_snap.bluetooth.discovering || dbus_snap.bluetooth.busy_device.is_some()))
+                && (dbus_snap.bluetooth.discovering
+                    || dbus_snap.bluetooth.busy_device.is_some()
+                    || dbus_snap.bluetooth.power_busy
+                    || dbus_snap.bluetooth.power_state.is_transitioning()))
             || (window.view.active_page() == SettingsPage::Printers
                 && (dbus_snap.printers.busy
                     || dbus_snap.printers.discovering
@@ -3754,6 +3777,12 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                     {
                                         dbus.send_fingerprint(FingerprintCommand::CancelAndRelease);
                                     }
+                                    if prev == SettingsPage::Bluetooth
+                                        && page != SettingsPage::Bluetooth
+                                        && dbus_snap.bluetooth.discovery_owned
+                                    {
+                                        dbus.send_bluetooth(BluetoothCommand::StopDiscovery);
+                                    }
                                     if page == SettingsPage::Wifi {
                                         dbus.send_network(NetworkCommand::Refresh);
                                         dbus.send_vpn(VpnCommand::RefreshAll);
@@ -3872,6 +3901,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::PairBluetooth(_)
                                 | SettingsAction::SetBluetoothTrusted { .. }
                                 | SettingsAction::RemoveBluetooth(_)
+                                | SettingsAction::CancelBluetoothOp(_)
+                                | SettingsAction::SetBluetoothBlocked { .. }
+                                | SettingsAction::SetBluetoothDiscoverable(_)
+                                | SettingsAction::ClearBluetoothError
                                 | SettingsAction::ConfirmBluetoothPairing { .. }
                                 | SettingsAction::CancelBluetoothPairing(_)) => {
                                     handle_bluetooth_action(act, &dbus, &mut window);
