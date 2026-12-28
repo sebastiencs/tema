@@ -152,7 +152,7 @@ pub(crate) enum LayerCommitKind {
     Initial,
     /// A commit attaching a buffer.
     Map,
-    /// A null-buffer commit.
+    /// A null-buffer commit while mapped.
     Unmap,
     /// Any other commit.
     Other,
@@ -295,6 +295,8 @@ pub struct ZwlrLayerSurfaceV1 {
     /// Set when the initial commit is captured (request time).
     initial_commit_requested: bool,
     mapped: bool,
+    /// Set when a map commit is captured and cleared on unmap/close (request time).
+    mapped_requested: bool,
     closed: bool,
     needs_layout_refresh: bool,
     next_configure_serial: u32,
@@ -329,6 +331,7 @@ impl ZwlrLayerSurfaceV1 {
             initial_commit_complete: false,
             initial_commit_requested: false,
             mapped: false,
+            mapped_requested: false,
             closed: false,
             needs_layout_refresh: false,
             next_configure_serial: 1,
@@ -387,6 +390,7 @@ impl ZwlrLayerSurfaceV1 {
     #[cfg(test)]
     pub(crate) fn test_set_mapped(&mut self, mapped: bool) {
         self.mapped = mapped;
+        self.mapped_requested = mapped;
     }
 
     #[cfg(test)]
@@ -429,15 +433,15 @@ impl ZwlrLayerSurfaceV1 {
     }
 
     fn reset_after_unmap(&mut self) {
-        // Keep the configure queue so in-flight configures stay distinguishable
+        // Keep `pending_configures` so in-flight configures stay distinguishable
         // after an unmap/remap cycle. Smithay carries this for clients like waybar.
-        // `pending`, `last_acked` and `committed` are request-time state: the
-        // unmap capture resets them, so this apply-time reset leaves them alone.
-        let pending_configures = std::mem::take(&mut self.pending_configures);
-        self.current = LayerSurfaceState::new(self.initial_layer);
+        // Keep `current` layer properties (size, anchor, margin, layer, exclusive
+        // zone, keyboard interactivity) across unmap/remap, matching wlroots,
+        // Smithay, jay, and Hyprland. `pending`, `last_acked`, `committed`,
+        // `initial_commit_requested`, and `mapped_requested` are request-time state
+        // handled by `take_commit_capture`.
         self.initial_commit_complete = false;
         self.mapped = false;
-        self.pending_configures = pending_configures;
         self.last_sent_configure_size = None;
         self.needs_layout_refresh = true;
     }
@@ -449,6 +453,7 @@ impl ZwlrLayerSurfaceV1 {
         self.initial_commit_complete = false;
         self.initial_commit_requested = false;
         self.mapped = false;
+        self.mapped_requested = false;
         self.pending_configures.clear();
         self.last_acked = None;
         self.last_sent_configure_size = None;
@@ -588,7 +593,7 @@ impl ZwlrLayerSurfaceV1 {
             return None;
         }
 
-        Some(if is_null_buffer_commit {
+        Some(if is_null_buffer_commit && self.mapped_requested {
             LayerCommitKind::Unmap
         } else if has_pending_buffer_attach {
             LayerCommitKind::Map
@@ -607,12 +612,13 @@ impl ZwlrLayerSurfaceV1 {
         merge_pending(&mut self.committed, &pending);
         match kind {
             LayerCommitKind::Initial => self.initial_commit_requested = true,
+            LayerCommitKind::Map => self.mapped_requested = true,
             LayerCommitKind::Unmap => {
                 self.initial_commit_requested = false;
+                self.mapped_requested = false;
                 self.last_acked = None;
-                self.committed = LayerSurfaceState::new(self.initial_layer);
             }
-            LayerCommitKind::Map | LayerCommitKind::Other | LayerCommitKind::Closed => {}
+            LayerCommitKind::Other | LayerCommitKind::Closed => {}
         }
         LayerCommitCapture {
             initial: kind == LayerCommitKind::Initial,
@@ -1856,8 +1862,10 @@ mod tests {
         layer_surface.last_acked = Some(LayerConfigure { serial: 7, width: 800, height: 30 });
         layer_surface.initial_commit_complete = true;
         layer_surface.initial_commit_requested = true;
+        layer_surface.current.desired_width = 10;
+        layer_surface.current.desired_height = 10;
         layer_surface.committed = layer_surface.current;
-        layer_surface.mapped = true;
+        layer_surface.test_set_mapped(true);
 
         layer_surface.reset_after_unmap();
 
@@ -1867,6 +1875,8 @@ mod tests {
         // `last_acked` is request-time state, reset at the unmap capture, not here.
         assert!(layer_surface.last_acked.is_some());
         assert!(!layer_surface.initial_commit_complete);
+        assert_eq!(layer_surface.current.desired_width, 10);
+        assert_eq!(layer_surface.current.desired_height, 10);
     }
 
     #[test]
@@ -1885,7 +1895,7 @@ mod tests {
         });
         layer_surface.initial_commit_complete = true;
         layer_surface.initial_commit_requested = true;
-        layer_surface.mapped = true;
+        layer_surface.test_set_mapped(true);
         layer_surface.current.keyboard_interactivity =
             zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive as u32;
         layer_surface.committed = layer_surface.current;
@@ -1897,6 +1907,7 @@ mod tests {
 
         assert!(layer_surface.closed);
         assert!(!layer_surface.mapped);
+        assert!(!layer_surface.mapped_requested);
         assert!(layer_surface.pending_configures.is_empty());
         assert_eq!(
             layer_surface.keyboard_interactivity(),
@@ -2700,6 +2711,7 @@ mod tests {
         layer_surface.current.desired_width = 10;
         layer_surface.current.desired_height = 10;
         layer_surface.committed = layer_surface.current;
+        layer_surface.test_set_mapped(true);
         layer_surface.last_acked = Some(LayerConfigure { serial: 1, width: 800, height: 30 });
         let client = Client::new_for_tests(ClientId::from_raw(3));
         let mut dispatcher = Dispatcher::default();
@@ -2712,8 +2724,197 @@ mod tests {
 
         assert!(capture.unmap);
         assert!(!layer_surface.initial_commit_requested);
+        assert!(!layer_surface.mapped_requested);
         assert!(layer_surface.last_acked.is_none());
-        assert_eq!(layer_surface.committed, LayerSurfaceState::new(LayerShellLayer::Top));
+        assert_eq!(layer_surface.committed.desired_width, 10);
+        assert_eq!(layer_surface.committed.desired_height, 10);
+    }
+
+    #[test]
+    fn null_buffer_commit_while_unmapped_is_not_an_unmap() {
+        let mut layer_surface = make_test_layer_surface(
+            ZwlrLayerSurfaceV1Id::from(1u32),
+            5,
+            None,
+            LayerShellLayer::Overlay,
+            "osd",
+        );
+        layer_surface.pending.desired_width = Some(260);
+        layer_surface.pending.desired_height = Some(56);
+        layer_surface.pending.anchor = Some(ANCHOR_BOTTOM);
+        let client = Client::new_for_tests(ClientId::from_raw(3));
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        let init_kind = layer_surface
+            .check_commit(&client, &mut client_dispatcher, false, false)
+            .expect("initial commit is valid");
+        assert_eq!(init_kind, LayerCommitKind::Initial);
+        let _ = layer_surface.take_commit_capture(init_kind);
+        assert!(layer_surface.initial_commit_requested);
+        assert!(!layer_surface.mapped_requested);
+
+        let kind_1 = layer_surface
+            .check_commit(&client, &mut client_dispatcher, false, true)
+            .expect("null-buffer commit while unmapped is valid");
+        assert_eq!(kind_1, LayerCommitKind::Other);
+        let capture_1 = layer_surface.take_commit_capture(kind_1);
+        assert!(!capture_1.unmap);
+        assert!(layer_surface.initial_commit_requested);
+        assert!(!layer_surface.mapped_requested);
+        assert_eq!(layer_surface.committed.desired_width, 260);
+        assert_eq!(layer_surface.committed.desired_height, 56);
+        assert_eq!(layer_surface.committed.anchor, ANCHOR_BOTTOM);
+
+        let kind_2 = layer_surface
+            .check_commit(&client, &mut client_dispatcher, false, true)
+            .expect("second null-buffer commit while unmapped is valid");
+        assert_eq!(kind_2, LayerCommitKind::Other);
+        let capture_2 = layer_surface.take_commit_capture(kind_2);
+        assert!(!capture_2.unmap);
+        assert!(layer_surface.initial_commit_requested);
+        drop(client_dispatcher);
+        assert!(!dispatcher.test_has_sent_event(|_| true));
+    }
+
+    #[test]
+    fn unmap_and_remap_preserves_size_and_anchor_across_apply_commit() {
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(3));
+        let mut dispatcher = Dispatcher::default();
+        let mut layer_surface = make_test_layer_surface(
+            ZwlrLayerSurfaceV1Id::from(1u32),
+            5,
+            None,
+            LayerShellLayer::Overlay,
+            "osd",
+        );
+        layer_surface.pending.desired_width = Some(260);
+        layer_surface.pending.desired_height = Some(56);
+        layer_surface.pending.anchor = Some(ANCHOR_BOTTOM);
+        let (layer_resolved, _) = client.insert_object(&mut state, layer_surface);
+
+        // 1. Initial commit -> apply_commit
+        let init_capture = {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            let kind = layer_resolved
+                .rref(&state)
+                .check_commit(&client, &mut client_dispatcher, false, false)
+                .expect("initial commit is valid");
+            assert_eq!(kind, LayerCommitKind::Initial);
+            layer_resolved.ref_mut(&mut state).take_commit_capture(kind)
+        };
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            layer_resolved.apply_commit(
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+                &init_capture,
+            );
+        }
+        assert!(layer_resolved.rref(&state).initial_commit_complete);
+
+        // 2. Ack configure + map commit -> apply_commit
+        layer_resolved.ref_mut(&mut state).last_acked =
+            Some(LayerConfigure { serial: 1, width: 260, height: 56 });
+        let map_capture = {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            let kind = layer_resolved
+                .rref(&state)
+                .check_commit(&client, &mut client_dispatcher, true, false)
+                .expect("map commit is valid");
+            assert_eq!(kind, LayerCommitKind::Map);
+            layer_resolved.ref_mut(&mut state).take_commit_capture(kind)
+        };
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            layer_resolved.apply_commit(
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+                &map_capture,
+            );
+        }
+        assert!(layer_resolved.rref(&state).mapped);
+        assert!(layer_resolved.rref(&state).mapped_requested);
+
+        // 3. Null-buffer unmap commit -> apply_commit
+        let unmap_capture = {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            let kind = layer_resolved
+                .rref(&state)
+                .check_commit(&client, &mut client_dispatcher, false, true)
+                .expect("unmap commit is valid");
+            assert_eq!(kind, LayerCommitKind::Unmap);
+            layer_resolved.ref_mut(&mut state).take_commit_capture(kind)
+        };
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            layer_resolved.apply_commit(
+                &mut client,
+                &mut state,
+                &mut client_dispatcher,
+                &unmap_capture,
+            );
+        }
+        {
+            let layer = layer_resolved.rref(&state);
+            assert!(!layer.mapped);
+            assert!(!layer.mapped_requested);
+            assert!(!layer.initial_commit_complete);
+            assert!(!layer.initial_commit_requested);
+            assert_eq!(layer.current.desired_width, 260);
+            assert_eq!(layer.current.desired_height, 56);
+            assert_eq!(layer.current.anchor, ANCHOR_BOTTOM);
+        }
+
+        // 4. Remap initial commit without re-sending set_size/set_anchor
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            let remap_kind = layer_resolved
+                .rref(&state)
+                .check_commit(&client, &mut client_dispatcher, false, false)
+                .expect("remap initial commit is valid without re-sending size or anchor");
+            assert_eq!(remap_kind, LayerCommitKind::Initial);
+        }
+        assert!(!dispatcher.test_has_sent_event(|_| true));
+    }
+
+    #[test]
+    fn double_null_buffer_commit_after_map_does_not_fail_validation() {
+        let mut layer_surface = make_test_layer_surface(
+            ZwlrLayerSurfaceV1Id::from(1u32),
+            5,
+            None,
+            LayerShellLayer::Overlay,
+            "osd",
+        );
+        layer_surface.initial_commit_complete = true;
+        layer_surface.initial_commit_requested = true;
+        layer_surface.current.desired_width = 260;
+        layer_surface.current.desired_height = 56;
+        layer_surface.current.anchor = ANCHOR_BOTTOM;
+        layer_surface.committed = layer_surface.current;
+        layer_surface.test_set_mapped(true);
+        layer_surface.last_acked = Some(LayerConfigure { serial: 1, width: 260, height: 56 });
+        let client = Client::new_for_tests(ClientId::from_raw(3));
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        let kind_1 = layer_surface
+            .check_commit(&client, &mut client_dispatcher, false, true)
+            .expect("first null-buffer commit unmaps");
+        assert_eq!(kind_1, LayerCommitKind::Unmap);
+        let capture_1 = layer_surface.take_commit_capture(kind_1);
+        assert!(capture_1.unmap);
+
+        let kind_2 = layer_surface
+            .check_commit(&client, &mut client_dispatcher, false, true)
+            .expect("second null-buffer commit succeeds without re-sending size or anchor");
+        assert_eq!(kind_2, LayerCommitKind::Initial);
+        drop(client_dispatcher);
+        assert!(!dispatcher.test_has_sent_event(|_| true));
     }
 
     #[test]
