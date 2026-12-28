@@ -8,7 +8,8 @@ use taffy::{
 use crate::{
     config::ThemeConfig,
     network::{
-        WifiConnectionStage, WifiState, NM_DEVICE_STATE_UNAVAILABLE, NM_DEVICE_STATE_UNMANAGED,
+        VpnBusyOp, VpnConnectionState, WifiConnectionStage, WifiState, WiredDeviceState,
+        NM_DEVICE_STATE_UNAVAILABLE, NM_DEVICE_STATE_UNMANAGED,
     },
     ui::layout::{fade_rgba, HitId, UiBackground, UiContent, UiNode},
     vpn::{
@@ -471,28 +472,34 @@ pub(super) fn build_wifi_page(
     }
 
     if wifi.wired.available {
-        let (wired_status, status_color, status_fill, status_border) = if wifi.wired.connected {
-            ("Connected", theme.highlight, fade_rgba(theme.highlight, 0.18), theme.highlight)
-        } else {
-            (
-                "Disconnected",
-                theme.secondary_text,
-                fade_rgba(theme.text, 0.05),
-                fade_rgba(theme.text, 0.12),
-            )
+        let wired_state =
+            if wifi.wired.connected { WiredDeviceState::Connected } else { wifi.wired.state };
+        let wired_connected = wired_state == WiredDeviceState::Connected;
+        let wired_status = wired_state.label();
+        let (status_color, status_fill, status_border) = match wired_state {
+            WiredDeviceState::Connected => {
+                (theme.highlight, fade_rgba(theme.highlight, 0.18), theme.highlight)
+            }
+            WiredDeviceState::Connecting => (
+                theme.highlight,
+                fade_rgba(theme.highlight, 0.14),
+                fade_rgba(theme.highlight, 0.35),
+            ),
+            WiredDeviceState::Failed => {
+                (theme.danger, fade_rgba(theme.danger, 0.14), fade_rgba(theme.danger, 0.35))
+            }
+            WiredDeviceState::Unavailable
+            | WiredDeviceState::Disconnected
+            | WiredDeviceState::Unmanaged => {
+                (theme.secondary_text, fade_rgba(theme.text, 0.05), fade_rgba(theme.text, 0.12))
+            }
         };
         let mut wired_rows = vec![card_row(
             vec![
                 icon_leading(
-                    icon_badge("\u{f0200}", theme, wifi.wired.connected, s, border_w),
+                    icon_badge("\u{f0200}", theme, wired_connected, s, border_w),
                     growing_column(
-                        vec![text_node(
-                            "Ethernet",
-                            theme,
-                            13.0 * s,
-                            wifi.wired.connected,
-                            theme.text,
-                        )],
+                        vec![text_node("Ethernet", theme, 13.0 * s, wired_connected, theme.text)],
                         0.0,
                     ),
                     s,
@@ -578,7 +585,7 @@ pub(super) fn build_wifi_page(
                         None => format!("{vpn_type} · Connected"),
                     }
                 } else {
-                    format!("{vpn_type} · Disconnected")
+                    format!("{vpn_type} · {}", vpn.state.label())
                 };
                 let left_col = icon_leading(
                     icon_badge("\u{f132}", theme, vpn.active, s, border_w),
@@ -598,8 +605,33 @@ pub(super) fn build_wifi_page(
                         || vpn.active_path.as_deref() == Some(key.as_str()))
                     .then_some(*op)
                 });
-                if let Some(op) = vpn_busy_op {
-                    controls.push(spinner_pill(theme, op.label(), spinner_frame, s, border_w));
+                let is_connecting =
+                    vpn.state.is_connecting() || matches!(vpn_busy_op, Some(VpnBusyOp::Connecting));
+                let is_disconnecting = vpn.state == VpnConnectionState::Deactivating
+                    || matches!(vpn_busy_op, Some(VpnBusyOp::Disconnecting));
+
+                if is_connecting {
+                    let stage_label =
+                        if vpn.state.is_connecting() { vpn.state.label() } else { "Connecting…" };
+                    controls.push(spinner_pill(theme, stage_label, spinner_frame, s, border_w));
+                    controls.push(ghost_button(
+                        theme,
+                        "Cancel",
+                        false,
+                        Some(SettingsAction::CancelVpnConnect(vpn.connection_path.clone())),
+                        hovered,
+                        s,
+                        next_hit_id,
+                        hits,
+                    ));
+                } else if is_disconnecting {
+                    controls.push(spinner_pill(
+                        theme,
+                        "Disconnecting…",
+                        spinner_frame,
+                        s,
+                        border_w,
+                    ));
                 } else if let (true, Some(active_path)) = (vpn.active, vpn.active_path.as_ref()) {
                     controls.push(status_pill(
                         theme,
@@ -692,6 +724,17 @@ pub(super) fn build_wifi_page(
 
                 vpn_rows.push(card_row(vec![left_col, controls_row(controls, s)], s));
             }
+        }
+        if let Some(err) = wifi.vpn_last_error.as_deref().filter(|v| !v.is_empty()) {
+            vpn_rows.push(vpn_error_row(
+                theme,
+                err,
+                SettingsAction::ClearVpnError,
+                hovered,
+                s,
+                next_hit_id,
+                hits,
+            ));
         }
         let import_btn = ghost_button(
             theme,

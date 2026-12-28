@@ -460,6 +460,8 @@ pub enum SettingsAction {
     ForgetWifi(String),
     ConnectVpn(String),
     DisconnectVpn(String),
+    CancelVpnConnect(String),
+    ClearVpnError,
     OpenImportVpnModal,
     SetImportVpnKind(VpnImportKind),
     SubmitImportVpn,
@@ -11288,6 +11290,242 @@ mod tests {
                 .any(|a| matches!(a, SettingsAction::DisconnectVpn(_))),
             "DisconnectVpn should be replaced by spinner_pill while disconnecting: {disc_hits:?}"
         );
+    }
+
+    #[test]
+    fn nm_vpn_shows_connecting_stage_cancel_and_vpn_error_dismiss() {
+        use crate::network::{VpnConnection, VpnConnectionState};
+
+        let config = ShellConfig::default();
+        let conn_path = "/org/freedesktop/NetworkManager/Settings/42".to_string();
+
+        for (stage, expected_label, expected_sub) in [
+            (VpnConnectionState::Prepare, "Preparing…", "OpenVPN · Preparing…"),
+            (VpnConnectionState::NeedAuth, "Authenticating…", "OpenVPN · Authenticating…"),
+            (VpnConnectionState::Connect, "Connecting…", "OpenVPN · Connecting…"),
+            (VpnConnectionState::IpConfigGet, "Getting IP…", "OpenVPN · Getting IP…"),
+        ] {
+            let wifi = WifiState {
+                nm_available: true,
+                vpns: vec![VpnConnection {
+                    name: "Corp VPN".to_string(),
+                    uuid: "uuid-corp".to_string(),
+                    active: false,
+                    state: stage,
+                    connection_path: conn_path.clone(),
+                    active_path: Some(
+                        "/org/freedesktop/NetworkManager/ActiveConnection/7".to_string(),
+                    ),
+                    vpn_type: "OpenVPN".to_string(),
+                    autoconnect: false,
+                    ipv4: None,
+                }],
+                vpn_last_error: Some("VPN credentials required (no secrets)".to_string()),
+                ..Default::default()
+            };
+
+            let mut hits = HashMap::new();
+            let mut next_hit_id = 1;
+            let nodes = wifi::build_wifi_page(
+                &config.theme,
+                &wifi,
+                &crate::vpn::VpnServicesState::default(),
+                None,
+                1.0,
+                1.0,
+                None,
+                0,
+                None,
+                false,
+                &mut next_hit_id,
+                &mut hits,
+            );
+            let mut labels = Vec::new();
+            for node in &nodes {
+                collect_texts(node, &mut labels);
+            }
+            assert!(
+                labels.iter().any(|t| t == expected_label),
+                "missing stage pill {expected_label:?}: {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|t| t == expected_sub),
+                "missing stage subtitle {expected_sub:?}: {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|t| t == "Cancel"),
+                "missing Cancel button for connecting stage {stage:?}: {labels:?}"
+            );
+            assert!(
+                labels
+                    .iter()
+                    .any(|t| t == "VPN credentials required (no secrets)"),
+                "missing vpn_last_error text: {labels:?}"
+            );
+            assert!(labels.iter().any(|t| t == "Dismiss"), "missing Dismiss button: {labels:?}");
+            assert!(
+                hits.values()
+                    .any(|a| *a == SettingsAction::CancelVpnConnect(conn_path.clone())),
+                "missing CancelVpnConnect hit: {hits:?}"
+            );
+            assert!(
+                hits.values().any(|a| *a == SettingsAction::ClearVpnError),
+                "missing ClearVpnError hit: {hits:?}"
+            );
+            assert!(
+                !hits.values().any(|a| matches!(
+                    a,
+                    SettingsAction::ConnectVpn(_) | SettingsAction::DisconnectVpn(_)
+                )),
+                "Connect/Disconnect must not appear while connecting: {hits:?}"
+            );
+        }
+
+        // Deactivating state (without busy_vpn) renders Disconnecting… spinner and no Cancel button.
+        let deactivating_wifi = WifiState {
+            nm_available: true,
+            vpns: vec![VpnConnection {
+                name: "Corp VPN".to_string(),
+                uuid: "uuid-corp".to_string(),
+                active: false,
+                state: VpnConnectionState::Deactivating,
+                connection_path: conn_path.clone(),
+                active_path: Some("/org/freedesktop/NetworkManager/ActiveConnection/7".to_string()),
+                vpn_type: "OpenVPN".to_string(),
+                autoconnect: false,
+                ipv4: None,
+            }],
+            ..Default::default()
+        };
+        let mut deact_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let deact_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &deactivating_wifi,
+            &crate::vpn::VpnServicesState::default(),
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            false,
+            &mut next_hit_id,
+            &mut deact_hits,
+        );
+        let mut deact_labels = Vec::new();
+        for node in &deact_nodes {
+            collect_texts(node, &mut deact_labels);
+        }
+        assert!(deact_labels.iter().any(|t| t == "Disconnecting…"), "{deact_labels:?}");
+        assert!(deact_labels.iter().any(|t| t == "OpenVPN · Disconnecting…"), "{deact_labels:?}");
+        assert!(
+            !deact_hits.values().any(|a| matches!(
+                a,
+                SettingsAction::CancelVpnConnect(_)
+                    | SettingsAction::ConnectVpn(_)
+                    | SettingsAction::DisconnectVpn(_)
+            )),
+            "{deact_hits:?}"
+        );
+
+        // Failed state renders Failed subtitle and Connect button.
+        let failed_wifi = WifiState {
+            nm_available: true,
+            vpns: vec![VpnConnection {
+                name: "Corp VPN".to_string(),
+                uuid: "uuid-corp".to_string(),
+                active: false,
+                state: VpnConnectionState::Failed,
+                connection_path: conn_path.clone(),
+                active_path: None,
+                vpn_type: "OpenVPN".to_string(),
+                autoconnect: false,
+                ipv4: None,
+            }],
+            ..Default::default()
+        };
+        let mut fail_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let fail_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &failed_wifi,
+            &crate::vpn::VpnServicesState::default(),
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            false,
+            &mut next_hit_id,
+            &mut fail_hits,
+        );
+        let mut fail_labels = Vec::new();
+        for node in &fail_nodes {
+            collect_texts(node, &mut fail_labels);
+        }
+        assert!(fail_labels.iter().any(|t| t == "OpenVPN · Failed"), "{fail_labels:?}");
+        assert!(
+            fail_hits
+                .values()
+                .any(|a| *a == SettingsAction::ConnectVpn(conn_path.clone())),
+            "{fail_hits:?}"
+        );
+    }
+
+    #[test]
+    fn wired_card_renders_no_cable_and_connecting_states() {
+        use crate::network::{WiredDeviceState, WiredState};
+
+        let config = ShellConfig::default();
+        for (state, expected_label) in [
+            (WiredDeviceState::Unavailable, "No Cable"),
+            (WiredDeviceState::Connecting, "Connecting…"),
+            (WiredDeviceState::Connected, "Connected"),
+            (WiredDeviceState::Failed, "Failed"),
+            (WiredDeviceState::Disconnected, "Disconnected"),
+            (WiredDeviceState::Unmanaged, "Unmanaged"),
+        ] {
+            let wifi = WifiState {
+                wired: WiredState {
+                    available: true,
+                    connected: state == WiredDeviceState::Connected,
+                    state,
+                    device_name: Some("enp4s0".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut hits = HashMap::new();
+            let mut next_hit_id = 1;
+            let nodes = wifi::build_wifi_page(
+                &config.theme,
+                &wifi,
+                &crate::vpn::VpnServicesState::default(),
+                None,
+                1.0,
+                1.0,
+                None,
+                0,
+                None,
+                false,
+                &mut next_hit_id,
+                &mut hits,
+            );
+            let mut labels = Vec::new();
+            for node in &nodes {
+                collect_texts(node, &mut labels);
+            }
+            assert!(
+                labels.iter().any(|t| t == "Wired Ethernet"),
+                "missing Wired Ethernet header for {state:?}: {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|t| t == expected_label),
+                "missing status pill {expected_label:?} for {state:?}: {labels:?}"
+            );
+        }
     }
 
     #[test]
