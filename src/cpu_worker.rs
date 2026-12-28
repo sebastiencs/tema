@@ -16,8 +16,6 @@ use crate::{
     wayland_objects::wl_shm_pool::ShmReadBacking,
 };
 
-const MAX_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
-
 /// Unique non-zero identifier for one submitted `CpuWorker` job.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub(crate) struct CpuJobId(u64);
@@ -410,8 +408,6 @@ fn signal_eventfd(fd: RawFd) {
 }
 
 fn worker_main(shared: Arc<Shared>) {
-    let mut scratch = Vec::new();
-
     loop {
         let queued = {
             let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -447,12 +443,7 @@ fn worker_main(shared: Arc<Shared>) {
             }
         }
 
-        let outcome = execute_shm_copy(&queued.job, &queued.cancelled, &mut scratch);
-
-        if scratch.capacity() > MAX_SCRATCH_BYTES {
-            scratch.clear();
-            scratch.shrink_to_fit();
-        }
+        let outcome = execute_shm_copy(&queued.job, &queued.cancelled);
 
         {
             let mut completions = shared.completions.lock().unwrap_or_else(|e| e.into_inner());
@@ -473,11 +464,7 @@ fn worker_main(shared: Arc<Shared>) {
     }
 }
 
-fn execute_shm_copy(
-    job: &ShmCopyJob,
-    cancelled: &AtomicBool,
-    scratch: &mut Vec<u8>,
-) -> CpuJobOutcome {
+fn execute_shm_copy(job: &ShmCopyJob, cancelled: &AtomicBool) -> CpuJobOutcome {
     if cancelled.load(Ordering::Acquire) {
         return CpuJobOutcome::Cancelled;
     }
@@ -497,83 +484,39 @@ fn execute_shm_copy(
         return CpuJobOutcome::Completed;
     }
 
-    match &job.backing {
+    let (src, unsealed_mapping) = match &job.backing {
         ShmReadBacking::Sealed { mapping, offset, length } => {
-            let src = mapping.bytes_at(*offset, *length);
-            let dst = unsafe { std::slice::from_raw_parts_mut(job.dst.ptr, job.dst.len) };
-            for rect in &clamped {
-                if cancelled.load(Ordering::Acquire) {
-                    return CpuJobOutcome::Cancelled;
-                }
-                let rx = rect.x as usize;
-                let ry = rect.y as usize;
-                let rw = rect.width as usize;
-                let rh = rect.height as usize;
-                let copy_bytes = rw * job.bpp;
-                let x_byte = rx * job.bpp;
-                for row in ry..(ry + rh) {
-                    let src_off = row * job.src_stride + x_byte;
-                    let dst_off = row * job.dst.stride + x_byte;
-                    dst[dst_off..dst_off + copy_bytes]
-                        .copy_from_slice(&src[src_off..src_off + copy_bytes]);
-                }
-            }
-            CpuJobOutcome::Completed
+            (mapping.bytes_at(*offset, *length), None)
         }
-        ShmReadBacking::Fd { fd, offset, length: _ } => {
-            let mut min_byte = usize::MAX;
-            let mut max_byte = 0usize;
-            for rect in &clamped {
-                let rx = rect.x as usize;
-                let ry = rect.y as usize;
-                let rw = rect.width as usize;
-                let rh = rect.height as usize;
-                let start = ry * job.src_stride + rx * job.bpp;
-                let end = (ry + rh - 1) * job.src_stride + (rx + rw) * job.bpp;
-                min_byte = min_byte.min(start);
-                max_byte = max_byte.max(end);
-            }
-            let span = max_byte - min_byte;
+        ShmReadBacking::Unsealed { mapping, offset, length } => {
+            (mapping.bytes_at(*offset, *length), Some(mapping))
+        }
+    };
+    if unsealed_mapping.is_some_and(|m| m.faulted()) {
+        return CpuJobOutcome::Failed(ShmCopyError::Truncated);
+    }
 
-            let Some(file_offset) = offset.checked_add(min_byte) else {
-                return CpuJobOutcome::Failed(ShmCopyError::InvalidGeometry);
-            };
-            let Some(file_end) = file_offset.checked_add(span) else {
-                return CpuJobOutcome::Failed(ShmCopyError::InvalidGeometry);
-            };
-            if libc::off_t::try_from(file_offset).is_err()
-                || libc::off_t::try_from(file_end).is_err()
-            {
-                return CpuJobOutcome::Failed(ShmCopyError::InvalidGeometry);
-            }
-
-            scratch.resize(span, 0);
-            if let Err(err) = pread_exact(fd.as_raw_fd(), file_offset, &mut scratch[..span]) {
-                return CpuJobOutcome::Failed(err);
-            }
-
-            if cancelled.load(Ordering::Acquire) {
-                return CpuJobOutcome::Cancelled;
-            }
-
-            let dst = unsafe { std::slice::from_raw_parts_mut(job.dst.ptr, job.dst.len) };
-            for rect in &clamped {
-                let rx = rect.x as usize;
-                let ry = rect.y as usize;
-                let rw = rect.width as usize;
-                let rh = rect.height as usize;
-                let copy_bytes = rw * job.bpp;
-                let x_byte = rx * job.bpp;
-                for row in ry..(ry + rh) {
-                    let scratch_off = (row * job.src_stride + x_byte) - min_byte;
-                    let dst_off = row * job.dst.stride + x_byte;
-                    dst[dst_off..dst_off + copy_bytes]
-                        .copy_from_slice(&scratch[scratch_off..scratch_off + copy_bytes]);
-                }
-            }
-            CpuJobOutcome::Completed
+    let dst = unsafe { std::slice::from_raw_parts_mut(job.dst.ptr, job.dst.len) };
+    for rect in &clamped {
+        if cancelled.load(Ordering::Acquire) {
+            return CpuJobOutcome::Cancelled;
+        }
+        let rx = rect.x as usize;
+        let ry = rect.y as usize;
+        let rw = rect.width as usize;
+        let rh = rect.height as usize;
+        let copy_bytes = rw * job.bpp;
+        let x_byte = rx * job.bpp;
+        for row in ry..(ry + rh) {
+            let src_off = row * job.src_stride + x_byte;
+            let dst_off = row * job.dst.stride + x_byte;
+            dst[dst_off..dst_off + copy_bytes].copy_from_slice(&src[src_off..src_off + copy_bytes]);
+        }
+        if unsealed_mapping.is_some_and(|m| m.faulted()) {
+            return CpuJobOutcome::Failed(ShmCopyError::Truncated);
         }
     }
+    CpuJobOutcome::Completed
 }
 
 fn validate_geometry(job: &ShmCopyJob) -> Option<(i32, i32)> {
@@ -595,31 +538,6 @@ fn validate_geometry(job: &ShmCopyJob) -> Option<(i32, i32)> {
         return None;
     }
     Some((width_i32, height_i32))
-}
-
-fn pread_exact(fd: RawFd, mut file_offset: usize, mut buf: &mut [u8]) -> Result<(), ShmCopyError> {
-    while !buf.is_empty() {
-        let Ok(off) = libc::off_t::try_from(file_offset) else {
-            return Err(ShmCopyError::InvalidGeometry);
-        };
-        let n = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len(), off) };
-        if n > 0 {
-            let n = n as usize;
-            buf = &mut buf[n..];
-            file_offset += n;
-        } else if n == 0 {
-            return Err(ShmCopyError::Truncated);
-        } else {
-            let errno = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO);
-            if errno == libc::EINTR {
-                continue;
-            }
-            return Err(ShmCopyError::Io(errno));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -827,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn unsealed_fd_pread_full_and_partial_rect_copy() {
+    fn unsealed_mmap_full_and_partial_rect_copy() {
         let width = 8;
         let height = 6;
         let bpp = 4;
@@ -838,7 +756,7 @@ mod tests {
         let src_bytes = make_pattern_pool(pool_offset, width, height, src_stride, bpp);
         let (_fd, shm) = create_memfd(&src_bytes, false);
         let backing = shm.read_backing(pool_offset, src_stride * height);
-        assert!(matches!(backing, ShmReadBacking::Fd { .. }));
+        assert!(matches!(backing, ShmReadBacking::Unsealed { .. }));
         drop(shm);
 
         let worker = CpuWorker::new(2).unwrap();
@@ -917,7 +835,7 @@ mod tests {
     }
 
     #[test]
-    fn truncated_unsealed_fd_returns_truncated_error_without_sigbus() {
+    fn truncated_unsealed_mmap_returns_truncated_error_without_sigbus() {
         let width = 16;
         let height = 8;
         let bpp = 4;
@@ -928,7 +846,7 @@ mod tests {
         drop(shm);
 
         // Shrink underlying file before the worker reads it.
-        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), (stride * 2) as libc::off_t) }, 0);
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 0) }, 0);
 
         let worker = CpuWorker::new(1).unwrap();
         let mut dst = vec![0u8; stride * height];
@@ -952,6 +870,143 @@ mod tests {
                 outcome: CpuJobOutcome::Failed(ShmCopyError::Truncated),
             }]
         );
+    }
+
+    #[test]
+    fn unsealed_mapping_stays_mapped_and_registered_until_worker_drops_it() {
+        let width = 8;
+        let height = 4;
+        let bpp = 4;
+        let stride = width * bpp;
+        let pool_offset = 64;
+        let src_bytes = make_pattern_pool(pool_offset, width, height, stride, bpp);
+        let (_fd, shm) = create_memfd(&src_bytes, false);
+        let backing = shm.read_backing(pool_offset, stride * height);
+        let weak = match &backing {
+            ShmReadBacking::Unsealed { mapping, .. } => Arc::downgrade(mapping),
+            ShmReadBacking::Sealed { .. } => unreachable!("expected Unsealed backing"),
+        };
+        drop(shm);
+        assert_eq!(weak.strong_count(), 1);
+
+        let worker = CpuWorker::new(1).unwrap();
+        let gate_entered = Arc::new(Barrier::new(2));
+        let gate_release = Arc::new(Barrier::new(2));
+        let entered_clone = Arc::clone(&gate_entered);
+        let release_clone = Arc::clone(&gate_release);
+        *worker.shared.test_before_execute.lock().unwrap() = Some(Arc::new(move |_job_id| {
+            entered_clone.wait();
+            release_clone.wait();
+        }));
+
+        let mut dst = vec![0u8; stride * height];
+        let handle = worker.submit(ShmCopyJob {
+            tag: 42,
+            backing,
+            width,
+            height,
+            src_stride: stride,
+            bpp,
+            dst: unsafe { RawDstSlice::new(dst.as_mut_ptr(), dst.len(), stride) },
+            rects: vec![RectI { x: 0, y: 0, width: width as i32, height: height as i32 }],
+        });
+
+        gate_entered.wait();
+        assert_eq!(weak.strong_count(), 1);
+        gate_release.wait();
+
+        assert_eq!(
+            wait_for_completions(&worker, 1),
+            vec![CpuJobCompletion { id: handle.id(), tag: 42, outcome: CpuJobOutcome::Completed }]
+        );
+        assert_eq!(dst, src_bytes[pool_offset..pool_offset + stride * height]);
+
+        drop(worker);
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn concurrent_workers_faulting_on_same_truncated_unsealed_pool_all_report_truncated() {
+        let width = 16;
+        let height = 128;
+        let bpp = 4;
+        let stride = width * bpp;
+        let pool_bytes = stride * height;
+        assert_eq!(pool_bytes, 8192);
+        let src_bytes = vec![0x55u8; pool_bytes];
+        let (fd, shm) = create_memfd(&src_bytes, false);
+        let backing = shm.read_backing(0, pool_bytes);
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 0) }, 0);
+
+        let worker = CpuWorker::new(4).unwrap();
+        let sync_start = Arc::new(Barrier::new(4));
+        *worker.shared.test_before_execute.lock().unwrap() = Some(Arc::new(move |_job_id| {
+            sync_start.wait();
+        }));
+
+        let mut dsts = vec![vec![0u8; pool_bytes]; 4];
+        let mut handles = Vec::with_capacity(4);
+        for (i, dst) in dsts.iter_mut().enumerate() {
+            handles.push(worker.submit(ShmCopyJob {
+                tag: 100 + i as u64,
+                backing: backing.clone(),
+                width,
+                height,
+                src_stride: stride,
+                bpp,
+                dst: unsafe { RawDstSlice::new(dst.as_mut_ptr(), dst.len(), stride) },
+                rects: vec![RectI { x: 0, y: 0, width: width as i32, height: height as i32 }],
+            }));
+        }
+
+        let completions = wait_for_completions(&worker, 4);
+        assert_eq!(completions.len(), 4);
+        for handle in &handles {
+            let completion = completions
+                .iter()
+                .find(|c| c.id == handle.id())
+                .expect("missing completion for submitted job");
+            assert_eq!(completion.outcome, CpuJobOutcome::Failed(ShmCopyError::Truncated));
+        }
+        assert!(shm.faulted());
+    }
+
+    #[test]
+    fn already_faulted_unsealed_mapping_short_circuits_with_truncated() {
+        let width = 8;
+        let height = 4;
+        let bpp = 4;
+        let stride = width * bpp;
+        let src_bytes = vec![0x55u8; 4096];
+        let (fd, shm) = create_memfd(&src_bytes, false);
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 0) }, 0);
+
+        assert_eq!(shm.bytes_at(0, 4), &[0u8; 4]);
+        assert!(shm.faulted());
+
+        let backing = shm.read_backing(0, stride * height);
+        let worker = CpuWorker::new(1).unwrap();
+        let mut dst = vec![0xCCu8; stride * height];
+        let handle = worker.submit(ShmCopyJob {
+            tag: 77,
+            backing,
+            width,
+            height,
+            src_stride: stride,
+            bpp,
+            dst: unsafe { RawDstSlice::new(dst.as_mut_ptr(), dst.len(), stride) },
+            rects: vec![RectI { x: 0, y: 0, width: width as i32, height: height as i32 }],
+        });
+
+        assert_eq!(
+            wait_for_completions(&worker, 1),
+            vec![CpuJobCompletion {
+                id: handle.id(),
+                tag: 77,
+                outcome: CpuJobOutcome::Failed(ShmCopyError::Truncated),
+            }]
+        );
+        assert!(dst.iter().all(|&b| b == 0xCC));
     }
 
     #[test]
@@ -1155,7 +1210,7 @@ mod tests {
         let backing = shm.read_backing(0, stride * height);
         let weak_mapping = match &backing {
             ShmReadBacking::Sealed { mapping, .. } => Arc::downgrade(mapping),
-            ShmReadBacking::Fd { .. } => unreachable!(),
+            ShmReadBacking::Unsealed { .. } => unreachable!(),
         };
 
         let worker = CpuWorker::new(2).unwrap();

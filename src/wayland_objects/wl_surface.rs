@@ -13513,9 +13513,8 @@ mod tests {
                     mock::MockRenderer, AsyncShmDamage, AsyncShmPending, AsyncShmStep,
                     AsyncShmUploadRequest, ShmTextureKey,
                 },
-                wayland_objects::wl_shm_pool::ShmReadBacking,
             },
-            std::{fs::File, os::fd::OwnedFd, sync::Arc},
+            std::{fs::File, os::fd::OwnedFd},
         };
 
         let mut state = state_for_tests();
@@ -13537,12 +13536,12 @@ mod tests {
         }));
         state.test_async_shm_renderers.insert(drm_id, renderer);
 
-        let dummy_fd = || Arc::new(OwnedFd::from(File::open("/dev/null").expect("open /dev/null")));
         let make_req = |key| AsyncShmUploadRequest {
             key,
             tag: crate::async_shm::drm_cpu_tag(drm_id),
             desc: ShmReadDesc {
-                backing: ShmReadBacking::Fd { fd: dummy_fd(), offset: 0, length: 4 },
+                backing: crate::wayland_objects::wl_shm_pool::shared_memory_from_bytes(&[0u8; 4])
+                    .read_backing(0, 4),
                 width: 1,
                 height: 1,
                 stride: 4,

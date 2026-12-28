@@ -504,7 +504,7 @@ impl<T: AsyncShmTarget> AmdAsyncShmState<T> {
 mod tests {
     use {
         super::*,
-        crate::{buffer_content::ShmReadDesc, wayland_objects::wl_shm_pool::ShmReadBacking},
+        crate::buffer_content::ShmReadDesc,
         std::{
             cell::{Cell, RefCell, UnsafeCell},
             os::fd::{AsFd, FromRawFd},
@@ -575,11 +575,11 @@ mod tests {
             key,
             tag: 42,
             desc: ShmReadDesc {
-                backing: ShmReadBacking::Fd {
-                    fd: Arc::new(dummy_fd()),
-                    offset: 0,
-                    length: stride * height,
-                },
+                backing: crate::wayland_objects::wl_shm_pool::shared_memory_from_bytes(&vec![
+                    0u8;
+                    stride * height
+                ])
+                .read_backing(0, stride * height),
                 width,
                 height,
                 stride,

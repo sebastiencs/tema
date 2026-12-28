@@ -618,7 +618,7 @@ fn collect_sources(dir: &Path, files: &mut Vec<PathBuf>) {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs::File, os::fd::OwnedFd, sync::Arc};
+    use std::{fs::File, os::fd::OwnedFd};
 
     use {
         super::*,
@@ -626,17 +626,16 @@ mod tests {
             buffer_content::ShmReadDesc,
             cpu_worker::ShmCopyError,
             render::{AsyncShmDamage, AsyncShmError, AsyncShmPending},
-            wayland_objects::wl_shm_pool::ShmReadBacking,
         },
     };
 
     fn dummy_request(key: ShmTextureKey) -> AsyncShmUploadRequest {
-        let fd = Arc::new(OwnedFd::from(File::open("/dev/null").expect("dev null")));
         AsyncShmUploadRequest {
             key,
             tag: 42,
             desc: ShmReadDesc {
-                backing: ShmReadBacking::Fd { fd, offset: 0, length: 4 },
+                backing: crate::wayland_objects::wl_shm_pool::shared_memory_from_bytes(&[0u8; 4])
+                    .read_backing(0, 4),
                 width: 1,
                 height: 1,
                 stride: 4,
