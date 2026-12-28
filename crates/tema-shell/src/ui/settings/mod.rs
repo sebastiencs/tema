@@ -4957,6 +4957,7 @@ mod tests {
                     secured: true,
                     active: true,
                     saved: true,
+                    ..Default::default()
                 },
                 WifiAccessPoint {
                     ssid: "Cafe".to_string(),
@@ -4964,6 +4965,7 @@ mod tests {
                     secured: true,
                     active: false,
                     saved: true,
+                    ..Default::default()
                 },
                 WifiAccessPoint {
                     ssid: "CorpNet".to_string(),
@@ -4971,6 +4973,7 @@ mod tests {
                     secured: true,
                     active: false,
                     saved: false,
+                    ..Default::default()
                 },
             ],
             last_error: Some("Previous auth warning".to_string()),
@@ -8388,6 +8391,7 @@ mod tests {
                 secured: true,
                 active: i == 0,
                 saved: i == 0,
+                ..Default::default()
             })
             .collect();
 
@@ -8556,6 +8560,7 @@ mod tests {
             secured: true,
             active: false,
             saved: false,
+            ..Default::default()
         }];
         let mut wifi_one = SettingsView::new();
         wifi_one.set_active_page(SettingsPage::Wifi);
@@ -8614,6 +8619,7 @@ mod tests {
                 secured: true,
                 active: i == 0,
                 saved: i == 0,
+                ..Default::default()
             })
             .collect();
 

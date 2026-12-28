@@ -3132,6 +3132,7 @@ mod tests {
                         secured: true,
                         active: true,
                         saved: false,
+                        ..Default::default()
                     },
                     WifiAccessPoint {
                         ssid: "Home5G".to_string(),
@@ -3139,6 +3140,7 @@ mod tests {
                         secured: true,
                         active: false,
                         saved: false,
+                        ..Default::default()
                     },
                     WifiAccessPoint {
                         ssid: "GuestOpen".to_string(),
@@ -3146,6 +3148,7 @@ mod tests {
                         secured: false,
                         active: false,
                         saved: false,
+                        ..Default::default()
                     },
                     WifiAccessPoint {
                         ssid: "OverflowNet".to_string(),
@@ -3153,6 +3156,7 @@ mod tests {
                         secured: true,
                         active: false,
                         saved: false,
+                        ..Default::default()
                     },
                 ],
                 last_error: None,

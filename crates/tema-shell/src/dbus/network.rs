@@ -410,6 +410,7 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
                 wired,
                 vpns,
                 busy_vpn: None,
+                ..Default::default()
             },
             0,
         );
@@ -433,6 +434,7 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
                 wired,
                 vpns,
                 busy_vpn: None,
+                ..Default::default()
             },
             0,
         );
@@ -523,7 +525,14 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
             active_ssid = Some(ssid.clone());
         }
         let saved = saved_ssids.binary_search(&ssid).is_ok();
-        raw_aps.push(WifiAccessPoint { ssid, strength, secured, active, saved });
+        raw_aps.push(WifiAccessPoint {
+            ssid,
+            strength,
+            secured,
+            active,
+            saved,
+            ..Default::default()
+        });
     }
 
     let active_details = if active_ssid.is_some() {
@@ -553,6 +562,7 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
             wired,
             vpns,
             busy_vpn: None,
+            ..Default::default()
         },
         wifi_dev_state,
     )
