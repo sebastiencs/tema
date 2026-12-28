@@ -9,8 +9,8 @@ use crate::{
     about::SystemAboutInfo,
     audio::AudioState,
     config::{
-        AnimationStyle, BarPosition, LauncherLayout, ShellConfig, SwitcherAnimation, SwitcherStyle,
-        ThemePreset, WallpaperMode,
+        AnimationStyle, BarPosition, BarWorkspacesPosition, LauncherLayout, ShellConfig,
+        SwitcherAnimation, SwitcherStyle, ThemePreset, WallpaperMode,
     },
     dbus::DbusSnapshot,
     ddc::DdcSnapshot,
@@ -402,6 +402,35 @@ pub(super) fn build_page_content_with_options(
                 s,
             );
 
+            let ws_pos = config.bar.workspaces_position();
+            let ws_pos_pills = segmented_pills(
+                theme,
+                &[
+                    (
+                        "Left",
+                        ws_pos == BarWorkspacesPosition::Left,
+                        SettingsAction::SetBarWorkspacesPosition(BarWorkspacesPosition::Left),
+                    ),
+                    (
+                        "Center",
+                        ws_pos == BarWorkspacesPosition::Center,
+                        SettingsAction::SetBarWorkspacesPosition(BarWorkspacesPosition::Center),
+                    ),
+                ],
+                hovered,
+                s,
+                border_w,
+                &mut next_hit_id,
+                hits,
+            );
+            let workspaces_pos_row = row_with_control(
+                theme,
+                "Workspaces",
+                Some("Horizontal placement of the workspace strip"),
+                ws_pos_pills,
+                s,
+            );
+
             let height_ratio = ((config.bar.height as f32 - BAR_HEIGHT_MIN as f32)
                 / (BAR_HEIGHT_MAX - BAR_HEIGHT_MIN) as f32)
                 .clamp(0.0, 1.0);
@@ -436,6 +465,7 @@ pub(super) fn build_page_content_with_options(
                     theme,
                     vec![
                         card_row(vec![position_row], s),
+                        card_row(vec![workspaces_pos_row], s),
                         card_row(vec![height_slider], s),
                         card_row(vec![corner_radius_slider], s),
                     ],

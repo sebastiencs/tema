@@ -432,6 +432,12 @@ fn apply_shell_action(
             }
             ShellSettingsPatch { bar_position: Some(position), ..Default::default() }
         }
+        SettingsAction::SetBarWorkspacesPosition(pos) => {
+            if config.bar.workspaces_position() == pos {
+                return false;
+            }
+            ShellSettingsPatch { bar_workspaces_position: Some(pos), ..Default::default() }
+        }
         SettingsAction::SetBarHeight(height) => {
             if config.bar.height == height {
                 return false;
@@ -1434,6 +1440,7 @@ fn apply_compositor_action(
         | SettingsAction::ResetWallpaperDefault
         | SettingsAction::SetAnimationStyle(_)
         | SettingsAction::SetBarPosition(_)
+        | SettingsAction::SetBarWorkspacesPosition(_)
         | SettingsAction::SetBarHeight(_)
         | SettingsAction::SetBarRadius(_)
         | SettingsAction::SetLauncherLayout(_)
