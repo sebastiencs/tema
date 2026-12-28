@@ -13663,6 +13663,37 @@ fn execute_launcher_activation(
     }
 
     let launcher_output_id = launcher_popup.as_ref().and_then(|l| l.output_id);
+    let launcher_surface_id = launcher_popup.as_ref().map(|l| l.host.surface_id());
+    let activation_token = match &item.kind {
+        LauncherItemKind::App { desktop_id, .. } => {
+            let app_id_hint = desktop_id.strip_suffix(".desktop").unwrap_or(desktop_id);
+            match client.request_activation_token(
+                launcher_surface_id,
+                client.last_input_serial(),
+                Some(app_id_hint),
+            ) {
+                Ok(token) => token,
+                Err(err) => {
+                    log::debug!("xdg_activation_v1 token request failed: {err}");
+                    None
+                }
+            }
+        }
+        LauncherItemKind::ShellRun { .. } => {
+            match client.request_activation_token(
+                launcher_surface_id,
+                client.last_input_serial(),
+                None,
+            ) {
+                Ok(token) => token,
+                Err(err) => {
+                    log::debug!("xdg_activation_v1 token request failed: {err}");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     close_launcher(
         launcher_popup,
         key_repeat,
@@ -13723,6 +13754,7 @@ fn execute_launcher_activation(
                     entry,
                     action_exec,
                     config.launcher.terminal.as_deref(),
+                    activation_token.as_deref(),
                 ) {
                     log::warn!("failed to launch desktop entry {desktop_id}: {err}");
                 }
@@ -13739,7 +13771,7 @@ fn execute_launcher_activation(
             calc::copy_text_to_clipboard(&res.formatted);
         }
         LauncherItemKind::ShellRun { command } => {
-            if let Err(err) = desktop::spawn_shell_command(&command) {
+            if let Err(err) = desktop::spawn_shell_command(&command, activation_token.as_deref()) {
                 log::warn!("failed to spawn shell command: {err}");
             }
         }
@@ -16110,7 +16142,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         if let Some(deadline) = cc_wifi_scan_deadline {
             timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
         }
-        if !pending_startup_events.is_empty() {
+        if !pending_startup_events.is_empty() || client.has_buffered_events() {
             timeout_ms = 0;
         }
         let poll_timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::MAX);

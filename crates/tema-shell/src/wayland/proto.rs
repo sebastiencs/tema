@@ -2086,6 +2086,93 @@ pub mod ext_data_control_source_v1 {
     }
 }
 
+pub mod xdg_activation_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "xdg_activation_v1";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const GET_ACTIVATION_TOKEN: u16 = 1;
+        pub const ACTIVATE: u16 = 2;
+    }
+
+    pub fn destroy(mgr_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(mgr_id, req::DESTROY)
+    }
+
+    pub fn get_activation_token(mgr_id: u32, token_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(token_id);
+        b.finish(mgr_id, req::GET_ACTIVATION_TOKEN)
+    }
+
+    pub fn activate(mgr_id: u32, token: &str, surface_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.str(token);
+        b.u32(surface_id);
+        b.finish(mgr_id, req::ACTIVATE)
+    }
+}
+
+pub mod xdg_activation_token_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "xdg_activation_token_v1";
+
+    pub mod req {
+        pub const SET_SERIAL: u16 = 0;
+        pub const SET_APP_ID: u16 = 1;
+        pub const SET_SURFACE: u16 = 2;
+        pub const COMMIT: u16 = 3;
+        pub const DESTROY: u16 = 4;
+    }
+
+    pub mod evt {
+        pub const DONE: u16 = 0;
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Event {
+        Done { token: String },
+    }
+
+    pub fn set_serial(token_id: u32, serial: u32, seat_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(serial);
+        b.u32(seat_id);
+        b.finish(token_id, req::SET_SERIAL)
+    }
+
+    pub fn set_app_id(token_id: u32, app_id: &str) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.str(app_id);
+        b.finish(token_id, req::SET_APP_ID)
+    }
+
+    pub fn set_surface(token_id: u32, surface_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(surface_id);
+        b.finish(token_id, req::SET_SURFACE)
+    }
+
+    pub fn commit(token_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(token_id, req::COMMIT)
+    }
+
+    pub fn destroy(token_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(token_id, req::DESTROY)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::DONE => Ok(Some(Event::Done { token: r.str()?.to_string() })),
+            _ => Ok(None),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3151,5 +3238,93 @@ mod tests {
             ext_data_control_source_v1::decode(99, &[], &mut inbound_fds).unwrap(),
             None
         ));
+    }
+
+    #[test]
+    fn xdg_activation_v1_encodes_requests_and_decodes_done() {
+        assert_eq!(xdg_activation_v1::INTERFACE, "xdg_activation_v1");
+        assert_eq!(xdg_activation_token_v1::INTERFACE, "xdg_activation_token_v1");
+
+        let get_tok = xdg_activation_v1::get_activation_token(50, 51);
+        assert_eq!(u32::from_ne_bytes(get_tok.bytes[0..4].try_into().unwrap()), 50);
+        let word1 = u32::from_ne_bytes(get_tok.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, xdg_activation_v1::req::GET_ACTIVATION_TOKEN);
+        assert_eq!((word1 & 0xFFFF) as u16, 1);
+        let mut r = MsgReader::new(&get_tok.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 51);
+        assert_eq!(r.remaining(), 0);
+
+        let activate_msg = xdg_activation_v1::activate(50, "tok-abc", 12);
+        assert_eq!(u32::from_ne_bytes(activate_msg.bytes[0..4].try_into().unwrap()), 50);
+        let word1 = u32::from_ne_bytes(activate_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, xdg_activation_v1::req::ACTIVATE);
+        assert_eq!((word1 & 0xFFFF) as u16, 2);
+        let mut r = MsgReader::new(&activate_msg.bytes[8..]);
+        assert_eq!(r.str().unwrap(), "tok-abc");
+        assert_eq!(r.u32().unwrap(), 12);
+        assert_eq!(r.remaining(), 0);
+
+        let mgr_destroy = xdg_activation_v1::destroy(50);
+        assert_eq!(u32::from_ne_bytes(mgr_destroy.bytes[0..4].try_into().unwrap()), 50);
+        let word1 = u32::from_ne_bytes(mgr_destroy.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, xdg_activation_v1::req::DESTROY);
+        assert_eq!((word1 & 0xFFFF) as u16, 0);
+        assert_eq!(mgr_destroy.bytes.len(), 8);
+
+        let set_ser = xdg_activation_token_v1::set_serial(51, 999, 5);
+        assert_eq!(u32::from_ne_bytes(set_ser.bytes[0..4].try_into().unwrap()), 51);
+        let word1 = u32::from_ne_bytes(set_ser.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, xdg_activation_token_v1::req::SET_SERIAL);
+        assert_eq!((word1 & 0xFFFF) as u16, 0);
+        let mut r = MsgReader::new(&set_ser.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 999);
+        assert_eq!(r.u32().unwrap(), 5);
+        assert_eq!(r.remaining(), 0);
+
+        let set_app = xdg_activation_token_v1::set_app_id(51, "firefox");
+        assert_eq!(u32::from_ne_bytes(set_app.bytes[0..4].try_into().unwrap()), 51);
+        let word1 = u32::from_ne_bytes(set_app.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, xdg_activation_token_v1::req::SET_APP_ID);
+        assert_eq!((word1 & 0xFFFF) as u16, 1);
+        let mut r = MsgReader::new(&set_app.bytes[8..]);
+        assert_eq!(r.str().unwrap(), "firefox");
+        assert_eq!(r.remaining(), 0);
+
+        let set_surf = xdg_activation_token_v1::set_surface(51, 10);
+        assert_eq!(u32::from_ne_bytes(set_surf.bytes[0..4].try_into().unwrap()), 51);
+        let word1 = u32::from_ne_bytes(set_surf.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, xdg_activation_token_v1::req::SET_SURFACE);
+        assert_eq!((word1 & 0xFFFF) as u16, 2);
+        let mut r = MsgReader::new(&set_surf.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 10);
+        assert_eq!(r.remaining(), 0);
+
+        let commit_msg = xdg_activation_token_v1::commit(51);
+        assert_eq!(u32::from_ne_bytes(commit_msg.bytes[0..4].try_into().unwrap()), 51);
+        let word1 = u32::from_ne_bytes(commit_msg.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, xdg_activation_token_v1::req::COMMIT);
+        assert_eq!((word1 & 0xFFFF) as u16, 3);
+        assert_eq!(commit_msg.bytes.len(), 8);
+
+        let tok_destroy = xdg_activation_token_v1::destroy(51);
+        assert_eq!(u32::from_ne_bytes(tok_destroy.bytes[0..4].try_into().unwrap()), 51);
+        let word1 = u32::from_ne_bytes(tok_destroy.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, xdg_activation_token_v1::req::DESTROY);
+        assert_eq!((word1 & 0xFFFF) as u16, 4);
+        assert_eq!(tok_destroy.bytes.len(), 8);
+
+        let mut b = MsgBuilder::new();
+        b.str("activation-tok-123");
+        let done_evt = b.finish(51, xdg_activation_token_v1::evt::DONE);
+        assert_eq!(
+            xdg_activation_token_v1::decode(
+                xdg_activation_token_v1::evt::DONE,
+                &done_evt.bytes[8..],
+            )
+            .unwrap(),
+            Some(xdg_activation_token_v1::Event::Done { token: "activation-tok-123".to_string() })
+        );
+        assert_eq!(xdg_activation_token_v1::decode(99, &[]).unwrap(), None);
+        assert!(xdg_activation_token_v1::decode(xdg_activation_token_v1::evt::DONE, &[]).is_err());
     }
 }

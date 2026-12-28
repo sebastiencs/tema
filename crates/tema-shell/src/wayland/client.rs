@@ -21,9 +21,10 @@ use {
             wl_buffer, wl_callback, wl_display, wl_keyboard, wl_output, wl_pointer, wl_registry,
             wl_seat, wl_shm, wl_surface, wp_cursor_shape_manager_v1,
             wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewport, wp_viewporter,
-            xdg_surface, xdg_toplevel, xdg_wm_base, zwlr_layer_shell_v1, zwlr_layer_surface_v1,
-            zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1, zwp_linux_buffer_params_v1,
-            zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, Anchor, SeatCapabilities,
+            xdg_activation_token_v1, xdg_activation_v1, xdg_surface, xdg_toplevel, xdg_wm_base,
+            zwlr_layer_shell_v1, zwlr_layer_surface_v1, zwp_idle_inhibit_manager_v1,
+            zwp_idle_inhibitor_v1, zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1,
+            zwp_linux_dmabuf_v1, Anchor, SeatCapabilities,
         },
         shm::{ShmBuffer, ShmCaptureBuffer},
         wire::{WaylandSocket, WireError, WL_DISPLAY_ID},
@@ -344,6 +345,8 @@ enum ObjectKind {
     XdgWmBase,
     XdgSurface { surface_id: u32 },
     XdgToplevel { surface_id: u32, xdg_surface_id: u32 },
+    XdgActivation,
+    ActivationToken,
     Buffer,
     DataControlManager,
     DataControlDevice,
@@ -367,6 +370,9 @@ pub struct WaylandClient {
     layer_shell_id: Option<u32>,
     layer_shell_version: u32,
     xdg_wm_base_id: Option<u32>,
+    xdg_activation_id: Option<u32>,
+    completed_activation_tokens: HashMap<u32, String>,
+    buffered_events: Vec<ShellEvent>,
     pending_xdg_sizes: HashMap<u32, (u32, u32)>,
     session_lock_manager_id: Option<u32>,
     idle_inhibit_manager_id: Option<u32>,
@@ -392,6 +398,7 @@ pub struct WaylandClient {
     output_versions: HashMap<u32, u32>,
     pointer_surface_id: Option<u32>,
     last_pointer_button_serial: Option<u32>,
+    last_input_serial: Option<u32>,
     xkb: ClientXkb,
 }
 
@@ -421,6 +428,9 @@ impl WaylandClient {
             layer_shell_id: None,
             layer_shell_version: 0,
             xdg_wm_base_id: None,
+            xdg_activation_id: None,
+            completed_activation_tokens: HashMap::new(),
+            buffered_events: Vec::new(),
             pending_xdg_sizes: HashMap::new(),
             session_lock_manager_id: None,
             idle_inhibit_manager_id: None,
@@ -446,6 +456,7 @@ impl WaylandClient {
             output_versions: HashMap::new(),
             pointer_surface_id: None,
             last_pointer_button_serial: None,
+            last_input_serial: None,
             xkb: ClientXkb::new(),
         };
 
@@ -471,12 +482,23 @@ impl WaylandClient {
     }
 
     fn roundtrip(&mut self) -> Result<(), WireError> {
+        self.roundtrip_with(false)
+    }
+
+    fn roundtrip_buffering_events(&mut self) -> Result<(), WireError> {
+        self.roundtrip_with(true)
+    }
+
+    fn roundtrip_with(&mut self, buffer_events: bool) -> Result<(), WireError> {
         let cb_id = self.socket.alloc_id();
         self.objects.insert(cb_id, ObjectKind::SyncCallback);
         self.socket.send(wl_display::sync(WL_DISPLAY_ID, cb_id));
 
         loop {
-            let _ = self.dispatch_pending()?;
+            let mut evts = self.dispatch_pending()?;
+            if buffer_events {
+                self.buffered_events.append(&mut evts);
+            }
             if self.completed_syncs.remove(&cb_id) {
                 return Ok(());
             }
@@ -1475,6 +1497,53 @@ impl WaylandClient {
         self.last_pointer_button_serial
     }
 
+    pub fn last_input_serial(&self) -> Option<u32> {
+        self.last_input_serial
+    }
+
+    pub fn has_buffered_events(&self) -> bool {
+        !self.buffered_events.is_empty()
+    }
+
+    /// Synchronously request an `xdg_activation_v1` token for launching an app.
+    /// Returns `Ok(None)` when the compositor did not advertise `xdg_activation_v1`
+    /// or did not reply with a non-empty token. Any `ShellEvent`s arriving during
+    /// the roundtrip are buffered and returned on the next `dispatch_pending()`.
+    pub fn request_activation_token(
+        &mut self,
+        surface_id: Option<u32>,
+        serial: Option<u32>,
+        app_id: Option<&str>,
+    ) -> Result<Option<String>, WireError> {
+        let Some(mgr_id) = self.xdg_activation_id else {
+            return Ok(None);
+        };
+        let token_id = self.socket.alloc_id();
+        self.objects.insert(token_id, ObjectKind::ActivationToken);
+        self.socket
+            .send(xdg_activation_v1::get_activation_token(mgr_id, token_id));
+        if let Some(sid) = surface_id {
+            self.socket
+                .send(xdg_activation_token_v1::set_surface(token_id, sid));
+        }
+        if let (Some(serial), Some(seat_id)) = (serial, self.seat_id) {
+            self.socket
+                .send(xdg_activation_token_v1::set_serial(token_id, serial, seat_id));
+        }
+        if let Some(app_id) = app_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.socket
+                .send(xdg_activation_token_v1::set_app_id(token_id, app_id));
+        }
+        self.socket.send(xdg_activation_token_v1::commit(token_id));
+
+        let rt = self.roundtrip_buffering_events();
+        self.socket.send(xdg_activation_token_v1::destroy(token_id));
+        self.objects.remove(&token_id);
+        let token = self.completed_activation_tokens.remove(&token_id);
+        rt?;
+        Ok(token.filter(|t| !t.is_empty()))
+    }
+
     pub fn keyboard_modifiers(&self) -> KeyModifiers {
         self.xkb.modifiers()
     }
@@ -1568,7 +1637,7 @@ impl WaylandClient {
 
     pub fn dispatch_pending(&mut self) -> Result<Vec<ShellEvent>, WireError> {
         let messages = self.socket.read_messages()?;
-        let mut events = Vec::new();
+        let mut events = std::mem::take(&mut self.buffered_events);
 
         for msg in messages {
             let Some(&kind) = self.objects.get(&msg.object_id) else {
@@ -1712,6 +1781,7 @@ impl WaylandClient {
                             wl_pointer::Event::Button { serial, button, state, .. } => {
                                 if state == wl_pointer::BUTTON_PRESSED {
                                     self.last_pointer_button_serial = Some(serial);
+                                    self.last_input_serial = Some(serial);
                                 }
                                 events.push(ShellEvent::PointerButton {
                                     surface_id: self.pointer_surface_id.unwrap_or(0),
@@ -1750,8 +1820,11 @@ impl WaylandClient {
                                     drop(fd);
                                 }
                             }
-                            wl_keyboard::Event::Key { key, state, .. } => {
+                            wl_keyboard::Event::Key { serial, key, state, .. } => {
                                 let pressed = state != wl_keyboard::KEY_RELEASED;
+                                if pressed {
+                                    self.last_input_serial = Some(serial);
+                                }
                                 let (keysym, utf8) = self.xkb.decode_key(key);
                                 let modifiers = self.xkb.modifiers();
                                 events.push(ShellEvent::Key { keysym, utf8, pressed, modifiers });
@@ -2316,6 +2389,14 @@ impl WaylandClient {
                         }
                     }
                 }
+                ObjectKind::ActivationToken => {
+                    if let Some(xdg_activation_token_v1::Event::Done { token }) =
+                        xdg_activation_token_v1::decode(msg.opcode, &msg.payload)?
+                    {
+                        self.completed_activation_tokens
+                            .insert(msg.object_id, token);
+                    }
+                }
                 ObjectKind::Compositor
                 | ObjectKind::CursorShapeManager
                 | ObjectKind::CursorShapeDevice
@@ -2330,7 +2411,8 @@ impl WaylandClient {
                 | ObjectKind::OutputCaptureSourceManager
                 | ObjectKind::ImageCaptureSource
                 | ObjectKind::ImageCopyCaptureManager
-                | ObjectKind::DataControlManager => {}
+                | ObjectKind::DataControlManager
+                | ObjectKind::XdgActivation => {}
             }
         }
 
@@ -2506,6 +2588,14 @@ impl WaylandClient {
                 self.socket
                     .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
                 self.data_control_manager_id = Some(id);
+            }
+            xdg_activation_v1::INTERFACE if self.xdg_activation_id.is_none() => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(1);
+                self.objects.insert(id, ObjectKind::XdgActivation);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.xdg_activation_id = Some(id);
             }
             _ => {}
         }
@@ -4880,5 +4970,260 @@ mod tests {
 
         client.destroy_capture_session(source_id, session_id);
         client.destroy_buffer(cap_buf.buffer_id);
+    }
+
+    #[test]
+    fn client_tracks_last_input_serial_on_key_and_pointer_press() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "wl_seat", 5));
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut seat_id = None;
+            let mut sync2_id = None;
+            while sync2_id.is_none() || seat_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let _ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == "wl_seat" {
+                            seat_id = Some(new_id);
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let seat_id = seat_id.unwrap();
+            let sync2_id = sync2_id.unwrap();
+
+            let mut m = MsgBuilder::new();
+            m.u32((SeatCapabilities::POINTER | SeatCapabilities::KEYBOARD).bits());
+            send_evt(&mut server, m.finish(seat_id, wl_seat::evt::CAPABILITIES));
+            send_evt(&mut server, evt_callback_done(sync2_id));
+
+            (server, seat_id)
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        let (mut server, seat_id) = server_thread.join().unwrap();
+        assert_eq!(client.last_input_serial(), None);
+
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        let ptr_id = msgs
+            .iter()
+            .find(|m| m.object_id == seat_id && m.opcode == wl_seat::req::GET_POINTER)
+            .map(|m| MsgReader::new(&m.payload).u32().unwrap())
+            .unwrap();
+        let kb_id = msgs
+            .iter()
+            .find(|m| m.object_id == seat_id && m.opcode == wl_seat::req::GET_KEYBOARD)
+            .map(|m| MsgReader::new(&m.payload).u32().unwrap())
+            .unwrap();
+
+        let mut press = MsgBuilder::new();
+        press
+            .u32(42)
+            .u32(100)
+            .u32(wl_pointer::BTN_LEFT)
+            .u32(wl_pointer::BUTTON_PRESSED);
+        send_evt(&mut server, press.finish(ptr_id, wl_pointer::evt::BUTTON));
+        let _ = client.dispatch_pending().unwrap();
+        assert_eq!(client.last_input_serial(), Some(42));
+
+        let mut release = MsgBuilder::new();
+        release
+            .u32(43)
+            .u32(110)
+            .u32(wl_pointer::BTN_LEFT)
+            .u32(wl_pointer::BUTTON_RELEASED);
+        send_evt(&mut server, release.finish(ptr_id, wl_pointer::evt::BUTTON));
+        let _ = client.dispatch_pending().unwrap();
+        assert_eq!(client.last_input_serial(), Some(42));
+
+        let mut key_press = MsgBuilder::new();
+        key_press
+            .u32(77)
+            .u32(120)
+            .u32(28)
+            .u32(wl_keyboard::KEY_PRESSED);
+        send_evt(&mut server, key_press.finish(kb_id, wl_keyboard::evt::KEY));
+        let _ = client.dispatch_pending().unwrap();
+        assert_eq!(client.last_input_serial(), Some(77));
+
+        let mut key_release = MsgBuilder::new();
+        key_release
+            .u32(78)
+            .u32(130)
+            .u32(28)
+            .u32(wl_keyboard::KEY_RELEASED);
+        send_evt(&mut server, key_release.finish(kb_id, wl_keyboard::evt::KEY));
+        let _ = client.dispatch_pending().unwrap();
+        assert_eq!(client.last_input_serial(), Some(77));
+    }
+
+    #[test]
+    fn client_requests_xdg_activation_token_and_preserves_events() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_stream);
+
+            let mut registry_id = None;
+            let mut sync1_id = None;
+            while registry_id.is_none() || sync1_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY {
+                        registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let registry_id = registry_id.unwrap();
+            let sync1_id = sync1_id.unwrap();
+
+            send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+            send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+            send_evt(&mut server, evt_global(registry_id, 3, "wl_seat", 5));
+            send_evt(&mut server, evt_global(registry_id, 4, "xdg_activation_v1", 1));
+            send_evt(&mut server, evt_callback_done(sync1_id));
+
+            let mut seat_id = None;
+            let mut activation_id = None;
+            let mut sync2_id = None;
+            while sync2_id.is_none() || seat_id.is_none() || activation_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap();
+                        let _ver = r.u32().unwrap();
+                        let new_id = r.u32().unwrap();
+                        if iface == "wl_seat" {
+                            seat_id = Some(new_id);
+                        } else if iface == "xdg_activation_v1" {
+                            activation_id = Some(new_id);
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let seat_id = seat_id.unwrap();
+            let activation_id = activation_id.unwrap();
+            let sync2_id = sync2_id.unwrap();
+
+            let mut m = MsgBuilder::new();
+            m.u32(SeatCapabilities::POINTER.bits());
+            send_evt(&mut server, m.finish(seat_id, wl_seat::evt::CAPABILITIES));
+            send_evt(&mut server, evt_callback_done(sync2_id));
+
+            // Wait for wl_seat::get_pointer, activation token request sequence, and roundtrip sync.
+            let mut ptr_id = None;
+            let mut token_id = None;
+            let mut got_surface = false;
+            let mut got_serial = false;
+            let mut got_app_id = false;
+            let mut got_commit = false;
+            let mut sync3_id = None;
+            while ptr_id.is_none() || !got_commit || sync3_id.is_none() {
+                for m in server.read_messages().unwrap() {
+                    if m.object_id == seat_id && m.opcode == wl_seat::req::GET_POINTER {
+                        ptr_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if m.object_id == activation_id
+                        && m.opcode == xdg_activation_v1::req::GET_ACTIVATION_TOKEN
+                    {
+                        token_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    } else if Some(m.object_id) == token_id {
+                        match m.opcode {
+                            xdg_activation_token_v1::req::SET_SURFACE => {
+                                let sid = MsgReader::new(&m.payload).u32().unwrap();
+                                assert_eq!(sid, 55);
+                                got_surface = true;
+                            }
+                            xdg_activation_token_v1::req::SET_SERIAL => {
+                                let mut r = MsgReader::new(&m.payload);
+                                assert_eq!(r.u32().unwrap(), 99);
+                                assert_eq!(r.u32().unwrap(), seat_id);
+                                got_serial = true;
+                            }
+                            xdg_activation_token_v1::req::SET_APP_ID => {
+                                assert_eq!(MsgReader::new(&m.payload).str().unwrap(), "firefox");
+                                got_app_id = true;
+                            }
+                            xdg_activation_token_v1::req::COMMIT => {
+                                got_commit = true;
+                            }
+                            _ => {}
+                        }
+                    } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC {
+                        sync3_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            assert!(got_surface && got_serial && got_app_id);
+            let ptr_id = ptr_id.unwrap();
+            let token_id = token_id.unwrap();
+            let sync3_id = sync3_id.unwrap();
+
+            // Send an unrelated wl_pointer event and the token Done event before wl_callback::DONE.
+            let mut enter = MsgBuilder::new();
+            enter.u32(101).u32(55).fixed(10 * 256).fixed(20 * 256);
+            send_evt(&mut server, enter.finish(ptr_id, wl_pointer::evt::ENTER));
+
+            let mut done = MsgBuilder::new();
+            done.str("tok-123");
+            send_evt(&mut server, done.finish(token_id, xdg_activation_token_v1::evt::DONE));
+            send_evt(&mut server, evt_callback_done(sync3_id));
+
+            (server, token_id)
+        });
+
+        let mut client =
+            WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream)).unwrap();
+        let token = client
+            .request_activation_token(Some(55), Some(99), Some("firefox"))
+            .unwrap();
+        assert_eq!(token.as_deref(), Some("tok-123"));
+        assert!(client.has_buffered_events());
+
+        let (mut server, token_id) = server_thread.join().unwrap();
+
+        client.flush().unwrap();
+        let msgs = server.read_messages().unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.object_id == token_id && m.opcode == xdg_activation_token_v1::req::DESTROY
+        }));
+
+        let events = client.dispatch_pending().unwrap();
+        assert!(!client.has_buffered_events());
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, ShellEvent::PointerEnter { surface_id: 55, serial: 101, .. })));
     }
 }
