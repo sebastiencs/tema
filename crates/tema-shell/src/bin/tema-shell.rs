@@ -93,7 +93,7 @@ use tema_shell::{
     system::{read_system_backlight, BrightnessState, PowerAction, SystemCommand},
     telemetry::{ProcessSort, TelemetryCollector},
     theme_export,
-    tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem},
+    tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem, MAX_DBUSMENU_DEPTH},
     ui::{
         badge_placement_for_anr, calendar_popup_logical_height,
         calendar_popup_logical_width_with_agenda, fade_rgba, launcher_logical_size, layout::HitId,
@@ -139,6 +139,7 @@ use tema_shell::{
 const PREVIEW_GRACE_DURATION: Duration = Duration::from_millis(180);
 const LIVE_PREVIEW_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
 const MONITOR_GRACE_DURATION: Duration = Duration::from_millis(180);
+const TRAY_MENU_FLYOUT_CLOSE_GRACE: Duration = Duration::from_millis(150);
 const MEDIA_PROGRESS_TICK: Duration = Duration::from_secs(1);
 const MEDIA_POSITION_REFRESH: Duration = Duration::from_secs(5);
 const DEFAULT_PREVIEW_CARD_WIDTH: u32 = 248;
@@ -670,6 +671,9 @@ struct TrayMenuSurface {
     view: TrayMenuView,
     items: Vec<MenuItem>,
     flyouts: Vec<TrayMenuFlyout>,
+    revision: u32,
+    prepared_submenus: HashSet<(u32, i32)>,
+    pending_flyout_close: Option<(usize, Instant)>,
     header_icon_name: String,
     header_icon_pixmap: Option<(u32, u32, Vec<u8>)>,
     icon_theme_path: Option<String>,
@@ -3867,6 +3871,12 @@ fn cleanup_tray_menu_flyouts(
     client: &mut WaylandClient,
 ) {
     let start = from_idx.min(menu.flyouts.len());
+    if menu
+        .pending_flyout_close
+        .is_some_and(|(pending_from, _)| pending_from >= start)
+    {
+        menu.pending_flyout_close = None;
+    }
     for mut flyout in menu.flyouts.drain(start..) {
         flyout.host.destroy(client);
     }
@@ -3878,6 +3888,7 @@ fn cleanup_tray_menu_flyouts(
 }
 
 fn cleanup_tray_menu(menu: &mut TrayMenuSurface, client: &mut WaylandClient) {
+    menu.pending_flyout_close = None;
     cleanup_tray_menu_flyouts(menu, 0, client);
     menu.host.destroy(client);
 }
@@ -3990,6 +4001,7 @@ fn request_close_tray_menu(
         dbus.send_tray(TrayCommand::CloseMenu);
     }
     menu.closing = true;
+    menu.pending_flyout_close = None;
     cleanup_tray_menu_flyouts(menu, 0, client);
     menu.view.set_open(false, config.animations.style, now);
     if menu.view.is_fully_closed() {
@@ -12779,6 +12791,283 @@ fn find_menu_item_children(items: &[MenuItem], target_id: i32) -> Option<Vec<Men
     None
 }
 
+fn tray_menu_level_for_surface(menu: &TrayMenuSurface, surface_id: u32) -> Option<usize> {
+    if menu.host.surface_id() == surface_id {
+        return Some(0);
+    }
+    menu.flyouts
+        .iter()
+        .position(|f| f.host.surface_id() == surface_id)
+        .map(|idx| idx + 1)
+}
+
+fn present_tray_menu_level(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    menu: &mut TrayMenuSurface,
+    level: usize,
+    config: &ShellConfig,
+) -> Result<(), String> {
+    if level == 0 {
+        if let Some((w, h)) = menu.host.configured {
+            present_tray_menu(
+                client,
+                gpu,
+                menu,
+                config,
+                None,
+                w,
+                h,
+                menu.view.has_active_animations(),
+            )?;
+        }
+    } else if let Some(flyout) = menu.flyouts.get_mut(level - 1) {
+        if let Some((w, h)) = flyout.host.configured {
+            present_tray_menu_flyout(
+                client,
+                gpu,
+                flyout,
+                &mut menu.icon_cache,
+                menu.icon_theme_path.as_deref(),
+                config,
+                None,
+                w,
+                h,
+                flyout.view.has_active_animations(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_tray_menu_flyout(
+    menu: &mut TrayMenuSurface,
+    parent_level: usize,
+    item_id: i32,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    dbus: &DbusRuntime,
+    now: Instant,
+) -> Result<bool, String> {
+    if parent_level + 1 >= MAX_DBUSMENU_DEPTH {
+        return Ok(false);
+    }
+    menu.pending_flyout_close = None;
+    if menu
+        .flyouts
+        .get(parent_level)
+        .is_some_and(|f| f.parent_item_id == item_id)
+    {
+        return Ok(false);
+    }
+
+    let (children, parent_origin, parent_card_w, row_rect) = if parent_level == 0 {
+        let Some(target) = menu
+            .items
+            .iter()
+            .find(|item| item.id == item_id && item.enabled && item.is_submenu())
+        else {
+            return Ok(false);
+        };
+        let Some(row_rect) = menu.view.row_rect_logical(item_id) else {
+            return Ok(false);
+        };
+        (
+            target.children.clone(),
+            menu.card_origin,
+            menu.logical_size
+                .0
+                .saturating_sub(2 * TRAY_MENU_SHADOW_PAD_LOGICAL),
+            row_rect,
+        )
+    } else {
+        let Some(parent) = menu.flyouts.get(parent_level - 1) else {
+            return Ok(false);
+        };
+        let Some(target) = parent
+            .items
+            .iter()
+            .find(|item| item.id == item_id && item.enabled && item.is_submenu())
+        else {
+            return Ok(false);
+        };
+        let Some(row_rect) = parent.view.row_rect_logical(item_id) else {
+            return Ok(false);
+        };
+        (
+            target.children.clone(),
+            parent.card_origin,
+            parent
+                .logical_size
+                .0
+                .saturating_sub(2 * TRAY_MENU_SHADOW_PAD_LOGICAL),
+            row_rect,
+        )
+    };
+
+    cleanup_tray_menu_flyouts(menu, parent_level, client);
+    if menu.prepared_submenus.insert((menu.revision, item_id)) {
+        dbus.send_tray(TrayCommand::PrepareSubmenu {
+            bus_name: menu.bus_name.clone(),
+            menu_path: menu.menu_path.clone(),
+            id: item_id,
+        });
+    }
+
+    let usable_h = menu.output_h.saturating_sub(menu.bar_height);
+    let max_card_h = max_tray_menu_card_height(menu.output_h, menu.bar_height);
+    let (flyout_w, flyout_h) = TrayMenuView::preferred_size_with_options(
+        &children,
+        TrayMenuMode::SingleLevel,
+        None,
+        Some(max_card_h),
+    );
+    let (card_origin, anchor, top_m, bottom_m, left_m) = tray_menu_flyout_placement(
+        parent_origin,
+        parent_card_w,
+        row_rect,
+        (flyout_w, flyout_h),
+        menu.bar_width,
+        usable_h,
+    );
+
+    let ids = client
+        .create_layer_surface(
+            Some(menu.output_id),
+            zwlr_layer_shell_v1::LAYER_OVERLAY,
+            "tema-shell-tray-menu-flyout",
+            flyout_w,
+            flyout_h,
+            anchor,
+            0,
+            zwlr_layer_surface_v1::KB_NONE,
+        )
+        .map_err(|err| format!("create_layer_surface tray menu flyout: {err}"))?;
+    client.set_layer_margins(ids.layer_surface_id, top_m, 0, bottom_m, left_m);
+    client.set_input_region(ids.surface_id, &[tray_menu_input_rect((flyout_w, flyout_h))]);
+
+    let mut view = TrayMenuView::new();
+    view.set_mode(TrayMenuMode::SingleLevel);
+    view.set_max_height(Some(max_card_h));
+    view.set_open(true, config.animations.style, now);
+
+    menu.flyouts.push(TrayMenuFlyout {
+        parent_item_id: item_id,
+        host: OverlaySurfaceHost::new(ids, menu.host.scale_120),
+        logical_size: (flyout_w, flyout_h),
+        card_origin,
+        view,
+        items: children,
+    });
+    if parent_level == 0 {
+        menu.view.set_active_submenu(Some(item_id));
+    } else if let Some(parent) = menu.flyouts.get_mut(parent_level - 1) {
+        parent.view.set_active_submenu(Some(item_id));
+    }
+    present_tray_menu_level(client, gpu, menu, parent_level, config)?;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_tray_menu_pointer_hover(
+    menu: &mut TrayMenuSurface,
+    level: usize,
+    enter_serial: Option<u32>,
+    x: f64,
+    y: f64,
+    client: &mut WaylandClient,
+    mut gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    dbus: &DbusRuntime,
+    now: Instant,
+) -> Result<(), String> {
+    let (hit, hovered_changed) = {
+        let (host, view) = if level == 0 {
+            (&mut menu.host, &mut menu.view)
+        } else {
+            let flyout = &mut menu.flyouts[level - 1];
+            (&mut flyout.host, &mut flyout.view)
+        };
+        if let Some(serial) = enter_serial {
+            host.pointer_enter_serial = Some(serial);
+        }
+        host.pointer_pos = Some((x, y));
+        let scale = host.effective_scale();
+        let hit = view.hit_test((x as f32) * scale, (y as f32) * scale);
+        let shape = if hit.is_some() {
+            wp_cursor_shape_device_v1::SHAPE_POINTER
+        } else {
+            wp_cursor_shape_device_v1::SHAPE_DEFAULT
+        };
+        if let Some(serial) = enter_serial {
+            client.set_cursor_shape(serial, shape);
+            host.last_cursor_shape = Some(shape);
+        } else if let Some(serial) = host.pointer_enter_serial {
+            if host.last_cursor_shape != Some(shape) {
+                client.set_cursor_shape(serial, shape);
+                host.last_cursor_shape = Some(shape);
+            }
+        }
+        let hovered_changed = view.set_hovered(hit.map(TrayMenuAction::item_id));
+        (hit, hovered_changed)
+    };
+    if menu
+        .pending_flyout_close
+        .is_some_and(|(from_lvl, _)| level > from_lvl)
+    {
+        menu.pending_flyout_close = None;
+    }
+    if hovered_changed {
+        present_tray_menu_level(client, gpu.as_deref_mut(), menu, level, config)?;
+    }
+    if let Some(TrayMenuAction::OpenSubmenu(id)) = hit {
+        menu.pending_flyout_close = None;
+        open_tray_menu_flyout(menu, level, id, client, gpu, config, dbus, now)?;
+    } else if menu.flyouts.len() > level
+        && menu
+            .pending_flyout_close
+            .is_none_or(|(prev_lvl, _)| prev_lvl > level)
+    {
+        menu.pending_flyout_close = Some((level, now + TRAY_MENU_FLYOUT_CLOSE_GRACE));
+    }
+    Ok(())
+}
+
+fn tray_menu_focused_submenu_id(menu: &TrayMenuSurface, level: usize) -> Option<i32> {
+    let (view, items) = if level == 0 {
+        (&menu.view, &menu.items)
+    } else {
+        let f = menu.flyouts.get(level - 1)?;
+        (&f.view, &f.items)
+    };
+    let focused_id = view.focused_item_id()?;
+    items
+        .iter()
+        .find(|item| item.id == focused_id && item.enabled && item.is_submenu())
+        .map(|item| item.id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_tray_menu_submenu_on_active_level(
+    menu: &mut TrayMenuSurface,
+    active_lvl: usize,
+    id: i32,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    dbus: &DbusRuntime,
+    now: Instant,
+) -> Result<(), String> {
+    if open_tray_menu_flyout(menu, active_lvl, id, client, gpu, config, dbus, now)? {
+        if let Some(flyout) = menu.flyouts.last_mut() {
+            flyout.view.move_selection(&flyout.items, 1);
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_open_tray_menu(
     open_menu: Option<OpenTrayMenu>,
@@ -12863,6 +13152,7 @@ fn sync_open_tray_menu(
                 menu.view.set_open(true, config.animations.style, now);
             }
             menu.items = open_menu.items;
+            menu.revision = open_menu.revision;
             let max_card_h = max_tray_menu_card_height(menu.output_h, menu.bar_height);
             menu.view.set_max_height(Some(max_card_h));
             menu.view.set_header(header.clone());
@@ -13177,6 +13467,9 @@ fn sync_open_tray_menu(
         view,
         items: open_menu.items,
         flyouts: Vec::new(),
+        revision: open_menu.revision,
+        prepared_submenus: HashSet::new(),
+        pending_flyout_close: None,
         header_icon_name: tray_item.map(|t| t.icon_name.clone()).unwrap_or_default(),
         header_icon_pixmap: tray_item.and_then(|t| t.icon_pixmap.clone()),
         icon_theme_path: tray_item.and_then(|t| t.icon_theme_path.clone()),
@@ -16619,6 +16912,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
         }
         if let Some(deadline) = media_hover.grace {
+            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+        }
+        if let Some((_, deadline)) = tray_menu_popup
+            .as_ref()
+            .and_then(|m| m.pending_flyout_close)
+        {
             timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
         }
         if media_popup.as_ref().is_some_and(|m| !m.closing)
@@ -21070,36 +21369,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 }
                             }
                         }
-                    } else if let Some(menu) = tray_menu_popup
+                    } else if let Some((menu, level)) = tray_menu_popup
                         .as_mut()
-                        .filter(|m| m.host.surface_id() == surface_id)
+                        .filter(|m| !m.closing)
+                        .and_then(|m| {
+                            tray_menu_level_for_surface(m, surface_id).map(|lvl| (m, lvl))
+                        })
                     {
-                        menu.host.pointer_enter_serial = Some(serial);
-                        menu.host.pointer_pos = Some((x, y));
-                        let scale = menu.host.effective_scale();
-                        let hit = menu.view.hit_test((x as f32) * scale, (y as f32) * scale);
-                        let shape = if hit.is_some() {
-                            wp_cursor_shape_device_v1::SHAPE_POINTER
-                        } else {
-                            wp_cursor_shape_device_v1::SHAPE_DEFAULT
-                        };
-                        client.set_cursor_shape(serial, shape);
-                        menu.host.last_cursor_shape = Some(shape);
-                        let hovered_id = hit.map(TrayMenuAction::item_id);
-                        if menu.view.set_hovered(hovered_id) {
-                            if let Some((w, h)) = menu.host.configured {
-                                present_tray_menu(
-                                    &mut client,
-                                    gpu.as_mut(),
-                                    menu,
-                                    &config,
-                                    None,
-                                    w,
-                                    h,
-                                    menu.view.has_active_animations(),
-                                )?;
-                            }
-                        }
+                        handle_tray_menu_pointer_hover(
+                            menu,
+                            level,
+                            Some(serial),
+                            x,
+                            y,
+                            &mut client,
+                            gpu.as_mut(),
+                            &config,
+                            &dbus,
+                            Instant::now(),
+                        )?;
                     } else if let Some(preview) = preview_popup
                         .as_mut()
                         .filter(|p| p.ids.surface_id == surface_id)
@@ -21618,26 +21906,29 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 }
                             }
                         }
-                    } else if let Some(menu) = tray_menu_popup
-                        .as_mut()
-                        .filter(|m| m.host.surface_id() == surface_id)
-                    {
-                        menu.host.pointer_enter_serial = None;
-                        menu.host.last_cursor_shape = None;
-                        menu.host.pointer_pos = None;
-                        if menu.view.set_hovered(None) {
-                            if let Some((w, h)) = menu.host.configured {
-                                present_tray_menu(
-                                    &mut client,
-                                    gpu.as_mut(),
-                                    menu,
-                                    &config,
-                                    None,
-                                    w,
-                                    h,
-                                    menu.view.has_active_animations(),
-                                )?;
-                            }
+                    } else if let Some((menu, level)) = tray_menu_popup.as_mut().and_then(|m| {
+                        tray_menu_level_for_surface(m, surface_id).map(|lvl| (m, lvl))
+                    }) {
+                        let changed = {
+                            let (host, view) = if level == 0 {
+                                (&mut menu.host, &mut menu.view)
+                            } else {
+                                let flyout = &mut menu.flyouts[level - 1];
+                                (&mut flyout.host, &mut flyout.view)
+                            };
+                            host.pointer_enter_serial = None;
+                            host.last_cursor_shape = None;
+                            host.pointer_pos = None;
+                            view.set_hovered(None)
+                        };
+                        if changed {
+                            present_tray_menu_level(
+                                &mut client,
+                                gpu.as_mut(),
+                                menu,
+                                level,
+                                &config,
+                            )?;
                         }
                     } else if let Some(preview) = preview_popup
                         .as_mut()
@@ -22263,39 +22554,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 }
                             }
                         }
-                    } else if let Some(menu) = tray_menu_popup
+                    } else if let Some((menu, level)) = tray_menu_popup
                         .as_mut()
-                        .filter(|m| m.host.surface_id() == surface_id)
+                        .filter(|m| !m.closing)
+                        .and_then(|m| {
+                            tray_menu_level_for_surface(m, surface_id).map(|lvl| (m, lvl))
+                        })
                     {
-                        menu.host.pointer_pos = Some((x, y));
-                        let scale = menu.host.effective_scale();
-                        let hit = menu.view.hit_test((x as f32) * scale, (y as f32) * scale);
-                        if let Some(serial) = menu.host.pointer_enter_serial {
-                            let shape = if hit.is_some() {
-                                wp_cursor_shape_device_v1::SHAPE_POINTER
-                            } else {
-                                wp_cursor_shape_device_v1::SHAPE_DEFAULT
-                            };
-                            if menu.host.last_cursor_shape != Some(shape) {
-                                client.set_cursor_shape(serial, shape);
-                                menu.host.last_cursor_shape = Some(shape);
-                            }
-                        }
-                        let hovered_id = hit.map(TrayMenuAction::item_id);
-                        if menu.view.set_hovered(hovered_id) {
-                            if let Some((w, h)) = menu.host.configured {
-                                present_tray_menu(
-                                    &mut client,
-                                    gpu.as_mut(),
-                                    menu,
-                                    &config,
-                                    None,
-                                    w,
-                                    h,
-                                    menu.view.has_active_animations(),
-                                )?;
-                            }
-                        }
+                        handle_tray_menu_pointer_hover(
+                            menu,
+                            level,
+                            None,
+                            x,
+                            y,
+                            &mut client,
+                            gpu.as_mut(),
+                            &config,
+                            &dbus,
+                            Instant::now(),
+                        )?;
                     } else if let Some(preview) = preview_popup
                         .as_mut()
                         .filter(|p| p.ids.surface_id == surface_id)
@@ -25085,16 +25362,24 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     }
                                 }
                             }
-                        } else if let Some(menu) = tray_menu_popup
-                            .as_ref()
-                            .filter(|m| m.host.surface_id() == surface_id)
-                        {
+                        } else if let Some((menu, level)) = tray_menu_popup.as_mut().and_then(|m| {
+                            tray_menu_level_for_surface(m, surface_id).map(|lvl| (m, lvl))
+                        }) {
                             if button == wl_pointer::BTN_LEFT && !menu.closing {
-                                if let Some((x, y)) = menu.host.pointer_pos {
-                                    let scale = menu.host.effective_scale();
-                                    if let Some(TrayMenuAction::ClickItem(id)) =
-                                        menu.view.hit_test((x as f32) * scale, (y as f32) * scale)
-                                    {
+                                let hit = {
+                                    let (host, view) = if level == 0 {
+                                        (&menu.host, &menu.view)
+                                    } else {
+                                        let f = &menu.flyouts[level - 1];
+                                        (&f.host, &f.view)
+                                    };
+                                    host.pointer_pos.and_then(|(x, y)| {
+                                        let scale = host.effective_scale();
+                                        view.hit_test((x as f32) * scale, (y as f32) * scale)
+                                    })
+                                };
+                                match hit {
+                                    Some(TrayMenuAction::ClickItem(id)) => {
                                         dbus.send_tray(TrayCommand::ClickMenuItem {
                                             bus_name: menu.bus_name.clone(),
                                             menu_path: menu.menu_path.clone(),
@@ -25122,6 +25407,19 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             Instant::now(),
                                         )?;
                                     }
+                                    Some(TrayMenuAction::OpenSubmenu(id)) => {
+                                        open_tray_menu_flyout(
+                                            menu,
+                                            level,
+                                            id,
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            &config,
+                                            &dbus,
+                                            Instant::now(),
+                                        )?;
+                                    }
+                                    None => {}
                                 }
                             }
                         } else if let Some(preview) = preview_popup
@@ -26187,23 +26485,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     )?;
                                 }
                             }
-                        } else if let Some(menu) = tray_menu_popup
+                        } else if let Some((menu, level)) = tray_menu_popup
                             .as_mut()
-                            .filter(|m| m.host.surface_id() == surface_id && !m.closing)
+                            .filter(|m| !m.closing)
+                            .and_then(|m| {
+                                tray_menu_level_for_surface(m, surface_id).map(|lvl| (m, lvl))
+                            })
                         {
-                            if menu.view.scroll_by((value as f32) * 2.5) {
-                                if let Some((w, h)) = menu.host.configured {
-                                    present_tray_menu(
-                                        &mut client,
-                                        gpu.as_mut(),
-                                        menu,
-                                        &config,
-                                        None,
-                                        w,
-                                        h,
-                                        menu.view.has_active_animations(),
-                                    )?;
-                                }
+                            let scrolled = if level == 0 {
+                                menu.view.scroll_by((value as f32) * 2.5)
+                            } else {
+                                menu.flyouts[level - 1].view.scroll_by((value as f32) * 2.5)
+                            };
+                            if scrolled {
+                                cleanup_tray_menu_flyouts(menu, level, &mut client);
+                                present_tray_menu_level(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    menu,
+                                    level,
+                                    &config,
+                                )?;
                             }
                         }
                     }
@@ -26618,55 +26920,124 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 0xff52 | 0xff54 => {
                                     let delta = if keysym == 0xff52 { -1 } else { 1 };
                                     if let Some(menu) = tray_menu_popup.as_mut() {
-                                        if menu.view.move_selection(&menu.items, delta).is_some() {
-                                            if let Some((w, h)) = menu.host.configured {
-                                                present_tray_menu(
-                                                    &mut client,
-                                                    gpu.as_mut(),
-                                                    menu,
-                                                    &config,
-                                                    None,
-                                                    w,
-                                                    h,
-                                                    menu.view.has_active_animations(),
-                                                )?;
-                                            }
+                                        let active_lvl = menu.flyouts.len();
+                                        let moved = if active_lvl == 0 {
+                                            menu.view.move_selection(&menu.items, delta).is_some()
+                                        } else {
+                                            let flyout = &mut menu.flyouts[active_lvl - 1];
+                                            flyout
+                                                .view
+                                                .move_selection(&flyout.items, delta)
+                                                .is_some()
+                                        };
+                                        if moved {
+                                            present_tray_menu_level(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                menu,
+                                                active_lvl,
+                                                &config,
+                                            )?;
+                                        }
+                                    }
+                                }
+                                0xff53 => {
+                                    if let Some(menu) = tray_menu_popup.as_mut() {
+                                        let active_lvl = menu.flyouts.len();
+                                        if let Some(id) =
+                                            tray_menu_focused_submenu_id(menu, active_lvl)
+                                        {
+                                            open_tray_menu_submenu_on_active_level(
+                                                menu,
+                                                active_lvl,
+                                                id,
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                &config,
+                                                &dbus,
+                                                Instant::now(),
+                                            )?;
+                                        }
+                                    }
+                                }
+                                0xff51 => {
+                                    if let Some(menu) = tray_menu_popup.as_mut() {
+                                        if !menu.flyouts.is_empty() {
+                                            let parent_lvl = menu.flyouts.len() - 1;
+                                            cleanup_tray_menu_flyouts(
+                                                menu,
+                                                parent_lvl,
+                                                &mut client,
+                                            );
+                                            present_tray_menu_level(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                menu,
+                                                parent_lvl,
+                                                &config,
+                                            )?;
                                         }
                                     }
                                 }
                                 0xff0d | 0xff8d | 0x0020 => {
-                                    let activate = tray_menu_popup.as_ref().and_then(|m| {
-                                        m.view
-                                            .focused_item_id()
-                                            .map(|id| (m.bus_name.clone(), m.menu_path.clone(), id))
+                                    let submenu_target = tray_menu_popup.as_ref().and_then(|m| {
+                                        let active_lvl = m.flyouts.len();
+                                        tray_menu_focused_submenu_id(m, active_lvl)
+                                            .map(|id| (active_lvl, id))
                                     });
-                                    if let Some((bus_name, menu_path, id)) = activate {
-                                        dbus.send_tray(TrayCommand::ClickMenuItem {
-                                            bus_name,
-                                            menu_path,
-                                            id,
+                                    if let Some((active_lvl, id)) = submenu_target {
+                                        if let Some(menu) = tray_menu_popup.as_mut() {
+                                            open_tray_menu_submenu_on_active_level(
+                                                menu,
+                                                active_lvl,
+                                                id,
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                &config,
+                                                &dbus,
+                                                Instant::now(),
+                                            )?;
+                                        }
+                                    } else {
+                                        let activate = tray_menu_popup.as_ref().and_then(|m| {
+                                            let active_lvl = m.flyouts.len();
+                                            let focused_id = if active_lvl == 0 {
+                                                m.view.focused_item_id()
+                                            } else {
+                                                m.flyouts[active_lvl - 1].view.focused_item_id()
+                                            };
+                                            focused_id.map(|id| {
+                                                (m.bus_name.clone(), m.menu_path.clone(), id)
+                                            })
                                         });
-                                        request_close_tray_menu(
-                                            &mut tray_menu_popup,
-                                            &mut backdrop,
-                                            &polkit_modal,
-                                            &pinentry_modal,
-                                            &anr_modal,
-                                            &luks_modal,
-                                            &control_center,
-                                            &launcher_popup,
-                                            &audio_popup,
-                                            &calendar_popup,
-                                            &clipboard_popup,
-                                            &emoji_popup,
-                                            &mut client,
-                                            gpu.as_mut(),
-                                            &config,
-                                            &dbus,
-                                            &mut pending_tray_menu_anchor,
-                                            false,
-                                            Instant::now(),
-                                        )?;
+                                        if let Some((bus_name, menu_path, id)) = activate {
+                                            dbus.send_tray(TrayCommand::ClickMenuItem {
+                                                bus_name,
+                                                menu_path,
+                                                id,
+                                            });
+                                            request_close_tray_menu(
+                                                &mut tray_menu_popup,
+                                                &mut backdrop,
+                                                &polkit_modal,
+                                                &pinentry_modal,
+                                                &anr_modal,
+                                                &luks_modal,
+                                                &control_center,
+                                                &launcher_popup,
+                                                &audio_popup,
+                                                &calendar_popup,
+                                                &clipboard_popup,
+                                                &emoji_popup,
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                &config,
+                                                &dbus,
+                                                &mut pending_tray_menu_anchor,
+                                                false,
+                                                Instant::now(),
+                                            )?;
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -28509,6 +28880,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &media_art_tex,
                     grace_now,
                 )?;
+            }
+        }
+        if let Some((from_lvl, _)) = tray_menu_popup
+            .as_ref()
+            .and_then(|m| m.pending_flyout_close)
+            .filter(|(_, deadline)| grace_now >= *deadline)
+        {
+            if let Some(menu) = tray_menu_popup.as_mut() {
+                cleanup_tray_menu_flyouts(menu, from_lvl, &mut client);
+                present_tray_menu_level(&mut client, gpu.as_mut(), menu, from_lvl, &config)?;
             }
         }
         if let Some(cc) = control_center.as_mut() {
@@ -33077,5 +33458,94 @@ mod tests {
 
         assert_eq!(max_tray_menu_card_height(1440, 38), 1069);
         assert_eq!(max_tray_menu_card_height(200, 38), 180);
+    }
+
+    fn test_menu_item(id: i32, label: &str, children: Vec<MenuItem>) -> MenuItem {
+        MenuItem {
+            id,
+            label: label.to_string(),
+            enabled: true,
+            visible: true,
+            is_separator: false,
+            toggle_type: None,
+            toggle_state: 0,
+            icon_name: None,
+            icon_data: None,
+            shortcut: None,
+            children_display: (!children.is_empty()).then(|| "submenu".to_string()),
+            children,
+        }
+    }
+
+    #[test]
+    fn tray_menu_flyout_placement_opens_right_flips_left_and_clamps_vertically() {
+        let pad = TRAY_MENU_SHADOW_PAD_LOGICAL as i32;
+        let row = RectF { x: 0.0, y: 40.0, width: 200.0, height: 30.0 };
+        let flyout_size = (228, 128); // card: 200 x 100
+
+        // Opens to the right with 2px card overlap when space permits.
+        let (origin, anchor, top_m, bottom_m, left_m) =
+            tray_menu_flyout_placement((400, 100), 200, row, flyout_size, 1920, 1040);
+        assert_eq!(origin, (598, 134));
+        assert_eq!(anchor, Anchor::LEFT | Anchor::TOP);
+        assert_eq!(top_m, 134 - pad);
+        assert_eq!(bottom_m, 0);
+        assert_eq!(left_m, 598 - pad);
+
+        // Flips to the left near the right monitor edge.
+        let (origin, _, _, _, left_m) =
+            tray_menu_flyout_placement((1700, 100), 200, row, flyout_size, 1920, 1040);
+        assert_eq!(origin, (1502, 134));
+        assert_eq!(left_m, 1502 - pad);
+
+        // Clamps flipped left origin to edge_pad (8) on a narrow output.
+        let (origin, _, _, _, _) =
+            tray_menu_flyout_placement((150, 100), 200, row, flyout_size, 350, 1040);
+        assert_eq!(origin.0, 8);
+
+        // Clamps vertically at the bottom of usable output height and at top edge_pad.
+        let (origin_bottom, _, top_bottom, _, _) = tray_menu_flyout_placement(
+            (400, 900),
+            200,
+            RectF { x: 0.0, y: 100.0, width: 200.0, height: 30.0 },
+            (228, 228), // card_h = 200
+            1920,
+            1040,
+        );
+        assert_eq!(origin_bottom, (598, 832));
+        assert_eq!(top_bottom, 832 - pad);
+
+        let (origin_top, _, top_top, _, _) = tray_menu_flyout_placement(
+            (400, 4),
+            200,
+            RectF { x: 0.0, y: 0.0, width: 200.0, height: 30.0 },
+            flyout_size,
+            1920,
+            1040,
+        );
+        assert_eq!(origin_top, (598, 8));
+        assert_eq!(top_top, 8 - pad);
+    }
+
+    #[test]
+    fn tray_menu_find_menu_item_children_resolves_nested_submenus() {
+        let level2 = vec![
+            test_menu_item(21, "Deep Leaf A", vec![]),
+            test_menu_item(22, "Deep Leaf B", vec![]),
+        ];
+        let level1 = vec![
+            test_menu_item(11, "Sub Leaf", vec![]),
+            test_menu_item(12, "Nested Sub", level2.clone()),
+        ];
+        let items = vec![
+            test_menu_item(1, "Root Leaf", vec![]),
+            test_menu_item(2, "Submenu", level1.clone()),
+        ];
+
+        assert_eq!(find_menu_item_children(&items, 1), Some(vec![]));
+        assert_eq!(find_menu_item_children(&items, 2), Some(level1));
+        assert_eq!(find_menu_item_children(&items, 12), Some(level2));
+        assert_eq!(find_menu_item_children(&items, 21), Some(vec![]));
+        assert_eq!(find_menu_item_children(&items, 999), None);
     }
 }
