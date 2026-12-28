@@ -480,7 +480,7 @@ pub(super) fn build_wifi_page(
             WiredDeviceState::Connected => {
                 (theme.highlight, fade_rgba(theme.highlight, 0.18), theme.highlight)
             }
-            WiredDeviceState::Connecting => (
+            WiredDeviceState::Connecting | WiredDeviceState::Deactivating => (
                 theme.highlight,
                 fade_rgba(theme.highlight, 0.14),
                 fade_rgba(theme.highlight, 0.35),

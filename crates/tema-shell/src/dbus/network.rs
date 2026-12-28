@@ -829,6 +829,33 @@ pub(super) async fn setup_nm_active_conn_signal_stream(
         .ok()
 }
 
+fn vpn_signal_matches_busy(snap: &DbusSnapshot, signal_path: Option<&str>) -> bool {
+    let Some((key, _)) = snap.wifi.busy_vpn.as_ref() else {
+        return false;
+    };
+    if let Some(path) = signal_path {
+        if snap.wifi.vpns.iter().any(|v| {
+            v.connection_path != *key
+                && v.active_path.as_deref() != Some(key.as_str())
+                && v.active_path.as_deref() == Some(path)
+        }) {
+            return false;
+        }
+        if let Some(busy_entry) =
+            snap.wifi.vpns.iter().find(|v| {
+                v.connection_path == *key || v.active_path.as_deref() == Some(key.as_str())
+            })
+        {
+            if let Some(ap) = busy_entry.active_path.as_deref() {
+                if ap != path && key != path {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 pub(super) fn handle_nm_vpn_state_changed_signal(
     msg: &zbus::Message,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
@@ -837,10 +864,26 @@ pub(super) fn handle_nm_vpn_state_changed_signal(
     let Ok((state, reason)) = msg.body().deserialize::<(u32, u32)>() else {
         return;
     };
+    let header = msg.header();
+    let sig_path = header.path().map(|p| p.as_str());
     if state == 6 {
         let err_msg = format_nm_vpn_reason(reason).to_string();
         update_snapshot(snapshot, wakeup_write_fd, |snap| {
-            let mut changed = snap.wifi.busy_vpn.take().is_some();
+            let matches_busy = vpn_signal_matches_busy(snap, sig_path);
+            let matches_idle_vpn = snap.wifi.busy_vpn.is_none()
+                && sig_path.is_some_and(|p| {
+                    snap.wifi
+                        .vpns
+                        .iter()
+                        .any(|v| v.active_path.as_deref() == Some(p))
+                });
+            if !matches_busy && !matches_idle_vpn {
+                return false;
+            }
+            let mut changed = false;
+            if matches_busy && snap.wifi.busy_vpn.take().is_some() {
+                changed = true;
+            }
             let next_err = Some(err_msg);
             if snap.wifi.vpn_last_error != next_err {
                 snap.wifi.vpn_last_error = next_err;
@@ -848,7 +891,59 @@ pub(super) fn handle_nm_vpn_state_changed_signal(
             }
             changed
         });
+    } else if state == 7 {
+        update_snapshot(snapshot, wakeup_write_fd, |snap| {
+            if !matches!(snap.wifi.busy_vpn, Some((_, VpnBusyOp::Connecting)))
+                || !vpn_signal_matches_busy(snap, sig_path)
+            {
+                return false;
+            }
+            let mut changed = snap.wifi.busy_vpn.take().is_some();
+            if reason != 0 && reason != 2 {
+                let next_err = Some(format_nm_vpn_reason(reason).to_string());
+                if snap.wifi.vpn_last_error != next_err {
+                    snap.wifi.vpn_last_error = next_err;
+                    changed = true;
+                }
+            }
+            changed
+        });
     }
+}
+
+pub(super) fn handle_nm_active_conn_state_changed_signal(
+    msg: &zbus::Message,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+) {
+    let Ok((state, reason)) = msg.body().deserialize::<(u32, u32)>() else {
+        return;
+    };
+    if state != 4 {
+        return;
+    }
+    let header = msg.header();
+    let Some(sig_path) = header.path().map(|p| p.as_str()) else {
+        return;
+    };
+    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        let matched_op = snap.wifi.busy_vpn.as_ref().and_then(|(key, op)| {
+            let matches = key == sig_path
+                || snap.wifi.vpns.iter().any(|v| {
+                    (v.connection_path == *key || v.active_path.as_deref() == Some(key.as_str()))
+                        && v.active_path.as_deref() == Some(sig_path)
+                });
+            matches.then_some(*op)
+        });
+        let Some(op) = matched_op else {
+            return false;
+        };
+        snap.wifi.busy_vpn = None;
+        if op == VpnBusyOp::Connecting && reason != 0 && reason != 2 {
+            snap.wifi.vpn_last_error = Some(format_nm_vpn_reason(reason).to_string());
+        }
+        true
+    });
 }
 
 pub(super) fn handle_wifi_state_changed_signal(
@@ -932,10 +1027,18 @@ fn apply_wifi_fetch_result(
                     vpn.connection_path == *key || vpn.active_path.as_deref() == Some(key.as_str())
                 })?;
                 let reached = match op {
-                    VpnBusyOp::Connecting => matches!(
-                        vpn.state,
-                        VpnConnectionState::Activated | VpnConnectionState::Failed
-                    ),
+                    VpnBusyOp::Connecting => {
+                        matches!(
+                            vpn.state,
+                            VpnConnectionState::Activated | VpnConnectionState::Failed
+                        ) || (vpn.state == VpnConnectionState::Disconnected
+                            && snap
+                                .wifi
+                                .vpns
+                                .iter()
+                                .find(|prev| prev.connection_path == vpn.connection_path)
+                                .is_some_and(|prev| prev.state != VpnConnectionState::Disconnected))
+                    }
                     VpnBusyOp::Disconnecting => matches!(
                         vpn.state,
                         VpnConnectionState::Disconnected | VpnConnectionState::Failed
@@ -1600,6 +1703,7 @@ pub(super) async fn handle_network_command(
             });
             tracker.vpn_busy_started = Some(Instant::now());
             let vpn_conn = system_interactive_conn.or(system_conn);
+            let snap_ac = Arc::clone(snapshot);
             spawn_nm_vpn_op(
                 vpn_conn,
                 system_conn,
@@ -1612,20 +1716,35 @@ pub(super) async fn handle_network_command(
                         format!("Invalid VPN connection path: {err}")
                     })?;
                     let root = ObjectPath::from_static_str_unchecked("/");
-                    conn.call_method(
-                        Some(NM_DEST),
-                        NM_PATH,
-                        Some(NM_IFACE),
-                        "ActivateConnection",
-                        &(&path, &root, &root),
-                    )
-                    .await
-                    .map_err(|err| {
-                        log::warn!(
-                            "networkmanager ActivateConnection for VPN {conn_path_bg:?} failed: {err}"
-                        );
-                        format!("Failed to connect VPN: {err}")
-                    })?;
+                    let reply = conn
+                        .call_method(
+                            Some(NM_DEST),
+                            NM_PATH,
+                            Some(NM_IFACE),
+                            "ActivateConnection",
+                            &(&path, &root, &root),
+                        )
+                        .await
+                        .map_err(|err| {
+                            log::warn!(
+                                "networkmanager ActivateConnection for VPN {conn_path_bg:?} failed: {err}"
+                            );
+                            format!("Failed to connect VPN: {err}")
+                        })?;
+                    if let Ok(ac_path) = reply.body().deserialize::<OwnedObjectPath>() {
+                        let ac_str = ac_path.to_string();
+                        let mut snap = snap_ac
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(vpn) = snap
+                            .wifi
+                            .vpns
+                            .iter_mut()
+                            .find(|v| v.connection_path == conn_path_bg)
+                        {
+                            vpn.active_path = Some(ac_str);
+                        }
+                    }
                     Ok(())
                 },
             );
@@ -2161,6 +2280,209 @@ mod tests {
                 snap.wifi.vpn_last_error.as_deref(),
                 Some("VPN credentials required (no secrets)")
             );
+        }
+    }
+
+    #[test]
+    fn active_conn_deactivated_clears_wireguard_busy_vpn_and_ignores_other_vpns() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.wifi.vpns = vec![
+                VpnConnection {
+                    name: "WorkWG".to_string(),
+                    connection_path: "/vpn/wg".to_string(),
+                    active_path: Some(
+                        "/org/freedesktop/NetworkManager/ActiveConnection/10".to_string(),
+                    ),
+                    ..Default::default()
+                },
+                VpnConnection {
+                    name: "OtherVPN".to_string(),
+                    connection_path: "/vpn/other".to_string(),
+                    active_path: Some(
+                        "/org/freedesktop/NetworkManager/ActiveConnection/20".to_string(),
+                    ),
+                    ..Default::default()
+                },
+            ];
+            snap.wifi.busy_vpn = Some(("/vpn/wg".to_string(), VpnBusyOp::Connecting));
+        }
+
+        let activating_msg = zbus::Message::signal(
+            "/org/freedesktop/NetworkManager/ActiveConnection/10",
+            NM_ACTIVE_CONN_IFACE,
+            "StateChanged",
+        )
+        .build(&(1u32, 0u32))
+        .unwrap();
+        handle_nm_active_conn_state_changed_signal(&activating_msg, &snapshot, None);
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.wifi.busy_vpn, Some(("/vpn/wg".to_string(), VpnBusyOp::Connecting)));
+            assert_eq!(snap.wifi.vpn_last_error, None);
+        }
+
+        let other_deactivated_msg = zbus::Message::signal(
+            "/org/freedesktop/NetworkManager/ActiveConnection/20",
+            NM_ACTIVE_CONN_IFACE,
+            "StateChanged",
+        )
+        .build(&(4u32, 13u32))
+        .unwrap();
+        handle_nm_active_conn_state_changed_signal(&other_deactivated_msg, &snapshot, None);
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.wifi.busy_vpn, Some(("/vpn/wg".to_string(), VpnBusyOp::Connecting)));
+            assert_eq!(snap.wifi.vpn_last_error, None);
+        }
+
+        let wg_failed_msg = zbus::Message::signal(
+            "/org/freedesktop/NetworkManager/ActiveConnection/10",
+            NM_ACTIVE_CONN_IFACE,
+            "StateChanged",
+        )
+        .build(&(4u32, 13u32))
+        .unwrap();
+        handle_nm_active_conn_state_changed_signal(&wg_failed_msg, &snapshot, None);
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.wifi.busy_vpn, None);
+            assert_eq!(
+                snap.wifi.vpn_last_error.as_deref(),
+                Some("VPN device failed to initialize")
+            );
+        }
+
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.wifi.busy_vpn = Some(("/vpn/wg".to_string(), VpnBusyOp::Connecting));
+            snap.wifi.vpn_last_error = None;
+        }
+        let wg_cancelled_msg = zbus::Message::signal(
+            "/org/freedesktop/NetworkManager/ActiveConnection/10",
+            NM_ACTIVE_CONN_IFACE,
+            "StateChanged",
+        )
+        .build(&(4u32, 2u32))
+        .unwrap();
+        handle_nm_active_conn_state_changed_signal(&wg_cancelled_msg, &snapshot, None);
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.wifi.busy_vpn, None);
+            assert_eq!(snap.wifi.vpn_last_error, None);
+        }
+
+        // Ignored when busy_vpn is None
+        handle_nm_active_conn_state_changed_signal(&wg_failed_msg, &snapshot, None);
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.wifi.busy_vpn, None);
+            assert_eq!(snap.wifi.vpn_last_error, None);
+        }
+    }
+
+    #[test]
+    fn nm_vpn_state_changed_ignores_unrelated_path_and_handles_disconnect_while_connecting() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.wifi.vpns = vec![
+                VpnConnection {
+                    name: "WorkVPN".to_string(),
+                    connection_path: "/vpn/1".to_string(),
+                    active_path: Some(
+                        "/org/freedesktop/NetworkManager/ActiveConnection/5".to_string(),
+                    ),
+                    ..Default::default()
+                },
+                VpnConnection {
+                    name: "OtherVPN".to_string(),
+                    connection_path: "/vpn/2".to_string(),
+                    active_path: Some(
+                        "/org/freedesktop/NetworkManager/ActiveConnection/6".to_string(),
+                    ),
+                    ..Default::default()
+                },
+            ];
+            snap.wifi.busy_vpn = Some(("/vpn/1".to_string(), VpnBusyOp::Connecting));
+        }
+
+        let other_failed = zbus::Message::signal(
+            "/org/freedesktop/NetworkManager/ActiveConnection/6",
+            NM_VPN_CONN_IFACE,
+            "VpnStateChanged",
+        )
+        .build(&(6u32, 10u32))
+        .unwrap();
+        handle_nm_vpn_state_changed_signal(&other_failed, &snapshot, None);
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.wifi.busy_vpn, Some(("/vpn/1".to_string(), VpnBusyOp::Connecting)));
+            assert_eq!(snap.wifi.vpn_last_error, None);
+        }
+
+        let unrelated_failed = zbus::Message::signal(
+            "/org/freedesktop/NetworkManager/ActiveConnection/99",
+            NM_VPN_CONN_IFACE,
+            "VpnStateChanged",
+        )
+        .build(&(6u32, 10u32))
+        .unwrap();
+        handle_nm_vpn_state_changed_signal(&unrelated_failed, &snapshot, None);
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.wifi.busy_vpn, Some(("/vpn/1".to_string(), VpnBusyOp::Connecting)));
+            assert_eq!(snap.wifi.vpn_last_error, None);
+        }
+
+        let cancelled_msg = zbus::Message::signal(
+            "/org/freedesktop/NetworkManager/ActiveConnection/5",
+            NM_VPN_CONN_IFACE,
+            "VpnStateChanged",
+        )
+        .build(&(7u32, 2u32))
+        .unwrap();
+        handle_nm_vpn_state_changed_signal(&cancelled_msg, &snapshot, None);
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.wifi.busy_vpn, None);
+            assert_eq!(snap.wifi.vpn_last_error, None);
+        }
+
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.wifi.busy_vpn = Some(("/vpn/1".to_string(), VpnBusyOp::Connecting));
+        }
+        let disconnect_err_msg = zbus::Message::signal(
+            "/org/freedesktop/NetworkManager/ActiveConnection/5",
+            NM_VPN_CONN_IFACE,
+            "VpnStateChanged",
+        )
+        .build(&(7u32, 12u32))
+        .unwrap();
+        handle_nm_vpn_state_changed_signal(&disconnect_err_msg, &snapshot, None);
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.wifi.busy_vpn, None);
+            assert_eq!(snap.wifi.vpn_last_error.as_deref(), Some("VPN dependency failed"));
+        }
+
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.wifi.vpn_last_error = None;
+        }
+        let idle_failed = zbus::Message::signal(
+            "/org/freedesktop/NetworkManager/ActiveConnection/5",
+            NM_VPN_CONN_IFACE,
+            "VpnStateChanged",
+        )
+        .build(&(6u32, 14u32))
+        .unwrap();
+        handle_nm_vpn_state_changed_signal(&idle_failed, &snapshot, None);
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.wifi.vpn_last_error.as_deref(), Some("VPN device removed"));
         }
     }
 }
