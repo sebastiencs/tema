@@ -1421,6 +1421,7 @@ mod tests {
                     }
                 }
                 UiContent::Text(spec) | UiContent::Icon(spec) => out.push(spec.text.clone()),
+                UiContent::SvgIcon { .. } => {}
             }
         }
         let mut rendered_texts = Vec::new();

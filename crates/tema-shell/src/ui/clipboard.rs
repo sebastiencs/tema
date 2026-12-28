@@ -1708,9 +1708,9 @@ fn layout_content_bottom(layout: &LayoutOutput) -> f32 {
     let mut bottom = 0.0_f32;
     for op in &layout.draw_ops {
         let op_bottom = match op {
-            DrawOp::RoundedRect { rect, .. } | DrawOp::Gradient { rect, .. } => {
-                rect.y + rect.height
-            }
+            DrawOp::RoundedRect { rect, .. }
+            | DrawOp::Gradient { rect, .. }
+            | DrawOp::SvgIcon { rect, .. } => rect.y + rect.height,
             DrawOp::Text { y, shaped, .. } => y + shaped.height,
         };
         if op_bottom > bottom {

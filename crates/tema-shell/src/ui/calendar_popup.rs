@@ -1565,7 +1565,9 @@ mod tests {
     fn assert_all_ops_in_bounds(layout: &LayoutOutput, phys_w: f32, phys_h: f32) {
         for op in &layout.draw_ops {
             match op {
-                DrawOp::RoundedRect { rect, .. } | DrawOp::Gradient { rect, .. } => {
+                DrawOp::RoundedRect { rect, .. }
+                | DrawOp::Gradient { rect, .. }
+                | DrawOp::SvgIcon { rect, .. } => {
                     assert!(rect.x >= -0.5 && rect.y >= -0.5, "negative rect: {rect:?}");
                     assert!(
                         rect.x + rect.width <= phys_w + 0.5,

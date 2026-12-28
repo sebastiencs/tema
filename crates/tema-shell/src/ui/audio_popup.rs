@@ -605,9 +605,9 @@ fn layout_content_bottom(layout: &LayoutOutput) -> f32 {
     let mut bottom = 0.0_f32;
     for op in &layout.draw_ops {
         let op_bottom = match op {
-            DrawOp::RoundedRect { rect, .. } | DrawOp::Gradient { rect, .. } => {
-                rect.y + rect.height
-            }
+            DrawOp::RoundedRect { rect, .. }
+            | DrawOp::Gradient { rect, .. }
+            | DrawOp::SvgIcon { rect, .. } => rect.y + rect.height,
             DrawOp::Text { y, shaped, .. } => y + shaped.height,
         };
         if op_bottom > bottom {
@@ -1700,7 +1700,7 @@ mod tests {
                         shaped.height
                     );
                 }
-                DrawOp::Gradient { rect, .. } => {
+                DrawOp::Gradient { rect, .. } | DrawOp::SvgIcon { rect, .. } => {
                     assert!(rect.x >= -0.5 && rect.y >= -0.5, "negative gradient: {rect:?}");
                     assert!(rect.x + rect.width <= phys_w + 0.5);
                     assert!(rect.y + rect.height <= phys_h + 0.5);

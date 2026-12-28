@@ -38,6 +38,12 @@ pub enum UiContent {
     Text(TextSpec),
     /// Single-glyph icon normalized to its tight ink bounding box for exact centering.
     Icon(TextSpec),
+    /// Static inline SVG icon rasterized at physical pixels and tinted by `color`.
+    SvgIcon {
+        svg: &'static [u8],
+        size_px: f32,
+        color: Rgba,
+    },
 }
 
 /// Declarative UI layout node backed by `taffy`.
@@ -62,6 +68,7 @@ pub enum DrawOp {
     RoundedRect { rect: RectF, style: RoundedRectStyle },
     Gradient { rect: RectF, radius: f32, gradient: GradientKind },
     Text { x: f32, y: f32, shaped: ShapedText, color: Rgba },
+    SvgIcon { rect: RectF, svg: &'static [u8], color: Rgba },
 }
 
 /// Computed draw list and hit-test regions for a UI tree.
@@ -142,6 +149,10 @@ impl LayoutOutput {
                     }
                     *color = fade_rgba(*color, opacity);
                 }
+                DrawOp::SvgIcon { rect, color, .. } => {
+                    transform_rect(rect);
+                    *color = fade_rgba(*color, opacity);
+                }
             }
         }
 
@@ -160,6 +171,7 @@ impl LayoutOutput {
                     renderer.draw_gradient(*rect, *radius, *gradient);
                 }
                 DrawOp::Text { x, y, shaped, color } => renderer.draw_text(*x, *y, shaped, *color),
+                DrawOp::SvgIcon { rect, svg, color } => renderer.draw_svg_icon(*rect, *svg, *color),
             }
         }
     }
@@ -312,6 +324,35 @@ fn build_taffy_tree<'a>(
             let node_id = tree.new_leaf(style).ok()?;
             Some(BuiltNode { node_id, ui_node: node, shaped, children: Vec::new() })
         }
+        UiContent::SvgIcon { size_px, .. } => {
+            let mut style = node.style.clone();
+            if style.display != Display::None {
+                let border_box_adj_w = if style.box_sizing == BoxSizing::BorderBox {
+                    definite_lp(style.padding.left)
+                        + definite_lp(style.padding.right)
+                        + definite_lp(style.border.left)
+                        + definite_lp(style.border.right)
+                } else {
+                    0.0
+                };
+                let border_box_adj_h = if style.box_sizing == BoxSizing::BorderBox {
+                    definite_lp(style.padding.top)
+                        + definite_lp(style.padding.bottom)
+                        + definite_lp(style.border.top)
+                        + definite_lp(style.border.bottom)
+                } else {
+                    0.0
+                };
+                if style.size.width.is_auto() {
+                    style.size.width = Dimension::length(*size_px + border_box_adj_w);
+                }
+                if style.size.height.is_auto() {
+                    style.size.height = Dimension::length(*size_px + border_box_adj_h);
+                }
+            }
+            let node_id = tree.new_leaf(style).ok()?;
+            Some(BuiltNode { node_id, ui_node: node, shaped: None, children: Vec::new() })
+        }
     }
 }
 
@@ -361,6 +402,26 @@ fn collect_output(
         let text_y = abs_y + layout.border.top + layout.padding.top;
         out.draw_ops
             .push(DrawOp::Text { x: text_x, y: text_y, shaped, color: spec.color });
+    } else if let UiContent::SvgIcon { svg, color, .. } = &node.ui_node.content {
+        let icon_x = abs_x + layout.border.left + layout.padding.left;
+        let icon_y = abs_y + layout.border.top + layout.padding.top;
+        let icon_w = (layout.size.width
+            - layout.border.left
+            - layout.border.right
+            - layout.padding.left
+            - layout.padding.right)
+            .max(0.0);
+        let icon_h = (layout.size.height
+            - layout.border.top
+            - layout.border.bottom
+            - layout.padding.top
+            - layout.padding.bottom)
+            .max(0.0);
+        out.draw_ops.push(DrawOp::SvgIcon {
+            rect: RectF { x: icon_x, y: icon_y, width: icon_w, height: icon_h },
+            svg: *svg,
+            color: *color,
+        });
     }
 
     for child in node.children {

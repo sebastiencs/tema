@@ -1049,7 +1049,9 @@ mod tests {
 
                 for op in &out.draw_ops {
                     match op {
-                        DrawOp::RoundedRect { rect, .. } | DrawOp::Gradient { rect, .. } => {
+                        DrawOp::RoundedRect { rect, .. }
+                        | DrawOp::Gradient { rect, .. }
+                        | DrawOp::SvgIcon { rect, .. } => {
                             assert!(
                                 rect.x >= -eps
                                     && rect.y >= -eps

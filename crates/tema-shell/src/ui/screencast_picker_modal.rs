@@ -1555,7 +1555,7 @@ mod tests {
                     assert!(*x + shaped.width <= SCREENCAST_PICKER_LOGICAL_W as f32 + 0.5);
                     assert!(*y + shaped.height <= SCREENCAST_PICKER_LOGICAL_H as f32 + 0.5);
                 }
-                DrawOp::Gradient { .. } => {}
+                DrawOp::Gradient { .. } | DrawOp::SvgIcon { .. } => {}
             }
         }
 

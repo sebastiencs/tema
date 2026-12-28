@@ -736,7 +736,7 @@ mod tests {
                     assert!(*x + shaped.width <= PORTAL_CONSENT_LOGICAL_W as f32 + 0.5);
                     assert!(*y + shaped.height <= PORTAL_CONSENT_LOGICAL_H as f32 + 0.5);
                 }
-                DrawOp::Gradient { .. } => {}
+                DrawOp::Gradient { .. } | DrawOp::SvgIcon { .. } => {}
             }
         }
 

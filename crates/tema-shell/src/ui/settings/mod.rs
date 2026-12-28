@@ -3689,9 +3689,9 @@ fn measure_layout_bottom(layout: &LayoutOutput) -> f32 {
     let mut max_y = 0.0_f32;
     for op in &layout.draw_ops {
         let bottom = match op {
-            DrawOp::RoundedRect { rect, .. } | DrawOp::Gradient { rect, .. } => {
-                rect.y + rect.height
-            }
+            DrawOp::RoundedRect { rect, .. }
+            | DrawOp::Gradient { rect, .. }
+            | DrawOp::SvgIcon { rect, .. } => rect.y + rect.height,
             DrawOp::Text { y, shaped, .. } => y + shaped.height,
         };
         max_y = max_y.max(bottom);
@@ -3705,7 +3705,9 @@ fn measure_layout_bottom(layout: &LayoutOutput) -> f32 {
 fn offset_layout(layout: &mut LayoutOutput, dx: f32, dy: f32) {
     for op in &mut layout.draw_ops {
         match op {
-            DrawOp::RoundedRect { rect, .. } | DrawOp::Gradient { rect, .. } => {
+            DrawOp::RoundedRect { rect, .. }
+            | DrawOp::Gradient { rect, .. }
+            | DrawOp::SvgIcon { rect, .. } => {
                 rect.x += dx;
                 rect.y += dy;
             }
@@ -3857,6 +3859,7 @@ mod tests {
     fn collect_texts(node: &UiNode, out: &mut Vec<String>) {
         match &node.content {
             UiContent::Text(spec) | UiContent::Icon(spec) => out.push(spec.text.clone()),
+            UiContent::SvgIcon { .. } => {}
             UiContent::Container(children) => {
                 for child in children {
                     collect_texts(child, out);

@@ -3007,7 +3007,9 @@ fn rect_contains(rect: RectF, x: f32, y: f32) -> bool {
 fn offset_layout(layout: &mut LayoutOutput, dx: f32, dy: f32) {
     for op in &mut layout.draw_ops {
         match op {
-            DrawOp::RoundedRect { rect, .. } | DrawOp::Gradient { rect, .. } => {
+            DrawOp::RoundedRect { rect, .. }
+            | DrawOp::Gradient { rect, .. }
+            | DrawOp::SvgIcon { rect, .. } => {
                 rect.x += dx;
                 rect.y += dy;
             }

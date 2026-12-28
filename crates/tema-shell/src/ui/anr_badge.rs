@@ -309,7 +309,7 @@ mod tests {
                         assert!(*x + shaped.width <= w + 0.5);
                         assert!(*y + shaped.height <= h + 0.5);
                     }
-                    DrawOp::Gradient { .. } => {}
+                    DrawOp::Gradient { .. } | DrawOp::SvgIcon { .. } => {}
                 }
             }
             assert!(saw_text);

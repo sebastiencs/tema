@@ -1,4 +1,4 @@
-use std::{ffi::CStr, rc::Rc};
+use std::{collections::HashMap, ffi::CStr, rc::Rc};
 
 use khronos_types::{egl, gl};
 
@@ -893,6 +893,7 @@ pub struct GlesRenderer {
     viewport_h: u32,
     clip_rect: Option<RectF>,
     text_rendering: TextRenderingMode,
+    svg_icon_cache: HashMap<(usize, u32), Rc<GlesTexture>>,
 }
 
 impl GlesRenderer {
@@ -1044,6 +1045,7 @@ impl GlesRenderer {
             viewport_h: 0,
             clip_rect: None,
             text_rendering: TextRenderingMode::default(),
+            svg_icon_cache: HashMap::new(),
         })
     }
 
@@ -1411,6 +1413,32 @@ impl GlesRenderer {
 
     pub fn draw_texture(&mut self, rect: RectF, radius: f32, tex: &GlesTexture, tint: Rgba) {
         self.draw_texture_uv(rect, radius, tex, [0.0, 0.0, 1.0, 1.0], tint);
+    }
+
+    /// Rasterize and cache a static inline SVG at the physical pixel size of `rect`,
+    /// then draw it tinted by `tint`.
+    pub fn draw_svg_icon(&mut self, rect: RectF, svg: &'static [u8], tint: Rgba) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let target_px = rect.width.max(rect.height).round().clamp(1.0, 256.0) as u32;
+        let key = (svg.as_ptr() as usize, target_px);
+        let tex = if let Some(cached) = self.svg_icon_cache.get(&key) {
+            Rc::clone(cached)
+        } else {
+            let Ok(decoded) = crate::icons::decode_svg_bytes(svg, target_px) else {
+                return;
+            };
+            let Ok(uploaded) =
+                self.upload_rgba_texture(decoded.width, decoded.height, &decoded.rgba)
+            else {
+                return;
+            };
+            let tex = Rc::new(uploaded);
+            self.svg_icon_cache.insert(key, Rc::clone(&tex));
+            tex
+        };
+        self.draw_texture(rect, 0.0, &tex, tint);
     }
 
     /// Draw `tex` inside `rect` sampling UV origin+extent `uv_rect = [u0, v0, uw, vh]`.
@@ -1801,6 +1829,7 @@ impl GlesRenderer {
 
 impl Drop for GlesRenderer {
     fn drop(&mut self) {
+        self.svg_icon_cache.clear();
         let rounded_prog = self.rounded_rect_prog.program;
         let gradient_prog = self.gradient_prog.program;
         let textured_prog = self.textured_prog.program;

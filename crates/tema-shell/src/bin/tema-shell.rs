@@ -15738,6 +15738,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut clipboard_popup: Option<ClipboardSurface> = None;
     let mut emoji_popup: Option<EmojiSurface> = None;
     let mut key_repeat = KeyRepeatState::default();
+    let mut pending_display_off_at: Option<Instant> = None;
 
     let emoji_frecency_path = default_emoji_frecency_path();
     let mut emoji_frecency = EmojiFrecencyStore::load(&emoji_frecency_path);
@@ -16064,6 +16065,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
         }
         if let Some(deadline) = power_policy.next_deadline() {
+            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+        }
+        if let Some(deadline) = pending_display_off_at {
             timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
         }
         if let Some(recorder) = active_recorder.as_ref() {
@@ -24046,6 +24050,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 .then_some("wifi");
                                                 spawn_settings(page);
                                             }
+                                            ControlCenterAction::PowerOffDisplays => {
+                                                close_control_center(
+                                                    &mut control_center,
+                                                    &mut backdrop,
+                                                    &polkit_modal,
+                                                    &pinentry_modal,
+                                                    &anr_modal,
+                                                    &luks_modal,
+                                                    &tray_menu_popup,
+                                                    &launcher_popup,
+                                                    &audio_popup,
+                                                    &calendar_popup,
+                                                    &clipboard_popup,
+                                                    &emoji_popup,
+                                                    &mut client,
+                                                    &dbus,
+                                                );
+                                                pending_display_off_at = Some(
+                                                    Instant::now() + Duration::from_millis(500),
+                                                );
+                                            }
                                             ControlCenterAction::Power(PowerAction::Lock) => {
                                                 close_control_center(
                                                     &mut control_center,
@@ -27402,6 +27427,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
 
         let grace_now = Instant::now();
+        if pending_display_off_at.is_some_and(|at| grace_now >= at) {
+            pending_display_off_at = None;
+            if let Err(e) = tema_ipc.set_output_power(None, false) {
+                log::warn!("control center display off failed: {e}");
+            }
+        }
         if pending_screenshot
             .as_ref()
             .is_some_and(|p| grace_now >= p.run_at)

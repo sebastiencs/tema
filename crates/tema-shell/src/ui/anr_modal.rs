@@ -501,7 +501,7 @@ mod tests {
                     assert!(*x + shaped.width <= ANR_LOGICAL_W as f32 + 0.5);
                     assert!(*y + shaped.height <= ANR_LOGICAL_H as f32 + 0.5);
                 }
-                DrawOp::Gradient { .. } => {}
+                DrawOp::Gradient { .. } | DrawOp::SvgIcon { .. } => {}
             }
         }
 

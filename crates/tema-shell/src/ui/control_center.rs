@@ -102,6 +102,7 @@ pub enum ControlCenterAction {
     ToggleRecording,
     InspectWindow,
     OpenSettings,
+    PowerOffDisplays,
     Power(PowerAction),
     RefreshDrives,
     OpenDriveMount(String),
@@ -237,7 +238,7 @@ impl ControlCenterView {
         dbus: &DbusSnapshot,
         ddc: &DdcSnapshot,
     ) -> u32 {
-        let mut h: u32 = 292;
+        let mut h: u32 = 302;
         if dbus.brightness.device.is_some() {
             h += 56;
         }
@@ -2988,9 +2989,31 @@ fn build_notifications_section(
     }
 }
 
+fn svg_icon_node(svg: &'static [u8], size_px: f32, color: Rgba) -> UiNode {
+    UiNode {
+        style: Style { flex_shrink: 0.0, ..Default::default() },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::SvgIcon { svg, size_px, color },
+    }
+}
+
+const SVG_POWER_SETTINGS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>"##;
+
+const SVG_POWER_DISPLAY_OFF: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 17H4a2 2 0 0 1-2-2V5c0-1.1.9-2 2-2h1"/><path d="M22 15V5a2 2 0 0 0-2-2H9"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/><line x1="2" y1="2" x2="22" y2="22"/></svg>"##;
+
+const SVG_POWER_LOCK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>"##;
+
+const SVG_POWER_SUSPEND: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>"##;
+
+const SVG_POWER_REBOOT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><polyline points="21 3 21 8 16 8"/></svg>"##;
+
+const SVG_POWER_OFF: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>"##;
+
 fn build_power_button(
     theme: &ThemeConfig,
-    icon: &str,
+    svg: &'static [u8],
+    label: &str,
     action: ControlCenterAction,
     next_hit_id: &mut u64,
     hit_actions: &mut HashMap<HitId, ControlCenterAction>,
@@ -2999,16 +3022,16 @@ fn build_power_button(
 ) -> UiNode {
     let is_poweroff = action == ControlCenterAction::Power(PowerAction::PowerOff);
     let hit_id = alloc_hit_id(next_hit_id, hit_actions, action);
-    let (fill, border, icon_color) = if is_poweroff {
-        (with_alpha(theme.danger, 35), theme.danger, theme.danger)
+    let (fill, border, icon_color, label_color) = if is_poweroff {
+        (with_alpha(theme.danger, 35), theme.danger, theme.danger, theme.danger)
     } else {
-        (theme.surface, theme.accent, theme.text)
+        (theme.surface, theme.accent, theme.text, theme.muted)
     };
 
     UiNode {
         style: Style {
             display: Display::Flex,
-            flex_direction: FlexDirection::Row,
+            flex_direction: FlexDirection::Column,
             align_items: AlignItems::CENTER,
             justify_content: JustifyContent::CENTER,
             flex_grow: 1.0,
@@ -3016,14 +3039,21 @@ fn build_power_button(
             box_sizing: BoxSizing::BorderBox,
             size: Size {
                 width: Dimension::auto(),
-                height: Dimension::length(34.0 * s),
+                height: Dimension::length(44.0 * s),
+            },
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(3.0 * s),
             },
             border: uniform_padding(border_w),
             ..Default::default()
         },
         background: UiBackground::RoundedRect(rounded_style(fill, 10.0 * s, border_w, border)),
         hit_id: Some(hit_id),
-        content: UiContent::Container(vec![icon_node(icon, theme, 14.0 * s, icon_color)]),
+        content: UiContent::Container(vec![
+            svg_icon_node(svg, 15.0 * s, icon_color),
+            text_node(label, theme, 9.5 * s, false, label_color),
+        ]),
     }
 }
 
@@ -3035,15 +3065,16 @@ fn build_power_footer(
     border_w: f32,
 ) -> UiNode {
     let buttons = [
-        ("\u{f0493}", ControlCenterAction::OpenSettings),
-        ("\u{f023}", ControlCenterAction::Power(PowerAction::Lock)),
-        ("\u{f186}", ControlCenterAction::Power(PowerAction::Suspend)),
-        ("\u{f0709}", ControlCenterAction::Power(PowerAction::Reboot)),
-        ("\u{f011}", ControlCenterAction::Power(PowerAction::PowerOff)),
+        (SVG_POWER_SETTINGS, "Settings", ControlCenterAction::OpenSettings),
+        (SVG_POWER_DISPLAY_OFF, "Screen", ControlCenterAction::PowerOffDisplays),
+        (SVG_POWER_LOCK, "Lock", ControlCenterAction::Power(PowerAction::Lock)),
+        (SVG_POWER_SUSPEND, "Sleep", ControlCenterAction::Power(PowerAction::Suspend)),
+        (SVG_POWER_REBOOT, "Reboot", ControlCenterAction::Power(PowerAction::Reboot)),
+        (SVG_POWER_OFF, "Power", ControlCenterAction::Power(PowerAction::PowerOff)),
     ]
     .into_iter()
-    .map(|(icon, action)| {
-        build_power_button(theme, icon, action, next_hit_id, hit_actions, s, border_w)
+    .map(|(svg, label, action)| {
+        build_power_button(theme, svg, label, action, next_hit_id, hit_actions, s, border_w)
     })
     .collect();
 
@@ -3118,7 +3149,7 @@ mod tests {
                         shaped.height
                     );
                 }
-                DrawOp::Gradient { rect, .. } => {
+                DrawOp::Gradient { rect, .. } | DrawOp::SvgIcon { rect, .. } => {
                     assert!(rect.x + rect.width <= phys_w + 0.5);
                     assert!(rect.y + rect.height <= phys_h + 0.5);
                 }
@@ -3382,6 +3413,7 @@ mod tests {
             ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Audio),
             ControlCenterAction::ClearNotifications,
             ControlCenterAction::OpenSettings,
+            ControlCenterAction::PowerOffDisplays,
             ControlCenterAction::Power(PowerAction::Lock),
             ControlCenterAction::Power(PowerAction::Suspend),
             ControlCenterAction::Power(PowerAction::Reboot),
@@ -3402,6 +3434,21 @@ mod tests {
 
         // Outside surface returns None.
         assert_eq!(view.hit_test(phys_w + 10.0, 10.0), None);
+
+        // All 6 embedded power footer SVGs decode cleanly via resvg.
+        for svg in [
+            SVG_POWER_SETTINGS,
+            SVG_POWER_DISPLAY_OFF,
+            SVG_POWER_LOCK,
+            SVG_POWER_SUSPEND,
+            SVG_POWER_REBOOT,
+            SVG_POWER_OFF,
+        ] {
+            let decoded = crate::icons::decode_svg_bytes(svg, 24)
+                .expect("embedded power footer SVG must decode cleanly");
+            assert_eq!((decoded.width, decoded.height), (24, 24));
+            assert!(decoded.rgba.iter().skip(3).step_by(4).any(|&a| a > 0));
+        }
 
         // When brightness.device is None, brightness slider is omitted.
         let no_bri_dbus = sample_dbus(false, false);
@@ -3459,7 +3506,7 @@ mod tests {
 
         // Compact base height (brightness present, no notifications, collapsed).
         let base_h = view.preferred_height(&audio, &dbus, &ddc);
-        assert_eq!(base_h, 292 + 56 + 24);
+        assert_eq!(base_h, 302 + 56 + 24);
         view.layout(
             &config,
             &audio,
@@ -3742,7 +3789,7 @@ mod tests {
 
         assert_eq!(view.screenshot_delay(), 0);
         let collapsed_h = view.preferred_height(&audio, &dbus, &ddc);
-        assert_eq!(collapsed_h, 292 + 56 + 24);
+        assert_eq!(collapsed_h, 302 + 56 + 24);
 
         // Header inspect pill and camera pill are present while collapsed and add 0 px height.
         view.layout(
@@ -3887,6 +3934,7 @@ mod tests {
     fn collect_node_texts(node: &UiNode, out: &mut Vec<String>) {
         match &node.content {
             UiContent::Text(spec) | UiContent::Icon(spec) => out.push(spec.text.clone()),
+            UiContent::SvgIcon { .. } => {}
             UiContent::Container(children) => {
                 for child in children {
                     collect_node_texts(child, out);
@@ -4460,7 +4508,7 @@ mod tests {
             permission_hint: None,
         };
         let capped_h = view.preferred_height(&audio, &bri_dbus, &many_ddc);
-        assert_eq!(capped_h, (292 + 56 + 56 * 6 + 24).min(720));
+        assert_eq!(capped_h, (302 + 56 + 56 * 6 + 24).min(720));
         view.layout(
             &config,
             &audio,
