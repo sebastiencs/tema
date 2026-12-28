@@ -113,11 +113,14 @@ pub fn decode_decision(category: PermissionCategory, perms: &[String]) -> Permis
     let first = perms.first().map(String::as_str);
     match category {
         PermissionCategory::Location => match first {
-            None | Some("") | Some("NONE") => PermissionDecision::Deny,
             Some("EXACT" | "CITY" | "STREET" | "COUNTRY" | "NEIGHBORHOOD") => {
                 PermissionDecision::Allow
             }
-            Some("ASK") | Some(_) => PermissionDecision::Ask,
+            None | Some("") | Some("NONE") | Some(_) => PermissionDecision::Deny,
+        },
+        PermissionCategory::Notifications => match first {
+            Some("no") => PermissionDecision::Deny,
+            _ => PermissionDecision::Allow,
         },
         _ => match first {
             Some("yes") => PermissionDecision::Allow,
@@ -128,6 +131,9 @@ pub fn decode_decision(category: PermissionCategory, perms: &[String]) -> Permis
 }
 
 /// Encodes a [`PermissionDecision`] into the PermissionStore `as` permission array for `category`.
+///
+/// Note: `PermissionCategory::Location` + `PermissionDecision::Ask` is applied via
+/// `DeletePermission` in `set_app_permission` rather than `SetPermission`.
 pub fn encode_decision(category: PermissionCategory, decision: PermissionDecision) -> Vec<String> {
     match category {
         PermissionCategory::Location => match decision {
@@ -372,21 +378,44 @@ async fn set_app_permission(
 ) {
     set_busy(snapshot, wakeup_fd, true);
     let (table, id) = category.table_and_id();
-    let encoded = encode_decision(category, decision);
+    let is_location_ask =
+        category == PermissionCategory::Location && decision == PermissionDecision::Ask;
 
-    if let Err(err) = conn
-        .call_method(
-            Some(PERMISSION_STORE_DEST),
-            PERMISSION_STORE_PATH,
-            Some(PERMISSION_STORE_IFACE),
-            "SetPermission",
-            &(table, true, id, app_id.as_str(), encoded),
-        )
-        .await
-    {
-        log::debug!("SetPermission({table}, {id}, {app_id}) failed: {err}");
-        record_op_error(snapshot, wakeup_fd, &err, "Failed to update app permission");
-        return;
+    if is_location_ask {
+        match conn
+            .call_method(
+                Some(PERMISSION_STORE_DEST),
+                PERMISSION_STORE_PATH,
+                Some(PERMISSION_STORE_IFACE),
+                "DeletePermission",
+                &(table, id, app_id.as_str()),
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(err) if is_portal_not_found(&err) => {}
+            Err(err) => {
+                log::debug!("DeletePermission({table}, {id}, {app_id}) failed: {err}");
+                record_op_error(snapshot, wakeup_fd, &err, "Failed to update app permission");
+                return;
+            }
+        }
+    } else {
+        let encoded = encode_decision(category, decision);
+        if let Err(err) = conn
+            .call_method(
+                Some(PERMISSION_STORE_DEST),
+                PERMISSION_STORE_PATH,
+                Some(PERMISSION_STORE_IFACE),
+                "SetPermission",
+                &(table, true, id, app_id.as_str(), encoded),
+            )
+            .await
+        {
+            log::debug!("SetPermission({table}, {id}, {app_id}) failed: {err}");
+            record_op_error(snapshot, wakeup_fd, &err, "Failed to update app permission");
+            return;
+        }
     }
 
     let lookup_res = lookup_table(conn, table, id).await;
@@ -400,7 +429,11 @@ async fn set_app_permission(
             Ok(apps) => apply_table_lookup(&mut snap.permissions, category, &apps),
             Err(err) => {
                 log::debug!("post-SetPermission lookup {table}/{id} failed: {err}");
-                if let Some(entry) = snap
+                if is_location_ask {
+                    snap.permissions
+                        .entries
+                        .retain(|e| !(e.app_id == app_id && e.category == category));
+                } else if let Some(entry) = snap
                     .permissions
                     .entries
                     .iter_mut()
@@ -606,13 +639,21 @@ mod tests {
             (PermissionCategory::Background, PermissionDecision::Ask, vec!["ask"]),
             (PermissionCategory::Screenshot, PermissionDecision::Allow, vec!["yes"]),
             (PermissionCategory::Location, PermissionDecision::Allow, vec!["EXACT", "0"]),
-            (PermissionCategory::Location, PermissionDecision::Ask, vec!["ASK", "0"]),
             (PermissionCategory::Location, PermissionDecision::Deny, vec!["NONE", "0"]),
         ] {
             let encoded = encode_decision(category, decision);
             assert_eq!(encoded, expected_encoded);
             assert_eq!(decode_decision(category, &encoded), decision);
         }
+
+        assert_eq!(
+            decode_decision(PermissionCategory::Location, &["ASK".to_string(), "0".to_string()]),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            decode_decision(PermissionCategory::Notifications, &["ask".to_string()]),
+            PermissionDecision::Allow
+        );
 
         // Additional Location accuracy levels decode as Allow; empty/unknown defaults.
         for accuracy in ["CITY", "STREET", "COUNTRY", "NEIGHBORHOOD"] {

@@ -2159,13 +2159,15 @@ async fn run_dbus_loop(
             LoopEvent::UpowerDevices(Some(Err(err))) => {
                 log::debug!("upower devices stream error: {err}");
             }
-            LoopEvent::UpowerDevices(Some(Ok(_))) => {
-                system::refresh_gaming_batteries(
-                    system_conn.as_ref(),
-                    &snapshot,
-                    wakeup_write_fd.as_deref(),
-                )
-                .await;
+            LoopEvent::UpowerDevices(Some(Ok(msg))) => {
+                if system::should_refresh_gaming_batteries(&msg) {
+                    system::refresh_gaming_batteries(
+                        system_conn.as_ref(),
+                        &snapshot,
+                        wakeup_write_fd.as_deref(),
+                    )
+                    .await;
+                }
             }
             LoopEvent::PowerProfiles(None) => {
                 ppd_stream = None;

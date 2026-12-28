@@ -217,6 +217,12 @@ pub async fn printer_update_details(
 ) -> Result<(), PrintersError> {
     if let Some(ppd) = new_ppd {
         call_helper_status(conn, "PrinterAdd", &(name, device_uri, ppd, info, location)).await?;
+        if info.is_empty() {
+            call_helper_status(conn, "PrinterSetInfo", &(name, "")).await?;
+        }
+        if location.is_empty() {
+            call_helper_status(conn, "PrinterSetLocation", &(name, "")).await?;
+        }
         printer_set_shared(conn, name, shared).await
     } else {
         call_helper_status(conn, "PrinterSetInfo", &(name, info)).await?;

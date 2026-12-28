@@ -894,7 +894,7 @@ fn run_pipewire_session(
                         };
                         let kind = match media_class {
                             "Audio/Sink" => AudioNodeKind::Sink,
-                            "Audio/Source" => AudioNodeKind::Source,
+                            "Audio/Source" | "Audio/Source/Virtual" => AudioNodeKind::Source,
                             "Stream/Output/Audio" => AudioNodeKind::Stream,
                             _ => return,
                         };
@@ -1024,6 +1024,13 @@ fn run_pipewire_session(
 
                         *meta_add.borrow_mut() =
                             Some(BoundMetadata { id: global.id, _listener: listener, metadata });
+                        if !ts_add.borrow().state.initial_sync_done {
+                            if let Some(core) = core_weak.upgrade() {
+                                if let Ok(seq) = core.sync(0) {
+                                    sync_seq_reg.set(Some(seq));
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 }

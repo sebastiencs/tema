@@ -200,7 +200,6 @@ pub(super) async fn setup_upower_devices_stream(conn: &Connection) -> Option<zbu
     let rule = match MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender(UPOWER_DEST)
-        .interface(UPOWER_IFACE)
         .build()
     {
         Ok(rule) => rule,
@@ -212,6 +211,22 @@ pub(super) async fn setup_upower_devices_stream(conn: &Connection) -> Option<zbu
     zbus::MessageStream::for_match_rule(rule, conn, None)
         .await
         .ok()
+}
+
+pub(super) fn should_refresh_gaming_batteries(msg: &zbus::Message) -> bool {
+    let header = msg.header();
+    let iface = header.interface().map(|i| i.as_str());
+    let member = header.member().map(|m| m.as_str());
+    if iface == Some(UPOWER_IFACE) {
+        return matches!(member, Some("DeviceAdded" | "DeviceRemoved"));
+    }
+    if iface == Some("org.freedesktop.DBus.Properties") && member == Some("PropertiesChanged") {
+        let Some(path) = header.path().map(|p| p.as_str()) else {
+            return false;
+        };
+        return path.starts_with("/org/freedesktop/UPower/devices/") && path != UPOWER_DISPLAY_PATH;
+    }
+    false
 }
 
 pub(super) async fn fetch_gaming_batteries(conn: &Connection) -> Vec<super::PeripheralBattery> {
@@ -889,5 +904,50 @@ mod tests {
             assert_eq!(err.2, "system D-Bus unavailable");
         }
         assert!(drain_fd(&read_fd) > 0);
+    }
+
+    #[test]
+    fn should_refresh_gaming_batteries_filters_device_signals_and_excludes_display_device() {
+        let signal = |path: &str, iface: &str, member: &str| {
+            zbus::Message::signal(path, iface, member)
+                .build(&())
+                .expect("build signal")
+        };
+
+        assert!(should_refresh_gaming_batteries(&signal(
+            "/org/freedesktop/UPower",
+            UPOWER_IFACE,
+            "DeviceAdded",
+        )));
+        assert!(should_refresh_gaming_batteries(&signal(
+            "/org/freedesktop/UPower",
+            UPOWER_IFACE,
+            "DeviceRemoved",
+        )));
+        assert!(!should_refresh_gaming_batteries(&signal(
+            "/org/freedesktop/UPower",
+            UPOWER_IFACE,
+            "NotifyResume",
+        )));
+        assert!(should_refresh_gaming_batteries(&signal(
+            "/org/freedesktop/UPower/devices/mouse_hidpp_battery_0",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        )));
+        assert!(!should_refresh_gaming_batteries(&signal(
+            UPOWER_DISPLAY_PATH,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        )));
+        assert!(!should_refresh_gaming_batteries(&signal(
+            UPOWER_ROOT_PATH,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        )));
+        assert!(!should_refresh_gaming_batteries(&signal(
+            "/org/freedesktop/UPower/devices/mouse_hidpp_battery_0",
+            "org.freedesktop.DBus.Properties",
+            "OtherSignal",
+        )));
     }
 }
