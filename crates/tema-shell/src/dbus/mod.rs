@@ -582,6 +582,19 @@ async fn connect_system_bus() -> zbus::Result<Connection> {
         .await
 }
 
+/// Upper bound on interactive/long-running system D-Bus method calls (Polkit
+/// prompts, `cups-pk-helper` device discovery, cold `fwupd` probes, `UDisks2`
+/// unlock/unmount flush, `fprintd` claim/enroll). Never `.await`ed inline on
+/// `Daemon`'s `run_dbus_loop`.
+const DBUS_INTERACTIVE_METHOD_TIMEOUT: Duration = Duration::from_secs(120);
+
+async fn connect_system_interactive_bus() -> zbus::Result<Connection> {
+    zbus::connection::Builder::system()
+        .method_timeout(DBUS_INTERACTIVE_METHOD_TIMEOUT)
+        .build()
+        .await
+}
+
 async fn connect_session_bus() -> zbus::Result<Connection> {
     zbus::connection::Builder::session()
         .method_timeout(DBUS_METHOD_TIMEOUT)
@@ -603,6 +616,13 @@ async fn run_dbus_loop(
         Err(err) => {
             log::debug!("system D-Bus unavailable: {err}");
             None
+        }
+    };
+    let system_interactive_conn = match connect_system_interactive_bus().await {
+        Ok(conn) => Some(conn),
+        Err(err) => {
+            log::debug!("interactive system D-Bus unavailable: {err}");
+            system_conn.clone()
         }
     };
     let mut session_conn = if daemon {
@@ -897,8 +917,9 @@ async fn run_dbus_loop(
                 RuntimeCommand::System(sys_cmd) => {
                     system::handle_system_command(
                         system_conn.as_ref(),
+                        system_interactive_conn.as_ref(),
                         &snapshot,
-                        wakeup_write_fd.as_deref(),
+                        wakeup_write_fd.as_ref(),
                         daemon,
                         &mut lid_inhibitor,
                         sys_cmd,
@@ -936,7 +957,7 @@ async fn run_dbus_loop(
                 RuntimeCommand::Storage(storage_cmd) => {
                     dispatch_storage_command(
                         daemon,
-                        system_conn.as_ref(),
+                        system_interactive_conn.as_ref(),
                         storage_tx.as_ref(),
                         &snapshot,
                         storage_cmd,
@@ -947,7 +968,7 @@ async fn run_dbus_loop(
                         log::debug!("ignoring printer command in daemon mode");
                     } else {
                         printers::spawn_printer_command(
-                            system_conn.clone(),
+                            system_interactive_conn.clone(),
                             Arc::clone(&snapshot),
                             wakeup_write_fd.clone(),
                             printer_cmd,
@@ -968,7 +989,7 @@ async fn run_dbus_loop(
                 RuntimeCommand::Locale(locale_cmd) => {
                     dispatch_locale_command(
                         mode,
-                        system_conn.as_ref(),
+                        system_interactive_conn.as_ref(),
                         &snapshot,
                         wakeup_write_fd.as_ref(),
                         locale_cmd,
@@ -978,7 +999,7 @@ async fn run_dbus_loop(
                     dispatch_fingerprint_command(
                         mode,
                         &mut fprint_actor,
-                        system_conn.as_ref(),
+                        system_interactive_conn.as_ref(),
                         &snapshot,
                         wakeup_write_fd.as_deref(),
                         fprint_cmd,
@@ -1000,6 +1021,7 @@ async fn run_dbus_loop(
                     dispatch_firmware_command(
                         mode,
                         system_conn.as_ref(),
+                        system_interactive_conn.as_ref(),
                         &mut fwupd_stream,
                         &snapshot,
                         wakeup_write_fd.as_ref(),
@@ -1010,7 +1032,7 @@ async fn run_dbus_loop(
                 RuntimeCommand::Firewall(firewall_cmd) => {
                     dispatch_firewall_command(
                         mode,
-                        system_conn.as_ref(),
+                        system_interactive_conn.as_ref(),
                         &snapshot,
                         wakeup_write_fd.as_ref(),
                         firewall_cmd,
@@ -1019,7 +1041,7 @@ async fn run_dbus_loop(
                 RuntimeCommand::Sharing(sharing_cmd) => {
                     dispatch_sharing_command(
                         mode,
-                        system_conn.as_ref(),
+                        system_interactive_conn.as_ref(),
                         &snapshot,
                         wakeup_write_fd.as_ref(),
                         sharing_cmd,
@@ -1252,8 +1274,9 @@ async fn run_dbus_loop(
             LoopEvent::Cmd(Ok(RuntimeCommand::System(sys_cmd))) => {
                 system::handle_system_command(
                     system_conn.as_ref(),
+                    system_interactive_conn.as_ref(),
                     &snapshot,
-                    wakeup_write_fd.as_deref(),
+                    wakeup_write_fd.as_ref(),
                     daemon,
                     &mut lid_inhibitor,
                     sys_cmd,
@@ -1291,7 +1314,7 @@ async fn run_dbus_loop(
             LoopEvent::Cmd(Ok(RuntimeCommand::Storage(storage_cmd))) => {
                 dispatch_storage_command(
                     daemon,
-                    system_conn.as_ref(),
+                    system_interactive_conn.as_ref(),
                     storage_tx.as_ref(),
                     &snapshot,
                     storage_cmd,
@@ -1302,7 +1325,7 @@ async fn run_dbus_loop(
                     log::debug!("ignoring printer command in daemon mode");
                 } else {
                     printers::spawn_printer_command(
-                        system_conn.clone(),
+                        system_interactive_conn.clone(),
                         Arc::clone(&snapshot),
                         wakeup_write_fd.clone(),
                         printer_cmd,
@@ -1319,7 +1342,7 @@ async fn run_dbus_loop(
             LoopEvent::Cmd(Ok(RuntimeCommand::Locale(locale_cmd))) => {
                 dispatch_locale_command(
                     mode,
-                    system_conn.as_ref(),
+                    system_interactive_conn.as_ref(),
                     &snapshot,
                     wakeup_write_fd.as_ref(),
                     locale_cmd,
@@ -1329,7 +1352,7 @@ async fn run_dbus_loop(
                 dispatch_fingerprint_command(
                     mode,
                     &mut fprint_actor,
-                    system_conn.as_ref(),
+                    system_interactive_conn.as_ref(),
                     &snapshot,
                     wakeup_write_fd.as_deref(),
                     fprint_cmd,
@@ -1343,7 +1366,7 @@ async fn run_dbus_loop(
                 log::debug!("fprintd EnrollStatus stream error: {err}");
             }
             LoopEvent::FprintEnroll(Some(Ok(msg))) => {
-                if let Some(conn) = system_conn.as_ref() {
+                if let Some(conn) = system_interactive_conn.as_ref() {
                     fprint_actor
                         .handle_enroll_signal(msg, conn, &snapshot, wakeup_write_fd.as_deref())
                         .await;
@@ -1373,6 +1396,7 @@ async fn run_dbus_loop(
                 dispatch_firmware_command(
                     mode,
                     system_conn.as_ref(),
+                    system_interactive_conn.as_ref(),
                     &mut fwupd_stream,
                     &snapshot,
                     wakeup_write_fd.as_ref(),
@@ -1383,7 +1407,7 @@ async fn run_dbus_loop(
             LoopEvent::Cmd(Ok(RuntimeCommand::Firewall(firewall_cmd))) => {
                 dispatch_firewall_command(
                     mode,
-                    system_conn.as_ref(),
+                    system_interactive_conn.as_ref(),
                     &snapshot,
                     wakeup_write_fd.as_ref(),
                     firewall_cmd,
@@ -1392,7 +1416,7 @@ async fn run_dbus_loop(
             LoopEvent::Cmd(Ok(RuntimeCommand::Sharing(sharing_cmd))) => {
                 dispatch_sharing_command(
                     mode,
-                    system_conn.as_ref(),
+                    system_interactive_conn.as_ref(),
                     &snapshot,
                     wakeup_write_fd.as_ref(),
                     sharing_cmd,
@@ -1766,7 +1790,9 @@ async fn run_dbus_loop(
         }
     }
 
-    fprint_actor.shutdown(system_conn.as_ref()).await;
+    fprint_actor
+        .shutdown(system_interactive_conn.as_ref())
+        .await;
     drop(lid_inhibitor);
     if bluez_agent_registered {
         bluetooth::unregister_bluez_agent(
@@ -1919,6 +1945,7 @@ async fn handle_permission_runtime_command(
 async fn dispatch_firmware_command(
     mode: DbusMode,
     system_conn: Option<&Connection>,
+    system_interactive_conn: Option<&Connection>,
     fwupd_stream: &mut Option<PropertiesChangedStream>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&Arc<OwnedFd>>,
@@ -1934,7 +1961,7 @@ async fn dispatch_firmware_command(
         }
     }
     fwupd::spawn_fwupd_command(
-        system_conn.cloned(),
+        system_interactive_conn.cloned(),
         Arc::clone(snapshot),
         wakeup_write_fd.cloned(),
         cmd,
@@ -2725,6 +2752,15 @@ mod tests {
         assert_eq!(DBUS_METHOD_TIMEOUT, Duration::from_secs(5));
         if let Ok(conn) = zbus::block_on(connect_session_bus()) {
             assert_eq!(conn.method_timeout(), Some(DBUS_METHOD_TIMEOUT));
+        }
+    }
+
+    #[test]
+    fn dbus_interactive_connection_configures_120s_method_timeout() {
+        assert_eq!(DBUS_INTERACTIVE_METHOD_TIMEOUT, Duration::from_secs(120));
+        assert!(DBUS_INTERACTIVE_METHOD_TIMEOUT > DBUS_METHOD_TIMEOUT);
+        if let Ok(conn) = zbus::block_on(connect_system_interactive_bus()) {
+            assert_eq!(conn.method_timeout(), Some(DBUS_INTERACTIVE_METHOD_TIMEOUT));
         }
     }
 
