@@ -917,8 +917,9 @@ async fn run_dbus_loop(
                 RuntimeCommand::System(sys_cmd) => {
                     system::handle_system_command(
                         system_conn.as_ref(),
+                        system_interactive_conn.as_ref(),
                         &snapshot,
-                        wakeup_write_fd.as_deref(),
+                        wakeup_write_fd.as_ref(),
                         daemon,
                         &mut lid_inhibitor,
                         sys_cmd,
@@ -1273,8 +1274,9 @@ async fn run_dbus_loop(
             LoopEvent::Cmd(Ok(RuntimeCommand::System(sys_cmd))) => {
                 system::handle_system_command(
                     system_conn.as_ref(),
+                    system_interactive_conn.as_ref(),
                     &snapshot,
-                    wakeup_write_fd.as_deref(),
+                    wakeup_write_fd.as_ref(),
                     daemon,
                     &mut lid_inhibitor,
                     sys_cmd,

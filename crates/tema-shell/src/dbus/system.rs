@@ -494,17 +494,109 @@ async fn finish_datetime_command(
     });
 }
 
-pub(super) async fn handle_system_command(
-    system_conn: Option<&Connection>,
+static DATETIME_OP_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DateTimeOp {
+    SetNtp(bool),
+    SetTimezone(String),
+}
+
+async fn execute_datetime_op(
+    system_interactive_conn: Option<&Connection>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
+    op: DateTimeOp,
+) {
+    let mut cmd_error: Option<String> = None;
+    match op {
+        DateTimeOp::SetNtp(enabled) => {
+            if let Some(conn) = system_interactive_conn {
+                if let Err(err) = conn
+                    .call_method(
+                        Some(TIMEDATE1_DEST),
+                        TIMEDATE1_PATH,
+                        Some(TIMEDATE1_IFACE),
+                        "SetNTP",
+                        &(enabled, true),
+                    )
+                    .await
+                {
+                    log::warn!("timedate1 SetNTP({enabled}, true) failed: {err}");
+                    cmd_error = Some(format!("Failed to update automatic time: {err}"));
+                }
+            } else {
+                log::warn!("timedate1 SetNTP skipped: system D-Bus unavailable");
+                cmd_error = Some("System D-Bus unavailable".to_string());
+            }
+        }
+        DateTimeOp::SetTimezone(tz) => {
+            if let Some(conn) = system_interactive_conn {
+                if let Err(err) = conn
+                    .call_method(
+                        Some(TIMEDATE1_DEST),
+                        TIMEDATE1_PATH,
+                        Some(TIMEDATE1_IFACE),
+                        "SetTimezone",
+                        &(tz.as_str(), true),
+                    )
+                    .await
+                {
+                    log::warn!("timedate1 SetTimezone({tz:?}, true) failed: {err}");
+                    cmd_error = Some(format!("Failed to set time zone \"{tz}\": {err}"));
+                }
+            } else {
+                log::warn!("timedate1 SetTimezone skipped: system D-Bus unavailable");
+                cmd_error = Some("System D-Bus unavailable".to_string());
+            }
+        }
+    }
+    finish_datetime_command(system_interactive_conn, snapshot, wakeup_write_fd, cmd_error).await;
+}
+
+fn spawn_datetime_op(
+    system_interactive_conn: Option<Connection>,
+    snapshot: Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<Arc<OwnedFd>>,
+    op: DateTimeOp,
+) {
+    let snap_bg = Arc::clone(&snapshot);
+    let wake_bg = wakeup_write_fd.clone();
+    if let Err(err) = std::thread::Builder::new()
+        .name("tema-datetime-op".to_string())
+        .spawn(move || {
+            let _guard = DATETIME_OP_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            zbus::block_on(execute_datetime_op(
+                system_interactive_conn.as_ref(),
+                &snap_bg,
+                wake_bg.as_deref(),
+                op,
+            ));
+        })
+    {
+        log::warn!("failed to spawn tema-datetime-op thread: {err}");
+        update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
+            snap.datetime.last_error = Some("Failed to start time settings worker".to_string());
+            true
+        });
+    }
+}
+
+pub(super) async fn handle_system_command(
+    system_conn: Option<&Connection>,
+    system_interactive_conn: Option<&Connection>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&Arc<OwnedFd>>,
     daemon: bool,
     lid_inhibitor: &mut Option<zbus::OwnedFd>,
     cmd: SystemCommand,
 ) {
+    let wakeup = wakeup_write_fd.map(Arc::as_ref);
     match cmd {
         SystemCommand::RefreshBrightness => {
-            refresh_brightness(snapshot, wakeup_write_fd);
+            refresh_brightness(snapshot, wakeup);
         }
         SystemCommand::SetBrightnessPct(pct) => {
             let current_brightness = snapshot
@@ -531,57 +623,29 @@ pub(super) async fn handle_system_command(
             } else {
                 log::warn!("login1 SetBrightness skipped: system D-Bus unavailable");
             }
-            refresh_brightness(snapshot, wakeup_write_fd);
+            refresh_brightness(snapshot, wakeup);
         }
         SystemCommand::RefreshPowerProfile => {
-            refresh_power_profile(system_conn, snapshot, wakeup_write_fd).await;
+            refresh_power_profile(system_conn, snapshot, wakeup).await;
         }
         SystemCommand::RefreshDateTime => {
-            refresh_datetime(system_conn, snapshot, wakeup_write_fd).await;
+            refresh_datetime(system_conn, snapshot, wakeup).await;
         }
         SystemCommand::SetNtp(enabled) => {
-            let mut cmd_error: Option<String> = None;
-            if let Some(conn) = system_conn {
-                if let Err(err) = conn
-                    .call_method(
-                        Some(TIMEDATE1_DEST),
-                        TIMEDATE1_PATH,
-                        Some(TIMEDATE1_IFACE),
-                        "SetNTP",
-                        &(enabled, true),
-                    )
-                    .await
-                {
-                    log::warn!("timedate1 SetNTP({enabled}, true) failed: {err}");
-                    cmd_error = Some(format!("Failed to update automatic time: {err}"));
-                }
-            } else {
-                log::warn!("timedate1 SetNTP skipped: system D-Bus unavailable");
-                cmd_error = Some("System D-Bus unavailable".to_string());
-            }
-            finish_datetime_command(system_conn, snapshot, wakeup_write_fd, cmd_error).await;
+            spawn_datetime_op(
+                system_interactive_conn.cloned(),
+                Arc::clone(snapshot),
+                wakeup_write_fd.cloned(),
+                DateTimeOp::SetNtp(enabled),
+            );
         }
         SystemCommand::SetTimezone(tz) => {
-            let mut cmd_error: Option<String> = None;
-            if let Some(conn) = system_conn {
-                if let Err(err) = conn
-                    .call_method(
-                        Some(TIMEDATE1_DEST),
-                        TIMEDATE1_PATH,
-                        Some(TIMEDATE1_IFACE),
-                        "SetTimezone",
-                        &(tz.as_str(), true),
-                    )
-                    .await
-                {
-                    log::warn!("timedate1 SetTimezone({tz:?}, true) failed: {err}");
-                    cmd_error = Some(format!("Failed to set time zone \"{tz}\": {err}"));
-                }
-            } else {
-                log::warn!("timedate1 SetTimezone skipped: system D-Bus unavailable");
-                cmd_error = Some("System D-Bus unavailable".to_string());
-            }
-            finish_datetime_command(system_conn, snapshot, wakeup_write_fd, cmd_error).await;
+            spawn_datetime_op(
+                system_interactive_conn.cloned(),
+                Arc::clone(snapshot),
+                wakeup_write_fd.cloned(),
+                DateTimeOp::SetTimezone(tz),
+            );
         }
         SystemCommand::SetPowerProfile(profile) => {
             if let Some(conn) = system_conn {
@@ -614,7 +678,7 @@ pub(super) async fn handle_system_command(
             } else {
                 log::warn!("power-profiles SetPowerProfile skipped: system D-Bus unavailable");
             }
-            refresh_power_profile(system_conn, snapshot, wakeup_write_fd).await;
+            refresh_power_profile(system_conn, snapshot, wakeup).await;
         }
         SystemCommand::Power(action) => {
             let Some(method) = action.login1_method() else {
@@ -645,7 +709,7 @@ pub(super) async fn handle_system_command(
                 log::warn!("login1 {method} skipped: system D-Bus unavailable");
                 record_power_error(
                     snapshot,
-                    wakeup_write_fd,
+                    wakeup,
                     action,
                     "system D-Bus unavailable".to_string(),
                 );
@@ -664,7 +728,7 @@ pub(super) async fn handle_system_command(
                         .await
                     {
                         Ok(_) => {
-                            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                            update_snapshot(snapshot, wakeup, |snap| {
                                 snap.last_power_error.take().is_some()
                             });
                             return;
@@ -688,13 +752,13 @@ pub(super) async fn handle_system_command(
                 .await
             {
                 Ok(_) => {
-                    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                    update_snapshot(snapshot, wakeup, |snap| {
                         snap.last_power_error.take().is_some()
                     });
                 }
                 Err(err) => {
                     log::warn!("login1 Manager.{method}(false) failed: {err}");
-                    record_power_error(snapshot, wakeup_write_fd, action, err.to_string());
+                    record_power_error(snapshot, wakeup, action, err.to_string());
                 }
             }
         }
@@ -715,5 +779,72 @@ pub(super) async fn handle_system_command(
                 *lid_inhibitor = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, crate::dbus::create_wakeup_pipe, std::os::fd::AsRawFd};
+
+    fn drain_fd(read_fd: &OwnedFd) -> usize {
+        let mut buf = [0u8; 64];
+        let mut total = 0;
+        loop {
+            let rc = unsafe { libc::read(read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if rc > 0 {
+                total += rc as usize;
+            } else {
+                break;
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn execute_datetime_op_reports_unavailable_without_connection() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.datetime.available = true;
+            snap.datetime.ntp = true;
+            snap.datetime.timezone = "Europe/Paris".to_string();
+        }
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+
+        zbus::block_on(execute_datetime_op(
+            None,
+            &snapshot,
+            Some(&write_fd),
+            DateTimeOp::SetNtp(true),
+        ));
+        {
+            let snap = snapshot.lock().unwrap();
+            assert!(!snap.datetime.available);
+            assert_eq!(snap.datetime.last_error, Some("System D-Bus unavailable".to_string()));
+        }
+        assert!(drain_fd(&read_fd) > 0);
+
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.datetime = DateTimeState {
+                available: true,
+                ntp: false,
+                timezone: "America/New_York".to_string(),
+                last_error: None,
+            };
+        }
+
+        zbus::block_on(execute_datetime_op(
+            None,
+            &snapshot,
+            Some(&write_fd),
+            DateTimeOp::SetTimezone("UTC".to_string()),
+        ));
+        {
+            let snap = snapshot.lock().unwrap();
+            assert!(!snap.datetime.available);
+            assert_eq!(snap.datetime.last_error, Some("System D-Bus unavailable".to_string()));
+        }
+        assert!(drain_fd(&read_fd) > 0);
     }
 }
