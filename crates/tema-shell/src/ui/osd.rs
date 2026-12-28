@@ -104,8 +104,8 @@ pub struct OsdController {
     fading_out: bool,
     opacity: AnimFloat,
     progress: AnimFloat,
-    prev_volume: Option<(u8, bool)>,
-    prev_mic_muted: Option<bool>,
+    prev_volume: Option<(u32, u8, bool)>,
+    prev_mic_muted: Option<(u32, bool)>,
     prev_brightness: Option<u8>,
     prev_kbd: Option<KeyboardStateInfo>,
 }
@@ -186,17 +186,26 @@ impl OsdController {
             return false;
         }
 
-        let cur_vol = audio.default_sink().map(|s| (s.volume_pct, s.muted));
-        let cur_mic = audio.default_source().map(|s| s.muted);
+        let cur_vol = audio
+            .default_sink()
+            .filter(|s| !s.props_pending)
+            .map(|s| (s.id, s.volume_pct, s.muted));
+        let cur_mic = audio
+            .default_source()
+            .filter(|s| !s.props_pending)
+            .map(|s| (s.id, s.muted));
 
         let mut next_payload = None;
 
         if let Some(cur) = cur_mic {
             match self.prev_mic_muted {
                 None => self.prev_mic_muted = Some(cur),
-                Some(prev) if prev != cur => {
+                Some((prev_id, _)) if prev_id != cur.0 => {
                     self.prev_mic_muted = Some(cur);
-                    next_payload = Some(OsdPayload::MicMute { muted: cur });
+                }
+                Some((_, prev_muted)) if prev_muted != cur.1 => {
+                    self.prev_mic_muted = Some(cur);
+                    next_payload = Some(OsdPayload::MicMute { muted: cur.1 });
                 }
                 Some(_) => {}
             }
@@ -205,9 +214,12 @@ impl OsdController {
         if let Some(cur) = cur_vol {
             match self.prev_volume {
                 None => self.prev_volume = Some(cur),
-                Some(prev) if prev != cur => {
+                Some((prev_id, _, _)) if prev_id != cur.0 => {
                     self.prev_volume = Some(cur);
-                    next_payload = Some(OsdPayload::Volume { percent: cur.0, muted: cur.1 });
+                }
+                Some((_, prev_pct, prev_muted)) if (prev_pct, prev_muted) != (cur.1, cur.2) => {
+                    self.prev_volume = Some(cur);
+                    next_payload = Some(OsdPayload::Volume { percent: cur.1, muted: cur.2 });
                 }
                 Some(_) => {}
             }
@@ -889,6 +901,33 @@ mod tests {
         let audio2 = make_audio(55, false, true);
         assert!(osd.sync_audio(&audio2, t0 + Duration::from_millis(30), 1500));
         assert_eq!(osd.payload(), Some(&OsdPayload::MicMute { muted: true }));
+
+        // Pending-props placeholder volume on a newly added sink does not trigger OSD,
+        // and switching default sink to a different node id silently re-baselines.
+        let mut osd_hotplug = OsdController::new();
+        let mut pending = make_audio(100, false, false);
+        pending.sinks[0].props_pending = true;
+        assert!(!osd_hotplug.sync_audio(&pending, t0, 1500));
+        assert!(!osd_hotplug.is_visible());
+
+        // Real Props arrive for the same sink (100% -> 45%): establishes baseline silently.
+        let loaded = make_audio(45, false, false);
+        assert!(!osd_hotplug.sync_audio(&loaded, t0 + Duration::from_millis(5), 1500));
+        assert!(!osd_hotplug.is_visible());
+
+        // Default sink switches to a different device (id=99, volume=80%): re-baselines silently.
+        let mut switched = make_audio(80, false, false);
+        switched.sinks[0].id = 99;
+        switched.sinks[0].name = "sink99".into();
+        switched.default_sink_name = Some("sink99".into());
+        assert!(!osd_hotplug.sync_audio(&switched, t0 + Duration::from_millis(10), 1500));
+        assert!(!osd_hotplug.is_visible());
+
+        // Actual volume change on the new default sink triggers Volume OSD.
+        let mut changed = switched;
+        changed.sinks[0].volume_pct = 70;
+        assert!(osd_hotplug.sync_audio(&changed, t0 + Duration::from_millis(15), 1500));
+        assert_eq!(osd_hotplug.payload(), Some(&OsdPayload::Volume { percent: 70, muted: false }));
 
         // Brightness: initial snapshot suppressed, subsequent change triggers.
         let bright0 = BrightnessState {

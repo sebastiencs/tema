@@ -68,6 +68,7 @@ pub struct AudioDevice {
     pub volume_pct: u8, // 0..=150
     pub muted: bool,
     pub channels: usize, // tracked from channelVolumes, defaults to 2
+    pub props_pending: bool,
     pub device_id: Option<u32>,
     pub device_bus: Option<String>,
     pub vendor_id: Option<String>,
@@ -414,6 +415,10 @@ impl ThreadAudioState {
         };
 
         let mut changed = false;
+        if dev.props_pending {
+            dev.props_pending = false;
+            changed = true;
+        }
         if let Some(m) = mute {
             if dev.muted != m {
                 dev.muted = m;
@@ -947,6 +952,7 @@ fn run_pipewire_session(
                             volume_pct: 100,
                             muted: false,
                             channels: 2,
+                            props_pending: true,
                             device_id,
                             device_bus,
                             vendor_id,
@@ -1601,6 +1607,7 @@ mod tests {
                 volume_pct: 100,
                 muted: false,
                 channels: 2,
+                props_pending: false,
                 device_id: Some(7),
                 device_bus: Some("pci".into()),
                 vendor_id: None,
