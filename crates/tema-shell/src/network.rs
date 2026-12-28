@@ -318,6 +318,9 @@ pub fn format_nm_vpn_reason(reason: u32) -> &'static str {
         9 => "VPN credentials required (no secrets)",
         10 => "VPN authentication failed",
         11 => "VPN connection removed",
+        12 => "VPN dependency failed",
+        13 => "VPN device failed to initialize",
+        14 => "VPN device removed",
         _ => "VPN connection failed",
     }
 }
@@ -330,6 +333,7 @@ pub enum WiredDeviceState {
     Unavailable,
     Connecting,
     Connected,
+    Deactivating,
     Failed,
     Unmanaged,
 }
@@ -341,6 +345,7 @@ impl WiredDeviceState {
             20 => Self::Unavailable,
             40 | 50 | 60 | 70 | 80 | 90 => Self::Connecting,
             100 => Self::Connected,
+            110 => Self::Deactivating,
             120 => Self::Failed,
             _ => Self::Disconnected,
         }
@@ -352,6 +357,7 @@ impl WiredDeviceState {
             Self::Disconnected => "Disconnected",
             Self::Connecting => "Connecting…",
             Self::Connected => "Connected",
+            Self::Deactivating => "Disconnecting…",
             Self::Failed => "Failed",
             Self::Unmanaged => "Unmanaged",
         }
@@ -1072,6 +1078,13 @@ mod tests {
     }
 
     #[test]
+    fn vpn_reason_maps_active_connection_codes_12_to_14() {
+        assert_eq!(format_nm_vpn_reason(12), "VPN dependency failed");
+        assert_eq!(format_nm_vpn_reason(13), "VPN device failed to initialize");
+        assert_eq!(format_nm_vpn_reason(14), "VPN device removed");
+    }
+
+    #[test]
     fn wired_device_state_maps_nm_device_states() {
         assert_eq!(
             WiredDeviceState::from_nm_device_state(NM_DEVICE_STATE_UNMANAGED),
@@ -1101,7 +1114,7 @@ mod tests {
         );
         assert_eq!(
             WiredDeviceState::from_nm_device_state(NM_DEVICE_STATE_DEACTIVATING),
-            WiredDeviceState::Disconnected
+            WiredDeviceState::Deactivating
         );
         assert_eq!(
             WiredDeviceState::from_nm_device_state(NM_DEVICE_STATE_FAILED),
@@ -1116,6 +1129,7 @@ mod tests {
         assert_eq!(WiredDeviceState::Disconnected.label(), "Disconnected");
         assert_eq!(WiredDeviceState::Connecting.label(), "Connecting…");
         assert_eq!(WiredDeviceState::Connected.label(), "Connected");
+        assert_eq!(WiredDeviceState::Deactivating.label(), "Disconnecting…");
         assert_eq!(WiredDeviceState::Failed.label(), "Failed");
         assert_eq!(WiredDeviceState::Unmanaged.label(), "Unmanaged");
     }

@@ -774,7 +774,7 @@ async fn run_dbus_loop(
 
     let mut bluez_agent_registered = if mode == DbusMode::SettingsClient {
         bluetooth::register_bluez_agent(
-            system_conn.as_ref(),
+            system_interactive_conn.as_ref().or(system_conn.as_ref()),
             &snapshot,
             wakeup_write_fd.clone(),
             pending_pairing_replies.clone(),
@@ -1948,7 +1948,12 @@ async fn run_dbus_loop(
             LoopEvent::NmActiveConnStateChanged(Some(Err(err))) => {
                 log::debug!("nm active conn signal stream error: {err}");
             }
-            LoopEvent::NmActiveConnStateChanged(Some(Ok(_))) => {
+            LoopEvent::NmActiveConnStateChanged(Some(Ok(msg))) => {
+                network::handle_nm_active_conn_state_changed_signal(
+                    &msg,
+                    &snapshot,
+                    wakeup_write_fd.as_deref(),
+                );
                 network::refresh_wifi(
                     system_conn.as_ref(),
                     &snapshot,
@@ -2090,7 +2095,7 @@ async fn run_dbus_loop(
                             bt_op_state.clear_discovery_owned();
                             if mode == DbusMode::SettingsClient {
                                 bluez_agent_registered = bluetooth::register_bluez_agent(
-                                    system_conn.as_ref(),
+                                    system_interactive_conn.as_ref().or(system_conn.as_ref()),
                                     &snapshot,
                                     wakeup_write_fd.clone(),
                                     pending_pairing_replies.clone(),
@@ -2260,7 +2265,7 @@ async fn run_dbus_loop(
     }
     if bluez_agent_registered {
         bluetooth::unregister_bluez_agent(
-            system_conn.as_ref(),
+            system_interactive_conn.as_ref().or(system_conn.as_ref()),
             &pending_pairing_replies,
             &snapshot,
             wakeup_write_fd.as_deref(),
