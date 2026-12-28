@@ -44,6 +44,11 @@ pub(super) fn parse_hex_rgb(hex: &str) -> Option<Rgba> {
     Some(Rgba::rgb(r, g, b))
 }
 
+fn can_mutate_printers(state: &PrintersState) -> bool {
+    let read_only = state.cups_pk_helper_available == Some(false);
+    !state.busy && !read_only
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_printers_page(
     theme: &ThemeConfig,
@@ -56,11 +61,13 @@ pub(super) fn build_printers_page(
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> Vec<UiNode> {
+    let can_mutate = can_mutate_printers(state);
     let mut cards = Vec::new();
 
     cards.push(build_header_card(
         theme,
         state,
+        can_mutate,
         hovered,
         s,
         border_w,
@@ -178,6 +185,8 @@ pub(super) fn build_printers_page(
                 theme,
                 printer,
                 confirming_remove == Some(printer.name.as_str()),
+                state.busy,
+                can_mutate,
                 hovered,
                 s,
                 border_w,
@@ -191,7 +200,9 @@ pub(super) fn build_printers_page(
         let job_rows: Vec<UiNode> = state
             .jobs
             .iter()
-            .map(|job| build_job_row(theme, job, hovered, s, border_w, next_hit_id, hits))
+            .map(|job| {
+                build_job_row(theme, job, can_mutate, hovered, s, border_w, next_hit_id, hits)
+            })
             .collect();
         cards.push(section_group(
             section_header_row(theme, "Active Print Jobs", None, s),
@@ -207,6 +218,7 @@ pub(super) fn build_printers_page(
 fn build_header_card(
     theme: &ThemeConfig,
     state: &PrintersState,
+    can_mutate: bool,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -225,7 +237,7 @@ fn build_header_card(
         theme,
         &refresh_label,
         false,
-        Some(SettingsAction::RefreshPrinters),
+        (!state.busy).then_some(SettingsAction::RefreshPrinters),
         hovered,
         s,
         border_w,
@@ -236,7 +248,7 @@ fn build_header_card(
         theme,
         "Add Printer",
         true,
-        Some(SettingsAction::OpenAddPrinterModal),
+        can_mutate.then_some(SettingsAction::OpenAddPrinterModal),
         hovered,
         s,
         border_w,
@@ -371,6 +383,8 @@ fn build_printer_card(
     theme: &ThemeConfig,
     printer: &PrinterInfo,
     is_confirming_remove: bool,
+    busy: bool,
+    can_mutate: bool,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -455,7 +469,7 @@ fn build_printer_card(
             theme,
             "Set Default",
             false,
-            Some(SettingsAction::SetDefaultPrinter(printer.name.clone())),
+            can_mutate.then(|| SettingsAction::SetDefaultPrinter(printer.name.clone())),
             hovered,
             s,
             border_w,
@@ -469,7 +483,10 @@ fn build_printer_card(
             theme,
             "Resume",
             false,
-            Some(SettingsAction::SetPrinterEnabled { name: printer.name.clone(), enabled: true }),
+            can_mutate.then(|| SettingsAction::SetPrinterEnabled {
+                name: printer.name.clone(),
+                enabled: true,
+            }),
             hovered,
             s,
             border_w,
@@ -481,7 +498,10 @@ fn build_printer_card(
             theme,
             "Pause",
             false,
-            Some(SettingsAction::SetPrinterEnabled { name: printer.name.clone(), enabled: false }),
+            can_mutate.then(|| SettingsAction::SetPrinterEnabled {
+                name: printer.name.clone(),
+                enabled: false,
+            }),
             hovered,
             s,
             border_w,
@@ -494,7 +514,7 @@ fn build_printer_card(
         theme,
         "Test Page",
         false,
-        Some(SettingsAction::PrintTestPage(printer.name.clone())),
+        (!busy).then(|| SettingsAction::PrintTestPage(printer.name.clone())),
         hovered,
         s,
         border_w,
@@ -506,7 +526,7 @@ fn build_printer_card(
         theme,
         "Options",
         false,
-        Some(SettingsAction::OpenPrinterOptions(printer.name.clone())),
+        can_mutate.then(|| SettingsAction::OpenPrinterOptions(printer.name.clone())),
         hovered,
         s,
         border_w,
@@ -518,7 +538,7 @@ fn build_printer_card(
         theme,
         "Details",
         false,
-        Some(SettingsAction::OpenPrinterDetails(printer.name.clone())),
+        can_mutate.then(|| SettingsAction::OpenPrinterDetails(printer.name.clone())),
         hovered,
         s,
         border_w,
@@ -530,7 +550,7 @@ fn build_printer_card(
         actions.push(danger_pill_button(
             theme,
             "Confirm Remove",
-            Some(SettingsAction::ConfirmRemovePrinter(printer.name.clone())),
+            can_mutate.then(|| SettingsAction::ConfirmRemovePrinter(printer.name.clone())),
             hovered,
             s,
             border_w,
@@ -553,7 +573,7 @@ fn build_printer_card(
             theme,
             "Remove",
             false,
-            Some(SettingsAction::RequestRemovePrinter(printer.name.clone())),
+            can_mutate.then(|| SettingsAction::RequestRemovePrinter(printer.name.clone())),
             hovered,
             s,
             border_w,
@@ -684,6 +704,7 @@ fn build_markers_row(theme: &ThemeConfig, markers: &[&MarkerSupply], s: f32) -> 
 fn build_job_row(
     theme: &ThemeConfig,
     job: &PrintJob,
+    can_mutate: bool,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -719,7 +740,7 @@ fn build_job_row(
             theme,
             "Resume",
             false,
-            Some(SettingsAction::ResumePrintJob(job.id)),
+            can_mutate.then_some(SettingsAction::ResumePrintJob(job.id)),
             hovered,
             s,
             border_w,
@@ -731,7 +752,7 @@ fn build_job_row(
             theme,
             "Hold",
             false,
-            Some(SettingsAction::HoldPrintJob(job.id)),
+            can_mutate.then_some(SettingsAction::HoldPrintJob(job.id)),
             hovered,
             s,
             border_w,
@@ -745,7 +766,7 @@ fn build_job_row(
             theme,
             "Restart",
             false,
-            Some(SettingsAction::RestartPrintJob(job.id)),
+            can_mutate.then_some(SettingsAction::RestartPrintJob(job.id)),
             hovered,
             s,
             border_w,
@@ -758,7 +779,7 @@ fn build_job_row(
         theme,
         "Cancel",
         false,
-        Some(SettingsAction::CancelPrintJob(job.id)),
+        can_mutate.then_some(SettingsAction::CancelPrintJob(job.id)),
         hovered,
         s,
         border_w,
@@ -1059,11 +1080,12 @@ pub(super) fn build_printer_options_modal(
         &mut next_shell_hit,
         modal_hits,
     );
+    let can_mutate = can_mutate_printers(state);
     let save_btn = pill_button(
         theme,
         "Save Options",
         true,
-        Some(SettingsAction::SubmitPrinterOptions),
+        can_mutate.then_some(SettingsAction::SubmitPrinterOptions),
         hovered,
         s,
         border_w,
@@ -1246,7 +1268,7 @@ pub(super) fn build_add_printer_modal(
         theme,
         &scan_label,
         false,
-        Some(SettingsAction::DiscoverPrinters),
+        (!state.discovering).then_some(SettingsAction::DiscoverPrinters),
         hovered,
         s,
         border_w,
@@ -1294,11 +1316,12 @@ pub(super) fn build_add_printer_modal(
         &mut next_shell_hit,
         shell_hits,
     );
+    let can_mutate = can_mutate_printers(state);
     let add_btn = pill_button(
         theme,
         "Add Printer",
         true,
-        Some(SettingsAction::SubmitAddPrinter),
+        can_mutate.then_some(SettingsAction::SubmitAddPrinter),
         hovered,
         s,
         border_w,
@@ -1762,11 +1785,12 @@ pub(super) fn build_printer_details_modal(
         &mut next_shell_hit,
         shell_hits,
     );
+    let can_mutate = can_mutate_printers(state);
     let save_btn = pill_button(
         theme,
         "Save Details",
         true,
-        Some(SettingsAction::SubmitPrinterDetails),
+        can_mutate.then_some(SettingsAction::SubmitPrinterDetails),
         hovered,
         s,
         border_w,
@@ -2774,5 +2798,249 @@ mod tests {
         assert!(no_match_texts
             .iter()
             .any(|t| t == "No matching drivers found."));
+    }
+
+    #[test]
+    fn printers_page_disables_mutations_when_busy_or_read_only() {
+        let theme = ThemeConfig::default();
+        let printers = vec![
+            PrinterInfo {
+                name: "Default_Laser".into(),
+                is_default: true,
+                state: PrinterState::Idle,
+                is_accepting_jobs: true,
+                ..Default::default()
+            },
+            PrinterInfo {
+                name: "Secondary_Inkjet".into(),
+                is_default: false,
+                state: PrinterState::Stopped,
+                is_accepting_jobs: false,
+                ..Default::default()
+            },
+        ];
+        let jobs = vec![
+            PrintJob {
+                id: 10,
+                printer_name: "Default_Laser".into(),
+                title: "PendingDoc".into(),
+                state: JobState::Pending,
+                ..Default::default()
+            },
+            PrintJob {
+                id: 11,
+                printer_name: "Default_Laser".into(),
+                title: "HeldDoc".into(),
+                state: JobState::PendingHeld,
+                ..Default::default()
+            },
+            PrintJob {
+                id: 12,
+                printer_name: "Default_Laser".into(),
+                title: "StoppedDoc".into(),
+                state: JobState::ProcessingStopped,
+                ..Default::default()
+            },
+        ];
+
+        // 1. Busy locks all controls including Refresh and Test Page.
+        let busy_state = PrintersState {
+            service_status: PrintersServiceStatus::Available,
+            cups_pk_helper_available: Some(true),
+            busy: true,
+            discovering: true,
+            printers: printers.clone(),
+            jobs: jobs.clone(),
+            ..Default::default()
+        };
+        let mut busy_hits = HashMap::new();
+        let mut next_hit = 1000;
+        let _nodes = build_printers_page(
+            &theme,
+            &busy_state,
+            Some("Default_Laser"),
+            None,
+            1.0,
+            1.0,
+            0,
+            &mut next_hit,
+            &mut busy_hits,
+        );
+        assert!(busy_hits
+            .values()
+            .all(|a| *a == SettingsAction::CancelRemovePrinter));
+        assert!(busy_hits.contains_key(&HitId(1000)));
+        assert!(!busy_hits
+            .values()
+            .any(|a| *a == SettingsAction::RefreshPrinters));
+        assert!(!busy_hits
+            .values()
+            .any(|a| *a == SettingsAction::OpenAddPrinterModal));
+        assert!(!busy_hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::PrintTestPage(_))));
+        assert!(!busy_hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::ConfirmRemovePrinter(_))));
+
+        // 2. Read-only mode locks helper mutations and job actions, but keeps Refresh and Test Page enabled.
+        let read_only_state = PrintersState {
+            service_status: PrintersServiceStatus::Available,
+            cups_pk_helper_available: Some(false),
+            busy: false,
+            printers,
+            jobs,
+            ..Default::default()
+        };
+        let mut ro_hits = HashMap::new();
+        next_hit = 1000;
+        let _nodes = build_printers_page(
+            &theme,
+            &read_only_state,
+            Some("Default_Laser"),
+            None,
+            1.0,
+            1.0,
+            0,
+            &mut next_hit,
+            &mut ro_hits,
+        );
+        assert!(ro_hits
+            .values()
+            .any(|a| *a == SettingsAction::RefreshPrinters));
+        assert!(ro_hits
+            .values()
+            .any(|a| *a == SettingsAction::PrintTestPage("Default_Laser".into())));
+        assert!(ro_hits
+            .values()
+            .any(|a| *a == SettingsAction::PrintTestPage("Secondary_Inkjet".into())));
+        assert!(ro_hits
+            .values()
+            .any(|a| *a == SettingsAction::CancelRemovePrinter));
+        assert!(!ro_hits
+            .values()
+            .any(|a| *a == SettingsAction::OpenAddPrinterModal));
+        assert!(!ro_hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::SetDefaultPrinter(_))));
+        assert!(!ro_hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::SetPrinterEnabled { .. })));
+        assert!(!ro_hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::OpenPrinterOptions(_))));
+        assert!(!ro_hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::OpenPrinterDetails(_))));
+        assert!(!ro_hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::RequestRemovePrinter(_))));
+        assert!(!ro_hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::ConfirmRemovePrinter(_))));
+        assert!(!ro_hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::HoldPrintJob(_))));
+        assert!(!ro_hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::ResumePrintJob(_))));
+        assert!(!ro_hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::RestartPrintJob(_))));
+        assert!(!ro_hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::CancelPrintJob(_))));
+
+        // 3. Modals disable Scan Again while discovering and disable Submit while busy or read-only.
+        let uri = TextInput::new(256);
+        let name = TextInput::new(64);
+        let location = TextInput::new(128);
+        let ppd_search = TextInput::new(128);
+        let info = TextInput::new(128);
+        let device_uri = TextInput::new(256);
+
+        for locked in [&busy_state, &read_only_state] {
+            let mut shell_hits = HashMap::new();
+            let mut body_hits = HashMap::new();
+            let _ = build_add_printer_modal(
+                &theme,
+                locked,
+                &uri,
+                &name,
+                &location,
+                &ppd_search,
+                None,
+                AddPrinterField::Uri,
+                None,
+                None,
+                920.0,
+                640.0,
+                1.0,
+                1.0,
+                0,
+                &mut shell_hits,
+                &mut body_hits,
+            );
+            assert!(!shell_hits
+                .values()
+                .any(|a| *a == SettingsAction::SubmitAddPrinter));
+            if locked.discovering {
+                assert!(!shell_hits
+                    .values()
+                    .any(|a| *a == SettingsAction::DiscoverPrinters));
+            } else {
+                assert!(shell_hits
+                    .values()
+                    .any(|a| *a == SettingsAction::DiscoverPrinters));
+            }
+
+            shell_hits.clear();
+            body_hits.clear();
+            let _ = build_printer_options_modal(
+                &theme,
+                "Default_Laser",
+                &BTreeMap::new(),
+                None,
+                locked,
+                None,
+                920.0,
+                640.0,
+                1.0,
+                1.0,
+                0,
+                &mut shell_hits,
+                &mut body_hits,
+            );
+            assert!(!shell_hits
+                .values()
+                .any(|a| *a == SettingsAction::SubmitPrinterOptions));
+
+            shell_hits.clear();
+            body_hits.clear();
+            let _ = build_printer_details_modal(
+                &theme,
+                locked,
+                "Default_Laser",
+                &info,
+                &location,
+                &device_uri,
+                false,
+                &ppd_search,
+                None,
+                PrinterDetailsField::Info,
+                None,
+                None,
+                920.0,
+                640.0,
+                1.0,
+                1.0,
+                0,
+                &mut shell_hits,
+                &mut body_hits,
+            );
+            assert!(!shell_hits
+                .values()
+                .any(|a| *a == SettingsAction::SubmitPrinterDetails));
+        }
     }
 }

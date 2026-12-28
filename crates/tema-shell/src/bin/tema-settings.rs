@@ -2403,8 +2403,11 @@ fn printer_command_for_action(action: &SettingsAction) -> Option<PrinterCommand>
         SettingsAction::SetDefaultPrinter(name) => {
             Some(PrinterCommand::SetDefault { name: name.clone() })
         }
-        SettingsAction::SetPrinterEnabled { name, enabled } => {
-            Some(PrinterCommand::SetEnabled { name: name.clone(), enabled: *enabled })
+        SettingsAction::SetPrinterEnabled { name, enabled: true } => {
+            Some(PrinterCommand::ResumePrinter { name: name.clone() })
+        }
+        SettingsAction::SetPrinterEnabled { name, enabled: false } => {
+            Some(PrinterCommand::SetEnabled { name: name.clone(), enabled: false })
         }
         SettingsAction::PrintTestPage(name) => {
             Some(PrinterCommand::PrintTestPage { name: name.clone() })
@@ -2439,9 +2442,6 @@ fn handle_printer_action(
             window.view.set_confirming_remove_printer(None);
         }
         dbus.send_printer(cmd);
-        if let SettingsAction::SetPrinterEnabled { name, enabled: true } = action {
-            dbus.send_printer(PrinterCommand::SetAcceptJobs { name, accepting: true });
-        }
         return;
     }
 
@@ -2475,6 +2475,10 @@ fn handle_printer_action(
             window.view.select_add_printer_ppd(ppd);
         }
         SettingsAction::SubmitAddPrinter => {
+            if dbus_snap.printers.busy || dbus_snap.printers.cups_pk_helper_available == Some(false)
+            {
+                return;
+            }
             if let Ok((name, uri, ppd, info, location)) = window.view.take_add_printer_submission()
             {
                 dbus.send_printer(PrinterCommand::AddPrinter { name, uri, ppd, info, location });
@@ -2489,6 +2493,10 @@ fn handle_printer_action(
             window.view.select_printer_option(key, value);
         }
         SettingsAction::SubmitPrinterOptions => {
+            if dbus_snap.printers.busy || dbus_snap.printers.cups_pk_helper_available == Some(false)
+            {
+                return;
+            }
             if let Some((name, changes)) = window
                 .view
                 .take_printer_options_submission(&dbus_snap.printers.loaded_options)
@@ -2518,6 +2526,10 @@ fn handle_printer_action(
             window.view.select_printer_details_ppd(ppd);
         }
         SettingsAction::SubmitPrinterDetails => {
+            if dbus_snap.printers.busy || dbus_snap.printers.cups_pk_helper_available == Some(false)
+            {
+                return;
+            }
             if let Ok((name, info, location, device_uri, shared, new_ppd)) =
                 window.view.take_printer_details_submission()
             {
@@ -3228,6 +3240,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         dbus.send_permission(PermissionCommand::Refresh);
     } else if opts.initial_page == Some(SettingsPage::Sharing) {
         dbus.send_sharing(SharingCommand::Refresh);
+    } else if opts.initial_page == Some(SettingsPage::Printers) {
+        dbus.send_printer(PrinterCommand::Refresh);
     }
     let mut dbus_snap: DbusSnapshot = dbus.snapshot();
 
@@ -5408,6 +5422,13 @@ mod tests {
                 enabled: false,
             }),
             Some(PrinterCommand::SetEnabled { name: "Office".into(), enabled: false })
+        );
+        assert_eq!(
+            printer_command_for_action(&SettingsAction::SetPrinterEnabled {
+                name: "Office".into(),
+                enabled: true,
+            }),
+            Some(PrinterCommand::ResumePrinter { name: "Office".into() })
         );
         assert_eq!(
             printer_command_for_action(&SettingsAction::PrintTestPage("Office".into())),
