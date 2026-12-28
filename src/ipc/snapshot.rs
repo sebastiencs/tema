@@ -285,6 +285,17 @@ fn workspaces(state: &State) -> Vec<proto::Workspace> {
             .managed_window_state(window)
             .map(|managed| managed.workspace_id)
     });
+    let mut mapped_counts: std::collections::HashMap<WorkspaceId, u32> =
+        std::collections::HashMap::new();
+    for window in capture::mapped_window_ids(state) {
+        if let Some(workspace_id) = state
+            .managed_window_state(window)
+            .map(|managed| managed.workspace_id)
+        {
+            let count = mapped_counts.entry(workspace_id).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+    }
     let mut rows = Vec::new();
     for (id, workspace) in state.workspaces.iter() {
         let outputs = workspace
@@ -315,7 +326,7 @@ fn workspaces(state: &State) -> Vec<proto::Workspace> {
                 outputs,
                 active: state.workspace_is_active(id),
                 focused: focused == Some(id),
-                windows: u32::try_from(workspace.root_surfaces.len()).unwrap_or(u32::MAX),
+                windows: mapped_counts.get(&id).copied().unwrap_or(0),
                 monocle,
                 monocle_index,
                 monocle_count,
@@ -698,6 +709,10 @@ mod tests {
             .workspaces
             .iter()
             .any(|workspace| workspace.focused));
+        assert!(after_close
+            .workspaces
+            .iter()
+            .all(|workspace| workspace.windows == 0));
     }
 
     #[test]
