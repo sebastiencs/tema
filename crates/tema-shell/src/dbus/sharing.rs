@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
+    time::{Duration, Instant},
 };
 
 use zbus::{fdo::PropertiesProxy, names::InterfaceName};
@@ -18,6 +19,8 @@ const SYSTEMD1_UNIT_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(SYSTEMD1_UNIT_IFACE);
 const SYSTEMD_SYSTEM_RUNTIME_DIR: &str = "/run/systemd/system";
 const SAMBA_CONF_PATH: &str = "/etc/samba/smb.conf";
+const SHARING_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const SHARING_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SharingCategory {
@@ -275,8 +278,35 @@ fn is_known_sharing_unit(scope: SharingUnitScope, unit_name: &str) -> bool {
         .any(|desc| desc.scopes.contains(&scope) && desc.units.contains(&unit_name))
 }
 
-async fn probe_unit(conn: &zbus::Connection, unit_name: &str) -> Option<String> {
-    let state_reply = conn
+fn is_transient_active_state(active_state: &str) -> bool {
+    matches!(active_state, "activating" | "deactivating" | "reloading")
+}
+
+fn is_unit_missing_error(err: &zbus::Error) -> bool {
+    if let zbus::Error::MethodError(name, detail, _) = err {
+        let name_lower = name.as_str().to_ascii_lowercase();
+        if name_lower.contains("nosuchunit")
+            || name_lower.contains("filenotfound")
+            || name_lower.contains("loadfailed")
+        {
+            return true;
+        }
+        if let Some(msg) = detail.as_deref() {
+            let msg_lower = msg.to_ascii_lowercase();
+            if msg_lower.contains("nosuchunit")
+                || msg_lower.contains("filenotfound")
+                || msg_lower.contains("loadfailed")
+            {
+                return true;
+            }
+        }
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("nosuchunit") || lower.contains("filenotfound") || lower.contains("loadfailed")
+}
+
+async fn probe_unit(conn: &zbus::Connection, unit_name: &str) -> Result<Option<String>, String> {
+    let state_reply = match conn
         .call_method(
             Some(SYSTEMD1_DEST),
             SYSTEMD1_PATH,
@@ -285,13 +315,20 @@ async fn probe_unit(conn: &zbus::Connection, unit_name: &str) -> Option<String> 
             &(unit_name,),
         )
         .await
-        .ok()?;
-    let unit_file_state: String = state_reply.body().deserialize().ok()?;
+    {
+        Ok(reply) => reply,
+        Err(err) if is_unit_missing_error(&err) => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    let unit_file_state: String = state_reply
+        .body()
+        .deserialize()
+        .map_err(|err| err.to_string())?;
     if matches!(unit_file_state.as_str(), "masked" | "masked-runtime") {
-        return None;
+        return Ok(None);
     }
 
-    let load_reply = conn
+    let load_reply = match conn
         .call_method(
             Some(SYSTEMD1_DEST),
             SYSTEMD1_PATH,
@@ -300,36 +337,56 @@ async fn probe_unit(conn: &zbus::Connection, unit_name: &str) -> Option<String> 
             &(unit_name,),
         )
         .await
-        .ok()?;
-    let unit_path: zbus::OwnedObjectPath = load_reply.body().deserialize().ok()?;
+    {
+        Ok(reply) => reply,
+        Err(err) if is_unit_missing_error(&err) => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    let unit_path: zbus::OwnedObjectPath = load_reply
+        .body()
+        .deserialize()
+        .map_err(|err| err.to_string())?;
 
     let props_proxy = PropertiesProxy::builder(conn)
         .destination(SYSTEMD1_DEST)
         .path(unit_path)
         .build()
         .await
-        .ok()?;
+        .map_err(|err| err.to_string())?;
 
     let load_state_val = props_proxy
         .get(SYSTEMD1_UNIT_IFACE_NAME, "LoadState")
         .await
-        .ok()?;
-    let load_state = extract_str(&load_state_val)?;
-    if load_state != "loaded" {
-        return None;
+        .map_err(|err| err.to_string())?;
+    if extract_str(&load_state_val).as_deref() != Some("loaded") {
+        return Ok(None);
     }
 
     let active_state_val = props_proxy
         .get(SYSTEMD1_UNIT_IFACE_NAME, "ActiveState")
         .await
-        .ok()?;
-    extract_str(&active_state_val)
+        .map_err(|err| err.to_string())?;
+    Ok(extract_str(&active_state_val))
+}
+
+async fn wait_for_unit_settled(conn: &zbus::Connection, unit_name: &str) {
+    let started = Instant::now();
+    while started.elapsed() < SHARING_SETTLE_TIMEOUT {
+        match probe_unit(conn, unit_name).await {
+            Ok(Some(state)) if is_transient_active_state(&state) => {
+                thread::sleep(SHARING_SETTLE_POLL_INTERVAL);
+            }
+            Ok(_) | Err(_) => break,
+        }
+    }
 }
 
 async fn refresh_sharing(
     system_conn: Option<&zbus::Connection>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
+    keep_busy: bool,
+    preserved_error: Option<String>,
 ) {
     if !Path::new(SYSTEMD_SYSTEM_RUNTIME_DIR).exists() {
         update_snapshot(snapshot, wakeup_write_fd, |snap| {
@@ -339,7 +396,7 @@ async fn refresh_sharing(
                 busy: false,
                 systemd_available: false,
                 services: Vec::new(),
-                last_error: None,
+                last_error: preserved_error,
             };
             snap.sharing != prev
         });
@@ -349,6 +406,7 @@ async fn refresh_sharing(
     let session_conn = zbus::Connection::session().await.ok();
     let host = local_hostname();
     let mut services = Vec::new();
+    let mut first_probe_error: Option<String> = None;
 
     for desc in KNOWN_SHARING_SERVICES {
         let mut matched: Option<(SharingUnitScope, &str, String)> = None;
@@ -361,9 +419,17 @@ async fn refresh_sharing(
                 continue;
             };
             for &unit_name in desc.units {
-                if let Some(active_state) = probe_unit(conn, unit_name).await {
-                    matched = Some((scope, unit_name, active_state));
-                    break 'probe;
+                match probe_unit(conn, unit_name).await {
+                    Ok(Some(active_state)) => {
+                        matched = Some((scope, unit_name, active_state));
+                        break 'probe;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if first_probe_error.is_none() {
+                            first_probe_error = Some(err);
+                        }
+                    }
                 }
             }
         }
@@ -402,14 +468,20 @@ async fn refresh_sharing(
         });
     }
 
+    let last_error = if services.is_empty() && preserved_error.is_none() {
+        first_probe_error.map(|e| format!("Failed to query sharing services: {e}"))
+    } else {
+        preserved_error
+    };
+
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
         let prev = snap.sharing.clone();
         snap.sharing = SharingState {
             initialized: true,
-            busy: false,
+            busy: keep_busy,
             systemd_available: true,
             services,
-            last_error: None,
+            last_error,
         };
         snap.sharing != prev
     });
@@ -478,16 +550,15 @@ async fn set_service_active(
 
     match call_systemd_unit_action(conn, unit_name, active).await {
         Ok(()) => {
-            refresh_sharing(system_conn, snapshot, wakeup_write_fd).await;
+            refresh_sharing(system_conn, snapshot, wakeup_write_fd, true, None).await;
+            wait_for_unit_settled(conn, unit_name).await;
+            refresh_sharing(system_conn, snapshot, wakeup_write_fd, false, None).await;
         }
         Err(err) => {
             let verb = if active { "start" } else { "stop" };
             log::warn!("systemd1 failed to {verb} {unit_name}: {err}");
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                snap.sharing.busy = false;
-                snap.sharing.last_error = Some(format!("Failed to {verb} {unit_name}: {err}"));
-                true
-            });
+            let msg = format!("Failed to {verb} {unit_name}: {err}");
+            refresh_sharing(system_conn, snapshot, wakeup_write_fd, false, Some(msg)).await;
         }
     }
 }
@@ -537,7 +608,7 @@ pub(super) async fn execute_sharing_command(
 ) {
     match cmd {
         SharingCommand::Refresh => {
-            refresh_sharing(system_conn.as_ref(), snapshot, wakeup_write_fd).await;
+            refresh_sharing(system_conn.as_ref(), snapshot, wakeup_write_fd, false, None).await;
         }
         SharingCommand::SetServiceActive { scope, unit_name, active } => {
             set_service_active(
@@ -628,5 +699,59 @@ mod tests {
 
         let bad_port = "address=10.0.0.5\nport=notaport\n";
         assert_eq!(parse_wayvnc_endpoint(Some(bad_port), ""), "vnc://10.0.0.5:5900");
+    }
+
+    #[test]
+    fn transient_active_state_and_missing_unit_error_classification() {
+        for transient in ["activating", "deactivating", "reloading"] {
+            assert!(
+                is_transient_active_state(transient),
+                "{transient:?} should be treated as transient"
+            );
+        }
+        for settled in ["active", "inactive", "failed", "unknown", ""] {
+            assert!(
+                !is_transient_active_state(settled),
+                "{settled:?} should not be treated as transient"
+            );
+        }
+
+        let dummy_msg = zbus::Message::method_call(SYSTEMD1_PATH, "LoadUnit")
+            .build(&())
+            .expect("valid dummy message");
+
+        let no_such_unit = zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.systemd1.NoSuchUnit").unwrap(),
+            Some("Unit foo.service not loaded.".to_string()),
+            dummy_msg.clone(),
+        );
+        let file_not_found = zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.FileNotFound")
+                .unwrap(),
+            None,
+            dummy_msg.clone(),
+        );
+        let load_failed = zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.systemd1.LoadFailed").unwrap(),
+            None,
+            dummy_msg.clone(),
+        );
+        let no_reply = zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.NoReply").unwrap(),
+            Some("Message recipient disconnected from message bus".to_string()),
+            dummy_msg.clone(),
+        );
+        let access_denied = zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.AccessDenied")
+                .unwrap(),
+            Some("Interactive authentication required.".to_string()),
+            dummy_msg,
+        );
+
+        assert!(is_unit_missing_error(&no_such_unit));
+        assert!(is_unit_missing_error(&file_not_found));
+        assert!(is_unit_missing_error(&load_failed));
+        assert!(!is_unit_missing_error(&no_reply));
+        assert!(!is_unit_missing_error(&access_denied));
     }
 }
