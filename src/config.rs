@@ -3644,11 +3644,80 @@ fn log_spawn(command: &str, event: &ProcessEvent) {
     }
 }
 
+static NEXT_SPAWN_SCOPE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn escape_spawn_scope_component(command: &str) -> String {
+    let token = command.split_whitespace().next().unwrap_or("");
+    let basename = token.rsplit('/').next().unwrap_or(token);
+    let mut sanitized = String::with_capacity(basename.len());
+    let mut prev_underscore = false;
+    for ch in basename.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' };
+        if mapped == '_' {
+            if !prev_underscore {
+                sanitized.push('_');
+                prev_underscore = true;
+            }
+        } else {
+            sanitized.push(mapped);
+            prev_underscore = false;
+        }
+    }
+    let trimmed = sanitized.trim_matches(['_', '-']);
+    let mut out = trimmed.to_string();
+    if out.len() > 48 {
+        out.truncate(48);
+    }
+    let out = out.trim_end_matches(['_', '-']);
+    if out.is_empty() {
+        "cmd".to_string()
+    } else {
+        out.to_string()
+    }
+}
+
+fn systemd_run_scope_available() -> bool {
+    Path::new("/run/systemd/system").exists()
+        && env::var_os("XDG_RUNTIME_DIR")
+            .filter(|d| !d.is_empty())
+            .is_some_and(|dir| PathBuf::from(dir).join("systemd/private").exists())
+        && env::var_os("PATH").is_some_and(|paths| {
+            env::split_paths(&paths)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .any(|dir| dir.join("systemd-run").is_file())
+        })
+}
+
+fn build_shell_spawn_argv(command: String, use_systemd_scope: bool) -> (String, Vec<String>) {
+    if !use_systemd_scope {
+        return ("sh".to_string(), vec!["-lc".to_string(), command]);
+    }
+    let slug = escape_spawn_scope_component(&command);
+    let seq = NEXT_SPAWN_SCOPE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let unit = format!("app-tema-{slug}-{}-{seq}.scope", std::process::id());
+    (
+        "systemd-run".to_string(),
+        vec![
+            "--user".to_string(),
+            "--scope".to_string(),
+            "--quiet".to_string(),
+            "--slice=app.slice".to_string(),
+            format!("--unit={unit}"),
+            "--collect".to_string(),
+            "--".to_string(),
+            "sh".to_string(),
+            "-lc".to_string(),
+            command,
+        ],
+    )
+}
+
 fn spawn_shell_command(command: String, dispatcher: &mut Dispatcher) {
     let logged = command.clone();
+    let (program, args) = build_shell_spawn_argv(command, systemd_run_scope_available());
     dispatcher.dispatch(ProcessManagerAction::Spawn(SpawnRequest {
-        program: "sh".into(),
-        args: vec!["-lc".into(), command],
+        program,
+        args,
         env: Vec::new(),
         fds: Vec::new(),
         notify: Some(Redispatcher::to::<ProcessManager>(move |event| {
@@ -5674,6 +5743,70 @@ mod tests {
         assert!(err.to_string().contains("general.exec_once"), "{err:#}");
     }
 
+    fn spawn_request_shell_command(request: &SpawnRequest) -> Option<&str> {
+        if request.program == "sh" {
+            let [flag, cmd] = request.args.as_slice() else {
+                return None;
+            };
+            return (flag == "-lc").then_some(cmd.as_str());
+        }
+        if request.program == "systemd-run" {
+            let [user, scope, quiet, slice, unit, collect, dash_dash, sh, flag, cmd] =
+                request.args.as_slice()
+            else {
+                return None;
+            };
+            let valid = user == "--user"
+                && scope == "--scope"
+                && quiet == "--quiet"
+                && slice == "--slice=app.slice"
+                && unit.starts_with("--unit=app-tema-")
+                && unit.ends_with(".scope")
+                && collect == "--collect"
+                && dash_dash == "--"
+                && sh == "sh"
+                && flag == "-lc";
+            return valid.then_some(cmd.as_str());
+        }
+        None
+    }
+
+    #[test]
+    fn escape_spawn_scope_component_sanitizes_paths_and_symbols() {
+        assert_eq!(escape_spawn_scope_component("/usr/bin/alacritty --flag"), "alacritty");
+        assert_eq!(
+            escape_spawn_scope_component("org.mozilla.firefox --new-window"),
+            "org_mozilla_firefox"
+        );
+        assert_eq!(escape_spawn_scope_component("   "), "cmd");
+        assert_eq!(escape_spawn_scope_component("---"), "cmd");
+        let long = format!("{} --flag", "a".repeat(60));
+        let escaped = escape_spawn_scope_component(&long);
+        assert_eq!(escaped.len(), 48);
+        assert!(!escaped.ends_with(['_', '-']));
+    }
+
+    #[test]
+    fn build_shell_spawn_argv_wraps_with_systemd_run_when_enabled() {
+        let (program, args) = build_shell_spawn_argv("alacritty -e fish".to_string(), true);
+        assert_eq!(program, "systemd-run");
+        assert_eq!(args.len(), 10);
+        assert_eq!(&args[..4], ["--user", "--scope", "--quiet", "--slice=app.slice"]);
+        assert!(
+            args[4].starts_with("--unit=app-tema-alacritty-") && args[4].ends_with(".scope"),
+            "unexpected unit flag: {}",
+            args[4]
+        );
+        assert_eq!(&args[5..], ["--collect", "--", "sh", "-lc", "alacritty -e fish"]);
+    }
+
+    #[test]
+    fn build_shell_spawn_argv_uses_direct_sh_when_disabled() {
+        let (program, args) = build_shell_spawn_argv("alacritty -e fish".to_string(), false);
+        assert_eq!(program, "sh");
+        assert_eq!(args, ["-lc", "alacritty -e fish"]);
+    }
+
     #[test]
     fn dispatch_exec_once_queues_shell_commands_in_order() {
         let commands = vec!["quickshell".to_string(), "mako".to_string()];
@@ -5686,10 +5819,7 @@ mod tests {
                 let ProcessManagerAction::Spawn(request) = action else {
                     return false;
                 };
-                request.program == "sh"
-                    && request.args.len() == 2
-                    && request.args[0] == "-lc"
-                    && request.args[1] == *expected
+                spawn_request_shell_command(request) == Some(expected.as_str())
                     && request.env.is_empty()
                     && request.fds.is_empty()
                     && request.notify.is_some()
@@ -7757,10 +7887,7 @@ mod tests {
             let ProcessManagerAction::Spawn(request) = action else {
                 return false;
             };
-            request.program == "sh"
-                && request.args.len() == 2
-                && request.args[0] == "-lc"
-                && request.args[1] == "foo"
+            spawn_request_shell_command(request) == Some("foo")
                 && request.env.is_empty()
                 && request.fds.is_empty()
                 && request.notify.is_some()
