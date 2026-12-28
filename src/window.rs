@@ -616,6 +616,9 @@ mod tests {
             opened.toplevel_id,
             raw_request_from_event(min_size),
         );
+        Resolved::new(client.client_id(), opened.xdg_surface_id, opened.xdg_surface_object)
+            .test_commit(&mut client, &mut state, &mut client_dispatcher, false, false, None)
+            .unwrap();
         toplevel_request(
             &mut client,
             &mut state,

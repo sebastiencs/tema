@@ -84,6 +84,8 @@ pub(crate) struct XdgCommitCapture {
     pub(crate) acked_serial: Option<u32>,
     pub(crate) reset_on_unmap: bool,
     pub(crate) icon: Option<Option<std::rc::Rc<crate::toplevel_icon::ToplevelIcon>>>,
+    pub(crate) min_size: Option<Option<(i32, i32)>>,
+    pub(crate) max_size: Option<Option<(i32, i32)>>,
 }
 
 /// Result of the read-only check.
@@ -803,11 +805,16 @@ impl Resolved<XdgSurfaceId> {
                 XdgCommitKind::Initial | XdgCommitKind::Other => {}
             }
         }
-        let icon = match role_object {
+        let (icon, min_size, max_size) = match role_object {
             RoleObject::Toplevel(id) => id
                 .try_ref_mut(state)
-                .and_then(|toplevel| toplevel.take_pending_icon()),
-            RoleObject::None | RoleObject::Popup(_) => None,
+                .map(|toplevel| {
+                    let icon = toplevel.take_pending_icon();
+                    let (min_size, max_size) = toplevel.take_pending_size_constraints();
+                    (icon, min_size, max_size)
+                })
+                .unwrap_or((None, None, None)),
+            RoleObject::None | RoleObject::Popup(_) => (None, None, None),
         };
         XdgCommitCapture {
             initial: kind == XdgCommitKind::Initial,
@@ -815,6 +822,8 @@ impl Resolved<XdgSurfaceId> {
             acked_serial,
             reset_on_unmap: kind == XdgCommitKind::Unmap,
             icon,
+            min_size,
+            max_size,
         }
     }
 
@@ -836,6 +845,18 @@ impl Resolved<XdgSurfaceId> {
             reset_on_unmap: capture.reset_on_unmap,
             ..Default::default()
         };
+
+        let mut size_constraints_changed = None;
+        if let RoleObject::Toplevel(id) = role_object {
+            if capture.min_size.is_some() || capture.max_size.is_some() {
+                if let Some(toplevel) = id.try_ref_mut(state) {
+                    if toplevel.apply_committed_size_constraints(capture.min_size, capture.max_size)
+                    {
+                        size_constraints_changed = Some(toplevel.window());
+                    }
+                }
+            }
+        }
 
         if capture.initial {
             match role_object {
@@ -1041,6 +1062,14 @@ impl Resolved<XdgSurfaceId> {
                     role_changes.initial_commit_complete = true;
                     return role_changes;
                 }
+            }
+        }
+
+        if !capture.reset_on_unmap {
+            if let Some(window) = size_constraints_changed {
+                xdg_toplevel::XdgToplevel::relayout_after_constraint_change(
+                    window, state, dispatcher,
+                );
             }
         }
 
@@ -1396,6 +1425,8 @@ pub mod xdg_toplevel {
         foreign_parent: Option<crate::wayland_objects::xdg_foreign::ImportedRef>,
         min_size: Option<(i32, i32)>,
         max_size: Option<(i32, i32)>,
+        pending_min_size: Option<Option<(i32, i32)>>,
+        pending_max_size: Option<Option<(i32, i32)>>,
         requested_fullscreen: bool,
         requested_maximized: bool,
         /// First mapped buffer has been committed. Later configures keep `Maximized`.
@@ -1460,6 +1491,8 @@ pub mod xdg_toplevel {
                 foreign_parent: None,
                 min_size: None,
                 max_size: None,
+                pending_min_size: None,
+                pending_max_size: None,
                 requested_fullscreen: false,
                 requested_maximized: false,
                 mapped_once: false,
@@ -1991,7 +2024,7 @@ pub mod xdg_toplevel {
             self.current_width > 0 && self.current_height > 0
         }
 
-        fn relayout_after_constraint_change(
+        pub(super) fn relayout_after_constraint_change(
             window: WindowId,
             state: &mut State,
             dispatcher: &mut ClientDispatcher,
@@ -2069,6 +2102,8 @@ pub mod xdg_toplevel {
             self.decoration_mode = ToplevelDecorationMode::ClientSide;
             self.pending_decoration_mode = None;
             self.window_geometry = None;
+            self.pending_min_size = None;
+            self.pending_max_size = None;
         }
 
         /// Set the compositor activation flag. The next configure carries it.
@@ -2116,6 +2151,38 @@ pub mod xdg_toplevel {
             }
         }
 
+        pub(crate) fn take_pending_size_constraints(
+            &mut self,
+        ) -> (Option<Option<(i32, i32)>>, Option<Option<(i32, i32)>>) {
+            (self.pending_min_size.take(), self.pending_max_size.take())
+        }
+
+        /// Applies double-buffered min/max size updates from a commit.
+        /// Returns `true` when the committed `min_size` or `max_size` changed.
+        pub(crate) fn apply_committed_size_constraints(
+            &mut self,
+            min_size: Option<Option<(i32, i32)>>,
+            max_size: Option<Option<(i32, i32)>>,
+        ) -> bool {
+            let prev_min = self.min_size;
+            let prev_max = self.max_size;
+            if let Some(next_min) = min_size {
+                self.min_size = next_min;
+            }
+            if let Some(next_max) = max_size {
+                self.max_size = next_max;
+            }
+            if let (Some((min_w, min_h)), Some((max_w, max_h))) = (self.min_size, self.max_size) {
+                if (max_w > 0 && min_w > max_w) || (max_h > 0 && min_h > max_h) {
+                    log::debug!(
+                        "xdg_toplevel {:?} committed contradictory size limits min=({min_w},{min_h}) max=({max_w},{max_h}); ignoring contradictory max axis",
+                        self.id
+                    );
+                }
+            }
+            self.min_size != prev_min || self.max_size != prev_max
+        }
+
         fn store_size_pair(
             &mut self,
             client: &Client,
@@ -2123,7 +2190,7 @@ pub mod xdg_toplevel {
             width: i32,
             height: i32,
             is_min: bool,
-        ) -> bool {
+        ) {
             if width < 0 || height < 0 {
                 self.send_error(
                     client,
@@ -2131,38 +2198,15 @@ pub mod xdg_toplevel {
                     proto_xdg_toplevel::Error::InvalidSize,
                     "xdg_toplevel size constraints must be non-negative",
                 );
-                return false;
+                return;
             }
             let candidate = if width == 0 && height == 0 { None } else { Some((width, height)) };
 
             if is_min {
-                if let (Some((min_w, min_h)), Some((max_w, max_h))) = (candidate, self.max_size) {
-                    if (max_w != 0 && min_w > max_w) || (max_h != 0 && min_h > max_h) {
-                        self.send_error(
-                            client,
-                            dispatcher,
-                            proto_xdg_toplevel::Error::InvalidSize,
-                            "xdg_toplevel minimum size must not exceed maximum size",
-                        );
-                        return false;
-                    }
-                }
-                self.min_size = candidate;
+                self.pending_min_size = Some(candidate);
             } else {
-                if let (Some((max_w, max_h)), Some((min_w, min_h))) = (candidate, self.min_size) {
-                    if (max_w != 0 && max_w < min_w) || (max_h != 0 && max_h < min_h) {
-                        self.send_error(
-                            client,
-                            dispatcher,
-                            proto_xdg_toplevel::Error::InvalidSize,
-                            "xdg_toplevel maximum size must not be smaller than minimum size",
-                        );
-                        return false;
-                    }
-                }
-                self.max_size = candidate;
+                self.pending_max_size = Some(candidate);
             }
-            true
         }
     }
 
@@ -2950,24 +2994,12 @@ pub mod xdg_toplevel {
                     }
                 }
                 SetMaxSize { width, height } => {
-                    if !this
-                        .ref_mut(state)
-                        .store_size_pair(client, dispatcher, width, height, false)
-                    {
-                        return Ok(());
-                    }
-                    let window = this.rref(state).window();
-                    Self::relayout_after_constraint_change(window, state, dispatcher);
+                    this.ref_mut(state)
+                        .store_size_pair(client, dispatcher, width, height, false);
                 }
                 SetMinSize { width, height } => {
-                    if !this
-                        .ref_mut(state)
-                        .store_size_pair(client, dispatcher, width, height, true)
-                    {
-                        return Ok(());
-                    }
-                    let window = this.rref(state).window();
-                    Self::relayout_after_constraint_change(window, state, dispatcher);
+                    this.ref_mut(state)
+                        .store_size_pair(client, dispatcher, width, height, true);
                 }
                 SetMaximized => {
                     let xdg_surface = {
@@ -4584,6 +4616,17 @@ mod tests {
             set_min_size_request,
             &mut client_dispatcher,
         );
+        drop(client_dispatcher);
+
+        assert!(!dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
+            matches!(action, ClientManagerAction::ReconcileLayout)
+        }));
+
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        xdg_surface_resolved
+            .test_commit(&mut client, &mut state, &mut client_dispatcher, false, false, None)
+            .unwrap();
+        drop(client_dispatcher);
 
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
             matches!(action, ClientManagerAction::ReconcileLayout)
@@ -4591,6 +4634,163 @@ mod tests {
         assert_eq!(state.pending_layout.affected_outputs, vec![output_id]);
         assert!(state.pending_layout.workspace);
         assert!(state.pending_layout.refresh_focus);
+    }
+
+    fn size_limit_request(
+        toplevel_id: XdgToplevelId,
+        opcode: u16,
+        width: i32,
+        height: i32,
+    ) -> RawRequest<'static> {
+        let mut event = RawEvent::new(toplevel_id.into(), opcode, 2);
+        event.int(width);
+        event.int(height);
+        let bytes: &'static [u8] = Box::leak(event.into_bytes());
+        bytes.try_into().unwrap()
+    }
+
+    fn setup_size_limit_toplevel(
+        state: &mut State,
+        client: &mut Client,
+        client_dispatcher: &mut ClientDispatcher,
+    ) -> (Resolved<XdgSurfaceId>, Resolved<XdgToplevelId>) {
+        let (wl_surface, xdg_surface) = insert_test_xdg_surface(
+            state,
+            client.client_id(),
+            WlSurfaceId::from(10),
+            XdgSurfaceId::from(11),
+        );
+        let window = state.allocate_window_id();
+        let (toplevel, _) = client.insert_object(
+            state,
+            XdgToplevel::new(XdgToplevelId::from(12), xdg_surface, 7, window),
+        );
+        state.insert_window(window, wl_surface, toplevel.object_id());
+        wl_surface
+            .ref_mut(state)
+            .set_role(Role::XdgSurface, client_dispatcher)
+            .unwrap();
+        xdg_surface
+            .ref_mut(state)
+            .test_assign_toplevel_role(toplevel);
+        (xdg_surface, toplevel)
+    }
+
+    #[test]
+    fn set_min_size_exceeding_old_max_size_before_commit_does_not_error() {
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(90));
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        let (xdg_surface, toplevel) =
+            setup_size_limit_toplevel(&mut state, &mut client, &mut client_dispatcher);
+        let toplevel_id = toplevel.wayland_id();
+
+        client
+            .dispatch_request_for_tests(
+                toplevel_id,
+                &mut state,
+                size_limit_request(toplevel_id, 7, 400, 300),
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        xdg_surface
+            .test_commit(&mut client, &mut state, &mut client_dispatcher, false, false, None)
+            .unwrap();
+
+        // LibreOffice / GTK3 sequence: raise min above old max, then clear max to 0x0 before commit.
+        client
+            .dispatch_request_for_tests(
+                toplevel_id,
+                &mut state,
+                size_limit_request(toplevel_id, 8, 600, 500),
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        client
+            .dispatch_request_for_tests(
+                toplevel_id,
+                &mut state,
+                size_limit_request(toplevel_id, 7, 0, 0),
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        xdg_surface
+            .test_commit(&mut client, &mut state, &mut client_dispatcher, false, false, None)
+            .unwrap();
+        drop(client_dispatcher);
+
+        assert!(queued_protocol_errors(&dispatcher).is_empty());
+        assert_eq!(
+            toplevel.rref(&state).interactive_size_constraints(),
+            crate::window::InteractiveSizeConstraints::new(Some((600, 500)), None)
+        );
+    }
+
+    #[test]
+    fn committing_contradictory_min_and_max_size_does_not_disconnect_and_clamps_safely() {
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(91));
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+        let (xdg_surface, toplevel) =
+            setup_size_limit_toplevel(&mut state, &mut client, &mut client_dispatcher);
+        let toplevel_id = toplevel.wayland_id();
+
+        client
+            .dispatch_request_for_tests(
+                toplevel_id,
+                &mut state,
+                size_limit_request(toplevel_id, 8, 600, 500),
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        client
+            .dispatch_request_for_tests(
+                toplevel_id,
+                &mut state,
+                size_limit_request(toplevel_id, 7, 400, 300),
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        xdg_surface
+            .test_commit(&mut client, &mut state, &mut client_dispatcher, false, false, None)
+            .unwrap();
+        drop(client_dispatcher);
+
+        assert!(queued_protocol_errors(&dispatcher).is_empty());
+        assert_eq!(toplevel.rref(&state).clamp_interactive_size(450, 350), (600, 500));
+    }
+
+    #[test]
+    fn negative_min_or_max_size_sends_invalid_size_error() {
+        for (opcode, width, height) in [(8u16, -1, 100), (7u16, 100, -1)] {
+            let mut state = state_for_tests();
+            let mut client = Client::new_for_tests(ClientId::from_raw(92));
+            let mut dispatcher = Dispatcher::default();
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            let (_xdg_surface, toplevel) =
+                setup_size_limit_toplevel(&mut state, &mut client, &mut client_dispatcher);
+            let toplevel_id = toplevel.wayland_id();
+
+            client
+                .dispatch_request_for_tests(
+                    toplevel_id,
+                    &mut state,
+                    size_limit_request(toplevel_id, opcode, width, height),
+                    &mut client_dispatcher,
+                )
+                .unwrap();
+            drop(client_dispatcher);
+
+            assert_eq!(
+                queued_protocol_errors(&dispatcher),
+                vec![(
+                    toplevel_id.into(),
+                    crate::protocol_generated::xdg_toplevel::Error::InvalidSize as u32
+                )]
+            );
+        }
     }
 
     #[test]
