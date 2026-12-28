@@ -158,6 +158,8 @@ enum LoopEvent {
     BtAdded(Option<zbus::fdo::InterfacesAdded>),
     BtRemoved(Option<zbus::fdo::InterfacesRemoved>),
     BtProps(Option<Result<zbus::Message, zbus::Error>>),
+    SystemNameOwner(Option<zbus::fdo::NameOwnerChanged>),
+    BtCoalesceTick(Result<(), async_channel::RecvError>),
     UpowerDevices(Option<Result<zbus::Message, zbus::Error>>),
     PowerProfiles(Option<zbus::fdo::PropertiesChanged>),
     Fwupd(Option<zbus::fdo::PropertiesChanged>),
@@ -597,6 +599,40 @@ async fn connect_system_bus() -> zbus::Result<Connection> {
 /// `Daemon`'s `run_dbus_loop`.
 const DBUS_INTERACTIVE_METHOD_TIMEOUT: Duration = Duration::from_secs(120);
 
+const BT_SIGNAL_REFRESH_COALESCE: Duration = Duration::from_millis(250);
+
+/// Trailing-edge coalescing decision for non-critical BlueZ signals.
+/// Returns `None` if we can refresh immediately (updating `*last = Some(now)`),
+/// or `Some(remaining)` if a refresh ran recently and a trailing refresh should
+/// be scheduled after `remaining`.
+fn bt_signal_refresh_delay(last: &mut Option<Instant>, now: Instant) -> Option<Duration> {
+    if let Some(prev) = *last {
+        let elapsed = now.duration_since(prev);
+        if elapsed < BT_SIGNAL_REFRESH_COALESCE {
+            return Some(BT_SIGNAL_REFRESH_COALESCE - elapsed);
+        }
+    }
+    *last = Some(now);
+    None
+}
+
+fn schedule_bt_coalesce_tick(
+    bt_refresh_pending: &mut bool,
+    bt_coalesce_tx: &async_channel::Sender<()>,
+    delay: Duration,
+) {
+    if !*bt_refresh_pending {
+        *bt_refresh_pending = true;
+        let tx = bt_coalesce_tx.clone();
+        let _ = thread::Builder::new()
+            .name("tema-bt-coalesce".to_string())
+            .spawn(move || {
+                thread::sleep(delay);
+                let _ = tx.try_send(());
+            });
+    }
+}
+
 async fn connect_system_interactive_bus() -> zbus::Result<Connection> {
     zbus::connection::Builder::system()
         .method_timeout(DBUS_INTERACTIVE_METHOD_TIMEOUT)
@@ -676,7 +712,7 @@ async fn run_dbus_loop(
         None
     };
 
-    let bluez_agent_registered = if mode == DbusMode::SettingsClient {
+    let mut bluez_agent_registered = if mode == DbusMode::SettingsClient {
         bluetooth::register_bluez_agent(
             system_conn.as_ref(),
             &snapshot,
@@ -720,6 +756,18 @@ async fn run_dbus_loop(
         Some(conn) => bluetooth::setup_bluetooth_props_stream(conn).await,
         None => None,
     };
+    let sys_dbus_proxy = match system_conn.as_ref() {
+        Some(conn) => DBusProxy::new(conn).await.ok(),
+        None => None,
+    };
+    let mut sys_name_owner_stream: Option<NameOwnerChangedStream> = match sys_dbus_proxy.as_ref() {
+        Some(proxy) => proxy.receive_name_owner_changed().await.ok(),
+        None => None,
+    };
+    let (bt_coalesce_tx, bt_coalesce_rx) = async_channel::bounded::<()>(1);
+    let mut last_bt_signal_refresh: Option<Instant> = None;
+    let mut bt_refresh_pending = false;
+    let mut bt_gaming_battery_pending = false;
     let mut upower_devices_stream = if daemon {
         match system_conn.as_ref() {
             Some(conn) => system::setup_upower_devices_stream(conn).await,
@@ -1150,14 +1198,30 @@ async fn run_dbus_loop(
                                                             )
                                                         },
                                                         future::or(
-                                                            async {
-                                                                LoopEvent::UpowerDevices(
-                                                                    next_opt(
-                                                                        &mut upower_devices_stream,
+                                                            future::or(
+                                                                async {
+                                                                    LoopEvent::SystemNameOwner(
+                                                                        next_opt(
+                                                                            &mut sys_name_owner_stream,
+                                                                        )
+                                                                        .await,
                                                                     )
-                                                                    .await,
-                                                                )
-                                                            },
+                                                                },
+                                                                async {
+                                                                    LoopEvent::BtCoalesceTick(
+                                                                        bt_coalesce_rx.recv().await,
+                                                                    )
+                                                                },
+                                                            ),
+                                                            future::or(
+                                                                async {
+                                                                    LoopEvent::UpowerDevices(
+                                                                        next_opt(
+                                                                            &mut upower_devices_stream,
+                                                                        )
+                                                                        .await,
+                                                                    )
+                                                                },
                                                             future::or(
                                                                 async {
                                                                     LoopEvent::PowerProfiles(
@@ -1199,6 +1263,7 @@ async fn run_dbus_loop(
                                                                     ),
                                                                 ),
                                                             ),
+                                                        ),
                                                         ),
                                                     ),
                                                 ),
@@ -1677,25 +1742,41 @@ async fn run_dbus_loop(
                 bt_added_stream = None;
             }
             LoopEvent::BtAdded(Some(_)) => {
-                bluetooth::refresh_bluetooth(
-                    system_conn.as_ref(),
-                    &snapshot,
-                    wakeup_write_fd.as_deref(),
-                    &bt_op_state,
-                )
-                .await;
+                match bt_signal_refresh_delay(&mut last_bt_signal_refresh, Instant::now()) {
+                    None => {
+                        bt_refresh_pending = false;
+                        bluetooth::refresh_bluetooth(
+                            system_conn.as_ref(),
+                            &snapshot,
+                            wakeup_write_fd.as_deref(),
+                            &bt_op_state,
+                        )
+                        .await;
+                    }
+                    Some(delay) => {
+                        schedule_bt_coalesce_tick(&mut bt_refresh_pending, &bt_coalesce_tx, delay);
+                    }
+                }
             }
             LoopEvent::BtRemoved(None) => {
                 bt_removed_stream = None;
             }
             LoopEvent::BtRemoved(Some(_)) => {
-                bluetooth::refresh_bluetooth(
-                    system_conn.as_ref(),
-                    &snapshot,
-                    wakeup_write_fd.as_deref(),
-                    &bt_op_state,
-                )
-                .await;
+                match bt_signal_refresh_delay(&mut last_bt_signal_refresh, Instant::now()) {
+                    None => {
+                        bt_refresh_pending = false;
+                        bluetooth::refresh_bluetooth(
+                            system_conn.as_ref(),
+                            &snapshot,
+                            wakeup_write_fd.as_deref(),
+                            &bt_op_state,
+                        )
+                        .await;
+                    }
+                    Some(delay) => {
+                        schedule_bt_coalesce_tick(&mut bt_refresh_pending, &bt_coalesce_tx, delay);
+                    }
+                }
             }
             LoopEvent::BtProps(None) => {
                 bt_props_stream = None;
@@ -1705,14 +1786,125 @@ async fn run_dbus_loop(
             }
             LoopEvent::BtProps(Some(Ok(msg))) => {
                 if bluetooth::should_refresh_bluetooth_for_props_msg(&msg) {
-                    bluetooth::refresh_bluetooth(
-                        system_conn.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                        &bt_op_state,
-                    )
-                    .await;
-                    if daemon {
+                    let needs_gaming = daemon && bluetooth::is_gaming_battery_bt_props_msg(&msg);
+                    if bluetooth::is_critical_bt_props_msg(&msg) {
+                        last_bt_signal_refresh = Some(Instant::now());
+                        bt_refresh_pending = false;
+                        bluetooth::refresh_bluetooth(
+                            system_conn.as_ref(),
+                            &snapshot,
+                            wakeup_write_fd.as_deref(),
+                            &bt_op_state,
+                        )
+                        .await;
+                        if needs_gaming || bt_gaming_battery_pending {
+                            bt_gaming_battery_pending = false;
+                            system::refresh_gaming_batteries(
+                                system_conn.as_ref(),
+                                &snapshot,
+                                wakeup_write_fd.as_deref(),
+                            )
+                            .await;
+                        }
+                    } else {
+                        match bt_signal_refresh_delay(&mut last_bt_signal_refresh, Instant::now()) {
+                            None => {
+                                bt_refresh_pending = false;
+                                bluetooth::refresh_bluetooth(
+                                    system_conn.as_ref(),
+                                    &snapshot,
+                                    wakeup_write_fd.as_deref(),
+                                    &bt_op_state,
+                                )
+                                .await;
+                                if needs_gaming || bt_gaming_battery_pending {
+                                    bt_gaming_battery_pending = false;
+                                    system::refresh_gaming_batteries(
+                                        system_conn.as_ref(),
+                                        &snapshot,
+                                        wakeup_write_fd.as_deref(),
+                                    )
+                                    .await;
+                                }
+                            }
+                            Some(delay) => {
+                                bt_gaming_battery_pending |= needs_gaming;
+                                schedule_bt_coalesce_tick(
+                                    &mut bt_refresh_pending,
+                                    &bt_coalesce_tx,
+                                    delay,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            LoopEvent::SystemNameOwner(None) => {
+                sys_name_owner_stream = None;
+            }
+            LoopEvent::SystemNameOwner(Some(signal)) => {
+                if let Ok(args) = signal.args() {
+                    if args.name().as_str() == crate::bluetooth::BLUEZ_DEST {
+                        if args.new_owner().is_some() {
+                            if let Some(conn) = system_conn.as_ref() {
+                                let (added, removed) =
+                                    bluetooth::setup_bluetooth_streams(conn).await;
+                                bt_added_stream = added;
+                                bt_removed_stream = removed;
+                                bt_props_stream =
+                                    bluetooth::setup_bluetooth_props_stream(conn).await;
+                            }
+                            bt_op_state.clear_discovery_owned();
+                            if mode == DbusMode::SettingsClient {
+                                bluez_agent_registered = bluetooth::register_bluez_agent(
+                                    system_conn.as_ref(),
+                                    &snapshot,
+                                    wakeup_write_fd.clone(),
+                                    pending_pairing_replies.clone(),
+                                )
+                                .await;
+                            }
+                            bluetooth::refresh_bluetooth(
+                                system_conn.as_ref(),
+                                &snapshot,
+                                wakeup_write_fd.as_deref(),
+                                &bt_op_state,
+                            )
+                            .await;
+                            last_bt_signal_refresh = Some(Instant::now());
+                            bt_refresh_pending = false;
+                        } else {
+                            pending_pairing_replies
+                                .cancel_all(&snapshot, wakeup_write_fd.as_deref());
+                            bt_op_state.clear_discovery_owned();
+                            bt_refresh_pending = false;
+                            bt_gaming_battery_pending = false;
+                            bluetooth::refresh_bluetooth(
+                                system_conn.as_ref(),
+                                &snapshot,
+                                wakeup_write_fd.as_deref(),
+                                &bt_op_state,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            LoopEvent::BtCoalesceTick(Ok(())) => {
+                if bt_refresh_pending || bt_gaming_battery_pending {
+                    if bt_refresh_pending {
+                        bt_refresh_pending = false;
+                        last_bt_signal_refresh = Some(Instant::now());
+                        bluetooth::refresh_bluetooth(
+                            system_conn.as_ref(),
+                            &snapshot,
+                            wakeup_write_fd.as_deref(),
+                            &bt_op_state,
+                        )
+                        .await;
+                    }
+                    if bt_gaming_battery_pending {
+                        bt_gaming_battery_pending = false;
                         system::refresh_gaming_batteries(
                             system_conn.as_ref(),
                             &snapshot,
@@ -1722,6 +1914,7 @@ async fn run_dbus_loop(
                     }
                 }
             }
+            LoopEvent::BtCoalesceTick(Err(_)) => {}
             LoopEvent::UpowerDevices(None) => {
                 upower_devices_stream = None;
             }
@@ -2885,5 +3078,29 @@ mod tests {
         assert!(runtime_stub.snapshot().notifications.active.is_empty());
         assert!(runtime_stub.drain_wakeup());
         assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn bt_signal_refresh_coalescing_throttles_bursts() {
+        let mut last = None;
+        let t0 = Instant::now();
+        assert_eq!(bt_signal_refresh_delay(&mut last, t0), None);
+        assert_eq!(last, Some(t0));
+
+        assert_eq!(
+            bt_signal_refresh_delay(&mut last, t0 + Duration::from_millis(50)),
+            Some(Duration::from_millis(200))
+        );
+        assert_eq!(last, Some(t0));
+
+        assert_eq!(
+            bt_signal_refresh_delay(&mut last, t0 + Duration::from_millis(200)),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(last, Some(t0));
+
+        let t_next = t0 + Duration::from_millis(250);
+        assert_eq!(bt_signal_refresh_delay(&mut last, t_next), None);
+        assert_eq!(last, Some(t_next));
     }
 }

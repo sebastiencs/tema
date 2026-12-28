@@ -293,6 +293,8 @@ impl BluezAgent {
     }
 }
 
+/// Re-export / re-register `org.bluez.Agent1` safely (idempotent if the object
+/// is already exported on `conn.object_server()`).
 pub(super) async fn register_bluez_agent(
     conn: Option<&Connection>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
@@ -305,6 +307,10 @@ pub(super) async fn register_bluez_agent(
 
     let agent = BluezAgent { snapshot: Arc::clone(snapshot), wakeup_write_fd, replies };
 
+    let _ = conn
+        .object_server()
+        .remove::<BluezAgent, _>(BLUEZ_AGENT_PATH)
+        .await;
     if let Err(err) = conn.object_server().at(BLUEZ_AGENT_PATH, agent).await {
         log::warn!("failed to export BlueZ Agent1 at {BLUEZ_AGENT_PATH}: {err}");
         return false;
@@ -613,37 +619,71 @@ pub(super) async fn setup_bluetooth_props_stream(conn: &Connection) -> Option<zb
         .ok()
 }
 
-pub(super) fn should_refresh_bluetooth_for_props_msg(msg: &zbus::Message) -> bool {
+fn props_msg_matches(msg: &zbus::Message, rules: &[(&str, &[&str])]) -> bool {
     let Ok((iface, changed, invalidated)) =
         msg.body()
             .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
     else {
         return false;
     };
-    let has_any = |keys: &[&str]| {
-        keys.iter()
-            .any(|key| changed.contains_key(*key) || invalidated.iter().any(|k| k == *key))
-    };
-    if iface == BLUEZ_DEVICE_IFACE {
-        return has_any(&[
-            "Connected",
-            "Paired",
-            "Bonded",
-            "Trusted",
-            "Blocked",
-            "ServicesResolved",
-            "Alias",
-            "Name",
-            "Icon",
-        ]);
-    }
-    if iface == BLUEZ_BATTERY_IFACE {
-        return has_any(&["Percentage"]);
-    }
-    if iface == BLUEZ_ADAPTER_IFACE {
-        return has_any(&["Powered", "PowerState", "Discovering", "Discoverable", "Pairable"]);
-    }
-    false
+    rules.iter().any(|(target_iface, keys)| {
+        iface == *target_iface
+            && keys
+                .iter()
+                .any(|key| changed.contains_key(*key) || invalidated.iter().any(|k| k == *key))
+    })
+}
+
+pub(super) fn should_refresh_bluetooth_for_props_msg(msg: &zbus::Message) -> bool {
+    props_msg_matches(
+        msg,
+        &[
+            (
+                BLUEZ_DEVICE_IFACE,
+                &[
+                    "Connected",
+                    "Paired",
+                    "Bonded",
+                    "Trusted",
+                    "Blocked",
+                    "ServicesResolved",
+                    "Alias",
+                    "Name",
+                    "Icon",
+                ],
+            ),
+            (BLUEZ_BATTERY_IFACE, &["Percentage"]),
+            (
+                BLUEZ_ADAPTER_IFACE,
+                &["Powered", "PowerState", "Discovering", "Discoverable", "Pairable"],
+            ),
+        ],
+    )
+}
+
+/// Returns `true` for high-priority BlueZ `PropertiesChanged` signals that
+/// should refresh immediately without coalescing:
+/// - `Device1`: `Connected`, `Paired`
+/// - `Adapter1`: `Powered`, `PowerState`, `Discovering`
+/// (checked in both `changed` and `invalidated`).
+pub(super) fn is_critical_bt_props_msg(msg: &zbus::Message) -> bool {
+    props_msg_matches(
+        msg,
+        &[
+            (BLUEZ_DEVICE_IFACE, &["Connected", "Paired"]),
+            (BLUEZ_ADAPTER_IFACE, &["Powered", "PowerState", "Discovering"]),
+        ],
+    )
+}
+
+/// Returns `true` for BlueZ `PropertiesChanged` signals that can affect
+/// peripheral/gaming battery state (`Battery1.Percentage` or `Device1.Connected`
+/// in `changed` or `invalidated`).
+pub(super) fn is_gaming_battery_bt_props_msg(msg: &zbus::Message) -> bool {
+    props_msg_matches(
+        msg,
+        &[(BLUEZ_BATTERY_IFACE, &["Percentage"]), (BLUEZ_DEVICE_IFACE, &["Connected"])],
+    )
 }
 
 /// Tracks per-runtime Bluetooth worker coordination shared between `run_dbus_loop`
@@ -1816,5 +1856,80 @@ mod tests {
         assert_eq!(snapshot.lock().unwrap().bluetooth.busy_device, None);
         assert_eq!(snapshot.lock().unwrap().bluetooth.pending_pairing, None);
         assert!(matches!(rx.try_recv(), Ok(PairingReply::Canceled)));
+    }
+
+    #[test]
+    fn is_critical_bt_props_msg_identifies_power_and_connection_changes() {
+        for (iface, key, val) in [
+            (BLUEZ_DEVICE_IFACE, "Connected", Variant::from(true)),
+            (BLUEZ_DEVICE_IFACE, "Paired", Variant::from(true)),
+            (BLUEZ_ADAPTER_IFACE, "Powered", Variant::from(true)),
+            (BLUEZ_ADAPTER_IFACE, "PowerState", Variant::from("on")),
+            (BLUEZ_ADAPTER_IFACE, "Discovering", Variant::from(true)),
+        ] {
+            let changed_msg = props_changed_msg(iface, HashMap::from([(key, val)]));
+            assert!(
+                is_critical_bt_props_msg(&changed_msg),
+                "expected {iface}.{key} changed to be critical"
+            );
+
+            let invalidated_msg =
+                props_changed_msg_with_invalidated(iface, HashMap::new(), vec![key]);
+            assert!(
+                is_critical_bt_props_msg(&invalidated_msg),
+                "expected {iface}.{key} invalidated to be critical"
+            );
+        }
+
+        for (iface, key, val) in [
+            (BLUEZ_DEVICE_IFACE, "Alias", Variant::from("Headphones")),
+            (BLUEZ_DEVICE_IFACE, "Name", Variant::from("Headphones")),
+            (BLUEZ_DEVICE_IFACE, "Icon", Variant::from("audio-headphones")),
+            (BLUEZ_BATTERY_IFACE, "Percentage", Variant::from(80_u8)),
+        ] {
+            let msg = props_changed_msg(iface, HashMap::from([(key, val)]));
+            assert!(!is_critical_bt_props_msg(&msg), "expected {iface}.{key} not to be critical");
+        }
+    }
+
+    #[test]
+    fn is_gaming_battery_bt_props_msg_matches_battery_and_connected() {
+        let bat_msg = props_changed_msg(
+            BLUEZ_BATTERY_IFACE,
+            HashMap::from([("Percentage", Variant::from(75_u8))]),
+        );
+        assert!(is_gaming_battery_bt_props_msg(&bat_msg));
+
+        let bat_inv = props_changed_msg_with_invalidated(
+            BLUEZ_BATTERY_IFACE,
+            HashMap::new(),
+            vec!["Percentage"],
+        );
+        assert!(is_gaming_battery_bt_props_msg(&bat_inv));
+
+        let conn_msg = props_changed_msg(
+            BLUEZ_DEVICE_IFACE,
+            HashMap::from([("Connected", Variant::from(true))]),
+        );
+        assert!(is_gaming_battery_bt_props_msg(&conn_msg));
+
+        let conn_inv = props_changed_msg_with_invalidated(
+            BLUEZ_DEVICE_IFACE,
+            HashMap::new(),
+            vec!["Connected"],
+        );
+        assert!(is_gaming_battery_bt_props_msg(&conn_inv));
+
+        let alias_msg = props_changed_msg(
+            BLUEZ_DEVICE_IFACE,
+            HashMap::from([("Alias", Variant::from("Mouse"))]),
+        );
+        assert!(!is_gaming_battery_bt_props_msg(&alias_msg));
+
+        let disc_msg = props_changed_msg(
+            BLUEZ_ADAPTER_IFACE,
+            HashMap::from([("Discovering", Variant::from(true))]),
+        );
+        assert!(!is_gaming_battery_bt_props_msg(&disc_msg));
     }
 }
