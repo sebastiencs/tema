@@ -11,10 +11,10 @@ use crate::{
     autostart::AutostartEntry,
     bluetooth::{BluetoothPairingKind, BluetoothPairingPrompt},
     config::{
-        AnimationStyle, BarPosition, CriticalBatteryAction, LauncherLayout, LidCloseAction,
-        LockScreenNotificationMode, NotificationAppRule, NotificationMonitor, NotificationPosition,
-        NotificationSoundPreset, Rgba, ShellConfig, SwitcherAnimation, SwitcherStyle,
-        TemperatureUnit, ThemePreset, WindSpeedUnit,
+        AnimationStyle, BarPosition, BarWorkspacesPosition, CriticalBatteryAction, LauncherLayout,
+        LidCloseAction, LockScreenNotificationMode, NotificationAppRule, NotificationMonitor,
+        NotificationPosition, NotificationSoundPreset, Rgba, ShellConfig, SwitcherAnimation,
+        SwitcherStyle, TemperatureUnit, ThemePreset, WindSpeedUnit,
     },
     dbus::{
         DbusSnapshot, FirewallProtocol, PermissionCategory, PermissionDecision, SharingUnitScope,
@@ -400,6 +400,7 @@ pub enum SettingsAction {
     ResetWallpaperDefault,
     SetAnimationStyle(AnimationStyle),
     SetBarPosition(BarPosition),
+    SetBarWorkspacesPosition(BarWorkspacesPosition),
     SetBarHeight(u32),
     SetBarRadius(u32),
     SetLauncherLayout(LauncherLayout),
@@ -4021,6 +4022,43 @@ mod tests {
             SettingsAction::SetThemePreset(ThemePreset::TokyoNight),
             SettingsAction::SelectPage(SettingsPage::Wifi),
             SettingsAction::CloseWindow,
+        ] {
+            let (cx, cy) = hit_center(&view, &target)
+                .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
+            assert!(cx >= 0.0 && cx < 920.0, "x out of bounds for {target:?}: {cx}");
+            assert!(cy >= 0.0 && cy < 640.0, "y out of bounds for {target:?}: {cy}");
+            assert_eq!(view.hit_test(cx, cy), Some(target));
+        }
+    }
+
+    #[test]
+    fn bar_page_emits_workspaces_position_actions() {
+        let mut view = SettingsView::new();
+        view.set_active_page(SettingsPage::Bar);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let compositor = CompositorUiData::default();
+        let dbus = DbusSnapshot::default();
+        let audio = AudioState::default();
+        let status = SettingsStatus::default();
+
+        view.layout(
+            &mut text,
+            &config,
+            &compositor,
+            &dbus,
+            &audio,
+            &SystemAboutInfo::default(),
+            &DesktopUiData::default(),
+            &status,
+            920,
+            640,
+            1.0,
+        );
+
+        for target in [
+            SettingsAction::SetBarWorkspacesPosition(BarWorkspacesPosition::Left),
+            SettingsAction::SetBarWorkspacesPosition(BarWorkspacesPosition::Center),
         ] {
             let (cx, cy) = hit_center(&view, &target)
                 .unwrap_or_else(|| panic!("missing hit rect for {target:?}"));
