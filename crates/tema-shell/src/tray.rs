@@ -66,6 +66,7 @@ impl MenuItem {
 pub enum TrayCommand {
     Activate { bus_name: String, object_path: String, x: i32, y: i32 },
     OpenMenu { bus_name: String, menu_path: String },
+    PrepareSubmenu { bus_name: String, menu_path: String, id: i32 },
     ClickMenuItem { bus_name: String, menu_path: String, id: i32 },
     CloseMenu,
 }

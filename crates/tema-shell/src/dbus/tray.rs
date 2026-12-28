@@ -16,7 +16,9 @@ use {
     super::{extract_str, unwrap_variant, update_snapshot, DbusSnapshot},
     crate::{
         icons,
-        tray::{parse_dbusmenu_node, parse_sni_service, OpenTrayMenu, TrayCommand, TrayItem},
+        tray::{
+            parse_dbusmenu_node, parse_sni_service, MenuItem, OpenTrayMenu, TrayCommand, TrayItem,
+        },
     },
 };
 
@@ -558,6 +560,21 @@ async fn fetch_open_tray_menu(
     })
 }
 
+fn menu_item_needs_children(items: &[MenuItem], target_id: i32) -> bool {
+    fn search(items: &[MenuItem], target_id: i32) -> Option<bool> {
+        for item in items {
+            if item.id == target_id {
+                return Some(item.children.is_empty());
+            }
+            if let Some(needs) = search(&item.children, target_id) {
+                return Some(needs);
+            }
+        }
+        None
+    }
+    search(items, target_id).unwrap_or(false)
+}
+
 pub(super) async fn handle_tray_command(
     session_conn: Option<&Connection>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
@@ -599,6 +616,58 @@ pub(super) async fn handle_tray_command(
                 } else {
                     false
                 }
+            });
+        }
+        TrayCommand::PrepareSubmenu { bus_name, menu_path, id } => {
+            let Some(conn) = session_conn else {
+                return;
+            };
+            let need_update = match conn
+                .call_method(
+                    Some(bus_name.as_str()),
+                    menu_path.as_str(),
+                    Some(DBUSMENU_IFACE),
+                    "AboutToShow",
+                    &(id,),
+                )
+                .await
+            {
+                Ok(reply) => reply.body().deserialize::<bool>().unwrap_or(true),
+                Err(err) => {
+                    log::debug!(
+                        "dbusmenu AboutToShow on {bus_name}{menu_path} id={id} failed: {err}"
+                    );
+                    false
+                }
+            };
+            let needs_children = {
+                let guard = snapshot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(open) = guard
+                    .tray
+                    .open_menu
+                    .as_ref()
+                    .filter(|open| open.bus_name == bus_name && open.menu_path == menu_path)
+                else {
+                    return;
+                };
+                menu_item_needs_children(&open.items, id)
+            };
+            if !need_update && !needs_children {
+                return;
+            }
+            let Some(menu) = fetch_open_tray_menu(conn, &bus_name, &menu_path, false).await else {
+                return;
+            };
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                if let Some(cur) = snap.tray.open_menu.as_ref() {
+                    if cur.bus_name == bus_name && cur.menu_path == menu_path && *cur != menu {
+                        snap.tray.open_menu = Some(menu);
+                        return true;
+                    }
+                }
+                false
             });
         }
         TrayCommand::ClickMenuItem { bus_name, menu_path, id } => {
@@ -796,5 +865,35 @@ mod tests {
             resolve_registered_sni_target(&items, &owner_senders, ":1.77", "/org/example/Item"),
             None
         );
+    }
+
+    #[test]
+    fn menu_item_needs_children_detects_empty_and_populated_submenus() {
+        let make_item = |id: i32, children: Vec<MenuItem>| MenuItem {
+            id,
+            label: format!("item-{id}"),
+            enabled: true,
+            visible: true,
+            is_separator: false,
+            toggle_type: None,
+            toggle_state: -1,
+            icon_name: None,
+            icon_data: None,
+            shortcut: None,
+            children_display: Some("submenu".to_string()),
+            children,
+        };
+
+        let items = vec![
+            make_item(1, vec![]),
+            make_item(2, vec![make_item(21, vec![]), make_item(22, vec![make_item(221, vec![])])]),
+        ];
+
+        assert!(menu_item_needs_children(&items, 1));
+        assert!(!menu_item_needs_children(&items, 2));
+        assert!(menu_item_needs_children(&items, 21));
+        assert!(!menu_item_needs_children(&items, 22));
+        assert!(menu_item_needs_children(&items, 221));
+        assert!(!menu_item_needs_children(&items, 999));
     }
 }
