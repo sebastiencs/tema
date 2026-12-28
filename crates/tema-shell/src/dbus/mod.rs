@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -147,6 +147,8 @@ enum RuntimeCommand {
 enum LoopEvent {
     Cmd(Result<RuntimeCommand, async_channel::RecvError>),
     SniReg(Option<(String, String)>),
+    SniSignal(Option<Result<zbus::Message, zbus::Error>>),
+    DbusMenuSignal(Option<Result<zbus::Message, zbus::Error>>),
     PolkitHelper(Result<(String, u64, PolkitHelperEvent), async_channel::RecvError>),
     Upower(Option<zbus::fdo::PropertiesChanged>),
     UpowerRoot(Option<zbus::fdo::PropertiesChanged>),
@@ -585,6 +587,61 @@ async fn recv_opt<T>(rx: &Option<async_channel::Receiver<T>>) -> Option<T> {
     }
 }
 
+fn extract_signal_target(
+    msg: &zbus::Message,
+    is_relevant: fn(&str) -> bool,
+) -> Option<(String, String)> {
+    let header = msg.header();
+    let member = header.member()?;
+    if !is_relevant(member.as_str()) {
+        return None;
+    }
+    let sender = header.sender()?.as_str().to_string();
+    let path = header.path()?.as_str().to_string();
+    Some((sender, path))
+}
+
+async fn drain_signal_targets(
+    first: Result<zbus::Message, zbus::Error>,
+    stream_opt: &mut Option<zbus::MessageStream>,
+    max_extra: usize,
+    is_relevant: fn(&str) -> bool,
+    label: &str,
+) -> HashSet<(String, String)> {
+    let mut dirty = HashSet::new();
+    match first {
+        Ok(msg) => {
+            if let Some(target) = extract_signal_target(&msg, is_relevant) {
+                dirty.insert(target);
+            }
+        }
+        Err(err) => {
+            log::debug!("{label} signal stream error: {err}");
+        }
+    }
+    for _ in 0..max_extra {
+        let Some(stream) = stream_opt.as_mut() else {
+            break;
+        };
+        match future::poll_once(stream.next()).await {
+            Some(Some(Ok(extra))) => {
+                if let Some(target) = extract_signal_target(&extra, is_relevant) {
+                    dirty.insert(target);
+                }
+            }
+            Some(Some(Err(err))) => {
+                log::debug!("{label} signal stream error: {err}");
+            }
+            Some(None) => {
+                *stream_opt = None;
+                break;
+            }
+            None => break,
+        }
+    }
+    dirty
+}
+
 /// Upper bound on any outbound D-Bus method call made on `tema-dbus` connections
 /// so a hung peer (e.g. a frozen MPRIS player or tray app) cannot stall the loop.
 const DBUS_METHOD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -820,6 +877,22 @@ async fn run_dbus_loop(
         None
     };
     let mut tray_owner_senders: HashMap<(String, String), String> = HashMap::new();
+    let mut sni_signal_stream: Option<zbus::MessageStream> = if daemon {
+        match session_conn.as_ref() {
+            Some(conn) => tray::setup_sni_signal_stream(conn).await,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let mut dbusmenu_signal_stream: Option<zbus::MessageStream> = if daemon {
+        match session_conn.as_ref() {
+            Some(conn) => tray::setup_dbusmenu_signal_stream(conn).await,
+            None => None,
+        }
+    } else {
+        None
+    };
 
     let mut preferred_player: Option<String> = None;
     let mut mpris_stream: Option<PropertiesChangedStream> = if daemon {
@@ -1163,7 +1236,15 @@ async fn run_dbus_loop(
         let event = future::or(
             async { LoopEvent::Cmd(cmd_rx.recv().await) },
             future::or(
-                async { LoopEvent::SniReg(recv_opt(&sni_reg_rx).await) },
+                future::or(
+                    async { LoopEvent::SniReg(recv_opt(&sni_reg_rx).await) },
+                    future::or(
+                        async { LoopEvent::SniSignal(next_opt(&mut sni_signal_stream).await) },
+                        async {
+                            LoopEvent::DbusMenuSignal(next_opt(&mut dbusmenu_signal_stream).await)
+                        },
+                    ),
+                ),
                 future::or(
                     async { LoopEvent::PolkitHelper(polkit_helper_rx.recv().await) },
                     future::or(
@@ -1364,6 +1445,58 @@ async fn run_dbus_loop(
             }
             LoopEvent::SniReg(None) => {
                 sni_reg_rx = None;
+            }
+            LoopEvent::SniSignal(None) => {
+                sni_signal_stream = None;
+            }
+            LoopEvent::SniSignal(Some(msg_res)) => {
+                let dirty = drain_signal_targets(
+                    msg_res,
+                    &mut sni_signal_stream,
+                    64,
+                    tray::is_relevant_sni_signal,
+                    "sni",
+                )
+                .await;
+                if let Some(conn) = session_conn.as_ref() {
+                    for (sender, object_path) in dirty {
+                        tray::refresh_sni_item_from_signal(
+                            conn,
+                            &snapshot,
+                            wakeup_write_fd.as_deref(),
+                            &tray_owner_senders,
+                            &sender,
+                            &object_path,
+                        )
+                        .await;
+                    }
+                }
+            }
+            LoopEvent::DbusMenuSignal(None) => {
+                dbusmenu_signal_stream = None;
+            }
+            LoopEvent::DbusMenuSignal(Some(msg_res)) => {
+                let dirty = drain_signal_targets(
+                    msg_res,
+                    &mut dbusmenu_signal_stream,
+                    32,
+                    tray::is_relevant_dbusmenu_signal,
+                    "dbusmenu",
+                )
+                .await;
+                if let Some(conn) = session_conn.as_ref() {
+                    for (sender, object_path) in dirty {
+                        tray::handle_dbusmenu_signal(
+                            conn,
+                            &snapshot,
+                            wakeup_write_fd.as_deref(),
+                            &tray_owner_senders,
+                            &sender,
+                            &object_path,
+                        )
+                        .await;
+                    }
+                }
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::Notifications(notif_cmd))) => {
                 if !daemon {

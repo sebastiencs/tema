@@ -9,7 +9,7 @@ use zbus::{
     fdo::{PropertiesProxy, RequestNameFlags},
     names::InterfaceName,
     object_server::SignalEmitter,
-    Connection, OwnedVariant, Variant,
+    Connection, MatchRule, OwnedVariant, Variant,
 };
 
 use {
@@ -134,6 +134,98 @@ pub(super) fn pick_best_icon_pixmap(
     None
 }
 
+fn extract_tooltip_title(props: &HashMap<String, OwnedVariant>) -> Option<String> {
+    let Variant::Structure(structure) = unwrap_variant(props.get("ToolTip")?) else {
+        return None;
+    };
+    structure
+        .fields()
+        .get(2)
+        .and_then(|f| extract_str(f))
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_icon_pixmap_entries(
+    props: &HashMap<String, OwnedVariant>,
+    key: &str,
+) -> Vec<(i32, i32, Vec<u8>)> {
+    props
+        .get(key)
+        .and_then(|v| unwrap_variant(v).try_to_owned().ok())
+        .and_then(|ov| Vec::<(i32, i32, Vec<u8>)>::try_from(ov).ok())
+        .unwrap_or_default()
+}
+
+fn parse_sni_item_from_props(
+    bus_name: &str,
+    object_path: &str,
+    props: &HashMap<String, OwnedVariant>,
+) -> TrayItem {
+    let id = props
+        .get("Id")
+        .and_then(|v| extract_str(v))
+        .unwrap_or_default();
+    let title_prop = props
+        .get("Title")
+        .and_then(|v| extract_str(v))
+        .unwrap_or_default();
+    let title = extract_tooltip_title(props).unwrap_or(title_prop);
+    let icon_name = props
+        .get("IconName")
+        .and_then(|v| extract_str(v))
+        .unwrap_or_default();
+    let icon_theme_path = props
+        .get("IconThemePath")
+        .and_then(|v| extract_str(v))
+        .filter(|s| !s.is_empty());
+    let menu_path = props
+        .get("Menu")
+        .and_then(|v| extract_str(v))
+        .filter(|s| !s.is_empty());
+    let status = props.get("Status").and_then(|v| extract_str(v));
+    let passive = status
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("passive"));
+    let needs_attention = status
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("needsattention"));
+
+    let resolve_icon = |pixmap_key: &str, name_key: &str| {
+        pick_best_icon_pixmap(&extract_icon_pixmap_entries(props, pixmap_key)).or_else(|| {
+            let name = props
+                .get(name_key)
+                .and_then(|v| extract_str(v))
+                .unwrap_or_default();
+            if name.is_empty() {
+                None
+            } else {
+                icons::load_icon(&name, 24, icon_theme_path.as_deref().map(Path::new))
+                    .map(|d| (d.width, d.height, d.rgba))
+            }
+        })
+    };
+
+    let icon_pixmap = if needs_attention {
+        resolve_icon("AttentionIconPixmap", "AttentionIconName")
+            .or_else(|| resolve_icon("IconPixmap", "IconName"))
+    } else {
+        resolve_icon("IconPixmap", "IconName")
+    };
+
+    TrayItem {
+        service: format!("{bus_name}{object_path}"),
+        bus_name: bus_name.to_string(),
+        object_path: object_path.to_string(),
+        id,
+        title,
+        icon_name,
+        icon_theme_path,
+        icon_pixmap,
+        menu_path,
+        passive,
+    }
+}
+
 async fn fetch_sni_item(conn: &Connection, bus_name: &str, object_path: &str) -> Option<TrayItem> {
     let proxy = match PropertiesProxy::builder(conn)
         .destination(bus_name)
@@ -156,58 +248,7 @@ async fn fetch_sni_item(conn: &Connection, bus_name: &str, object_path: &str) ->
         }
     };
 
-    let id = props
-        .get("Id")
-        .and_then(|v| extract_str(v))
-        .unwrap_or_default();
-    let title = props
-        .get("Title")
-        .and_then(|v| extract_str(v))
-        .unwrap_or_default();
-    let icon_name = props
-        .get("IconName")
-        .and_then(|v| extract_str(v))
-        .unwrap_or_default();
-    let icon_theme_path = props
-        .get("IconThemePath")
-        .and_then(|v| extract_str(v))
-        .filter(|s| !s.is_empty());
-    let menu_path = props
-        .get("Menu")
-        .and_then(|v| extract_str(v))
-        .filter(|s| !s.is_empty());
-    let passive = props
-        .get("Status")
-        .and_then(|v| extract_str(v))
-        .is_some_and(|s| s.eq_ignore_ascii_case("passive"));
-
-    let pixmap_entries: Vec<(i32, i32, Vec<u8>)> = props
-        .get("IconPixmap")
-        .and_then(|v| unwrap_variant(v).try_to_owned().ok())
-        .and_then(|ov| Vec::<(i32, i32, Vec<u8>)>::try_from(ov).ok())
-        .unwrap_or_default();
-
-    let icon_pixmap = pick_best_icon_pixmap(&pixmap_entries).or_else(|| {
-        if icon_name.is_empty() {
-            None
-        } else {
-            icons::load_icon(&icon_name, 24, icon_theme_path.as_deref().map(Path::new))
-                .map(|d| (d.width, d.height, d.rgba))
-        }
-    });
-
-    Some(TrayItem {
-        service: format!("{bus_name}{object_path}"),
-        bus_name: bus_name.to_string(),
-        object_path: object_path.to_string(),
-        id,
-        title,
-        icon_name,
-        icon_theme_path,
-        icon_pixmap,
-        menu_path,
-        passive,
-    })
+    Some(parse_sni_item_from_props(bus_name, object_path, &props))
 }
 
 pub(super) async fn handle_sni_registration(
@@ -318,6 +359,205 @@ pub(super) async fn remove_vanished_tray_items(
     }
 }
 
+pub(super) async fn setup_sni_signal_stream(conn: &Connection) -> Option<zbus::MessageStream> {
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(SNI_IFACE)
+        .build()
+        .ok()?;
+    zbus::MessageStream::for_match_rule(rule, conn, None)
+        .await
+        .ok()
+}
+
+pub(super) async fn setup_dbusmenu_signal_stream(conn: &Connection) -> Option<zbus::MessageStream> {
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(DBUSMENU_IFACE)
+        .build()
+        .ok()?;
+    zbus::MessageStream::for_match_rule(rule, conn, None)
+        .await
+        .ok()
+}
+
+pub(super) fn is_relevant_sni_signal(member: &str) -> bool {
+    matches!(
+        member,
+        "NewIcon"
+            | "NewAttentionIcon"
+            | "NewOverlayIcon"
+            | "NewStatus"
+            | "NewTitle"
+            | "NewToolTip"
+            | "NewMenu"
+    )
+}
+
+pub(super) fn is_relevant_dbusmenu_signal(member: &str) -> bool {
+    matches!(member, "LayoutUpdated" | "ItemsPropertiesUpdated")
+}
+
+fn resolve_registered_sni_target(
+    items: &[TrayItem],
+    owner_senders: &HashMap<(String, String), String>,
+    sender: &str,
+    object_path: &str,
+) -> Option<(String, String)> {
+    items
+        .iter()
+        .find(|item| {
+            item.object_path == object_path
+                && (item.bus_name == sender
+                    || owner_senders
+                        .get(&(item.bus_name.clone(), item.object_path.clone()))
+                        .is_some_and(|s| s == sender))
+        })
+        .map(|item| (item.bus_name.clone(), item.object_path.clone()))
+}
+
+pub(super) async fn refresh_sni_item_from_signal(
+    conn: &Connection,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    owner_senders: &HashMap<(String, String), String>,
+    sender: &str,
+    object_path: &str,
+) {
+    let target = {
+        let guard = snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        resolve_registered_sni_target(&guard.tray.items, owner_senders, sender, object_path)
+    };
+    let Some((bus_name, obj_path)) = target else {
+        return;
+    };
+
+    let Some(item) = fetch_sni_item(conn, &bus_name, &obj_path).await else {
+        return;
+    };
+
+    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        if let Some(existing) = snap
+            .tray
+            .items
+            .iter_mut()
+            .find(|i| i.bus_name == bus_name && i.object_path == obj_path)
+        {
+            if *existing != item {
+                *existing = item;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    });
+}
+
+pub(super) async fn handle_dbusmenu_signal(
+    conn: &Connection,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    owner_senders: &HashMap<(String, String), String>,
+    sender: &str,
+    object_path: &str,
+) {
+    let target = {
+        let guard = snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.tray.open_menu.as_ref().and_then(|menu| {
+            let matches_path = menu.menu_path == object_path;
+            let matches_sender = menu.bus_name == sender
+                || guard.tray.items.iter().any(|item| {
+                    item.bus_name == menu.bus_name
+                        && owner_senders
+                            .get(&(item.bus_name.clone(), item.object_path.clone()))
+                            .is_some_and(|s| s == sender)
+                });
+            if matches_path && matches_sender {
+                Some((menu.bus_name.clone(), menu.menu_path.clone()))
+            } else {
+                None
+            }
+        })
+    };
+    let Some((menu_bus_name, menu_path)) = target else {
+        return;
+    };
+
+    let Some(menu) = fetch_open_tray_menu(conn, &menu_bus_name, &menu_path, false).await else {
+        return;
+    };
+
+    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        if let Some(current) = snap.tray.open_menu.as_ref() {
+            if current.bus_name == menu_bus_name
+                && current.menu_path == menu_path
+                && *current != menu
+            {
+                snap.tray.open_menu = Some(menu);
+                return true;
+            }
+        }
+        false
+    });
+}
+
+async fn fetch_open_tray_menu(
+    conn: &Connection,
+    bus_name: &str,
+    menu_path: &str,
+    send_about_to_show: bool,
+) -> Option<OpenTrayMenu> {
+    if send_about_to_show {
+        if let Err(err) = conn
+            .call_method(Some(bus_name), menu_path, Some(DBUSMENU_IFACE), "AboutToShow", &(0i32,))
+            .await
+        {
+            log::debug!("dbusmenu AboutToShow on {bus_name}{menu_path} failed: {err}");
+        }
+    }
+
+    let reply = match conn
+        .call_method(
+            Some(bus_name),
+            menu_path,
+            Some(DBUSMENU_IFACE),
+            "GetLayout",
+            &(0i32, -1i32, Vec::<&str>::new()),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            log::debug!("dbusmenu GetLayout on {bus_name}{menu_path} failed: {err}");
+            return None;
+        }
+    };
+
+    type DbusMenuLayout = (u32, (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>));
+    let (revision, (root_id, root_props, root_children)): DbusMenuLayout =
+        match reply.body().deserialize() {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                log::debug!("dbusmenu GetLayout deserialize failed: {err}");
+                return None;
+            }
+        };
+
+    let root = parse_dbusmenu_node(root_id, &root_props, &root_children);
+    Some(OpenTrayMenu {
+        bus_name: bus_name.to_string(),
+        menu_path: menu_path.to_string(),
+        revision,
+        items: root.children,
+    })
+}
+
 pub(super) async fn handle_tray_command(
     session_conn: Option<&Connection>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
@@ -349,49 +589,9 @@ pub(super) async fn handle_tray_command(
             let Some(conn) = session_conn else {
                 return;
             };
-            if let Err(err) = conn
-                .call_method(
-                    Some(bus_name.as_str()),
-                    menu_path.as_str(),
-                    Some(DBUSMENU_IFACE),
-                    "AboutToShow",
-                    &(0i32,),
-                )
-                .await
-            {
-                log::debug!("dbusmenu AboutToShow on {bus_name}{menu_path} failed: {err}");
-            }
-
-            let reply = match conn
-                .call_method(
-                    Some(bus_name.as_str()),
-                    menu_path.as_str(),
-                    Some(DBUSMENU_IFACE),
-                    "GetLayout",
-                    &(0i32, -1i32, Vec::<&str>::new()),
-                )
-                .await
-            {
-                Ok(r) => r,
-                Err(err) => {
-                    log::debug!("dbusmenu GetLayout on {bus_name}{menu_path} failed: {err}");
-                    return;
-                }
+            let Some(menu) = fetch_open_tray_menu(conn, &bus_name, &menu_path, true).await else {
+                return;
             };
-
-            let (revision, (root_id, root_props, root_children)): (
-                u32,
-                (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>),
-            ) = match reply.body().deserialize() {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    log::debug!("dbusmenu GetLayout deserialize failed: {err}");
-                    return;
-                }
-            };
-
-            let root = parse_dbusmenu_node(root_id, &root_props, &root_children);
-            let menu = OpenTrayMenu { bus_name, menu_path, revision, items: root.children };
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
                 if snap.tray.open_menu.as_ref() != Some(&menu) {
                     snap.tray.open_menu = Some(menu);
@@ -418,5 +618,183 @@ pub(super) async fn handle_tray_command(
             }
             update_snapshot(snapshot, wakeup_write_fd, |snap| snap.tray.open_menu.take().is_some());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zbus::wire::{Array, Signature, Str, Structure};
+
+    use super::*;
+
+    fn pixmap_variant(entries: Vec<(i32, i32, Vec<u8>)>) -> OwnedVariant {
+        let sig = <(i32, i32, Vec<u8>) as zbus::zvariant::Type>::SIGNATURE;
+        let mut arr = Array::new(sig);
+        for (w, h, bytes) in entries {
+            let mut byte_arr = Array::new(&Signature::U8);
+            for b in bytes {
+                byte_arr.append(Variant::U8(b)).unwrap();
+            }
+            let st = Structure::builder()
+                .add_field(w)
+                .add_field(h)
+                .append_field(Variant::Array(byte_arr))
+                .build()
+                .unwrap();
+            arr.append(Variant::Structure(st)).unwrap();
+        }
+        OwnedVariant::try_from(Variant::Array(arr)).unwrap()
+    }
+
+    fn tooltip_variant(title: &str) -> OwnedVariant {
+        let sig = <(i32, i32, Vec<u8>) as zbus::zvariant::Type>::SIGNATURE;
+        let empty_pixmaps = Array::new(sig);
+        let st = Structure::builder()
+            .add_field("")
+            .append_field(Variant::Array(empty_pixmaps))
+            .add_field(title)
+            .add_field("desc")
+            .build()
+            .unwrap();
+        OwnedVariant::try_from(Variant::Structure(st)).unwrap()
+    }
+
+    #[test]
+    fn parse_sni_item_prefers_attention_icon_when_needs_attention() {
+        let normal_argb = vec![255, 0, 128, 0]; // ARGB green -> RGBA (0, 128, 0, 255)
+        let attn_argb = vec![255, 200, 10, 20]; // ARGB red -> RGBA (200, 10, 20, 255)
+
+        let mut props = HashMap::new();
+        props.insert("Id".to_string(), OwnedVariant::from(Str::from("app")));
+        props.insert("Status".to_string(), OwnedVariant::from(Str::from("NeedsAttention")));
+        props.insert("IconPixmap".to_string(), pixmap_variant(vec![(1, 1, normal_argb.clone())]));
+        props.insert("AttentionIconPixmap".to_string(), pixmap_variant(vec![(1, 1, attn_argb)]));
+
+        let item = parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props);
+        assert_eq!(item.icon_pixmap, Some((1, 1, vec![200, 10, 20, 255])));
+
+        // When AttentionIconPixmap is absent, falls back to IconPixmap.
+        props.remove("AttentionIconPixmap");
+        let item_fallback = parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props);
+        assert_eq!(item_fallback.icon_pixmap, Some((1, 1, vec![0, 128, 0, 255])));
+
+        // When Status is Active, uses IconPixmap even if AttentionIconPixmap is present.
+        props.insert("Status".to_string(), OwnedVariant::from(Str::from("Active")));
+        props.insert(
+            "AttentionIconPixmap".to_string(),
+            pixmap_variant(vec![(1, 1, vec![255, 200, 10, 20])]),
+        );
+        let item_active = parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props);
+        assert_eq!(item_active.icon_pixmap, Some((1, 1, vec![0, 128, 0, 255])));
+    }
+
+    #[test]
+    fn parse_sni_item_uses_tooltip_title_and_falls_back_to_title() {
+        let mut props = HashMap::new();
+        props.insert("Title".to_string(), OwnedVariant::from(Str::from("Base Title")));
+        props.insert("ToolTip".to_string(), tooltip_variant("Tooltip Title"));
+
+        let item = parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props);
+        assert_eq!(item.title, "Tooltip Title");
+
+        // Empty ToolTip title falls back to Title.
+        props.insert("ToolTip".to_string(), tooltip_variant(""));
+        let item_empty_tt = parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props);
+        assert_eq!(item_empty_tt.title, "Base Title");
+
+        // Malformed/short ToolTip structure (< 3 fields) does not panic and falls back to Title.
+        let short_st = Structure::builder()
+            .add_field("only-one")
+            .add_field("two")
+            .build()
+            .unwrap();
+        props.insert(
+            "ToolTip".to_string(),
+            OwnedVariant::try_from(Variant::Structure(short_st)).unwrap(),
+        );
+        let item_short_tt = parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props);
+        assert_eq!(item_short_tt.title, "Base Title");
+    }
+
+    #[test]
+    fn parse_sni_item_sets_passive_flag_case_insensitively() {
+        let mut props = HashMap::new();
+        props.insert("Status".to_string(), OwnedVariant::from(Str::from("Passive")));
+        assert!(parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props).passive);
+
+        props.insert("Status".to_string(), OwnedVariant::from(Str::from("passive")));
+        assert!(parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props).passive);
+
+        props.insert("Status".to_string(), OwnedVariant::from(Str::from("Active")));
+        assert!(!parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props).passive);
+    }
+
+    #[test]
+    fn sni_and_dbusmenu_signal_member_filters() {
+        for member in [
+            "NewIcon",
+            "NewAttentionIcon",
+            "NewOverlayIcon",
+            "NewStatus",
+            "NewTitle",
+            "NewToolTip",
+            "NewMenu",
+        ] {
+            assert!(is_relevant_sni_signal(member), "expected {member} to match");
+        }
+        assert!(!is_relevant_sni_signal("XAyatanaNewLabel"));
+        assert!(!is_relevant_sni_signal("UnknownSignal"));
+
+        assert!(is_relevant_dbusmenu_signal("LayoutUpdated"));
+        assert!(is_relevant_dbusmenu_signal("ItemsPropertiesUpdated"));
+        assert!(!is_relevant_dbusmenu_signal("ItemActivationRequested"));
+    }
+
+    #[test]
+    fn resolve_registered_sni_target_matches_unique_and_well_known_senders() {
+        let make_item = |bus_name: &str, object_path: &str| TrayItem {
+            service: format!("{bus_name}{object_path}"),
+            bus_name: bus_name.to_string(),
+            object_path: object_path.to_string(),
+            id: String::new(),
+            title: String::new(),
+            icon_name: String::new(),
+            icon_theme_path: None,
+            icon_pixmap: None,
+            menu_path: None,
+            passive: false,
+        };
+
+        let items = vec![
+            make_item(":1.42", "/StatusNotifierItem"),
+            make_item("org.example.Tray", "/org/example/Item"),
+        ];
+        let mut owner_senders = HashMap::new();
+        owner_senders.insert(
+            ("org.example.Tray".to_string(), "/org/example/Item".to_string()),
+            ":1.99".to_string(),
+        );
+
+        // Matches when bus_name == sender directly.
+        assert_eq!(
+            resolve_registered_sni_target(&items, &owner_senders, ":1.42", "/StatusNotifierItem"),
+            Some((":1.42".to_string(), "/StatusNotifierItem".to_string()))
+        );
+
+        // Matches well-known bus_name via owner_senders unique sender.
+        assert_eq!(
+            resolve_registered_sni_target(&items, &owner_senders, ":1.99", "/org/example/Item"),
+            Some(("org.example.Tray".to_string(), "/org/example/Item".to_string()))
+        );
+
+        // Rejects mismatched object path or unregistered sender.
+        assert_eq!(
+            resolve_registered_sni_target(&items, &owner_senders, ":1.42", "/OtherPath"),
+            None
+        );
+        assert_eq!(
+            resolve_registered_sni_target(&items, &owner_senders, ":1.77", "/org/example/Item"),
+            None
+        );
     }
 }
