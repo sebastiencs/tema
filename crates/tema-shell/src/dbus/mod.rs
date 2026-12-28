@@ -816,7 +816,14 @@ async fn run_dbus_loop(
         &mut wifi_state_stream,
     )
     .await;
-    bluetooth::refresh_bluetooth(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
+    let bt_op_state = bluetooth::BluetoothOpState::default();
+    bluetooth::refresh_bluetooth(
+        system_conn.as_ref(),
+        &snapshot,
+        wakeup_write_fd.as_deref(),
+        &bt_op_state,
+    )
+    .await;
     if daemon {
         system::refresh_gaming_batteries(
             system_conn.as_ref(),
@@ -954,14 +961,15 @@ async fn run_dbus_loop(
                     .await;
                 }
                 RuntimeCommand::Bluetooth(bt_cmd) => {
-                    bluetooth::handle_bluetooth_command(
+                    bluetooth::dispatch_bluetooth_command(
                         system_conn.as_ref(),
+                        system_interactive_conn.as_ref(),
                         &snapshot,
-                        wakeup_write_fd.as_deref(),
+                        wakeup_write_fd.as_ref(),
                         &pending_pairing_replies,
+                        &bt_op_state,
                         bt_cmd,
-                    )
-                    .await;
+                    );
                 }
                 RuntimeCommand::Storage(storage_cmd) => {
                     dispatch_storage_command(
@@ -1311,14 +1319,15 @@ async fn run_dbus_loop(
                 .await;
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::Bluetooth(bt_cmd))) => {
-                bluetooth::handle_bluetooth_command(
+                bluetooth::dispatch_bluetooth_command(
                     system_conn.as_ref(),
+                    system_interactive_conn.as_ref(),
                     &snapshot,
-                    wakeup_write_fd.as_deref(),
+                    wakeup_write_fd.as_ref(),
                     &pending_pairing_replies,
+                    &bt_op_state,
                     bt_cmd,
-                )
-                .await;
+                );
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::Storage(storage_cmd))) => {
                 dispatch_storage_command(
@@ -1672,6 +1681,7 @@ async fn run_dbus_loop(
                     system_conn.as_ref(),
                     &snapshot,
                     wakeup_write_fd.as_deref(),
+                    &bt_op_state,
                 )
                 .await;
             }
@@ -1683,6 +1693,7 @@ async fn run_dbus_loop(
                     system_conn.as_ref(),
                     &snapshot,
                     wakeup_write_fd.as_deref(),
+                    &bt_op_state,
                 )
                 .await;
             }
@@ -1698,6 +1709,7 @@ async fn run_dbus_loop(
                         system_conn.as_ref(),
                         &snapshot,
                         wakeup_write_fd.as_deref(),
+                        &bt_op_state,
                     )
                     .await;
                     if daemon {
@@ -1803,6 +1815,23 @@ async fn run_dbus_loop(
         .shutdown(system_interactive_conn.as_ref())
         .await;
     drop(lid_inhibitor);
+    if bt_op_state.take_discovery_owned() {
+        let adapter_path = snapshot
+            .lock()
+            .map(|s| s.bluetooth.adapter_path.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().bluetooth.adapter_path.clone());
+        if let (Some(conn), Some(path)) = (system_conn.as_ref(), adapter_path.as_deref()) {
+            let _ = conn
+                .call_method(
+                    Some(crate::bluetooth::BLUEZ_DEST),
+                    path,
+                    Some(crate::bluetooth::BLUEZ_ADAPTER_IFACE),
+                    "StopDiscovery",
+                    &(),
+                )
+                .await;
+        }
+    }
     if bluez_agent_registered {
         bluetooth::unregister_bluez_agent(
             system_conn.as_ref(),

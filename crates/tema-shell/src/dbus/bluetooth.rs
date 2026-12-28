@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     os::fd::OwnedFd,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
@@ -646,20 +646,126 @@ pub(super) fn should_refresh_bluetooth_for_props_msg(msg: &zbus::Message) -> boo
     false
 }
 
+/// Tracks per-runtime Bluetooth worker coordination shared between `run_dbus_loop`
+/// and off-loop `tema-bt-op` worker threads.
+#[derive(Clone, Default)]
+pub(super) struct BluetoothOpState {
+    /// Monotonic sequence number of the latest device-level busy operation
+    /// (`Connect`, `Disconnect`, `Pair`, `Remove`). Only the worker holding the
+    /// current sequence clears `busy_device` on completion.
+    op_seq: Arc<AtomicU64>,
+    /// Whether this D-Bus client currently owns an active `Adapter1.StartDiscovery`
+    /// reference count in BlueZ.
+    discovery_owned: Arc<AtomicBool>,
+}
+
+impl BluetoothOpState {
+    pub(super) fn take_discovery_owned(&self) -> bool {
+        self.discovery_owned.swap(false, Ordering::AcqRel)
+    }
+
+    pub(super) fn clear_discovery_owned(&self) {
+        self.discovery_owned.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Format a BlueZ D-Bus error into a concise user-facing message.
+pub(super) fn format_bluez_error(action: &str, err: &zbus::Error) -> String {
+    format_bluez_error_msg(action, &err.to_string())
+}
+
+fn format_bluez_error_msg(action: &str, msg: &str) -> String {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("rfkill")
+        || lower.contains("rf-kill")
+        || lower.contains("blocked through rfkill")
+    {
+        return "Bluetooth is blocked by hardware switch (rfkill)".to_string();
+    }
+    if lower.contains("authenticationcanceled") || lower.contains("canceled") {
+        return format!("{action} canceled");
+    }
+    if lower.contains("authenticationrejected") || lower.contains("rejected") {
+        return format!("{action} rejected by device");
+    }
+    if lower.contains("authenticationfailed") {
+        return "Authentication failed".to_string();
+    }
+    if lower.contains("pagetimeout") || lower.contains("br-connection-page-timeout") {
+        return "Device did not respond (out of range or powered off)".to_string();
+    }
+    if lower.contains("alreadyconnected") {
+        return "Device is already connected".to_string();
+    }
+    if lower.contains("inprogress") {
+        return "Another Bluetooth operation is already in progress".to_string();
+    }
+    if lower.contains("notready") {
+        return "Bluetooth adapter is not ready".to_string();
+    }
+    if lower.contains("doesnotexist") {
+        return "Bluetooth device no longer available".to_string();
+    }
+    if lower.contains("noreply") || lower.contains("timed out") {
+        return format!("{action} timed out");
+    }
+    format!("{action} failed: {msg}")
+}
+
+/// Derive the BlueZ adapter object path from a device object path
+/// (e.g. `"/org/bluez/hci1/dev_AA_BB"` -> `Some("/org/bluez/hci1")`),
+/// falling back to `fallback_adapter`.
+fn resolve_device_adapter_path<'a>(
+    device_path: &'a str,
+    fallback_adapter: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some((parent, leaf)) = device_path.rsplit_once('/') {
+        if leaf.starts_with("dev_")
+            && parent
+                .strip_prefix("/org/bluez/")
+                .is_some_and(|adapter| !adapter.is_empty() && !adapter.contains('/'))
+        {
+            return Some(parent);
+        }
+    }
+    fallback_adapter
+}
+
 pub(super) async fn refresh_bluetooth(
     system_conn: Option<&Connection>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
+    op_state: &BluetoothOpState,
 ) {
     let mut next = match system_conn {
         Some(conn) => fetch_bluetooth_state(conn).await,
         None => BluetoothState::default(),
     };
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        if !next.available || !next.powered || (snap.bluetooth.discovering && !next.discovering) {
+            op_state.discovery_owned.store(false, Ordering::Relaxed);
+        }
         next.power_busy = snap.bluetooth.power_busy;
-        next.discovery_owned =
-            snap.bluetooth.discovery_owned && next.available && next.powered && next.discovering;
-        next.last_error = if !next.powered { None } else { snap.bluetooth.last_error.clone() };
+        next.discovery_owned = op_state.discovery_owned.load(Ordering::Relaxed)
+            && next.available
+            && next.powered
+            && next.discovering;
+        let any_newly_connected = next.devices.iter().any(|d| {
+            d.connected
+                && !snap
+                    .bluetooth
+                    .devices
+                    .iter()
+                    .any(|prev| prev.object_path == d.object_path && prev.connected)
+        });
+        next.last_error = if !next.available
+            || (snap.bluetooth.powered && !next.powered)
+            || any_newly_connected
+        {
+            None
+        } else {
+            snap.bluetooth.last_error.clone()
+        };
         next.pending_pairing = if !next.available || !next.powered {
             None
         } else {
@@ -676,20 +782,8 @@ pub(super) async fn refresh_bluetooth(
                 other => other.clone(),
             }
         };
-        next.busy_device = if next.available && next.powered {
-            snap.bluetooth.busy_device.as_ref().and_then(|(path, op)| {
-                let dev = next.devices.iter().find(|d| &d.object_path == path)?;
-                let done = match op {
-                    BluetoothBusyOp::Connecting => dev.connected,
-                    BluetoothBusyOp::Pairing => dev.paired,
-                    BluetoothBusyOp::Disconnecting => !dev.connected,
-                    BluetoothBusyOp::Removing => false,
-                };
-                (!done).then(|| (path.clone(), *op))
-            })
-        } else {
-            None
-        };
+        next.busy_device =
+            if next.available && next.powered { snap.bluetooth.busy_device.clone() } else { None };
         if snap.bluetooth != next {
             snap.bluetooth = next;
             true
@@ -699,22 +793,51 @@ pub(super) async fn refresh_bluetooth(
     });
 }
 
-pub(super) async fn handle_bluetooth_command(
-    system_conn: Option<&Connection>,
+fn snapshot_adapter_path(snapshot: &Arc<Mutex<DbusSnapshot>>) -> Option<String> {
+    snapshot
+        .lock()
+        .map(|s| s.bluetooth.adapter_path.clone())
+        .unwrap_or_else(|poisoned| poisoned.into_inner().bluetooth.adapter_path.clone())
+}
+
+fn spawn_bt_worker(
+    name: &str,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
+    wakeup: Option<&Arc<OwnedFd>>,
+    clear_busy: bool,
+    clear_power_busy: bool,
+    f: impl FnOnce() + Send + 'static,
+) {
+    if let Err(err) = std::thread::Builder::new().name(name.to_string()).spawn(f) {
+        log::warn!("failed to spawn {name} thread: {err}");
+        update_snapshot(snapshot, wakeup.map(Arc::as_ref), |snap| {
+            if clear_busy {
+                snap.bluetooth.busy_device = None;
+            }
+            if clear_power_busy {
+                snap.bluetooth.power_busy = false;
+            }
+            snap.bluetooth.last_error = Some("Failed to start Bluetooth worker".to_string());
+            true
+        });
+    }
+}
+
+pub(super) fn dispatch_bluetooth_command(
+    system_conn: Option<&Connection>,
+    system_interactive_conn: Option<&Connection>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&Arc<OwnedFd>>,
     replies: &PendingPairingReplies,
+    op_state: &BluetoothOpState,
     cmd: BluetoothCommand,
 ) {
-    let mut cmd_error: Option<String> = None;
-
     match cmd {
         BluetoothCommand::RespondPairing { request_id, accepted, pin } => {
-            replies.respond(request_id, accepted, pin, snapshot, wakeup_write_fd);
-            return;
+            replies.respond(request_id, accepted, pin, snapshot, wakeup_write_fd.map(Arc::as_ref));
         }
         BluetoothCommand::ClearError => {
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+            update_snapshot(snapshot, wakeup_write_fd.map(Arc::as_ref), |snap| {
                 if snap.bluetooth.last_error.is_some() {
                     snap.bluetooth.last_error = None;
                     true
@@ -722,168 +845,573 @@ pub(super) async fn handle_bluetooth_command(
                     false
                 }
             });
-            return;
         }
-        BluetoothCommand::StopDiscovery
-        | BluetoothCommand::SetDiscoverable(_)
-        | BluetoothCommand::CancelOp(_)
-        | BluetoothCommand::SetBlocked { .. } => {
-            return;
+        BluetoothCommand::Refresh => {
+            let conn = system_conn.cloned();
+            let snap_bg = Arc::clone(snapshot);
+            let wakeup_bg = wakeup_write_fd.cloned();
+            let op_state_bg = op_state.clone();
+            spawn_bt_worker(
+                "tema-bt-refresh",
+                snapshot,
+                wakeup_write_fd,
+                false,
+                false,
+                move || {
+                    zbus::block_on(refresh_bluetooth(
+                        conn.as_ref(),
+                        &snap_bg,
+                        wakeup_bg.as_deref(),
+                        &op_state_bg,
+                    ));
+                },
+            );
         }
-        BluetoothCommand::Refresh => {}
         BluetoothCommand::SetPowered(powered) => {
-            let adapter_path = snapshot
-                .lock()
-                .map(|s| s.bluetooth.adapter_path.clone())
-                .unwrap_or_else(|poisoned| poisoned.into_inner().bluetooth.adapter_path.clone());
-            if let (Some(conn), Some(path)) = (system_conn, adapter_path.as_deref()) {
-                match PropertiesProxy::builder(conn)
-                    .destination(BLUEZ_DEST)
-                    .path(path)
-                    .build()
-                    .await
-                {
-                    Ok(proxy) => {
-                        if let Err(err) = proxy
-                            .set(BLUEZ_ADAPTER_IFACE_NAME, "Powered", &Variant::from(powered))
-                            .await
-                        {
-                            log::warn!("bluez set Powered={powered} on {path} failed: {err}");
-                            cmd_error = Some(format!("Failed to set Bluetooth power: {err}"));
-                        }
-                    }
-                    Err(err) => {
-                        log::warn!("bluez properties proxy failed for {path}: {err}");
-                        cmd_error = Some(format!("Failed to set Bluetooth power: {err}"));
-                    }
-                }
-            } else {
-                cmd_error = Some("Bluetooth adapter unavailable".to_string());
+            if !powered {
+                replies.cancel_all(snapshot, wakeup_write_fd.map(Arc::as_ref));
+                op_state.op_seq.fetch_add(1, Ordering::AcqRel);
+                op_state.clear_discovery_owned();
             }
+            let adapter_path = snapshot_adapter_path(snapshot);
+            let op_conn = system_interactive_conn.or(system_conn).cloned();
+            let (Some(op_conn), Some(path)) = (op_conn, adapter_path) else {
+                update_snapshot(snapshot, wakeup_write_fd.map(Arc::as_ref), |snap| {
+                    if !powered {
+                        snap.bluetooth.busy_device = None;
+                        snap.bluetooth.discovery_owned = false;
+                    }
+                    snap.bluetooth.power_busy = false;
+                    snap.bluetooth.last_error = Some("Bluetooth adapter unavailable".to_string());
+                    true
+                });
+                return;
+            };
+            update_snapshot(snapshot, wakeup_write_fd.map(Arc::as_ref), |snap| {
+                if !powered {
+                    snap.bluetooth.busy_device = None;
+                    snap.bluetooth.discovery_owned = false;
+                }
+                snap.bluetooth.power_busy = true;
+                snap.bluetooth.last_error = None;
+                true
+            });
+            let fast_conn = system_conn.cloned();
+            let snap_bg = Arc::clone(snapshot);
+            let wakeup_bg = wakeup_write_fd.cloned();
+            let op_state_bg = op_state.clone();
+            spawn_bt_worker("tema-bt-op", snapshot, wakeup_write_fd, false, true, move || {
+                zbus::block_on(async move {
+                    let cmd_error = set_dbus_property(
+                        &op_conn,
+                        &path,
+                        BLUEZ_ADAPTER_IFACE_NAME,
+                        "Powered",
+                        &Variant::from(powered),
+                        "Bluetooth power",
+                    )
+                    .await;
+                    update_snapshot(&snap_bg, wakeup_bg.as_deref(), |snap| {
+                        snap.bluetooth.power_busy = false;
+                        if let Some(err) = cmd_error {
+                            snap.bluetooth.last_error = Some(err);
+                        }
+                        true
+                    });
+                    refresh_bluetooth(
+                        fast_conn.as_ref(),
+                        &snap_bg,
+                        wakeup_bg.as_deref(),
+                        &op_state_bg,
+                    )
+                    .await;
+                });
+            });
         }
         BluetoothCommand::ToggleDiscovery => {
-            let (adapter_path, discovering) = snapshot
+            let (adapter_path, discovering, powered) = snapshot
                 .lock()
-                .map(|s| (s.bluetooth.adapter_path.clone(), s.bluetooth.discovering))
+                .map(|s| {
+                    (s.bluetooth.adapter_path.clone(), s.bluetooth.discovering, s.bluetooth.powered)
+                })
                 .unwrap_or_else(|poisoned| {
                     let guard = poisoned.into_inner();
-                    (guard.bluetooth.adapter_path.clone(), guard.bluetooth.discovering)
+                    (
+                        guard.bluetooth.adapter_path.clone(),
+                        guard.bluetooth.discovering,
+                        guard.bluetooth.powered,
+                    )
                 });
-            if let (Some(conn), Some(path)) = (system_conn, adapter_path.as_deref()) {
-                let method = if discovering { "StopDiscovery" } else { "StartDiscovery" };
-                if let Err(err) = conn
-                    .call_method(Some(BLUEZ_DEST), path, Some(BLUEZ_ADAPTER_IFACE), method, &())
-                    .await
-                {
-                    log::warn!("bluez Adapter1.{method} on {path} failed: {err}");
-                    cmd_error = Some(format!("{method} failed: {err}"));
-                }
-            } else {
-                cmd_error = Some("Bluetooth adapter unavailable".to_string());
+            if !powered {
+                update_snapshot(snapshot, wakeup_write_fd.map(Arc::as_ref), |snap| {
+                    let err = Some("Turn on Bluetooth before scanning".to_string());
+                    if snap.bluetooth.last_error != err {
+                        snap.bluetooth.last_error = err;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                return;
             }
+            if op_state.discovery_owned.load(Ordering::Relaxed) {
+                dispatch_bluetooth_command(
+                    system_conn,
+                    system_interactive_conn,
+                    snapshot,
+                    wakeup_write_fd,
+                    replies,
+                    op_state,
+                    BluetoothCommand::StopDiscovery,
+                );
+                return;
+            }
+            if discovering {
+                return;
+            }
+            let (Some(conn), Some(path)) = (system_conn.cloned(), adapter_path) else {
+                update_snapshot(snapshot, wakeup_write_fd.map(Arc::as_ref), |snap| {
+                    snap.bluetooth.last_error = Some("Bluetooth adapter unavailable".to_string());
+                    true
+                });
+                return;
+            };
+            let snap_bg = Arc::clone(snapshot);
+            let wakeup_bg = wakeup_write_fd.cloned();
+            let op_state_bg = op_state.clone();
+            spawn_bt_worker("tema-bt-op", snapshot, wakeup_write_fd, false, false, move || {
+                zbus::block_on(async move {
+                    let cmd_error = match conn
+                        .call_method(
+                            Some(BLUEZ_DEST),
+                            path.as_str(),
+                            Some(BLUEZ_ADAPTER_IFACE),
+                            "StartDiscovery",
+                            &(),
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            op_state_bg.discovery_owned.store(true, Ordering::Relaxed);
+                            None
+                        }
+                        Err(err) => {
+                            log::warn!("bluez Adapter1.StartDiscovery on {path} failed: {err}");
+                            Some(format_bluez_error("Start scan", &err))
+                        }
+                    };
+                    update_snapshot(&snap_bg, wakeup_bg.as_deref(), |snap| {
+                        if snap.bluetooth.last_error != cmd_error {
+                            snap.bluetooth.last_error = cmd_error;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    refresh_bluetooth(Some(&conn), &snap_bg, wakeup_bg.as_deref(), &op_state_bg)
+                        .await;
+                });
+            });
         }
-        BluetoothCommand::Connect(path) => {
-            set_bt_busy(snapshot, wakeup_write_fd, &path, BluetoothBusyOp::Connecting);
-            cmd_error = call_bt_device_method(system_conn, &path, "Connect").await;
-        }
-        BluetoothCommand::Disconnect(path) => {
-            set_bt_busy(snapshot, wakeup_write_fd, &path, BluetoothBusyOp::Disconnecting);
-            cmd_error = call_bt_device_method(system_conn, &path, "Disconnect").await;
-        }
-        BluetoothCommand::Pair(path) => {
-            set_bt_busy(snapshot, wakeup_write_fd, &path, BluetoothBusyOp::Pairing);
-            cmd_error = call_bt_device_method(system_conn, &path, "Pair").await;
-        }
-        BluetoothCommand::SetTrusted { path, trusted } => {
-            if let Some(conn) = system_conn {
-                match ObjectPath::try_from(path.as_str()) {
-                    Ok(dev_path) => {
-                        match PropertiesProxy::builder(conn)
-                            .destination(BLUEZ_DEST)
-                            .path(dev_path)
-                            .build()
-                            .await
-                        {
-                            Ok(proxy) => {
-                                if let Err(err) = proxy
-                                    .set(
-                                        BLUEZ_DEVICE_IFACE_NAME,
-                                        "Trusted",
-                                        &Variant::from(trusted),
-                                    )
-                                    .await
-                                {
-                                    log::warn!(
-                                        "bluez set Trusted={trusted} on {path} failed: {err}"
-                                    );
-                                    cmd_error =
-                                        Some(format!("Failed to update trusted state: {err}"));
-                                }
-                            }
-                            Err(err) => {
-                                log::warn!("bluez properties proxy failed for {path}: {err}");
-                                cmd_error = Some(format!("Failed to update trusted state: {err}"));
+        BluetoothCommand::StopDiscovery => {
+            if !op_state.discovery_owned.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            let adapter_path = snapshot_adapter_path(snapshot);
+            let (Some(conn), Some(path)) = (system_conn.cloned(), adapter_path) else {
+                update_snapshot(snapshot, wakeup_write_fd.map(Arc::as_ref), |snap| {
+                    if snap.bluetooth.discovery_owned {
+                        snap.bluetooth.discovery_owned = false;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                return;
+            };
+            let snap_bg = Arc::clone(snapshot);
+            let wakeup_bg = wakeup_write_fd.cloned();
+            let op_state_bg = op_state.clone();
+            spawn_bt_worker("tema-bt-op", snapshot, wakeup_write_fd, false, false, move || {
+                zbus::block_on(async move {
+                    let cmd_error = match conn
+                        .call_method(
+                            Some(BLUEZ_DEST),
+                            path.as_str(),
+                            Some(BLUEZ_ADAPTER_IFACE),
+                            "StopDiscovery",
+                            &(),
+                        )
+                        .await
+                    {
+                        Ok(_) => None,
+                        Err(err) => {
+                            let lower = err.to_string().to_ascii_lowercase();
+                            if lower.contains("no discovery started") {
+                                None
+                            } else {
+                                log::warn!("bluez Adapter1.StopDiscovery on {path} failed: {err}");
+                                Some(format_bluez_error("Stop scan", &err))
                             }
                         }
+                    };
+                    if let Some(err) = cmd_error {
+                        update_snapshot(&snap_bg, wakeup_bg.as_deref(), |snap| {
+                            snap.bluetooth.last_error = Some(err);
+                            true
+                        });
                     }
-                    Err(err) => {
-                        log::warn!("invalid BlueZ device object path {path:?}: {err}");
-                        cmd_error = Some(format!("Invalid device path: {err}"));
-                    }
-                }
-            } else {
-                cmd_error = Some("System D-Bus unavailable".to_string());
-            }
+                    refresh_bluetooth(Some(&conn), &snap_bg, wakeup_bg.as_deref(), &op_state_bg)
+                        .await;
+                });
+            });
         }
-        BluetoothCommand::Remove(path) => {
-            let adapter_path = snapshot
+        BluetoothCommand::SetDiscoverable(discoverable) => {
+            let adapter_path = snapshot_adapter_path(snapshot);
+            let (Some(conn), Some(path)) = (system_conn.cloned(), adapter_path) else {
+                update_snapshot(snapshot, wakeup_write_fd.map(Arc::as_ref), |snap| {
+                    snap.bluetooth.last_error = Some("Bluetooth adapter unavailable".to_string());
+                    true
+                });
+                return;
+            };
+            let snap_bg = Arc::clone(snapshot);
+            let wakeup_bg = wakeup_write_fd.cloned();
+            let op_state_bg = op_state.clone();
+            spawn_bt_worker("tema-bt-op", snapshot, wakeup_write_fd, false, false, move || {
+                zbus::block_on(async move {
+                    let cmd_error = set_dbus_property(
+                        &conn,
+                        &path,
+                        BLUEZ_ADAPTER_IFACE_NAME,
+                        "Discoverable",
+                        &Variant::from(discoverable),
+                        "Discoverable",
+                    )
+                    .await;
+                    update_snapshot(&snap_bg, wakeup_bg.as_deref(), |snap| {
+                        if snap.bluetooth.last_error != cmd_error {
+                            snap.bluetooth.last_error = cmd_error;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    refresh_bluetooth(Some(&conn), &snap_bg, wakeup_bg.as_deref(), &op_state_bg)
+                        .await;
+                });
+            });
+        }
+        BluetoothCommand::Connect(ref path)
+        | BluetoothCommand::Disconnect(ref path)
+        | BluetoothCommand::Pair(ref path)
+        | BluetoothCommand::Remove(ref path) => {
+            let op = match &cmd {
+                BluetoothCommand::Connect(_) => BluetoothBusyOp::Connecting,
+                BluetoothCommand::Disconnect(_) => BluetoothBusyOp::Disconnecting,
+                BluetoothCommand::Pair(_) => BluetoothBusyOp::Pairing,
+                BluetoothCommand::Remove(_) => BluetoothBusyOp::Removing,
+                _ => unreachable!(),
+            };
+            let seq = op_state.op_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let Some(op_conn) = system_interactive_conn.or(system_conn).cloned() else {
+                update_snapshot(snapshot, wakeup_write_fd.map(Arc::as_ref), |snap| {
+                    snap.bluetooth.busy_device = None;
+                    snap.bluetooth.last_error = Some("System D-Bus unavailable".to_string());
+                    true
+                });
+                return;
+            };
+            let fallback_adapter = snapshot_adapter_path(snapshot);
+            set_bt_busy(snapshot, wakeup_write_fd.map(Arc::as_ref), path, op);
+            let fast_conn = system_conn.cloned();
+            let snap_bg = Arc::clone(snapshot);
+            let wakeup_bg = wakeup_write_fd.cloned();
+            let replies_bg = replies.clone();
+            let op_state_bg = op_state.clone();
+            spawn_bt_worker("tema-bt-op", snapshot, wakeup_write_fd, true, false, move || {
+                zbus::block_on(async move {
+                    let cmd_error = match cmd {
+                        BluetoothCommand::Connect(dev_path) => {
+                            call_bt_device_method(&op_conn, &dev_path, "Connect", "Connect").await
+                        }
+                        BluetoothCommand::Disconnect(dev_path) => {
+                            call_bt_device_method(&op_conn, &dev_path, "Disconnect", "Disconnect")
+                                .await
+                        }
+                        BluetoothCommand::Pair(dev_path) => {
+                            let pair_err =
+                                call_bt_device_method(&op_conn, &dev_path, "Pair", "Pair").await;
+                            if pair_err.is_none() {
+                                if op_state_bg.op_seq.load(Ordering::Acquire) == seq {
+                                    let _ = set_dbus_property(
+                                        &op_conn,
+                                        &dev_path,
+                                        BLUEZ_DEVICE_IFACE_NAME,
+                                        "Trusted",
+                                        &Variant::from(true),
+                                        "Trust device",
+                                    )
+                                    .await;
+                                    let mut still_current = false;
+                                    update_snapshot(&snap_bg, wakeup_bg.as_deref(), |snap| {
+                                        if op_state_bg.op_seq.load(Ordering::Acquire) == seq {
+                                            still_current = true;
+                                            snap.bluetooth.busy_device = Some((
+                                                dev_path.clone(),
+                                                BluetoothBusyOp::Connecting,
+                                            ));
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    });
+                                    if still_current {
+                                        let _ = call_bt_device_method(
+                                            &op_conn, &dev_path, "Connect", "Connect",
+                                        )
+                                        .await;
+                                    }
+                                }
+                            } else if op_state_bg.op_seq.load(Ordering::Acquire) == seq {
+                                replies_bg.cancel_all(&snap_bg, wakeup_bg.as_deref());
+                            }
+                            pair_err
+                        }
+                        BluetoothCommand::Remove(dev_path) => {
+                            match resolve_device_adapter_path(
+                                &dev_path,
+                                fallback_adapter.as_deref(),
+                            ) {
+                                None => Some("Bluetooth adapter unavailable".to_string()),
+                                Some(adapter) => match ObjectPath::try_from(dev_path.as_str()) {
+                                    Ok(obj_path) => {
+                                        if let Err(err) = op_conn
+                                            .call_method(
+                                                Some(BLUEZ_DEST),
+                                                adapter,
+                                                Some(BLUEZ_ADAPTER_IFACE),
+                                                "RemoveDevice",
+                                                &(&obj_path,),
+                                            )
+                                            .await
+                                        {
+                                            log::warn!(
+                                                "bluez Adapter1.RemoveDevice for {dev_path} on {adapter} failed: {err}"
+                                            );
+                                            Some(format_bluez_error("Remove device", &err))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    Err(err) => {
+                                        log::warn!(
+                                            "invalid BlueZ device object path {dev_path:?}: {err}"
+                                        );
+                                        Some(format!("Invalid device path: {err}"))
+                                    }
+                                },
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+
+                    update_snapshot(&snap_bg, wakeup_bg.as_deref(), |snap| {
+                        if op_state_bg.op_seq.load(Ordering::Acquire) != seq {
+                            return false;
+                        }
+                        let mut changed = false;
+                        if snap.bluetooth.busy_device.is_some() {
+                            snap.bluetooth.busy_device = None;
+                            changed = true;
+                        }
+                        if snap.bluetooth.last_error != cmd_error {
+                            snap.bluetooth.last_error = cmd_error;
+                            changed = true;
+                        }
+                        changed
+                    });
+                    refresh_bluetooth(
+                        fast_conn.as_ref(),
+                        &snap_bg,
+                        wakeup_bg.as_deref(),
+                        &op_state_bg,
+                    )
+                    .await;
+                });
+            });
+        }
+        BluetoothCommand::CancelOp(path) => {
+            let prev_op = snapshot
                 .lock()
-                .map(|s| s.bluetooth.adapter_path.clone())
-                .unwrap_or_else(|poisoned| poisoned.into_inner().bluetooth.adapter_path.clone());
-            if let (Some(conn), Some(adapter)) = (system_conn, adapter_path.as_deref()) {
-                match ObjectPath::try_from(path.as_str()) {
-                    Ok(dev_path) => {
+                .map(|s| s.bluetooth.busy_device.clone())
+                .unwrap_or_else(|poisoned| poisoned.into_inner().bluetooth.busy_device.clone());
+            if matches!(prev_op, Some((ref p, _)) if p != &path) {
+                return;
+            }
+            op_state.op_seq.fetch_add(1, Ordering::AcqRel);
+            update_snapshot(snapshot, wakeup_write_fd.map(Arc::as_ref), |snap| {
+                if snap.bluetooth.busy_device.is_some() {
+                    snap.bluetooth.busy_device = None;
+                    true
+                } else {
+                    false
+                }
+            });
+            replies.cancel_all(snapshot, wakeup_write_fd.map(Arc::as_ref));
+
+            if matches!(
+                prev_op,
+                Some((_, BluetoothBusyOp::Disconnecting | BluetoothBusyOp::Removing))
+            ) {
+                return;
+            }
+            let Some(conn) = system_conn.cloned() else {
+                return;
+            };
+            let is_connecting = matches!(prev_op, Some((_, BluetoothBusyOp::Connecting)));
+            let snap_bg = Arc::clone(snapshot);
+            let wakeup_bg = wakeup_write_fd.cloned();
+            let op_state_bg = op_state.clone();
+            spawn_bt_worker("tema-bt-cancel", snapshot, wakeup_write_fd, false, false, move || {
+                zbus::block_on(async move {
+                    if let Ok(dev_path) = ObjectPath::try_from(path.as_str()) {
+                        let method = if is_connecting { "Disconnect" } else { "CancelPairing" };
                         if let Err(err) = conn
                             .call_method(
                                 Some(BLUEZ_DEST),
-                                adapter,
-                                Some(BLUEZ_ADAPTER_IFACE),
-                                "RemoveDevice",
-                                &(&dev_path,),
+                                dev_path,
+                                Some(BLUEZ_DEVICE_IFACE),
+                                method,
+                                &(),
                             )
                             .await
                         {
-                            log::warn!(
-                                "bluez Adapter1.RemoveDevice for {path} on {adapter} failed: {err}"
-                            );
-                            cmd_error = Some(format!("Failed to remove device: {err}"));
+                            let lower = err.to_string().to_ascii_lowercase();
+                            let ignorable = if is_connecting {
+                                lower.contains("notconnected")
+                            } else {
+                                lower.contains("doesnotexist") || lower.contains("notinprogress")
+                            };
+                            if ignorable {
+                                log::debug!("bluez Device1.{method} on {path} ignored: {err}");
+                            } else {
+                                log::warn!("bluez Device1.{method} on {path} failed: {err}");
+                            }
                         }
                     }
-                    Err(err) => {
-                        log::warn!("invalid BlueZ device object path {path:?}: {err}");
-                        cmd_error = Some(format!("Invalid device path: {err}"));
-                    }
-                }
-            } else {
-                cmd_error = Some("Bluetooth adapter unavailable".to_string());
-            }
+                    refresh_bluetooth(Some(&conn), &snap_bg, wakeup_bg.as_deref(), &op_state_bg)
+                        .await;
+                });
+            });
+        }
+        BluetoothCommand::SetTrusted { path, trusted } => {
+            let Some(conn) = system_conn.cloned() else {
+                update_snapshot(snapshot, wakeup_write_fd.map(Arc::as_ref), |snap| {
+                    snap.bluetooth.last_error = Some("System D-Bus unavailable".to_string());
+                    true
+                });
+                return;
+            };
+            let snap_bg = Arc::clone(snapshot);
+            let wakeup_bg = wakeup_write_fd.cloned();
+            let op_state_bg = op_state.clone();
+            spawn_bt_worker("tema-bt-op", snapshot, wakeup_write_fd, false, false, move || {
+                zbus::block_on(async move {
+                    let cmd_error = set_dbus_property(
+                        &conn,
+                        &path,
+                        BLUEZ_DEVICE_IFACE_NAME,
+                        "Trusted",
+                        &Variant::from(trusted),
+                        "Trust device",
+                    )
+                    .await;
+                    update_snapshot(&snap_bg, wakeup_bg.as_deref(), |snap| {
+                        if snap.bluetooth.last_error != cmd_error {
+                            snap.bluetooth.last_error = cmd_error;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    refresh_bluetooth(Some(&conn), &snap_bg, wakeup_bg.as_deref(), &op_state_bg)
+                        .await;
+                });
+            });
+        }
+        BluetoothCommand::SetBlocked { path, blocked } => {
+            let Some(conn) = system_conn.cloned() else {
+                update_snapshot(snapshot, wakeup_write_fd.map(Arc::as_ref), |snap| {
+                    snap.bluetooth.last_error = Some("System D-Bus unavailable".to_string());
+                    true
+                });
+                return;
+            };
+            let snap_bg = Arc::clone(snapshot);
+            let wakeup_bg = wakeup_write_fd.cloned();
+            let op_state_bg = op_state.clone();
+            spawn_bt_worker("tema-bt-op", snapshot, wakeup_write_fd, false, false, move || {
+                zbus::block_on(async move {
+                    let cmd_error = set_dbus_property(
+                        &conn,
+                        &path,
+                        BLUEZ_DEVICE_IFACE_NAME,
+                        "Blocked",
+                        &Variant::from(blocked),
+                        "Block device",
+                    )
+                    .await;
+                    update_snapshot(&snap_bg, wakeup_bg.as_deref(), |snap| {
+                        if snap.bluetooth.last_error != cmd_error {
+                            snap.bluetooth.last_error = cmd_error;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    refresh_bluetooth(Some(&conn), &snap_bg, wakeup_bg.as_deref(), &op_state_bg)
+                        .await;
+                });
+            });
         }
     }
+}
 
-    let mut next = match system_conn {
-        Some(conn) => fetch_bluetooth_state(conn).await,
-        None => BluetoothState::default(),
-    };
-    next.last_error = cmd_error;
-    update_snapshot(snapshot, wakeup_write_fd, |snap| {
-        next.pending_pairing = snap.bluetooth.pending_pairing.clone();
-        if snap.bluetooth != next {
-            snap.bluetooth = next;
-            true
-        } else {
-            false
+async fn set_dbus_property(
+    conn: &Connection,
+    path: &str,
+    iface: InterfaceName<'static>,
+    prop: &str,
+    value: &Variant<'_>,
+    action: &str,
+) -> Option<String> {
+    let obj_path = match ObjectPath::try_from(path) {
+        Ok(obj_path) => obj_path,
+        Err(err) => {
+            log::warn!("invalid BlueZ object path {path:?}: {err}");
+            return Some(format!("Invalid device path: {err}"));
         }
-    });
+    };
+    match PropertiesProxy::builder(conn)
+        .destination(BLUEZ_DEST)
+        .path(obj_path)
+        .build()
+        .await
+    {
+        Ok(proxy) => {
+            if let Err(err) = proxy.set(iface, prop, value).await {
+                log::warn!("bluez set {prop} on {path} failed: {err}");
+                Some(format_bluez_error_msg(action, &err.to_string()))
+            } else {
+                None
+            }
+        }
+        Err(err) => {
+            log::warn!("bluez properties proxy failed for {path}: {err}");
+            Some(format_bluez_error(action, &err))
+        }
+    }
 }
 
 fn set_bt_busy(
@@ -905,13 +1433,11 @@ fn set_bt_busy(
 }
 
 async fn call_bt_device_method(
-    system_conn: Option<&Connection>,
+    conn: &Connection,
     path: &str,
     method: &str,
+    action: &str,
 ) -> Option<String> {
-    let Some(conn) = system_conn else {
-        return Some("System D-Bus unavailable".to_string());
-    };
     match ObjectPath::try_from(path) {
         Ok(dev_path) => {
             if let Err(err) = conn
@@ -919,7 +1445,7 @@ async fn call_bt_device_method(
                 .await
             {
                 log::warn!("bluez Device1.{method} on {path} failed: {err}");
-                Some(format!("{method} failed: {err}"))
+                Some(format_bluez_error(action, &err))
             } else {
                 None
             }
@@ -1114,5 +1640,181 @@ mod tests {
             vec!["Percentage"],
         );
         assert!(should_refresh_bluetooth_for_props_msg(&bat_invalidated));
+    }
+
+    #[test]
+    fn format_bluez_error_maps_known_bluez_errors() {
+        use zbus::names::OwnedErrorName;
+
+        let dummy_msg = zbus::Message::method_call("/org/bluez/hci0", "StartDiscovery")
+            .build(&())
+            .expect("valid dummy message");
+        let mk_err = |name: &str, detail: Option<&str>| {
+            zbus::Error::MethodError(
+                OwnedErrorName::try_from(name).expect("valid error name"),
+                detail.map(str::to_string),
+                dummy_msg.clone(),
+            )
+        };
+
+        assert_eq!(
+            format_bluez_error(
+                "Bluetooth power",
+                &mk_err("org.bluez.Error.Failed", Some("Blocked through rfkill"))
+            ),
+            "Bluetooth is blocked by hardware switch (rfkill)"
+        );
+        assert_eq!(
+            format_bluez_error("Pair", &mk_err("org.bluez.Error.AuthenticationFailed", None)),
+            "Authentication failed"
+        );
+        assert_eq!(
+            format_bluez_error("Pair", &mk_err("org.bluez.Error.AuthenticationCanceled", None)),
+            "Pair canceled"
+        );
+        assert_eq!(
+            format_bluez_error(
+                "Connect",
+                &mk_err("org.bluez.Error.Failed", Some("br-connection-page-timeout"))
+            ),
+            "Device did not respond (out of range or powered off)"
+        );
+        assert_eq!(
+            format_bluez_error("Connect", &mk_err("org.bluez.Error.AlreadyConnected", None)),
+            "Device is already connected"
+        );
+        assert_eq!(
+            format_bluez_error("Connect", &mk_err("org.bluez.Error.NotReady", None)),
+            "Bluetooth adapter is not ready"
+        );
+        assert_eq!(
+            format_bluez_error("Connect", &mk_err("org.freedesktop.DBus.Error.NoReply", None)),
+            "Connect timed out"
+        );
+        let generic = format_bluez_error(
+            "Connect",
+            &mk_err("org.bluez.Error.Failed", Some("Input/output error")),
+        );
+        assert!(generic.starts_with("Connect failed: "), "unexpected generic message: {generic}");
+    }
+
+    #[test]
+    fn resolve_device_adapter_path_extracts_parent_adapter() {
+        assert_eq!(
+            resolve_device_adapter_path("/org/bluez/hci1/dev_AA_BB", Some("/org/bluez/hci0")),
+            Some("/org/bluez/hci1")
+        );
+        assert_eq!(
+            resolve_device_adapter_path("/org/bluez/hci0", Some("/org/bluez/hci0")),
+            Some("/org/bluez/hci0")
+        );
+        assert_eq!(
+            resolve_device_adapter_path("not/a/bluez/path", Some("/org/bluez/hci0")),
+            Some("/org/bluez/hci0")
+        );
+        assert_eq!(resolve_device_adapter_path("not/a/bluez/path", None), None);
+    }
+
+    #[test]
+    fn dispatch_clear_error_and_stop_discovery_without_ownership_are_sync_noops() {
+        use super::super::create_wakeup_pipe;
+
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let write_arc = Arc::new(write_fd);
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        snapshot.lock().unwrap().bluetooth.last_error = Some("Old error".to_string());
+        snapshot.lock().unwrap().bluetooth.discovering = true;
+        let replies = PendingPairingReplies::new();
+        let op_state = BluetoothOpState::default();
+
+        // ClearError clears last_error and wakes UI pipe.
+        dispatch_bluetooth_command(
+            None,
+            None,
+            &snapshot,
+            Some(&write_arc),
+            &replies,
+            &op_state,
+            BluetoothCommand::ClearError,
+        );
+        assert_eq!(snapshot.lock().unwrap().bluetooth.last_error, None);
+        let mut buf = [0u8; 8];
+        let rc = unsafe {
+            libc::read(
+                std::os::fd::AsRawFd::as_raw_fd(&read_fd),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        assert!(rc > 0, "expected ClearError to wake UI pipe");
+
+        // StopDiscovery without ownership is a sync no-op (no error, no wakeup).
+        dispatch_bluetooth_command(
+            None,
+            None,
+            &snapshot,
+            Some(&write_arc),
+            &replies,
+            &op_state,
+            BluetoothCommand::StopDiscovery,
+        );
+        assert_eq!(snapshot.lock().unwrap().bluetooth.last_error, None);
+        assert!(!op_state.discovery_owned.load(Ordering::Relaxed));
+        let rc2 = unsafe {
+            libc::read(
+                std::os::fd::AsRawFd::as_raw_fd(&read_fd),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        assert_eq!(rc2, -1);
+    }
+
+    #[test]
+    fn cancel_op_clears_busy_and_invalidates_op_seq() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let replies = PendingPairingReplies::new();
+        let op_state = BluetoothOpState::default();
+        let dev_path = "/org/bluez/hci0/dev_11_22".to_string();
+
+        op_state.op_seq.store(5, Ordering::Release);
+        snapshot.lock().unwrap().bluetooth.busy_device =
+            Some((dev_path.clone(), BluetoothBusyOp::Pairing));
+        let (req_id, _tx, rx) = replies.insert();
+        snapshot.lock().unwrap().bluetooth.pending_pairing = Some(BluetoothPairingPrompt {
+            request_id: req_id,
+            device_path: dev_path.clone(),
+            device_name: "Keyboard".to_string(),
+            kind: BluetoothPairingKind::ConfirmPasskey(123456),
+        });
+
+        // Canceling a different device does nothing.
+        dispatch_bluetooth_command(
+            None,
+            None,
+            &snapshot,
+            None,
+            &replies,
+            &op_state,
+            BluetoothCommand::CancelOp("/org/bluez/hci0/dev_99_88".to_string()),
+        );
+        assert_eq!(op_state.op_seq.load(Ordering::Acquire), 5);
+        assert!(snapshot.lock().unwrap().bluetooth.busy_device.is_some());
+        assert!(rx.try_recv().is_err());
+
+        // Canceling the matching device invalidates op_seq, clears busy_device, and cancels pairing.
+        dispatch_bluetooth_command(
+            None,
+            None,
+            &snapshot,
+            None,
+            &replies,
+            &op_state,
+            BluetoothCommand::CancelOp(dev_path),
+        );
+        assert_eq!(op_state.op_seq.load(Ordering::Acquire), 6);
+        assert_eq!(snapshot.lock().unwrap().bluetooth.busy_device, None);
+        assert_eq!(snapshot.lock().unwrap().bluetooth.pending_pairing, None);
+        assert!(matches!(rx.try_recv(), Ok(PairingReply::Canceled)));
     }
 }
