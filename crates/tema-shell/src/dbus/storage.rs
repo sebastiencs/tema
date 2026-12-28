@@ -65,20 +65,42 @@ fn extract_byte_array_vec(v: &Variant<'_>) -> Vec<Vec<u8>> {
     Vec::new()
 }
 
+fn contains_busy_phrase(lower: &str) -> bool {
+    lower.contains("target is busy")
+        || lower.contains("is busy")
+        || lower.contains("still in use")
+        || lower.contains("device or resource busy")
+}
+
 fn is_busy_udisks_error(err: &zbus::Error) -> bool {
     if let zbus::Error::MethodError(name, detail, _) = err {
         if name.as_str() == "org.freedesktop.UDisks2.Error.DeviceBusy" {
             return true;
         }
         if let Some(msg) = detail.as_deref() {
-            let lower = msg.to_ascii_lowercase();
-            if lower.contains("target is busy") || lower.contains("is busy") {
+            if contains_busy_phrase(&msg.to_ascii_lowercase()) {
                 return true;
             }
         }
     }
     let text = err.to_string().to_ascii_lowercase();
-    text.contains("devicebusy") || text.contains("target is busy") || text.contains("is busy")
+    text.contains("devicebusy") || contains_busy_phrase(&text)
+}
+
+fn is_not_mounted_udisks_error(err: &zbus::Error) -> bool {
+    matches!(
+        err,
+        zbus::Error::MethodError(name, _, _)
+            if name.as_str() == "org.freedesktop.UDisks2.Error.NotMounted"
+    )
+}
+
+fn is_auth_dismissed_udisks_error(err: &zbus::Error) -> bool {
+    matches!(
+        err,
+        zbus::Error::MethodError(name, _, _)
+            if name.as_str() == "org.freedesktop.UDisks2.Error.NotAuthorizedDismissed"
+    )
 }
 
 fn format_udisks_error(err: &zbus::Error) -> String {
@@ -403,6 +425,13 @@ async fn call_udisks_unmount(conn: &Connection, object_path: &str) -> Result<(),
     Ok(())
 }
 
+fn feedback_event(feedback: Option<StorageFeedbackKind>) -> StorageLoopEvent {
+    match feedback {
+        Some(fb) => StorageLoopEvent::OpFinished(fb),
+        None => StorageLoopEvent::ObjectsChanged,
+    }
+}
+
 pub(super) fn spawn_storage_command(
     conn: Connection,
     cmd: StorageCommand,
@@ -425,38 +454,42 @@ pub(super) fn spawn_storage_command(
                         let (drive_path, label) =
                             volume_context(&object_path, &snapshot_drives, &snapshot_volumes);
                         let feedback = match call_udisks_mount(&conn, &object_path).await {
-                            Ok(mount_point) => StorageFeedbackKind::Mounted {
+                            Ok(mount_point) => Some(StorageFeedbackKind::Mounted {
                                 object_path,
                                 crypto_backing_path: None,
                                 drive_path,
                                 label,
                                 mount_point,
                                 open_after,
-                            },
-                            Err(err) => StorageFeedbackKind::Error {
+                            }),
+                            Err(err) if is_auth_dismissed_udisks_error(&err) => None,
+                            Err(err) => Some(StorageFeedbackKind::Error {
                                 object_path: Some(object_path),
                                 target_name: label,
                                 message: format_udisks_error(&err),
-                            },
+                            }),
                         };
-                        StorageLoopEvent::OpFinished(feedback)
+                        feedback_event(feedback)
                     }
                     StorageCommand::Unmount { object_path } => {
                         let (_drive_path, label) =
                             volume_context(&object_path, &snapshot_drives, &snapshot_volumes);
                         let feedback = match call_udisks_unmount(&conn, &object_path).await {
-                            Ok(()) => StorageFeedbackKind::Unmounted { object_path, label },
-                            Err(err) if is_busy_udisks_error(&err) => StorageFeedbackKind::Busy {
-                                target_name: label,
-                                message: format_udisks_error(&err),
-                            },
-                            Err(err) => StorageFeedbackKind::Error {
+                            Ok(()) => Some(StorageFeedbackKind::Unmounted { object_path, label }),
+                            Err(err) if is_auth_dismissed_udisks_error(&err) => None,
+                            Err(err) if is_busy_udisks_error(&err) => {
+                                Some(StorageFeedbackKind::Busy {
+                                    target_name: label,
+                                    message: format_udisks_error(&err),
+                                })
+                            }
+                            Err(err) => Some(StorageFeedbackKind::Error {
                                 object_path: Some(object_path),
                                 target_name: label,
                                 message: format_udisks_error(&err),
-                            },
+                            }),
                         };
-                        StorageLoopEvent::OpFinished(feedback)
+                        feedback_event(feedback)
                     }
                     StorageCommand::PowerOffDrive { drive_path } => {
                         let drive = find_drive(&drive_path);
@@ -471,18 +504,24 @@ pub(super) fn spawn_storage_command(
                             {
                                 if let Err(err) = call_udisks_unmount(&conn, &vol.object_path).await
                                 {
+                                    if is_not_mounted_udisks_error(&err) {
+                                        continue;
+                                    }
+                                    if is_auth_dismissed_udisks_error(&err) {
+                                        break 'eject None;
+                                    }
                                     let target_name = vol.display_label(Some(&drive_name));
                                     if is_busy_udisks_error(&err) {
-                                        break 'eject StorageFeedbackKind::Busy {
+                                        break 'eject Some(StorageFeedbackKind::Busy {
                                             target_name,
                                             message: format_udisks_error(&err),
-                                        };
+                                        });
                                     }
-                                    break 'eject StorageFeedbackKind::Error {
+                                    break 'eject Some(StorageFeedbackKind::Error {
                                         object_path: Some(vol.object_path.clone()),
                                         target_name,
                                         message: format_udisks_error(&err),
-                                    };
+                                    });
                                 }
                             }
 
@@ -501,11 +540,14 @@ pub(super) fn spawn_storage_command(
                                     )
                                     .await
                                 {
-                                    break 'eject classify_lock_error(
+                                    if is_auth_dismissed_udisks_error(&err) {
+                                        break 'eject None;
+                                    }
+                                    break 'eject Some(classify_lock_error(
                                         vol.object_path.clone(),
                                         vol.display_label(Some(&drive_name)),
                                         &err,
-                                    );
+                                    ));
                                 }
                             }
 
@@ -528,23 +570,26 @@ pub(super) fn spawn_storage_command(
                                     )
                                     .await
                                 {
+                                    if is_auth_dismissed_udisks_error(&err) {
+                                        break 'eject None;
+                                    }
                                     if is_busy_udisks_error(&err) {
-                                        break 'eject StorageFeedbackKind::Busy {
+                                        break 'eject Some(StorageFeedbackKind::Busy {
                                             target_name: drive_name,
                                             message: format_udisks_error(&err),
-                                        };
+                                        });
                                     }
-                                    break 'eject StorageFeedbackKind::Error {
+                                    break 'eject Some(StorageFeedbackKind::Error {
                                         object_path: Some(drive_path),
                                         target_name: drive_name,
                                         message: format_udisks_error(&err),
-                                    };
+                                    });
                                 }
                             }
 
-                            StorageFeedbackKind::Ejected { drive_path, drive_name }
+                            Some(StorageFeedbackKind::Ejected { drive_path, drive_name })
                         };
-                        StorageLoopEvent::OpFinished(feedback)
+                        feedback_event(feedback)
                     }
                     StorageCommand::Unlock { object_path, passphrase, mount_after, open_after } => {
                         let (drive_path, label) =
@@ -559,6 +604,14 @@ pub(super) fn spawn_storage_command(
                             )
                             .await;
                         drop(passphrase);
+
+                        let unlock_err_message = |err: &zbus::Error| {
+                            if is_auth_dismissed_udisks_error(err) {
+                                "Authentication canceled".to_string()
+                            } else {
+                                format_udisks_error(err)
+                            }
+                        };
 
                         let feedback = match unlock_res {
                             Ok(reply) => match reply.body().deserialize::<OwnedObjectPath>() {
@@ -577,7 +630,7 @@ pub(super) fn spawn_storage_command(
                                             Err(err) => StorageFeedbackKind::Error {
                                                 object_path: Some(object_path),
                                                 target_name: label,
-                                                message: format_udisks_error(&err),
+                                                message: unlock_err_message(&err),
                                             },
                                         }
                                     } else {
@@ -597,7 +650,7 @@ pub(super) fn spawn_storage_command(
                             Err(err) => StorageFeedbackKind::Error {
                                 object_path: Some(object_path),
                                 target_name: label,
-                                message: format_udisks_error(&err),
+                                message: unlock_err_message(&err),
                             },
                         };
                         StorageLoopEvent::OpFinished(feedback)
@@ -711,5 +764,84 @@ mod tests {
                 message: "Not authorized to perform operation".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn is_busy_udisks_error_recognizes_lock_and_poweroff_failed_messages() {
+        let dummy_msg = zbus::Message::method_call("/org/freedesktop/UDisks2", "Lock")
+            .build(&())
+            .expect("valid dummy message");
+        let failed_name =
+            OwnedErrorName::try_from("org.freedesktop.UDisks2.Error.Failed").expect("valid name");
+
+        let still_in_use = zbus::Error::MethodError(
+            failed_name.clone(),
+            Some("Error locking /dev/sdb1: Cleartext device /dev/dm-0 is Still In Use".to_string()),
+            dummy_msg.clone(),
+        );
+        assert!(is_busy_udisks_error(&still_in_use));
+        assert_eq!(
+            classify_lock_error(
+                "/org/freedesktop/UDisks2/block_devices/sdb1".to_string(),
+                "Vault".to_string(),
+                &still_in_use,
+            ),
+            StorageFeedbackKind::Busy {
+                target_name: "Vault".to_string(),
+                message: "Error locking /dev/sdb1: Cleartext device /dev/dm-0 is Still In Use"
+                    .to_string(),
+            }
+        );
+
+        let resource_busy = zbus::Error::MethodError(
+            failed_name.clone(),
+            Some(
+                "Error powering off /dev/sdb: Error opening /dev/sdb: Device or resource busy"
+                    .to_string(),
+            ),
+            dummy_msg.clone(),
+        );
+        assert!(is_busy_udisks_error(&resource_busy));
+
+        let unrelated = zbus::Error::MethodError(
+            failed_name,
+            Some("Input/output error".to_string()),
+            dummy_msg,
+        );
+        assert!(!is_busy_udisks_error(&unrelated));
+    }
+
+    #[test]
+    fn is_not_mounted_and_auth_dismissed_udisks_errors() {
+        let dummy_msg = zbus::Message::method_call("/org/freedesktop/UDisks2", "Unmount")
+            .build(&())
+            .expect("valid dummy message");
+
+        let not_mounted = zbus::Error::MethodError(
+            OwnedErrorName::try_from("org.freedesktop.UDisks2.Error.NotMounted")
+                .expect("valid name"),
+            Some("Device /dev/sdb1 is not mounted".to_string()),
+            dummy_msg.clone(),
+        );
+        assert!(is_not_mounted_udisks_error(&not_mounted));
+        assert!(!is_auth_dismissed_udisks_error(&not_mounted));
+
+        let dismissed = zbus::Error::MethodError(
+            OwnedErrorName::try_from("org.freedesktop.UDisks2.Error.NotAuthorizedDismissed")
+                .expect("valid name"),
+            Some("The authentication dialog was dismissed".to_string()),
+            dummy_msg.clone(),
+        );
+        assert!(is_auth_dismissed_udisks_error(&dismissed));
+        assert!(!is_not_mounted_udisks_error(&dismissed));
+
+        let not_auth = zbus::Error::MethodError(
+            OwnedErrorName::try_from("org.freedesktop.UDisks2.Error.NotAuthorized")
+                .expect("valid name"),
+            Some("Not authorized".to_string()),
+            dummy_msg,
+        );
+        assert!(!is_not_mounted_udisks_error(&not_auth));
+        assert!(!is_auth_dismissed_udisks_error(&not_auth));
     }
 }
