@@ -154,6 +154,7 @@ enum LoopEvent {
     Mpris(Option<zbus::fdo::PropertiesChanged>),
     Network(Option<zbus::fdo::PropertiesChanged>),
     WifiDevice(Option<zbus::fdo::PropertiesChanged>),
+    WifiStateChanged(Option<zbus::Message>),
     BtAdded(Option<zbus::fdo::InterfacesAdded>),
     BtRemoved(Option<zbus::fdo::InterfacesRemoved>),
     BtProps(Option<Result<zbus::Message, zbus::Error>>),
@@ -714,7 +715,15 @@ async fn run_dbus_loop(
 
     system::refresh_brightness(&snapshot, wakeup_write_fd.as_deref());
     system::refresh_datetime(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
-    network::refresh_wifi(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref(), true).await;
+    let mut wifi_tracker = network::WifiTracker::default();
+    network::refresh_wifi(
+        system_conn.as_ref(),
+        &snapshot,
+        wakeup_write_fd.as_deref(),
+        &mut wifi_tracker,
+        true,
+    )
+    .await;
     if let Some(conn) = system_conn.as_ref() {
         let online = network::query_nm_online(conn).await;
         update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
@@ -726,16 +735,16 @@ async fn run_dbus_loop(
             }
         });
     }
-    let mut wifi_dev_stream = match (
+    let mut wifi_dev_stream: Option<PropertiesChangedStream> = None;
+    let mut wifi_state_stream: Option<zbus::proxy::SignalStream<'static>> = None;
+    sync_wifi_device_streams(
         system_conn.as_ref(),
-        snapshot
-            .lock()
-            .ok()
-            .and_then(|s| s.wifi.device_path.clone()),
-    ) {
-        (Some(conn), Some(dev_path)) => network::setup_wifi_device_stream(conn, &dev_path).await,
-        _ => None,
-    };
+        &snapshot,
+        &mut wifi_tracker,
+        &mut wifi_dev_stream,
+        &mut wifi_state_stream,
+    )
+    .await;
     bluetooth::refresh_bluetooth(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
     if daemon {
         system::refresh_gaming_batteries(
@@ -859,7 +868,16 @@ async fn run_dbus_loop(
                         system_conn.as_ref(),
                         &snapshot,
                         wakeup_write_fd.as_deref(),
+                        &mut wifi_tracker,
                         net_cmd,
+                    )
+                    .await;
+                    sync_wifi_device_streams(
+                        system_conn.as_ref(),
+                        &snapshot,
+                        &mut wifi_tracker,
+                        &mut wifi_dev_stream,
+                        &mut wifi_state_stream,
                     )
                     .await;
                 }
@@ -1019,11 +1037,18 @@ async fn run_dbus_loop(
                                             LoopEvent::Network(next_opt(&mut nm_stream).await)
                                         },
                                         future::or(
-                                            async {
-                                                LoopEvent::WifiDevice(
-                                                    next_opt(&mut wifi_dev_stream).await,
-                                                )
-                                            },
+                                            future::or(
+                                                async {
+                                                    LoopEvent::WifiDevice(
+                                                        next_opt(&mut wifi_dev_stream).await,
+                                                    )
+                                                },
+                                                async {
+                                                    LoopEvent::WifiStateChanged(
+                                                        next_opt(&mut wifi_state_stream).await,
+                                                    )
+                                                },
+                                            ),
                                             future::or(
                                                 async {
                                                     LoopEvent::BtAdded(
@@ -1198,7 +1223,16 @@ async fn run_dbus_loop(
                     system_conn.as_ref(),
                     &snapshot,
                     wakeup_write_fd.as_deref(),
+                    &mut wifi_tracker,
                     net_cmd,
+                )
+                .await;
+                sync_wifi_device_streams(
+                    system_conn.as_ref(),
+                    &snapshot,
+                    &mut wifi_tracker,
+                    &mut wifi_dev_stream,
+                    &mut wifi_state_stream,
                 )
                 .await;
             }
@@ -1489,6 +1523,7 @@ async fn run_dbus_loop(
                     system_conn.as_ref(),
                     &snapshot,
                     wakeup_write_fd.as_deref(),
+                    &mut wifi_tracker,
                     false,
                 )
                 .await;
@@ -1508,29 +1543,51 @@ async fn run_dbus_loop(
                         }
                     });
                 }
-                if wifi_dev_stream.is_none() {
-                    if let (Some(conn), Some(dev_path)) = (
-                        system_conn.as_ref(),
-                        snapshot
-                            .lock()
-                            .ok()
-                            .and_then(|s| s.wifi.device_path.clone()),
-                    ) {
-                        wifi_dev_stream = network::setup_wifi_device_stream(conn, &dev_path).await;
-                    }
-                }
+                sync_wifi_device_streams(
+                    system_conn.as_ref(),
+                    &snapshot,
+                    &mut wifi_tracker,
+                    &mut wifi_dev_stream,
+                    &mut wifi_state_stream,
+                )
+                .await;
             }
             LoopEvent::WifiDevice(None) => {
                 wifi_dev_stream = None;
             }
-            LoopEvent::WifiDevice(Some(_)) => {
+            LoopEvent::WifiDevice(Some(signal)) => {
+                let clear_scanning = signal
+                    .args()
+                    .ok()
+                    .is_some_and(|args| args.changed_properties().contains_key("LastScan"));
                 network::refresh_wifi(
                     system_conn.as_ref(),
                     &snapshot,
                     wakeup_write_fd.as_deref(),
-                    true,
+                    &mut wifi_tracker,
+                    clear_scanning,
                 )
                 .await;
+            }
+            LoopEvent::WifiStateChanged(None) => {
+                wifi_state_stream = None;
+            }
+            LoopEvent::WifiStateChanged(Some(msg)) => {
+                if network::handle_wifi_state_changed_signal(
+                    &msg,
+                    &snapshot,
+                    wakeup_write_fd.as_deref(),
+                    &mut wifi_tracker,
+                ) {
+                    network::refresh_wifi(
+                        system_conn.as_ref(),
+                        &snapshot,
+                        wakeup_write_fd.as_deref(),
+                        &mut wifi_tracker,
+                        false,
+                    )
+                    .await;
+                }
             }
             LoopEvent::BtAdded(None) => {
                 bt_added_stream = None;
@@ -1688,6 +1745,35 @@ async fn run_dbus_loop(
     );
     if let (Some(conn), Some(session_id)) = (system_conn.as_ref(), polkit_session_id.as_deref()) {
         polkit::unregister_polkit_agent(conn, session_id).await;
+    }
+}
+
+async fn sync_wifi_device_streams(
+    system_conn: Option<&Connection>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wifi_tracker: &mut network::WifiTracker,
+    wifi_dev_stream: &mut Option<PropertiesChangedStream>,
+    wifi_state_stream: &mut Option<zbus::proxy::SignalStream<'static>>,
+) {
+    let current_dev_path = snapshot
+        .lock()
+        .map(|s| s.wifi.device_path.clone())
+        .unwrap_or_else(|poisoned| poisoned.into_inner().wifi.device_path.clone());
+    if current_dev_path != wifi_tracker.device_path {
+        wifi_tracker.device_path = current_dev_path.clone();
+        *wifi_dev_stream = None;
+        *wifi_state_stream = None;
+    }
+    if let (Some(conn), Some(dev_path)) = (system_conn, current_dev_path.as_deref()) {
+        if wifi_dev_stream.is_none() {
+            *wifi_dev_stream = network::setup_wifi_device_stream(conn, dev_path).await;
+        }
+        if wifi_state_stream.is_none() {
+            *wifi_state_stream = network::setup_wifi_state_stream(conn, dev_path).await;
+        }
+    } else {
+        *wifi_dev_stream = None;
+        *wifi_state_stream = None;
     }
 }
 

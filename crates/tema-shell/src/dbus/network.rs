@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     os::fd::OwnedFd,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use zbus::{
@@ -14,12 +14,14 @@ use zbus::{
 use {
     super::{extract_bytes, extract_str, unwrap_variant, update_snapshot, DbusSnapshot},
     crate::network::{
-        ap_is_secured, decode_ssid, dedup_and_sort_aps, format_ipv4_nm_u32, format_vpn_type,
-        run_command_with_timeout, ActiveNetworkDetails, NetworkCommand, VpnBusyOp, VpnConnection,
-        WifiAccessPoint, WifiConnectionStage, WifiState, WiredState, NM_ACTIVE_CONN_IFACE,
-        NM_AP_IFACE, NM_DEST, NM_DEVICE_IFACE, NM_DEVICE_STATE_ACTIVATED, NM_DEVICE_STATE_FAILED,
-        NM_DEVICE_TYPE_ETHERNET, NM_DEVICE_TYPE_WIFI, NM_IFACE, NM_IP4CONFIG_IFACE, NM_PATH,
-        NM_SETTINGS_CONN_IFACE, NM_SETTINGS_IFACE, NM_SETTINGS_PATH, NM_WIRELESS_IFACE,
+        classify_ap_security, decode_ssid, dedup_and_sort_aps, format_ipv4_nm_u32, format_vpn_type,
+        reconcile_wifi_connection_state, run_command_with_timeout, ActiveNetworkDetails,
+        NetworkCommand, VpnBusyOp, VpnConnection, WifiAccessPoint, WifiConnectionStage,
+        WifiErrorUpdate, WifiReconcileInput, WifiSecurity, WifiState, WiredState,
+        NM_ACTIVE_CONN_IFACE, NM_AP_IFACE, NM_DEST, NM_DEVICE_IFACE, NM_DEVICE_STATE_ACTIVATED,
+        NM_DEVICE_STATE_FAILED, NM_DEVICE_STATE_UNMANAGED, NM_DEVICE_TYPE_ETHERNET,
+        NM_DEVICE_TYPE_WIFI, NM_IFACE, NM_IP4CONFIG_IFACE, NM_PATH, NM_SETTINGS_CONN_IFACE,
+        NM_SETTINGS_IFACE, NM_SETTINGS_PATH, NM_WIRELESS_IFACE,
     },
 };
 
@@ -34,6 +36,17 @@ const NM_IP4CONFIG_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(NM_IP4CONFIG_IFACE);
 const NM_ACTIVE_CONN_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(NM_ACTIVE_CONN_IFACE);
+
+#[derive(Default)]
+pub(super) struct WifiTracker {
+    pub(super) device_path: Option<String>,
+    pub(super) connecting_started: Option<Instant>,
+    pub(super) last_failure_reason: Option<u32>,
+    /// Profile created by `AddAndActivateConnection` in the current attempt;
+    /// deleted automatically if this attempt fails with an auth reason so
+    /// retrying opens the password modal again.
+    pub(super) newly_created_profile: Option<(String, OwnedObjectPath)>,
+}
 
 struct SavedVpn {
     path: OwnedObjectPath,
@@ -266,7 +279,7 @@ async fn fetch_active_vpn_map(
     active_vpns
 }
 
-async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
+async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32, Option<String>) {
     let nm_props = match PropertiesProxy::builder(conn)
         .destination(NM_DEST)
         .path(NM_PATH)
@@ -276,7 +289,7 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
         Ok(p) => p,
         Err(err) => {
             log::debug!("networkmanager properties proxy unavailable: {err}");
-            return (WifiState::default(), 0);
+            return (WifiState::default(), 0, None);
         }
     };
 
@@ -288,6 +301,14 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
         }
     };
 
+    let hardware_blocked = match nm_props.get(NM_IFACE_NAME, "WirelessHardwareEnabled").await {
+        Ok(val) => !bool::try_from(unwrap_variant(&val)).unwrap_or(true),
+        Err(err) => {
+            log::debug!("networkmanager WirelessHardwareEnabled unavailable: {err}");
+            false
+        }
+    };
+
     let devices_reply = match conn
         .call_method(Some(NM_DEST), NM_PATH, Some(NM_IFACE), "GetDevices", &())
         .await
@@ -295,7 +316,7 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
         Ok(r) => r,
         Err(err) => {
             log::debug!("networkmanager GetDevices failed: {err}");
-            return (WifiState::default(), 0);
+            return (WifiState::default(), 0, None);
         }
     };
 
@@ -303,11 +324,13 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
         Ok(paths) => paths,
         Err(err) => {
             log::debug!("networkmanager GetDevices deserialize failed: {err}");
-            return (WifiState::default(), 0);
+            return (WifiState::default(), 0, None);
         }
     };
 
     let mut wifi_device_path: Option<OwnedObjectPath> = None;
+    let mut wifi_device_managed = false;
+    let mut wifi_dev_state_discovered: u32 = 0;
     let mut wifi_hw_address: Option<String> = None;
     let mut wifi_ip4_path: Option<String> = None;
     let mut wired = WiredState::default();
@@ -327,13 +350,22 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
         let dev_type = props
             .get("DeviceType")
             .and_then(|v| u32::try_from(unwrap_variant(v)).ok());
-        if dev_type == Some(NM_DEVICE_TYPE_WIFI) && wifi_device_path.is_none() {
-            wifi_hw_address = props
-                .get("HwAddress")
-                .and_then(|v| extract_str(v))
-                .filter(|s| !s.is_empty());
-            wifi_ip4_path = props.get("Ip4Config").and_then(|v| extract_str(v));
-            wifi_device_path = Some(dev_path);
+        if dev_type == Some(NM_DEVICE_TYPE_WIFI) {
+            let state = props
+                .get("State")
+                .and_then(|v| u32::try_from(unwrap_variant(v)).ok())
+                .unwrap_or(0);
+            let is_managed = state != NM_DEVICE_STATE_UNMANAGED;
+            if wifi_device_path.is_none() || (!wifi_device_managed && is_managed) {
+                wifi_hw_address = props
+                    .get("HwAddress")
+                    .and_then(|v| extract_str(v))
+                    .filter(|s| !s.is_empty());
+                wifi_ip4_path = props.get("Ip4Config").and_then(|v| extract_str(v));
+                wifi_device_path = Some(dev_path);
+                wifi_device_managed = is_managed;
+                wifi_dev_state_discovered = state;
+            }
         } else if dev_type == Some(NM_DEVICE_TYPE_ETHERNET) && !wired.available {
             let device_name = props
                 .get("Interface")
@@ -357,7 +389,7 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
             };
             wired = WiredState { available: true, connected, device_name, ipv4, mac };
         }
-        if wifi_device_path.is_some() && wired.available {
+        if wifi_device_managed && wired.available {
             break;
         }
     }
@@ -413,6 +445,7 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
                 ..Default::default()
             },
             0,
+            None,
         );
     };
 
@@ -422,7 +455,9 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
                 nm_available: true,
                 available: true,
                 enabled: false,
+                hardware_blocked,
                 device_path: Some(dev_path.to_string()),
+                device_state: wifi_dev_state_discovered,
                 active_ssid: None,
                 saved_ssids,
                 access_points: Vec::new(),
@@ -434,13 +469,13 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
                 wired,
                 vpns,
                 busy_vpn: None,
-                ..Default::default()
             },
-            0,
+            wifi_dev_state_discovered,
+            None,
         );
     }
 
-    let (active_ap_path, wifi_dev_state) = match PropertiesProxy::builder(conn)
+    let (active_ap_path, wifi_dev_state, active_conn_path) = match PropertiesProxy::builder(conn)
         .destination(NM_DEST)
         .path(dev_path.as_str())
         .build()
@@ -458,10 +493,35 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
                 .await
                 .ok()
                 .and_then(|v| u32::try_from(unwrap_variant(&v)).ok())
-                .unwrap_or(0);
-            (ap, state)
+                .unwrap_or(wifi_dev_state_discovered);
+            let active_conn = dev_props
+                .get(NM_DEVICE_IFACE_NAME, "ActiveConnection")
+                .await
+                .ok()
+                .and_then(|v| extract_str(&v))
+                .filter(|p| !p.is_empty() && p != "/");
+            (ap, state, active_conn)
         }
-        Err(_) => (None, 0),
+        Err(_) => (None, wifi_dev_state_discovered, None),
+    };
+
+    let nm_connecting_ssid = if let Some(ac_path) = active_conn_path.as_deref() {
+        match PropertiesProxy::builder(conn)
+            .destination(NM_DEST)
+            .path(ac_path)
+            .build()
+            .await
+        {
+            Ok(ac_props) => ac_props
+                .get(NM_ACTIVE_CONN_IFACE_NAME, "Id")
+                .await
+                .ok()
+                .and_then(|v| extract_str(&v))
+                .filter(|s| !s.is_empty()),
+            Err(_) => None,
+        }
+    } else {
+        None
     };
 
     let ap_paths: Vec<OwnedObjectPath> = match conn
@@ -519,8 +579,10 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
             .get("RsnFlags")
             .and_then(|v| u32::try_from(&**v).ok())
             .unwrap_or(0);
-        let secured = ap_is_secured(flags, wpa_flags, rsn_flags);
-        let active = active_ap_path.as_deref() == Some(ap_path.as_str());
+        let security = classify_ap_security(flags, wpa_flags, rsn_flags);
+        let secured = security != WifiSecurity::Open;
+        let active = wifi_dev_state == NM_DEVICE_STATE_ACTIVATED
+            && active_ap_path.as_deref() == Some(ap_path.as_str());
         if active && active_ssid.is_none() {
             active_ssid = Some(ssid.clone());
         }
@@ -531,7 +593,8 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
             secured,
             active,
             saved,
-            ..Default::default()
+            ap_path: ap_path.to_string(),
+            security,
         });
     }
 
@@ -550,7 +613,9 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
             nm_available: true,
             available: true,
             enabled: true,
+            hardware_blocked,
             device_path: Some(dev_path.to_string()),
+            device_state: wifi_dev_state,
             active_ssid,
             saved_ssids,
             access_points: dedup_and_sort_aps(raw_aps),
@@ -562,9 +627,9 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32) {
             wired,
             vpns,
             busy_vpn: None,
-            ..Default::default()
         },
         wifi_dev_state,
+        nm_connecting_ssid,
     )
 }
 
@@ -619,44 +684,86 @@ pub(super) async fn setup_wifi_device_stream(
     proxy.receive_properties_changed().await.ok()
 }
 
-pub(super) async fn refresh_wifi(
-    system_conn: Option<&Connection>,
+pub(super) async fn setup_wifi_state_stream(
+    conn: &Connection,
+    device_path: &str,
+) -> Option<zbus::proxy::SignalStream<'static>> {
+    let path = OwnedObjectPath::try_from(device_path).ok()?;
+    zbus::Proxy::new(conn, NM_DEST, path, NM_DEVICE_IFACE)
+        .await
+        .ok()?
+        .receive_signal("StateChanged")
+        .await
+        .ok()
+}
+
+pub(super) fn handle_wifi_state_changed_signal(
+    msg: &zbus::Message,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
-    clear_scanning: bool,
-) {
-    let (mut next, wifi_dev_state) = match system_conn {
-        Some(conn) => fetch_wifi_state(conn).await,
-        None => (WifiState::default(), 0),
+    tracker: &mut WifiTracker,
+) -> bool {
+    let Ok((new_state, _old_state, reason)) = msg.body().deserialize::<(u32, u32, u32)>() else {
+        return false;
     };
+    if new_state == NM_DEVICE_STATE_FAILED {
+        tracker.last_failure_reason = Some(reason);
+    }
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
-        next.scanning = if clear_scanning || !next.available || !next.enabled {
-            false
-        } else {
-            snap.wifi.scanning
-        };
-        let mut connect_failed_err: Option<String> = None;
-        if let Some(target) = snap.wifi.connecting_ssid.clone() {
-            if !next.available
-                || !next.enabled
-                || next.active_ssid.as_deref() == Some(target.as_str())
-            {
-                next.connecting_ssid = None;
-                next.connecting_stage = None;
-            } else if next.connecting_stage.is_some() {
-                next.connecting_ssid = Some(target);
-            } else if wifi_dev_state == NM_DEVICE_STATE_FAILED {
-                next.connecting_ssid = None;
-                next.connecting_stage = None;
-                connect_failed_err = Some(format!("Failed to connect to \"{target}\""));
-            } else if snap.wifi.connecting_stage == Some(WifiConnectionStage::Connecting) {
-                next.connecting_ssid = Some(target);
-                next.connecting_stage = Some(WifiConnectionStage::Connecting);
-            } else {
-                next.connecting_ssid = None;
-                next.connecting_stage = None;
-            }
+        let mut changed = false;
+        if snap.wifi.device_state != new_state {
+            snap.wifi.device_state = new_state;
+            changed = true;
         }
+        let next_stage = if let Some(stage) = WifiConnectionStage::from_nm_device_state(new_state) {
+            Some(stage)
+        } else if snap.wifi.connecting_ssid.is_none() {
+            None
+        } else {
+            snap.wifi.connecting_stage
+        };
+        if snap.wifi.connecting_stage != next_stage {
+            snap.wifi.connecting_stage = next_stage;
+            changed = true;
+        }
+        changed
+    });
+    matches!(
+        new_state,
+        NM_DEVICE_STATE_ACTIVATED
+            | NM_DEVICE_STATE_FAILED
+            | crate::network::NM_DEVICE_STATE_DISCONNECTED
+            | crate::network::NM_DEVICE_STATE_UNAVAILABLE
+            | NM_DEVICE_STATE_UNMANAGED
+            | crate::network::NM_DEVICE_STATE_PREPARE
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_wifi_fetch_result(
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    mut tracker: Option<&mut WifiTracker>,
+    mut next: WifiState,
+    wifi_dev_state: u32,
+    nm_connecting_ssid: Option<String>,
+    clear_scanning: bool,
+    cmd_error: Option<String>,
+) -> Option<OwnedObjectPath> {
+    let mut broken_profile: Option<OwnedObjectPath> = None;
+    let connecting_elapsed = tracker
+        .as_deref()
+        .and_then(|t| t.connecting_started.map(|s| s.elapsed()));
+    let last_failure_reason = tracker.as_deref().and_then(|t| t.last_failure_reason);
+
+    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        next.scanning =
+            if clear_scanning || !next.available || !next.enabled || next.hardware_blocked {
+                false
+            } else {
+                snap.wifi.scanning
+            };
+
         next.busy_vpn = snap.wifi.busy_vpn.as_ref().and_then(|(key, op)| {
             if !next.nm_available {
                 return None;
@@ -670,15 +777,62 @@ pub(super) async fn refresh_wifi(
             };
             (!reached).then(|| (key.clone(), *op))
         });
-        next.last_error = if let Some(err) = connect_failed_err {
-            Some(err)
-        } else if (next.active_ssid.is_some() && next.active_ssid != snap.wifi.active_ssid)
-            || (next.available && next.enabled) != (snap.wifi.available && snap.wifi.enabled)
-        {
-            None
-        } else {
-            snap.wifi.last_error.clone()
+
+        let out = reconcile_wifi_connection_state(WifiReconcileInput {
+            prev_connecting_ssid: snap.wifi.connecting_ssid.as_deref(),
+            prev_connecting_stage: snap.wifi.connecting_stage,
+            connecting_elapsed,
+            next_available: next.available,
+            next_enabled: next.enabled,
+            next_hardware_blocked: next.hardware_blocked,
+            next_active_ssid: next.active_ssid.as_deref(),
+            nm_connecting_ssid: nm_connecting_ssid.as_deref(),
+            wifi_dev_state,
+            last_failure_reason,
+            cmd_error,
+        });
+
+        next.connecting_ssid = out.connecting_ssid;
+        next.connecting_stage = out.connecting_stage;
+        next.last_error = match out.error {
+            WifiErrorUpdate::Set(msg) => Some(msg),
+            WifiErrorUpdate::Clear => None,
+            WifiErrorUpdate::Keep => {
+                if (next.active_ssid.is_some() && next.active_ssid != snap.wifi.active_ssid)
+                    || (next.available && next.enabled && !next.hardware_blocked)
+                        != (snap.wifi.available && snap.wifi.enabled && !snap.wifi.hardware_blocked)
+                {
+                    None
+                } else {
+                    snap.wifi.last_error.clone()
+                }
+            }
         };
+
+        if let Some(t) = tracker.as_deref_mut() {
+            if let Some(failed_ssid) = out.auth_failed_ssid.as_deref() {
+                if t.newly_created_profile
+                    .as_ref()
+                    .is_some_and(|(s, _)| s == failed_ssid)
+                {
+                    if let Some((ssid_owned, profile_path)) = t.newly_created_profile.take() {
+                        next.saved_ssids.retain(|s| s != &ssid_owned);
+                        for ap in &mut next.access_points {
+                            if ap.ssid == ssid_owned {
+                                ap.saved = false;
+                            }
+                        }
+                        broken_profile = Some(profile_path);
+                    }
+                }
+            }
+            if out.clear_tracker {
+                t.connecting_started = None;
+                t.last_failure_reason = None;
+                t.newly_created_profile = None;
+            }
+        }
+
         if snap.wifi != next {
             snap.wifi = next;
             true
@@ -686,21 +840,62 @@ pub(super) async fn refresh_wifi(
             false
         }
     });
+
+    broken_profile
+}
+
+async fn delete_broken_profile(conn: Option<&Connection>, path: Option<OwnedObjectPath>) {
+    let (Some(conn), Some(path)) = (conn, path) else {
+        return;
+    };
+    if let Err(err) = conn
+        .call_method(Some(NM_DEST), path.as_str(), Some(NM_SETTINGS_CONN_IFACE), "Delete", &())
+        .await
+    {
+        log::debug!("networkmanager Delete broken profile {} failed: {err}", path.as_str());
+    }
+}
+
+pub(super) async fn refresh_wifi(
+    system_conn: Option<&Connection>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    tracker: &mut WifiTracker,
+    clear_scanning: bool,
+) {
+    let (next, wifi_dev_state, nm_connecting_ssid) = match system_conn {
+        Some(conn) => fetch_wifi_state(conn).await,
+        None => (WifiState::default(), 0, None),
+    };
+    let broken_profile = apply_wifi_fetch_result(
+        snapshot,
+        wakeup_write_fd,
+        Some(tracker),
+        next,
+        wifi_dev_state,
+        nm_connecting_ssid,
+        clear_scanning,
+        None,
+    );
+    delete_broken_profile(system_conn, broken_profile).await;
 }
 
 async fn add_and_activate_wifi(
     conn: &Connection,
     dev_path_str: &str,
+    ap_path: Option<&str>,
     ssid: &str,
     password: Option<&str>,
-) -> Option<String> {
-    let dev_path = match ObjectPath::try_from(dev_path_str) {
-        Ok(path) => path,
-        Err(err) => {
-            log::warn!("invalid Wi-Fi device path {dev_path_str:?}: {err}");
-            return Some(format!("Invalid Wi-Fi device path: {err}"));
-        }
-    };
+    security: WifiSecurity,
+) -> Result<OwnedObjectPath, String> {
+    let dev_path = ObjectPath::try_from(dev_path_str).map_err(|err| {
+        log::warn!("invalid Wi-Fi device path {dev_path_str:?}: {err}");
+        format!("Invalid Wi-Fi device path: {err}")
+    })?;
+    let specific_object = ap_path
+        .filter(|p| !p.is_empty())
+        .and_then(|p| ObjectPath::try_from(p).ok())
+        .unwrap_or_else(|| ObjectPath::from_static_str_unchecked("/"));
 
     let mut connection_section: HashMap<&str, Variant<'_>> = HashMap::new();
     connection_section.insert("id", Variant::from(ssid));
@@ -716,26 +911,33 @@ async fn add_and_activate_wifi(
 
     if let Some(psk) = password {
         let mut security_section: HashMap<&str, Variant<'_>> = HashMap::new();
-        security_section.insert("key-mgmt", Variant::from("wpa-psk"));
+        security_section
+            .insert("key-mgmt", Variant::from(security.nm_key_mgmt().unwrap_or("wpa-psk")));
         security_section.insert("psk", Variant::from(psk));
         settings.insert("802-11-wireless-security", security_section);
     }
 
-    if let Err(err) = conn
+    let reply = conn
         .call_method(
             Some(NM_DEST),
             NM_PATH,
             Some(NM_IFACE),
             "AddAndActivateConnection",
-            &(&settings, &dev_path, ObjectPath::from_static_str_unchecked("/")),
+            &(&settings, &dev_path, &specific_object),
         )
         .await
-    {
-        log::warn!("networkmanager AddAndActivateConnection for SSID {ssid:?} failed: {err}");
-        return Some(format!("Failed to connect to \"{ssid}\": {err}"));
-    }
+        .map_err(|err| {
+            log::warn!("networkmanager AddAndActivateConnection for SSID {ssid:?} failed: {err}");
+            format!("Failed to connect to \"{ssid}\": {err}")
+        })?;
 
-    None
+    let (conn_path, _active_path): (OwnedObjectPath, OwnedObjectPath) =
+        reply.body().deserialize().map_err(|err| {
+            log::warn!("networkmanager AddAndActivateConnection reply deserialize failed: {err}");
+            format!("Failed to connect to \"{ssid}\": {err}")
+        })?;
+
+    Ok(conn_path)
 }
 
 fn first_non_empty(primary: String, secondary: String, fallback: &str) -> String {
@@ -757,16 +959,17 @@ async fn refresh_after_nmcli(
     err_msg: Option<String>,
 ) {
     if let Some(conn) = conn_bg.as_ref() {
-        let (mut next, _) = fetch_wifi_state(conn).await;
-        next.last_error = err_msg;
-        update_snapshot(snapshot, wakeup_write_fd, |snap| {
-            if snap.wifi != next {
-                snap.wifi = next;
-                true
-            } else {
-                false
-            }
-        });
+        let (next, wifi_dev_state, nm_connecting_ssid) = fetch_wifi_state(conn).await;
+        apply_wifi_fetch_result(
+            snapshot,
+            wakeup_write_fd,
+            None,
+            next,
+            wifi_dev_state,
+            nm_connecting_ssid,
+            false,
+            err_msg,
+        );
     } else {
         let next_err = err_msg.or_else(|| Some("NetworkManager unavailable".to_string()));
         update_snapshot(snapshot, wakeup_write_fd, |snap| {
@@ -815,6 +1018,7 @@ pub(super) async fn handle_network_command(
     system_conn: Option<&Connection>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
+    tracker: &mut WifiTracker,
     cmd: NetworkCommand,
 ) {
     let mut cmd_error: Option<String> = None;
@@ -822,6 +1026,18 @@ pub(super) async fn handle_network_command(
     match cmd {
         NetworkCommand::Refresh => {}
         NetworkCommand::SetWifiEnabled(enabled) => {
+            if !enabled {
+                update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                    let changed =
+                        snap.wifi.connecting_ssid.is_some() || snap.wifi.connecting_stage.is_some();
+                    snap.wifi.connecting_ssid = None;
+                    snap.wifi.connecting_stage = None;
+                    changed
+                });
+                tracker.connecting_started = None;
+                tracker.last_failure_reason = None;
+                tracker.newly_created_profile = None;
+            }
             if let Some(conn) = system_conn {
                 match PropertiesProxy::builder(conn)
                     .destination(NM_DEST)
@@ -837,12 +1053,16 @@ pub(super) async fn handle_network_command(
                             log::warn!(
                                 "networkmanager set WirelessEnabled={enabled} failed: {err}"
                             );
+                            cmd_error = Some(format!("Failed to change Wi-Fi state: {err}"));
                         }
                     }
                     Err(err) => {
                         log::warn!("networkmanager properties proxy failed: {err}");
+                        cmd_error = Some(format!("Failed to change Wi-Fi state: {err}"));
                     }
                 }
+            } else {
+                cmd_error = Some("System D-Bus unavailable".to_string());
             }
         }
         NetworkCommand::Scan => {
@@ -884,29 +1104,20 @@ pub(super) async fn handle_network_command(
                 snap.wifi.last_error = None;
                 true
             });
-            let (device_path, is_open) = snapshot
-                .lock()
-                .map(|s| {
-                    (
-                        s.wifi.device_path.clone(),
-                        s.wifi
-                            .access_points
-                            .iter()
-                            .find(|ap| ap.ssid == ssid)
-                            .is_some_and(|ap| !ap.secured),
-                    )
-                })
-                .unwrap_or_else(|poisoned| {
-                    let s = poisoned.into_inner();
-                    (
-                        s.wifi.device_path.clone(),
-                        s.wifi
-                            .access_points
-                            .iter()
-                            .find(|ap| ap.ssid == ssid)
-                            .is_some_and(|ap| !ap.secured),
-                    )
-                });
+            tracker.connecting_started = Some(Instant::now());
+            tracker.last_failure_reason = None;
+            tracker.newly_created_profile = None;
+            let (device_path, ap_path, security) = {
+                let guard = snapshot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let ap = guard.wifi.access_points.iter().find(|ap| ap.ssid == ssid);
+                (
+                    guard.wifi.device_path.clone(),
+                    ap.map(|a| a.ap_path.clone()),
+                    ap.map(|a| a.security),
+                )
+            };
             if let (Some(conn), Some(dev_path_str)) = (system_conn, device_path.as_deref()) {
                 let matched_conn = list_saved_wifi_connections(conn)
                     .await
@@ -942,8 +1153,24 @@ pub(super) async fn handle_network_command(
                             cmd_error = Some(format!("Invalid Wi-Fi device path: {err}"));
                         }
                     }
-                } else if is_open {
-                    cmd_error = add_and_activate_wifi(conn, dev_path_str, &ssid, None).await;
+                } else if security == Some(WifiSecurity::Open) {
+                    if let Err(err) = add_and_activate_wifi(
+                        conn,
+                        dev_path_str,
+                        ap_path.as_deref(),
+                        &ssid,
+                        None,
+                        WifiSecurity::Open,
+                    )
+                    .await
+                    {
+                        cmd_error = Some(err);
+                    }
+                } else if security == Some(WifiSecurity::Enterprise) {
+                    cmd_error = Some(
+                        "Enterprise (802.1X) networks must be configured in NetworkManager"
+                            .to_string(),
+                    );
                 } else {
                     log::debug!("no saved NetworkManager connection found for SSID {ssid:?}");
                     cmd_error = Some(format!("No saved profile for \"{ssid}\""));
@@ -959,17 +1186,88 @@ pub(super) async fn handle_network_command(
                 snap.wifi.last_error = None;
                 true
             });
-            let device_path = snapshot
-                .lock()
-                .map(|s| s.wifi.device_path.clone())
-                .unwrap_or_else(|poisoned| poisoned.into_inner().wifi.device_path.clone());
+            tracker.connecting_started = Some(Instant::now());
+            tracker.last_failure_reason = None;
+            tracker.newly_created_profile = None;
+            let (device_path, ap_path, security) = {
+                let guard = snapshot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let ap = guard.wifi.access_points.iter().find(|ap| ap.ssid == ssid);
+                (
+                    guard.wifi.device_path.clone(),
+                    ap.map(|a| a.ap_path.clone()),
+                    ap.map(|a| a.security).unwrap_or(WifiSecurity::WpaPsk),
+                )
+            };
             if let (Some(conn), Some(dev_path_str)) = (system_conn, device_path.as_deref()) {
-                cmd_error = add_and_activate_wifi(conn, dev_path_str, &ssid, Some(&password)).await;
+                let stale_matches: Vec<OwnedObjectPath> = list_saved_wifi_connections(conn)
+                    .await
+                    .into_iter()
+                    .filter_map(|(path, s)| if s == ssid { Some(path) } else { None })
+                    .collect();
+                for conn_path in stale_matches {
+                    if let Err(err) = conn
+                        .call_method(
+                            Some(NM_DEST),
+                            conn_path.as_str(),
+                            Some(NM_SETTINGS_CONN_IFACE),
+                            "Delete",
+                            &(),
+                        )
+                        .await
+                    {
+                        log::debug!(
+                            "networkmanager Delete stale connection {} for SSID {ssid:?} failed: {err}",
+                            conn_path.as_str()
+                        );
+                    }
+                }
+                match add_and_activate_wifi(
+                    conn,
+                    dev_path_str,
+                    ap_path.as_deref(),
+                    &ssid,
+                    Some(&password),
+                    security,
+                )
+                .await
+                {
+                    Ok(conn_path) => {
+                        tracker.newly_created_profile = Some((ssid, conn_path));
+                    }
+                    Err(err) => {
+                        cmd_error = Some(err);
+                    }
+                }
             } else {
                 cmd_error = Some("Wi-Fi device unavailable".to_string());
             }
         }
         NetworkCommand::ForgetSsid(ssid) => {
+            let mut cleared_connecting = false;
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                if snap.wifi.connecting_ssid.as_deref() == Some(ssid.as_str()) {
+                    snap.wifi.connecting_ssid = None;
+                    snap.wifi.connecting_stage = None;
+                    cleared_connecting = true;
+                    true
+                } else {
+                    false
+                }
+            });
+            if cleared_connecting {
+                tracker.connecting_started = None;
+                tracker.last_failure_reason = None;
+                tracker.newly_created_profile = None;
+            }
+            if tracker
+                .newly_created_profile
+                .as_ref()
+                .is_some_and(|(s, _)| s == &ssid)
+            {
+                tracker.newly_created_profile = None;
+            }
             if let Some(conn) = system_conn {
                 let matches: Vec<OwnedObjectPath> = list_saved_wifi_connections(conn)
                     .await
@@ -998,12 +1296,17 @@ pub(super) async fn handle_network_command(
                 cmd_error = Some("System D-Bus unavailable".to_string());
             }
         }
-        NetworkCommand::Disconnect => {
+        NetworkCommand::Disconnect | NetworkCommand::CancelConnect => {
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                let changed =
+                    snap.wifi.connecting_ssid.is_some() || snap.wifi.connecting_stage.is_some();
                 snap.wifi.connecting_ssid = None;
                 snap.wifi.connecting_stage = None;
-                true
+                changed
             });
+            tracker.connecting_started = None;
+            tracker.last_failure_reason = None;
+            tracker.newly_created_profile = None;
             let device_path = snapshot
                 .lock()
                 .map(|s| s.wifi.device_path.clone())
@@ -1014,8 +1317,20 @@ pub(super) async fn handle_network_command(
                     .await
                 {
                     log::warn!("networkmanager Device.Disconnect on {dev_path} failed: {err}");
+                    cmd_error = Some(format!("Failed to disconnect Wi-Fi: {err}"));
                 }
             }
+        }
+        NetworkCommand::ClearError => {
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                if snap.wifi.last_error.is_some() {
+                    snap.wifi.last_error = None;
+                    true
+                } else {
+                    false
+                }
+            });
+            return;
         }
         NetworkCommand::ConnectVpn(conn_path) => {
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
@@ -1155,33 +1470,228 @@ pub(super) async fn handle_network_command(
         }
     }
 
-    let (mut next, _) = match system_conn {
+    let (next, wifi_dev_state, nm_connecting_ssid) = match system_conn {
         Some(conn) => fetch_wifi_state(conn).await,
-        None => (WifiState::default(), 0),
+        None => (WifiState::default(), 0, None),
     };
-    next.last_error = cmd_error;
-    update_snapshot(snapshot, wakeup_write_fd, |snap| {
-        if next.last_error.is_none() && next.available && next.enabled {
-            if let Some(target) = snap.wifi.connecting_ssid.clone() {
-                if next.active_ssid.as_deref() != Some(target.as_str()) {
-                    next.connecting_ssid = Some(target);
-                    next.connecting_stage = next
-                        .connecting_stage
-                        .or(Some(WifiConnectionStage::Connecting));
-                } else {
-                    next.connecting_ssid = None;
-                    next.connecting_stage = None;
-                }
-            }
-        } else {
-            next.connecting_ssid = None;
-            next.connecting_stage = None;
+    let broken_profile = apply_wifi_fetch_result(
+        snapshot,
+        wakeup_write_fd,
+        Some(tracker),
+        next,
+        wifi_dev_state,
+        nm_connecting_ssid,
+        true,
+        cmd_error,
+    );
+    delete_broken_profile(system_conn, broken_profile).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::network::{
+            NM_DEVICE_STATE_CONFIG, NM_DEVICE_STATE_DISCONNECTED, NM_DEVICE_STATE_IP_CONFIG,
+            NM_DEVICE_STATE_REASON_NONE, NM_DEVICE_STATE_REASON_NO_SECRETS,
+        },
+    };
+
+    #[test]
+    fn apply_wifi_fetch_result_preserves_busy_vpn_scanning_and_last_error() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.wifi.available = true;
+            snap.wifi.enabled = true;
+            snap.wifi.scanning = true;
+            snap.wifi.connecting_ssid = Some("TargetNet".to_string());
+            snap.wifi.connecting_stage = Some(WifiConnectionStage::Authenticating);
+            snap.wifi.last_error = Some("Previous error".to_string());
+            snap.wifi.busy_vpn = Some(("/vpn/1".to_string(), VpnBusyOp::Connecting));
         }
-        if snap.wifi != next {
-            snap.wifi = next;
-            true
-        } else {
-            false
+
+        let next = WifiState {
+            nm_available: true,
+            available: true,
+            enabled: true,
+            device_state: NM_DEVICE_STATE_IP_CONFIG,
+            vpns: vec![VpnConnection {
+                name: "WorkVPN".to_string(),
+                connection_path: "/vpn/1".to_string(),
+                active: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let broken = apply_wifi_fetch_result(
+            &snapshot,
+            None,
+            None,
+            next,
+            NM_DEVICE_STATE_IP_CONFIG,
+            Some("TargetNet".to_string()),
+            false,
+            None,
+        );
+        assert!(broken.is_none());
+
+        {
+            let snap = snapshot.lock().unwrap();
+            assert!(snap.wifi.scanning);
+            assert_eq!(snap.wifi.busy_vpn, Some(("/vpn/1".to_string(), VpnBusyOp::Connecting)));
+            assert_eq!(snap.wifi.last_error.as_deref(), Some("Previous error"));
+            assert_eq!(snap.wifi.connecting_ssid.as_deref(), Some("TargetNet"));
+            assert_eq!(snap.wifi.connecting_stage, Some(WifiConnectionStage::ObtainingIp));
         }
-    });
+
+        // Once VPN becomes active and clear_scanning is true, both clear while keeping error.
+        let next_vpn_active = WifiState {
+            nm_available: true,
+            available: true,
+            enabled: true,
+            device_state: NM_DEVICE_STATE_IP_CONFIG,
+            vpns: vec![VpnConnection {
+                name: "WorkVPN".to_string(),
+                connection_path: "/vpn/1".to_string(),
+                active: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        apply_wifi_fetch_result(
+            &snapshot,
+            None,
+            None,
+            next_vpn_active,
+            NM_DEVICE_STATE_IP_CONFIG,
+            Some("TargetNet".to_string()),
+            true,
+            None,
+        );
+        let snap = snapshot.lock().unwrap();
+        assert!(!snap.wifi.scanning);
+        assert_eq!(snap.wifi.busy_vpn, None);
+        assert_eq!(snap.wifi.last_error.as_deref(), Some("Previous error"));
+    }
+
+    #[test]
+    fn apply_wifi_fetch_result_returns_broken_profile_on_auth_failure() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.wifi.available = true;
+            snap.wifi.enabled = true;
+            snap.wifi.connecting_ssid = Some("CorpNet".to_string());
+            snap.wifi.connecting_stage = Some(WifiConnectionStage::Authenticating);
+        }
+
+        let profile_path =
+            OwnedObjectPath::try_from("/org/freedesktop/NetworkManager/Settings/42").unwrap();
+        let mut tracker = WifiTracker {
+            device_path: Some("/org/freedesktop/NetworkManager/Devices/2".to_string()),
+            connecting_started: Some(Instant::now()),
+            last_failure_reason: Some(NM_DEVICE_STATE_REASON_NO_SECRETS),
+            newly_created_profile: Some(("CorpNet".to_string(), profile_path.clone())),
+        };
+
+        let next = WifiState {
+            nm_available: true,
+            available: true,
+            enabled: true,
+            device_path: tracker.device_path.clone(),
+            device_state: NM_DEVICE_STATE_FAILED,
+            saved_ssids: vec!["CorpNet".to_string(), "Home".to_string()],
+            access_points: vec![WifiAccessPoint {
+                ssid: "CorpNet".to_string(),
+                strength: 80,
+                secured: true,
+                saved: true,
+                security: WifiSecurity::WpaPsk,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let broken = apply_wifi_fetch_result(
+            &snapshot,
+            None,
+            Some(&mut tracker),
+            next,
+            NM_DEVICE_STATE_FAILED,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(broken, Some(profile_path));
+        assert!(tracker.connecting_started.is_none());
+        assert!(tracker.last_failure_reason.is_none());
+        assert!(tracker.newly_created_profile.is_none());
+
+        let snap = snapshot.lock().unwrap();
+        assert_eq!(snap.wifi.connecting_ssid, None);
+        assert_eq!(snap.wifi.connecting_stage, None);
+        assert_eq!(
+            snap.wifi.last_error.as_deref(),
+            Some("Authentication failed for \"CorpNet\" (wrong password or rejected)")
+        );
+        assert_eq!(snap.wifi.saved_ssids, vec!["Home".to_string()]);
+        assert!(!snap.wifi.access_points[0].saved);
+    }
+
+    #[test]
+    fn handle_wifi_state_changed_signal_updates_stage_and_records_failure_reason() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.wifi.connecting_ssid = Some("CorpNet".to_string());
+            snap.wifi.connecting_stage = Some(WifiConnectionStage::Connecting);
+        }
+        let mut tracker = WifiTracker::default();
+
+        let ip_cfg_msg = zbus::Message::signal(
+            "/org/freedesktop/NetworkManager/Devices/2",
+            NM_DEVICE_IFACE,
+            "StateChanged",
+        )
+        .build(&(NM_DEVICE_STATE_IP_CONFIG, NM_DEVICE_STATE_CONFIG, NM_DEVICE_STATE_REASON_NONE))
+        .unwrap();
+        assert!(!handle_wifi_state_changed_signal(&ip_cfg_msg, &snapshot, None, &mut tracker));
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.wifi.device_state, NM_DEVICE_STATE_IP_CONFIG);
+            assert_eq!(snap.wifi.connecting_stage, Some(WifiConnectionStage::ObtainingIp));
+        }
+
+        // Transient DISCONNECTED while connecting_ssid is Some must not clobber connecting_stage.
+        let disc_msg = zbus::Message::signal(
+            "/org/freedesktop/NetworkManager/Devices/2",
+            NM_DEVICE_IFACE,
+            "StateChanged",
+        )
+        .build(&(
+            NM_DEVICE_STATE_DISCONNECTED,
+            NM_DEVICE_STATE_IP_CONFIG,
+            NM_DEVICE_STATE_REASON_NONE,
+        ))
+        .unwrap();
+        assert!(handle_wifi_state_changed_signal(&disc_msg, &snapshot, None, &mut tracker));
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.wifi.device_state, NM_DEVICE_STATE_DISCONNECTED);
+            assert_eq!(snap.wifi.connecting_stage, Some(WifiConnectionStage::ObtainingIp));
+        }
+
+        // FAILED records failure reason and triggers full refresh.
+        let fail_msg = zbus::Message::signal(
+            "/org/freedesktop/NetworkManager/Devices/2",
+            NM_DEVICE_IFACE,
+            "StateChanged",
+        )
+        .build(&(NM_DEVICE_STATE_FAILED, NM_DEVICE_STATE_CONFIG, NM_DEVICE_STATE_REASON_NO_SECRETS))
+        .unwrap();
+        assert!(handle_wifi_state_changed_signal(&fail_msg, &snapshot, None, &mut tracker));
+        assert_eq!(tracker.last_failure_reason, Some(NM_DEVICE_STATE_REASON_NO_SECRETS));
+    }
 }
