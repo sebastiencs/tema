@@ -6,7 +6,9 @@ use taffy::{
 };
 
 use crate::{
-    bluetooth::{format_passkey, BluetoothPairingKind, BluetoothPairingPrompt},
+    bluetooth::{
+        format_bluetooth_service_uuid, format_passkey, BluetoothPairingKind, BluetoothPairingPrompt,
+    },
     config::{Rgba, ThemeConfig, ThemePreset},
     network::VpnImportKind,
     render::RoundedRectStyle,
@@ -1953,7 +1955,7 @@ pub(super) fn build_wifi_password_modal(
     }
 }
 
-fn passkey_badge(theme: &ThemeConfig, code: u32, s: f32, border_w: f32) -> UiNode {
+fn passkey_badge(theme: &ThemeConfig, text: impl Into<String>, s: f32, border_w: f32) -> UiNode {
     UiNode {
         style: Style {
             display: Display::Flex,
@@ -1979,7 +1981,7 @@ fn passkey_badge(theme: &ThemeConfig, code: u32, s: f32, border_w: f32) -> UiNod
         )),
         hit_id: None,
         content: UiContent::Container(vec![mono_text_node(
-            format_passkey(code),
+            text.into(),
             theme,
             26.0 * s,
             true,
@@ -2010,7 +2012,7 @@ pub(super) fn build_bluetooth_pairing_modal(
 
     let footer_buttons = match prompt.kind {
         BluetoothPairingKind::ConfirmPasskey(code) => {
-            card_children.push(passkey_badge(theme, code, s, border_w));
+            card_children.push(passkey_badge(theme, format_passkey(code), s, border_w));
             card_children.push(text_node(
                 "Does this code match the device?",
                 theme,
@@ -2043,15 +2045,29 @@ pub(super) fn build_bluetooth_pairing_modal(
             );
             vec![cancel_btn, confirm_btn]
         }
-        BluetoothPairingKind::DisplayPasskey(code) => {
-            card_children.push(passkey_badge(theme, code, s, border_w));
-            card_children.push(text_node(
-                "Enter this code on the device",
-                theme,
-                12.0 * s,
-                false,
-                theme.secondary_text,
-            ));
+        BluetoothPairingKind::DisplayPasskey { .. } | BluetoothPairingKind::DisplayPinCode(_) => {
+            let (code_text, hint_text, entered_digits) = match &prompt.kind {
+                BluetoothPairingKind::DisplayPasskey { passkey, entered } => (
+                    format_passkey(*passkey),
+                    "Enter this code on the device",
+                    (*entered > 0).then(|| (*entered).min(6)),
+                ),
+                BluetoothPairingKind::DisplayPinCode(pin) => {
+                    (pin.clone(), "Enter this PIN on the device", None)
+                }
+                _ => unreachable!(),
+            };
+            card_children.push(passkey_badge(theme, code_text, s, border_w));
+            card_children.push(text_node(hint_text, theme, 12.0 * s, false, theme.secondary_text));
+            if let Some(count) = entered_digits {
+                card_children.push(text_node(
+                    format!("{count} of 6 digits entered"),
+                    theme,
+                    11.5 * s,
+                    false,
+                    theme.secondary_text,
+                ));
+            }
 
             let dismiss_btn = pill_button(
                 theme,
@@ -2116,9 +2132,15 @@ pub(super) fn build_bluetooth_pairing_modal(
             );
             vec![cancel_btn, pair_btn]
         }
-        BluetoothPairingKind::Authorize => {
+        BluetoothPairingKind::Authorize | BluetoothPairingKind::AuthorizeService { .. } => {
+            let prompt_text = match &prompt.kind {
+                BluetoothPairingKind::AuthorizeService { uuid } => {
+                    format!("Allow this device to use {}?", format_bluetooth_service_uuid(uuid))
+                }
+                _ => "Allow this device to pair and connect?".to_string(),
+            };
             card_children.push(text_node(
-                "Allow this device to pair and connect?",
+                prompt_text,
                 theme,
                 12.0 * s,
                 false,

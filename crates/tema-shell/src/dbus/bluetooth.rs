@@ -258,7 +258,45 @@ impl BluezAgent {
         }
     }
 
-    fn display_passkey(&self, device: ObjectPath<'_>, passkey: u32, _entered: u16) {
+    fn display_passkey(&self, device: ObjectPath<'_>, passkey: u32, entered: u16) {
+        let device_path = device.as_str().to_string();
+        let mut updated_in_place = false;
+        update_snapshot(&self.snapshot, self.wakeup_write_fd.as_deref(), |snap| {
+            if let Some(existing) = snap.bluetooth.pending_pairing.as_mut() {
+                if existing.device_path == device_path
+                    && matches!(
+                        existing.kind,
+                        BluetoothPairingKind::DisplayPasskey { passkey: p, .. } if p == passkey
+                    )
+                {
+                    updated_in_place = true;
+                    let next_kind = BluetoothPairingKind::DisplayPasskey { passkey, entered };
+                    let changed = existing.kind != next_kind;
+                    existing.kind = next_kind;
+                    return changed;
+                }
+            }
+            false
+        });
+        if !updated_in_place {
+            self.replies
+                .cancel_all(&self.snapshot, self.wakeup_write_fd.as_deref());
+            let request_id = self.replies.next_id();
+            let device_name = resolve_device_name(&self.snapshot, &device_path);
+            let prompt = BluetoothPairingPrompt {
+                request_id,
+                device_path,
+                device_name,
+                kind: BluetoothPairingKind::DisplayPasskey { passkey, entered },
+            };
+            update_snapshot(&self.snapshot, self.wakeup_write_fd.as_deref(), |snap| {
+                snap.bluetooth.pending_pairing = Some(prompt);
+                true
+            });
+        }
+    }
+
+    fn display_pin_code(&self, device: ObjectPath<'_>, pincode: &str) {
         self.replies
             .cancel_all(&self.snapshot, self.wakeup_write_fd.as_deref());
         let request_id = self.replies.next_id();
@@ -268,7 +306,7 @@ impl BluezAgent {
             request_id,
             device_path,
             device_name,
-            kind: BluetoothPairingKind::DisplayPasskey(passkey),
+            kind: BluetoothPairingKind::DisplayPinCode(pincode.to_string()),
         };
         update_snapshot(&self.snapshot, self.wakeup_write_fd.as_deref(), |snap| {
             snap.bluetooth.pending_pairing = Some(prompt);
@@ -285,9 +323,9 @@ impl BluezAgent {
     async fn authorize_service(
         &self,
         device: ObjectPath<'_>,
-        _uuid: &str,
+        uuid: &str,
     ) -> Result<(), BluezAgentError> {
-        self.prompt_user(device, BluetoothPairingKind::Authorize)
+        self.prompt_user(device, BluetoothPairingKind::AuthorizeService { uuid: uuid.to_string() })
             .await
             .map(|_| ())
     }
@@ -811,11 +849,14 @@ pub(super) async fn refresh_bluetooth(
         } else {
             match &snap.bluetooth.pending_pairing {
                 Some(p)
-                    if matches!(p.kind, BluetoothPairingKind::DisplayPasskey(_))
-                        && next
-                            .devices
-                            .iter()
-                            .any(|d| d.object_path == p.device_path && d.paired) =>
+                    if matches!(
+                        p.kind,
+                        BluetoothPairingKind::DisplayPasskey { .. }
+                            | BluetoothPairingKind::DisplayPinCode(_)
+                    ) && next
+                        .devices
+                        .iter()
+                        .any(|d| d.object_path == p.device_path && d.paired) =>
                 {
                     None
                 }
@@ -1931,5 +1972,63 @@ mod tests {
             HashMap::from([("Discovering", Variant::from(true))]),
         );
         assert!(!is_gaming_battery_bt_props_msg(&disc_msg));
+    }
+
+    #[test]
+    fn bluez_agent_display_passkey_updates_in_place_and_display_pin_code_sets_prompt() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let replies = PendingPairingReplies::new();
+        let agent = BluezAgent {
+            snapshot: Arc::clone(&snapshot),
+            wakeup_write_fd: None,
+            replies,
+        };
+        let dev = ObjectPath::try_from("/org/bluez/hci0/dev_AA_BB").unwrap();
+
+        agent.display_passkey(dev.as_ref(), 42, 0);
+        let first = snapshot
+            .lock()
+            .unwrap()
+            .bluetooth
+            .pending_pairing
+            .clone()
+            .expect("first display_passkey should set pending_pairing");
+        assert_eq!(first.kind, BluetoothPairingKind::DisplayPasskey { passkey: 42, entered: 0 });
+
+        // Keystroke update for same (device, passkey) preserves request_id.
+        agent.display_passkey(dev.as_ref(), 42, 3);
+        let updated = snapshot
+            .lock()
+            .unwrap()
+            .bluetooth
+            .pending_pairing
+            .clone()
+            .expect("updated display_passkey should keep pending_pairing");
+        assert_eq!(updated.request_id, first.request_id);
+        assert_eq!(updated.kind, BluetoothPairingKind::DisplayPasskey { passkey: 42, entered: 3 });
+
+        // Different passkey allocates a new request_id.
+        agent.display_passkey(dev.as_ref(), 99, 0);
+        let replaced = snapshot
+            .lock()
+            .unwrap()
+            .bluetooth
+            .pending_pairing
+            .clone()
+            .expect("different passkey should replace pending_pairing");
+        assert_ne!(replaced.request_id, first.request_id);
+        assert_eq!(replaced.kind, BluetoothPairingKind::DisplayPasskey { passkey: 99, entered: 0 });
+
+        // DisplayPinCode replaces pending_pairing with a new request_id.
+        agent.display_pin_code(dev.as_ref(), "1234");
+        let pin_prompt = snapshot
+            .lock()
+            .unwrap()
+            .bluetooth
+            .pending_pairing
+            .clone()
+            .expect("display_pin_code should set pending_pairing");
+        assert_ne!(pin_prompt.request_id, replaced.request_id);
+        assert_eq!(pin_prompt.kind, BluetoothPairingKind::DisplayPinCode("1234".to_string()));
     }
 }

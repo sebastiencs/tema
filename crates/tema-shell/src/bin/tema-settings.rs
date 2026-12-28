@@ -24,7 +24,7 @@ use tema_shell::{
     about::SystemAboutInfo,
     audio::{AudioBackend, AudioCommand, AudioState},
     autostart::{self, current_desktops, system_autostart_dirs, user_autostart_dir},
-    bluetooth::BluetoothCommand,
+    bluetooth::{BluetoothCommand, BluetoothPairingKind},
     config::{
         self, ConfigWatcher, GeoCoord, NotificationAppMode, NotificationAppRule, ShellConfig,
         TextRenderingMode, WallpaperMode,
@@ -2311,11 +2311,23 @@ fn handle_bluetooth_action(action: SettingsAction, dbus: &DbusRuntime, window: &
             window.view.close_modal();
         }
         SettingsAction::CancelBluetoothPairing(request_id) => {
+            let cancel_device = dbus.snapshot().bluetooth.pending_pairing.and_then(|p| {
+                (p.request_id == request_id
+                    && matches!(
+                        p.kind,
+                        BluetoothPairingKind::DisplayPasskey { .. }
+                            | BluetoothPairingKind::DisplayPinCode(_)
+                    ))
+                .then_some(p.device_path)
+            });
             dbus.send_bluetooth(BluetoothCommand::RespondPairing {
                 request_id,
                 accepted: false,
                 pin: None,
             });
+            if let Some(dev_path) = cancel_device {
+                dbus.send_bluetooth(BluetoothCommand::CancelOp(dev_path));
+            }
             window.view.close_modal();
         }
         _ => {}

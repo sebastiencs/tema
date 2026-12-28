@@ -1529,13 +1529,19 @@ impl SettingsView {
         &mut self,
         pending: Option<&BluetoothPairingPrompt>,
     ) -> bool {
-        match (pending, &self.modal) {
+        match (pending, &mut self.modal) {
             (Some(p), Some(SettingsModal::BluetoothPairing { prompt, .. }))
                 if prompt.request_id == p.request_id =>
             {
-                false
+                if *prompt != *p {
+                    *prompt = p.clone();
+                    self.layout_valid = false;
+                    true
+                } else {
+                    false
+                }
             }
-            (Some(p), _) => {
+            (Some(p), None) | (Some(p), Some(SettingsModal::BluetoothPairing { .. })) => {
                 self.close_dropdown();
                 self.modal = Some(SettingsModal::BluetoothPairing {
                     prompt: p.clone(),
@@ -1547,6 +1553,7 @@ impl SettingsView {
                 self.layout_valid = false;
                 true
             }
+            (Some(_), Some(_)) => false,
             (None, Some(SettingsModal::BluetoothPairing { .. })) => {
                 self.modal = None;
                 self.modal_scroll = 0.0;
@@ -1611,10 +1618,12 @@ impl SettingsView {
                 if is_enter {
                     let action = match prompt.kind {
                         BluetoothPairingKind::ConfirmPasskey(_)
-                        | BluetoothPairingKind::Authorize => {
+                        | BluetoothPairingKind::Authorize
+                        | BluetoothPairingKind::AuthorizeService { .. } => {
                             SettingsAction::ConfirmBluetoothPairing { request_id, pin: None }
                         }
-                        BluetoothPairingKind::DisplayPasskey(_) => {
+                        BluetoothPairingKind::DisplayPasskey { .. }
+                        | BluetoothPairingKind::DisplayPinCode(_) => {
                             SettingsAction::CancelBluetoothPairing(request_id)
                         }
                         BluetoothPairingKind::RequestPinCode => {
@@ -8040,7 +8049,7 @@ mod tests {
             request_id: 12,
             device_path: "/org/bluez/hci0/dev_AA".to_string(),
             device_name: "MX Keys".to_string(),
-            kind: BluetoothPairingKind::DisplayPasskey(7),
+            kind: BluetoothPairingKind::DisplayPasskey { passkey: 7, entered: 0 },
         };
         assert!(view.sync_bluetooth_pairing_modal(Some(&display_prompt)));
         assert_eq!(
@@ -8128,6 +8137,150 @@ mod tests {
                 pin: Some("0000".to_string()),
             })
         );
+    }
+
+    #[test]
+    fn sync_bluetooth_pairing_modal_updates_display_passkey_in_place_and_does_not_clobber_other_modals(
+    ) {
+        let mut view = SettingsView::new();
+        let config = ShellConfig::default();
+        let no_mods = KeyModifiers::default();
+
+        // 1. DisplayPasskey updates `entered` in place when request_id matches.
+        let initial = BluetoothPairingPrompt {
+            request_id: 21,
+            device_path: "/org/bluez/hci0/dev_AA".to_string(),
+            device_name: "MX Keys".to_string(),
+            kind: BluetoothPairingKind::DisplayPasskey { passkey: 123456, entered: 0 },
+        };
+        assert!(view.sync_bluetooth_pairing_modal(Some(&initial)));
+        assert!(!view.sync_bluetooth_pairing_modal(Some(&initial)));
+
+        let updated = BluetoothPairingPrompt {
+            kind: BluetoothPairingKind::DisplayPasskey { passkey: 123456, entered: 2 },
+            ..initial.clone()
+        };
+        assert!(view.sync_bluetooth_pairing_modal(Some(&updated)));
+        assert!(!view.sync_bluetooth_pairing_modal(Some(&updated)));
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::BluetoothPairing {
+                prompt: BluetoothPairingPrompt {
+                    request_id: 21,
+                    kind: BluetoothPairingKind::DisplayPasskey { passkey: 123456, entered: 2 },
+                    ..
+                },
+                ..
+            })
+        ));
+
+        let modal_tree = widgets::build_bluetooth_pairing_modal(
+            &config.theme,
+            &updated,
+            &TextInput::new(32),
+            None,
+            None,
+            920.0,
+            640.0,
+            1.0,
+            1.0,
+            &mut HashMap::new(),
+        );
+        let mut texts = Vec::new();
+        collect_texts(&modal_tree, &mut texts);
+        assert!(texts.iter().any(|t| t == "123456"), "missing passkey in {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "2 of 6 digits entered"),
+            "missing progress line in {texts:?}"
+        );
+
+        // 2. DisplayPinCode renders PIN and dismisses on Enter.
+        let pin_display = BluetoothPairingPrompt {
+            request_id: 22,
+            device_path: "/org/bluez/hci0/dev_BB".to_string(),
+            device_name: "Legacy Keyboard".to_string(),
+            kind: BluetoothPairingKind::DisplayPinCode("9876".to_string()),
+        };
+        assert!(view.sync_bluetooth_pairing_modal(Some(&pin_display)));
+        let pin_tree = widgets::build_bluetooth_pairing_modal(
+            &config.theme,
+            &pin_display,
+            &TextInput::new(32),
+            None,
+            None,
+            920.0,
+            640.0,
+            1.0,
+            1.0,
+            &mut HashMap::new(),
+        );
+        let mut pin_texts = Vec::new();
+        collect_texts(&pin_tree, &mut pin_texts);
+        assert!(pin_texts.iter().any(|t| t == "9876"), "missing PIN in {pin_texts:?}");
+        assert!(
+            pin_texts
+                .iter()
+                .any(|t| t == "Enter this PIN on the device"),
+            "missing PIN prompt in {pin_texts:?}"
+        );
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::CancelBluetoothPairing(22))
+        );
+
+        // 3. AuthorizeService renders readable service label and confirms on Enter.
+        let service_prompt = BluetoothPairingPrompt {
+            request_id: 23,
+            device_path: "/org/bluez/hci0/dev_CC".to_string(),
+            device_name: "WH-1000XM5".to_string(),
+            kind: BluetoothPairingKind::AuthorizeService {
+                uuid: "0000110b-0000-1000-8000-00805f9b34fb".to_string(),
+            },
+        };
+        assert!(view.sync_bluetooth_pairing_modal(Some(&service_prompt)));
+        let svc_tree = widgets::build_bluetooth_pairing_modal(
+            &config.theme,
+            &service_prompt,
+            &TextInput::new(32),
+            None,
+            None,
+            920.0,
+            640.0,
+            1.0,
+            1.0,
+            &mut HashMap::new(),
+        );
+        let mut svc_texts = Vec::new();
+        collect_texts(&svc_tree, &mut svc_texts);
+        assert!(
+            svc_texts
+                .iter()
+                .any(|t| t == "Allow this device to use Audio Sink (A2DP)?"),
+            "missing service prompt in {svc_texts:?}"
+        );
+        assert_eq!(
+            view.handle_key(xkbcommon::xkb::keysyms::KEY_Return, "\r", no_mods),
+            SettingsKeyOutcome::Action(SettingsAction::ConfirmBluetoothPairing {
+                request_id: 23,
+                pin: None,
+            })
+        );
+
+        // 4. Non-Bluetooth modal is never clobbered by a pending Bluetooth prompt.
+        view.open_wifi_password_modal("OfficeNet".to_string());
+        assert!(!view.sync_bluetooth_pairing_modal(Some(&service_prompt)));
+        assert!(matches!(view.modal(), Some(SettingsModal::WifiPassword { .. })));
+
+        // Closing the non-Bluetooth modal lets the next sync open BluetoothPairing.
+        view.close_modal();
+        assert!(view.sync_bluetooth_pairing_modal(Some(&service_prompt)));
+        assert!(matches!(
+            view.modal(),
+            Some(SettingsModal::BluetoothPairing {
+                prompt: BluetoothPairingPrompt { request_id: 23, .. },
+                ..
+            })
+        ));
     }
 
     #[test]

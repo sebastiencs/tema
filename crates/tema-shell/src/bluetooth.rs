@@ -26,10 +26,12 @@ pub const BLUEZ_AGENT_PATH: &str = "/org/tema/BluezAgent";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BluetoothPairingKind {
     ConfirmPasskey(u32),
-    DisplayPasskey(u32),
+    DisplayPasskey { passkey: u32, entered: u16 },
+    DisplayPinCode(String),
     RequestPinCode,
     RequestPasskey,
     Authorize,
+    AuthorizeService { uuid: String },
 }
 
 /// Active BlueZ `Agent1` pairing prompt awaiting user confirmation or input.
@@ -44,6 +46,26 @@ pub struct BluetoothPairingPrompt {
 /// Format a numeric BlueZ passkey as a zero-padded 6-digit string.
 pub fn format_passkey(passkey: u32) -> String {
     format!("{:06}", passkey % 1_000_000)
+}
+
+/// Map common Bluetooth SIG 16-bit/128-bit profile UUIDs to a human-readable label,
+/// falling back to the raw UUID string.
+pub fn format_bluetooth_service_uuid(uuid: &str) -> &str {
+    let lower = uuid.to_ascii_lowercase();
+    let code = lower
+        .strip_suffix("-0000-1000-8000-00805f9b34fb")
+        .unwrap_or(&lower);
+    match code {
+        "0000110b" => "Audio Sink (A2DP)",
+        "0000110a" => "Audio Source (A2DP)",
+        "0000111e" | "0000111f" => "Hands-Free Audio (HFP)",
+        "00001108" | "00001112" => "Headset Audio (HSP)",
+        "00001124" | "00001812" => "Human Interface Device (HID)",
+        "00001105" | "00001106" => "File Transfer (OBEX)",
+        "00001115" | "00001116" => "Network Access (PAN)",
+        "0000110e" | "0000110c" => "Remote Control (AVRCP)",
+        _ => uuid,
+    }
 }
 
 /// BlueZ `org.bluez.Adapter1.PowerState` normalized state.
@@ -291,5 +313,38 @@ mod tests {
         assert!(BluetoothPowerState::Enabling.is_transitioning());
         assert!(BluetoothPowerState::Disabling.is_transitioning());
         assert!(!BluetoothPowerState::On.is_transitioning());
+    }
+
+    #[test]
+    fn format_bluetooth_service_uuid_maps_known_profiles_and_fallback() {
+        assert_eq!(
+            format_bluetooth_service_uuid("0000110b-0000-1000-8000-00805f9b34fb"),
+            "Audio Sink (A2DP)"
+        );
+        assert_eq!(
+            format_bluetooth_service_uuid("0000110A-0000-1000-8000-00805f9b34fb"),
+            "Audio Source (A2DP)"
+        );
+        assert_eq!(format_bluetooth_service_uuid("0000111e"), "Hands-Free Audio (HFP)");
+        assert_eq!(
+            format_bluetooth_service_uuid("0000111f-0000-1000-8000-00805f9b34fb"),
+            "Hands-Free Audio (HFP)"
+        );
+        assert_eq!(format_bluetooth_service_uuid("00001108"), "Headset Audio (HSP)");
+        assert_eq!(format_bluetooth_service_uuid("00001112"), "Headset Audio (HSP)");
+        assert_eq!(
+            format_bluetooth_service_uuid("00001124-0000-1000-8000-00805f9b34fb"),
+            "Human Interface Device (HID)"
+        );
+        assert_eq!(format_bluetooth_service_uuid("00001812"), "Human Interface Device (HID)");
+        assert_eq!(format_bluetooth_service_uuid("00001105"), "File Transfer (OBEX)");
+        assert_eq!(format_bluetooth_service_uuid("00001106"), "File Transfer (OBEX)");
+        assert_eq!(format_bluetooth_service_uuid("00001115"), "Network Access (PAN)");
+        assert_eq!(format_bluetooth_service_uuid("00001116"), "Network Access (PAN)");
+        assert_eq!(format_bluetooth_service_uuid("0000110e"), "Remote Control (AVRCP)");
+        assert_eq!(format_bluetooth_service_uuid("0000110c"), "Remote Control (AVRCP)");
+
+        let custom = "12345678-1234-5678-9abc-def012345678";
+        assert_eq!(format_bluetooth_service_uuid(custom), custom);
     }
 }
