@@ -598,10 +598,18 @@ fn build_desktop_argv(
     Ok(argv)
 }
 
+fn activation_env(token: Option<&str>) -> Vec<(&'static str, &str)> {
+    match token.filter(|t| !t.is_empty()) {
+        Some(t) => vec![("XDG_ACTIVATION_TOKEN", t), ("DESKTOP_STARTUP_ID", t)],
+        None => Vec::new(),
+    }
+}
+
 pub fn spawn_desktop_entry(
     entry: &DesktopEntry,
     action_exec: Option<&str>,
     terminal_cmd: Option<&str>,
+    activation_token: Option<&str>,
 ) -> Result<(), String> {
     let argv = build_desktop_argv(entry, action_exec, terminal_cmd)?;
     let (program, args) = argv
@@ -609,20 +617,22 @@ pub fn spawn_desktop_entry(
         .ok_or("empty desktop entry Exec command")?;
 
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let child = crate::app_scope::spawn_scoped_command(
+    let env = activation_env(activation_token);
+    let child = crate::app_scope::spawn_scoped_command_with_env(
         program,
         &os_args,
         &entry.id,
         Some(&entry.name),
         entry.working_dir.as_deref(),
         false,
+        &env,
     )
     .map_err(|err| format!("failed to spawn {program}: {err}"))?;
     reap_child_detached(child);
     Ok(())
 }
 
-pub fn spawn_shell_command(command: &str) -> Result<(), String> {
+pub fn spawn_shell_command(command: &str, activation_token: Option<&str>) -> Result<(), String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err("empty shell command".to_string());
@@ -630,13 +640,15 @@ pub fn spawn_shell_command(command: &str) -> Result<(), String> {
 
     let app_id = trimmed.split_whitespace().next().unwrap_or("shell");
     let args = [OsString::from("-c"), OsString::from(trimmed)];
-    let child = crate::app_scope::spawn_scoped_command(
+    let env = activation_env(activation_token);
+    let child = crate::app_scope::spawn_scoped_command_with_env(
         "/bin/sh",
         &args,
         app_id,
         Some(trimmed),
         None,
         false,
+        &env,
     )
     .map_err(|err| format!("failed to spawn shell command: {err}"))?;
     reap_child_detached(child);
@@ -964,7 +976,17 @@ Name=Broken Without Exec
 
         entry.exec = "%U".to_string();
         assert!(build_desktop_argv(&entry, None, Some("ghostty -e")).is_err());
-        assert!(spawn_shell_command("   ").is_err());
+        assert!(spawn_shell_command("   ", None).is_err());
+    }
+
+    #[test]
+    fn activation_env_sets_token_and_startup_id_for_non_empty_token() {
+        assert_eq!(
+            activation_env(Some("tok")),
+            vec![("XDG_ACTIVATION_TOKEN", "tok"), ("DESKTOP_STARTUP_ID", "tok"),]
+        );
+        assert!(activation_env(None).is_empty());
+        assert!(activation_env(Some("")).is_empty());
     }
 
     #[test]

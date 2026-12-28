@@ -97,12 +97,20 @@ pub fn build_scoped_command(
     cmd
 }
 
-fn configure_command(cmd: &mut Command, working_dir: Option<&Path>, use_setsid: bool) {
+fn configure_command(
+    cmd: &mut Command,
+    working_dir: Option<&Path>,
+    use_setsid: bool,
+    extra_env: &[(&str, &str)],
+) {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Some(dir) = working_dir.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
+    }
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
     }
     if use_setsid {
         // SAFETY: `setsid()` is async-signal-safe and called in the forked child
@@ -132,10 +140,25 @@ pub fn spawn_scoped_command(
     working_dir: Option<&Path>,
     use_setsid: bool,
 ) -> io::Result<Child> {
+    spawn_scoped_command_with_env(program, args, app_id, description, working_dir, use_setsid, &[])
+}
+
+/// Spawn `program` + `args` detached, with optional extra environment variables,
+/// inside a transient `app.slice` scope when `systemd_user_session_available()`
+/// is `true`. Falls back to direct spawn on `ErrorKind::NotFound`.
+pub fn spawn_scoped_command_with_env(
+    program: impl AsRef<OsStr>,
+    args: &[OsString],
+    app_id: &str,
+    description: Option<&str>,
+    working_dir: Option<&Path>,
+    use_setsid: bool,
+    extra_env: &[(&str, &str)],
+) -> io::Result<Child> {
     let program = program.as_ref();
     if systemd_user_session_available() {
         let mut cmd = build_scoped_command(program, args, app_id, description, true);
-        configure_command(&mut cmd, working_dir, use_setsid);
+        configure_command(&mut cmd, working_dir, use_setsid, extra_env);
         match cmd.spawn() {
             Ok(child) => return Ok(child),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -144,7 +167,7 @@ pub fn spawn_scoped_command(
     }
 
     let mut cmd = build_scoped_command(program, args, app_id, description, false);
-    configure_command(&mut cmd, working_dir, use_setsid);
+    configure_command(&mut cmd, working_dir, use_setsid, extra_env);
     cmd.spawn()
 }
 
@@ -233,5 +256,27 @@ mod tests {
         assert_eq!(cmd.get_program(), OsStr::new("firefox"));
         let collected: Vec<&OsStr> = cmd.get_args().collect();
         assert_eq!(collected, &[OsStr::new("--new-window"), OsStr::new("about:blank")]);
+    }
+
+    #[test]
+    fn configure_command_applies_extra_env_on_scoped_and_direct_paths() {
+        let extra_env = [("XDG_ACTIVATION_TOKEN", "tok-abc"), ("DESKTOP_STARTUP_ID", "tok-abc")];
+        for use_systemd in [true, false] {
+            let mut cmd = build_scoped_command(
+                OsStr::new("firefox"),
+                &[],
+                "org.mozilla.firefox.desktop",
+                Some("Firefox"),
+                use_systemd,
+            );
+            configure_command(&mut cmd, None, false, &extra_env);
+            let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+            assert!(
+                envs.contains(&(OsStr::new("XDG_ACTIVATION_TOKEN"), Some(OsStr::new("tok-abc")),))
+            );
+            assert!(
+                envs.contains(&(OsStr::new("DESKTOP_STARTUP_ID"), Some(OsStr::new("tok-abc")),))
+            );
+        }
     }
 }
