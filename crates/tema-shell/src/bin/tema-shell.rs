@@ -111,15 +111,15 @@ use tema_shell::{
         PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData,
         RecordingOverlayOptions, ScreenshotCountdownView, ScreenshotFeedbackAction,
         ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData, ToastAction,
-        TrayMenuAction, TrayMenuHeader, TrayMenuIconSource, TrayMenuView, WallpaperRenderer,
-        WindowInspectTarget, WindowInspectorAction, WindowInspectorView, WindowPickTarget,
-        WindowSwitcherAction, WindowSwitcherView, WorkspacePreviewView, ANR_BADGE_LOGICAL_H,
-        ANR_BADGE_LOGICAL_W, ANR_LOGICAL_H, ANR_LOGICAL_W, AUDIO_POPUP_LOGICAL_W, BENTO_LOGICAL_H,
-        BENTO_LOGICAL_W, CC_LOGICAL_W, CLIPBOARD_LOGICAL_H, CLIPBOARD_LOGICAL_W,
-        COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN, EMOJI_LOGICAL_H,
-        EMOJI_LOGICAL_W, LUKS_LOGICAL_H, LUKS_LOGICAL_W, MEDIA_LOGICAL_W, OSD_LOGICAL_H,
-        OSD_LOGICAL_W, PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W,
-        TRAY_MENU_SHADOW_PAD_LOGICAL,
+        TrayMenuAction, TrayMenuHeader, TrayMenuIconSlot, TrayMenuIconSource, TrayMenuMode,
+        TrayMenuView, WallpaperRenderer, WindowInspectTarget, WindowInspectorAction,
+        WindowInspectorView, WindowPickTarget, WindowSwitcherAction, WindowSwitcherView,
+        WorkspacePreviewView, ANR_BADGE_LOGICAL_H, ANR_BADGE_LOGICAL_W, ANR_LOGICAL_H,
+        ANR_LOGICAL_W, AUDIO_POPUP_LOGICAL_W, BENTO_LOGICAL_H, BENTO_LOGICAL_W, CC_LOGICAL_W,
+        CLIPBOARD_LOGICAL_H, CLIPBOARD_LOGICAL_W, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W,
+        COUNTDOWN_TOP_MARGIN, EMOJI_LOGICAL_H, EMOJI_LOGICAL_W, LUKS_LOGICAL_H, LUKS_LOGICAL_W,
+        MEDIA_LOGICAL_W, OSD_LOGICAL_H, OSD_LOGICAL_W, PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H,
+        POLKIT_LOGICAL_W, TRAY_MENU_SHADOW_PAD_LOGICAL,
     },
     wayland::{
         client::{
@@ -643,6 +643,17 @@ impl TrayMenuIconCache {
     }
 }
 
+struct TrayMenuFlyout {
+    parent_item_id: i32,
+    host: OverlaySurfaceHost,
+    logical_size: (u32, u32),
+    /// Visual card top-left `(card_x, card_y)` in usable output logical coordinates
+    /// (origin at top-left of usable area excluding bar).
+    card_origin: (i32, i32),
+    view: TrayMenuView,
+    items: Vec<MenuItem>,
+}
+
 struct TrayMenuSurface {
     output_id: u32,
     output_name: Option<String>,
@@ -655,8 +666,10 @@ struct TrayMenuSurface {
     output_h: u32,
     host: OverlaySurfaceHost,
     logical_size: (u32, u32),
+    card_origin: (i32, i32),
     view: TrayMenuView,
     items: Vec<MenuItem>,
+    flyouts: Vec<TrayMenuFlyout>,
     header_icon_name: String,
     header_icon_pixmap: Option<(u32, u32, Vec<u8>)>,
     icon_theme_path: Option<String>,
@@ -3848,7 +3861,24 @@ fn request_close_monitor(
     )
 }
 
+fn cleanup_tray_menu_flyouts(
+    menu: &mut TrayMenuSurface,
+    from_idx: usize,
+    client: &mut WaylandClient,
+) {
+    let start = from_idx.min(menu.flyouts.len());
+    for mut flyout in menu.flyouts.drain(start..) {
+        flyout.host.destroy(client);
+    }
+    if start == 0 {
+        menu.view.set_active_submenu(None);
+    } else if let Some(parent) = menu.flyouts.get_mut(start - 1) {
+        parent.view.set_active_submenu(None);
+    }
+}
+
 fn cleanup_tray_menu(menu: &mut TrayMenuSurface, client: &mut WaylandClient) {
+    cleanup_tray_menu_flyouts(menu, 0, client);
     menu.host.destroy(client);
 }
 
@@ -3960,6 +3990,7 @@ fn request_close_tray_menu(
         dbus.send_tray(TrayCommand::CloseMenu);
     }
     menu.closing = true;
+    cleanup_tray_menu_flyouts(menu, 0, client);
     menu.view.set_open(false, config.animations.style, now);
     if menu.view.is_fully_closed() {
         close_tray_menu_popup(
@@ -12492,6 +12523,39 @@ fn apply_tray_menu_input_region(menu: &TrayMenuSurface, client: &mut WaylandClie
     client.set_input_region(menu.host.surface_id(), &[tray_menu_input_rect(menu.logical_size)]);
 }
 
+fn draw_tray_menu_body_icons(
+    renderer: &mut GlesRenderer,
+    slots: &[TrayMenuIconSlot],
+    body_clip: Option<RectF>,
+    icon_cache: &mut TrayMenuIconCache,
+    icon_theme_path: Option<&str>,
+    icon_px: u32,
+    tint: Rgba,
+) {
+    if slots
+        .iter()
+        .any(|s| !matches!(s.source, TrayMenuIconSource::Header))
+    {
+        renderer.set_clip(body_clip);
+        for slot in slots {
+            let tex = match &slot.source {
+                TrayMenuIconSource::Header => None,
+                TrayMenuIconSource::IconName(name) => icon_cache.get_name_texture(
+                    renderer,
+                    name,
+                    icon_px,
+                    icon_theme_path.map(Path::new),
+                ),
+                TrayMenuIconSource::IconData(bytes) => icon_cache.get_data_texture(renderer, bytes),
+            };
+            if let Some(tex) = tex {
+                renderer.draw_texture(slot.rect, 0.0, &tex, tint);
+            }
+        }
+        renderer.set_clip(None);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn present_tray_menu(
     client: &mut WaylandClient,
@@ -12545,30 +12609,67 @@ fn present_tray_menu(
                     }
                 }
             }
-            if slots
-                .iter()
-                .any(|s| !matches!(s.source, TrayMenuIconSource::Header))
-            {
-                renderer.set_clip(body_clip);
-                for slot in &slots {
-                    let tex = match &slot.source {
-                        TrayMenuIconSource::Header => None,
-                        TrayMenuIconSource::IconName(name) => icon_cache.get_name_texture(
-                            renderer,
-                            name,
-                            icon_px,
-                            icon_theme_path.map(Path::new),
-                        ),
-                        TrayMenuIconSource::IconData(bytes) => {
-                            icon_cache.get_data_texture(renderer, bytes)
-                        }
-                    };
-                    if let Some(tex) = tex {
-                        renderer.draw_texture(slot.rect, 0.0, &tex, tint);
-                    }
-                }
-                renderer.set_clip(None);
-            }
+            draw_tray_menu_body_icons(
+                renderer,
+                &slots,
+                body_clip,
+                icon_cache,
+                icon_theme_path,
+                icon_px,
+                tint,
+            );
+        },
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_tray_menu_flyout(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    flyout: &mut TrayMenuFlyout,
+    icon_cache: &mut TrayMenuIconCache,
+    icon_theme_path: Option<&str>,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+    request_frame: bool,
+) -> Result<(), String> {
+    let view = &mut flyout.view;
+    let items = &flyout.items;
+    let _ = flyout.host.present(
+        client,
+        gpu.map(GpuState::overlay_parts),
+        serial,
+        logical_w,
+        logical_h,
+        request_frame,
+        config.theme.surface,
+        |renderer, text, scale, phys_w, phys_h| {
+            view.build_and_render(
+                config,
+                items,
+                phys_w as f32,
+                phys_h as f32,
+                scale,
+                renderer,
+                text,
+            );
+            let alpha = (view.open_progress() * 255.0).round().clamp(0.0, 255.0) as u8;
+            let tint = Rgba::new(255, 255, 255, alpha);
+            let icon_px = (16.0 * scale.max(0.5)).round().clamp(16.0, 64.0) as u32;
+            let slots = view.icon_slots().to_vec();
+            let body_clip = view.body_rect_phys();
+            draw_tray_menu_body_icons(
+                renderer,
+                &slots,
+                body_clip,
+                icon_cache,
+                icon_theme_path,
+                icon_px,
+                tint,
+            );
         },
     )?;
     Ok(())
@@ -12613,6 +12714,69 @@ fn apply_tray_menu_margins(menu: &TrayMenuSurface, client: &mut WaylandClient) {
         bottom_margin,
         left_margin,
     );
+}
+
+fn tray_menu_root_card_origin(
+    bar_position: BarPosition,
+    bar_width: u32,
+    usable_h: u32,
+    slot_center_x: f32,
+    popup_size: (u32, u32),
+) -> (i32, i32) {
+    let pad = TRAY_MENU_SHADOW_PAD_LOGICAL as i32;
+    let (_, top_m, bottom_m, left_m) =
+        tray_menu_margins(bar_position, 0, bar_width, slot_center_x, popup_size.0);
+    let card_x = left_m + pad;
+    let card_h = popup_size
+        .1
+        .saturating_sub(2 * TRAY_MENU_SHADOW_PAD_LOGICAL) as i32;
+    let card_y = match bar_position {
+        BarPosition::Top => top_m + pad,
+        BarPosition::Bottom => (usable_h as i32 - (bottom_m + pad) - card_h).max(0),
+    };
+    (card_x, card_y)
+}
+
+fn tray_menu_flyout_placement(
+    parent_card_origin: (i32, i32),
+    parent_card_w: u32,
+    parent_row_rect: RectF,
+    flyout_size: (u32, u32),
+    output_w: u32,
+    usable_h: u32,
+) -> ((i32, i32), Anchor, i32, i32, i32) {
+    let pad = TRAY_MENU_SHADOW_PAD_LOGICAL as i32;
+    let card_w = flyout_size
+        .0
+        .saturating_sub(2 * TRAY_MENU_SHADOW_PAD_LOGICAL)
+        .max(1) as i32;
+    let card_h = flyout_size
+        .1
+        .saturating_sub(2 * TRAY_MENU_SHADOW_PAD_LOGICAL)
+        .max(1) as i32;
+    let edge_pad = 8i32;
+    let right_x = parent_card_origin.0 + parent_card_w as i32 - 2;
+    let card_x = if right_x + card_w <= output_w as i32 - edge_pad {
+        right_x
+    } else {
+        (parent_card_origin.0 - card_w + 2).max(edge_pad)
+    };
+    let desired_y = parent_card_origin.1 + parent_row_rect.y.round() as i32 - 6;
+    let max_y = (usable_h as i32 - card_h - edge_pad).max(edge_pad);
+    let card_y = desired_y.clamp(edge_pad, max_y);
+    ((card_x, card_y), Anchor::LEFT | Anchor::TOP, card_y - pad, 0, card_x - pad)
+}
+
+fn find_menu_item_children(items: &[MenuItem], target_id: i32) -> Option<Vec<MenuItem>> {
+    for item in items {
+        if item.id == target_id {
+            return Some(item.children.clone());
+        }
+        if let Some(children) = find_menu_item_children(&item.children, target_id) {
+            return Some(children);
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12694,8 +12858,10 @@ fn sync_open_tray_menu(
 
     if let Some(menu) = tray_menu_popup.as_mut() {
         if menu.bus_name == open_menu.bus_name && menu.menu_path == open_menu.menu_path {
-            menu.closing = false;
-            menu.view.set_open(true, config.animations.style, now);
+            if menu.closing {
+                menu.closing = false;
+                menu.view.set_open(true, config.animations.style, now);
+            }
             menu.items = open_menu.items;
             let max_card_h = max_tray_menu_card_height(menu.output_h, menu.bar_height);
             menu.view.set_max_height(Some(max_card_h));
@@ -12706,8 +12872,16 @@ fn sync_open_tray_menu(
                 header.as_ref(),
                 Some(max_card_h),
             );
+            let usable_h = menu.output_h.saturating_sub(menu.bar_height);
             if menu.logical_size != (popup_w, popup_h) {
                 menu.logical_size = (popup_w, popup_h);
+                menu.card_origin = tray_menu_root_card_origin(
+                    menu.bar_position,
+                    menu.bar_width,
+                    usable_h,
+                    menu.slot_center_x,
+                    (popup_w, popup_h),
+                );
                 client.set_layer_size(menu.host.ids.layer_surface_id, popup_w, popup_h);
                 if menu.host.configured.is_some() {
                     menu.host.configured = Some((popup_w, popup_h));
@@ -12726,6 +12900,92 @@ fn sync_open_tray_menu(
                     h,
                     menu.view.has_active_animations(),
                 )?;
+            }
+            let mut idx = 0;
+            while idx < menu.flyouts.len() {
+                let parent_item_id = menu.flyouts[idx].parent_item_id;
+                let (updated_children, parent_origin, parent_card_w, row_rect) = if idx == 0 {
+                    (
+                        find_menu_item_children(&menu.items, parent_item_id),
+                        menu.card_origin,
+                        menu.logical_size
+                            .0
+                            .saturating_sub(2 * TRAY_MENU_SHADOW_PAD_LOGICAL),
+                        menu.view.row_rect_logical(parent_item_id),
+                    )
+                } else {
+                    let parent = &menu.flyouts[idx - 1];
+                    (
+                        find_menu_item_children(&parent.items, parent_item_id),
+                        parent.card_origin,
+                        parent
+                            .logical_size
+                            .0
+                            .saturating_sub(2 * TRAY_MENU_SHADOW_PAD_LOGICAL),
+                        parent.view.row_rect_logical(parent_item_id),
+                    )
+                };
+                let (Some(updated_children), Some(row_rect)) = (updated_children, row_rect) else {
+                    cleanup_tray_menu_flyouts(menu, idx, client);
+                    break;
+                };
+                let icon_theme_path = menu.icon_theme_path.clone();
+                let bar_width = menu.bar_width;
+                let (flyout_w, flyout_h) = TrayMenuView::preferred_size_with_options(
+                    &updated_children,
+                    TrayMenuMode::SingleLevel,
+                    None,
+                    Some(max_card_h),
+                );
+                let (new_origin, _, top_m, bottom_m, left_m) = tray_menu_flyout_placement(
+                    parent_origin,
+                    parent_card_w,
+                    row_rect,
+                    (flyout_w, flyout_h),
+                    bar_width,
+                    usable_h,
+                );
+                let flyout = &mut menu.flyouts[idx];
+                flyout.items = updated_children;
+                flyout.view.set_max_height(Some(max_card_h));
+                let size_changed = flyout.logical_size != (flyout_w, flyout_h);
+                let origin_changed = flyout.card_origin != new_origin;
+                if size_changed {
+                    flyout.logical_size = (flyout_w, flyout_h);
+                    client.set_layer_size(flyout.host.ids.layer_surface_id, flyout_w, flyout_h);
+                    if flyout.host.configured.is_some() {
+                        flyout.host.configured = Some((flyout_w, flyout_h));
+                    }
+                    client.set_input_region(
+                        flyout.host.surface_id(),
+                        &[tray_menu_input_rect((flyout_w, flyout_h))],
+                    );
+                }
+                flyout.card_origin = new_origin;
+                if origin_changed || size_changed {
+                    client.set_layer_margins(
+                        flyout.host.ids.layer_surface_id,
+                        top_m,
+                        0,
+                        bottom_m,
+                        left_m,
+                    );
+                }
+                if let Some((w, h)) = flyout.host.configured {
+                    present_tray_menu_flyout(
+                        client,
+                        gpu.as_deref_mut(),
+                        flyout,
+                        &mut menu.icon_cache,
+                        icon_theme_path.as_deref(),
+                        config,
+                        None,
+                        w,
+                        h,
+                        flyout.view.has_active_animations(),
+                    )?;
+                }
+                idx += 1;
             }
             return Ok(());
         }
@@ -12833,6 +13093,7 @@ fn sync_open_tray_menu(
 
     let max_card_h = max_tray_menu_card_height(anchor.output_h, anchor.bar_height);
     let mut view = TrayMenuView::new();
+    view.set_mode(TrayMenuMode::SingleLevel);
     view.set_max_height(Some(max_card_h));
     view.set_header(header.clone());
     view.set_open(true, config.animations.style, now);
@@ -12842,6 +13103,14 @@ fn sync_open_tray_menu(
         view.mode(),
         header.as_ref(),
         Some(max_card_h),
+    );
+    let usable_h = anchor.output_h.saturating_sub(anchor.bar_height);
+    let card_origin = tray_menu_root_card_origin(
+        anchor.bar_position,
+        anchor.bar_width,
+        usable_h,
+        anchor.slot_center_x,
+        (popup_w, popup_h),
     );
     let (anchor_flags, top_margin, bottom_margin, left_margin) = tray_menu_margins(
         anchor.bar_position,
@@ -12904,8 +13173,10 @@ fn sync_open_tray_menu(
         output_h: anchor.output_h,
         host: OverlaySurfaceHost::new(ids, scale_120),
         logical_size: (popup_w, popup_h),
+        card_origin,
         view,
         items: open_menu.items,
+        flyouts: Vec::new(),
         header_icon_name: tray_item.map(|t| t.icon_name.clone()).unwrap_or_default(),
         header_icon_pixmap: tray_item.and_then(|t| t.icon_pixmap.clone()),
         icon_theme_path: tray_item.and_then(|t| t.icon_theme_path.clone()),
@@ -13089,6 +13360,14 @@ fn reload_config(
                     );
                 } else {
                     menu.bar_height = bar_cfg.height;
+                    let usable_h = menu.output_h.saturating_sub(menu.bar_height);
+                    menu.card_origin = tray_menu_root_card_origin(
+                        menu.bar_position,
+                        menu.bar_width,
+                        usable_h,
+                        menu.slot_center_x,
+                        menu.logical_size,
+                    );
                     apply_tray_menu_margins(menu, client);
                     if let Some((w, h)) = menu.host.configured {
                         present_tray_menu(
@@ -13101,6 +13380,23 @@ fn reload_config(
                             h,
                             menu.view.has_active_animations(),
                         )?;
+                    }
+                    let icon_theme_path = menu.icon_theme_path.clone();
+                    for flyout in &mut menu.flyouts {
+                        if let Some((w, h)) = flyout.host.configured {
+                            present_tray_menu_flyout(
+                                client,
+                                gpu.as_deref_mut(),
+                                flyout,
+                                &mut menu.icon_cache,
+                                icon_theme_path.as_deref(),
+                                config,
+                                None,
+                                w,
+                                h,
+                                flyout.view.has_active_animations(),
+                            )?;
+                        }
                     }
                 }
             }
@@ -17986,6 +18282,33 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 menu.view.has_active_animations(),
                             )?;
                         }
+                    } else if let Some(menu) = tray_menu_popup
+                        .as_mut()
+                        .filter(|m| m.flyouts.iter().any(|f| f.host.surface_id() == surface_id))
+                    {
+                        let icon_theme_path = menu.icon_theme_path.clone();
+                        if let Some(flyout) = menu
+                            .flyouts
+                            .iter_mut()
+                            .find(|f| f.host.surface_id() == surface_id)
+                        {
+                            let w = if width == 0 { flyout.logical_size.0 } else { width };
+                            let h = if height == 0 { flyout.logical_size.1 } else { height };
+                            flyout.host.configured = Some((w, h));
+                            flyout.view.step_animations(Instant::now());
+                            present_tray_menu_flyout(
+                                &mut client,
+                                gpu.as_mut(),
+                                flyout,
+                                &mut menu.icon_cache,
+                                icon_theme_path.as_deref(),
+                                &config,
+                                Some(serial),
+                                w,
+                                h,
+                                flyout.view.has_active_animations(),
+                            )?;
+                        }
                     } else if let Some(preview) = preview_popup
                         .as_mut()
                         .filter(|p| p.ids.surface_id == surface_id)
@@ -18631,6 +18954,48 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         );
                         continue;
                     }
+                    if let Some(flyout_idx) = tray_menu_popup.as_ref().and_then(|m| {
+                        m.flyouts
+                            .iter()
+                            .position(|f| f.host.surface_id() == surface_id)
+                    }) {
+                        if let Some(menu) = tray_menu_popup.as_mut() {
+                            cleanup_tray_menu_flyouts(menu, flyout_idx, &mut client);
+                            if flyout_idx == 0 {
+                                if let Some((w, h)) = menu.host.configured {
+                                    present_tray_menu(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        menu,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        menu.view.has_active_animations(),
+                                    )?;
+                                }
+                            } else {
+                                let icon_theme_path = menu.icon_theme_path.clone();
+                                if let Some(parent) = menu.flyouts.get_mut(flyout_idx - 1) {
+                                    if let Some((w, h)) = parent.host.configured {
+                                        present_tray_menu_flyout(
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            parent,
+                                            &mut menu.icon_cache,
+                                            icon_theme_path.as_deref(),
+                                            &config,
+                                            None,
+                                            w,
+                                            h,
+                                            parent.view.has_active_animations(),
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if launcher_popup
                         .as_ref()
                         .is_some_and(|l| l.host.surface_id() == surface_id)
@@ -18939,6 +19304,32 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 h,
                                 menu.view.has_active_animations(),
                             )?;
+                        }
+                    } else if let Some(menu) = tray_menu_popup
+                        .as_mut()
+                        .filter(|m| m.flyouts.iter().any(|f| f.host.surface_id() == surface_id))
+                    {
+                        let icon_theme_path = menu.icon_theme_path.clone();
+                        if let Some(flyout) = menu
+                            .flyouts
+                            .iter_mut()
+                            .find(|f| f.host.surface_id() == surface_id)
+                        {
+                            flyout.host.set_scale_120(scale_120);
+                            if let Some((w, h)) = flyout.host.configured {
+                                present_tray_menu_flyout(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    flyout,
+                                    &mut menu.icon_cache,
+                                    icon_theme_path.as_deref(),
+                                    &config,
+                                    None,
+                                    w,
+                                    h,
+                                    flyout.view.has_active_animations(),
+                                )?;
+                            }
                         }
                     } else if let Some(preview) = preview_popup
                         .as_mut()
@@ -19302,6 +19693,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     let mut released_audio = false;
                     let mut released_calendar = false;
                     let mut released_menu = false;
+                    let mut released_menu_flyout: Option<usize> = None;
                     let mut released_preview = false;
                     let mut released_switcher = false;
                     let mut released_notif = false;
@@ -19479,6 +19871,18 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             ) {
                                 handled = true;
                                 released_menu = true;
+                            } else {
+                                for (idx, flyout) in menu.flyouts.iter_mut().enumerate() {
+                                    if flyout.host.handle_buffer_released(
+                                        buffer_id,
+                                        gpu.is_some(),
+                                        &mut client,
+                                    ) {
+                                        handled = true;
+                                        released_menu_flyout = Some(idx);
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -19916,6 +20320,34 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut client,
                                                 gpu.as_mut(),
                                                 menu,
+                                                &config,
+                                                None,
+                                                w,
+                                                h,
+                                                active,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(flyout_idx) = released_menu_flyout {
+                        if let Some(menu) = tray_menu_popup.as_mut() {
+                            let icon_theme_path = menu.icon_theme_path.clone();
+                            if let Some(flyout) = menu.flyouts.get_mut(flyout_idx) {
+                                if flyout.view.has_active_animations() && !flyout.host.frame_pending
+                                {
+                                    let changed = flyout.view.step_animations(Instant::now());
+                                    let active = flyout.view.has_active_animations();
+                                    if changed || active {
+                                        if let Some((w, h)) = flyout.host.configured {
+                                            present_tray_menu_flyout(
+                                                &mut client,
+                                                gpu.as_mut(),
+                                                flyout,
+                                                &mut menu.icon_cache,
+                                                icon_theme_path.as_deref(),
                                                 &config,
                                                 None,
                                                 w,
@@ -26656,6 +27088,37 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &mut client,
                                         gpu.as_mut(),
                                         menu,
+                                        &config,
+                                        None,
+                                        w,
+                                        h,
+                                        active,
+                                    )?;
+                                }
+                            }
+                        }
+                    } else if let Some(menu) = tray_menu_popup
+                        .as_mut()
+                        .filter(|m| m.flyouts.iter().any(|f| f.host.surface_id() == surface_id))
+                    {
+                        let icon_theme_path = menu.icon_theme_path.clone();
+                        if let Some(flyout) = menu
+                            .flyouts
+                            .iter_mut()
+                            .find(|f| f.host.surface_id() == surface_id)
+                        {
+                            flyout.host.frame_pending = false;
+                            let frame_now = Instant::now();
+                            let changed = flyout.view.step_animations(frame_now);
+                            let active = flyout.view.has_active_animations();
+                            if changed || active {
+                                if let Some((w, h)) = flyout.host.configured {
+                                    present_tray_menu_flyout(
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        flyout,
+                                        &mut menu.icon_cache,
+                                        icon_theme_path.as_deref(),
                                         &config,
                                         None,
                                         w,
