@@ -116,7 +116,10 @@ pub use {
         SettingsSlider, SettingsStatus, SettingsView,
     },
     text_input::{TextInput, TextInputEvent},
-    tray_menu::{TrayMenuAction, TrayMenuView},
+    tray_menu::{
+        TrayMenuAction, TrayMenuHeader, TrayMenuIconSlot, TrayMenuIconSource, TrayMenuMode,
+        TrayMenuView, TRAY_MENU_SHADOW_PAD_LOGICAL,
+    },
     wallpaper::{DecodedImage, WallpaperRenderer, WallpaperSource},
     window_inspector::{
         format_window_rule, WindowInspectTarget, WindowInspectorAction, WindowInspectorView,

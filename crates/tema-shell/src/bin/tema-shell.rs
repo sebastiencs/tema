@@ -20434,7 +20434,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         };
                         client.set_cursor_shape(serial, shape);
                         menu.host.last_cursor_shape = Some(shape);
-                        let hovered_id = hit.map(|TrayMenuAction::ClickItem(id)| id);
+                        let hovered_id = hit.map(TrayMenuAction::item_id);
                         if menu.view.set_hovered(hovered_id) {
                             if let Some((w, h)) = menu.host.configured {
                                 present_tray_menu(
@@ -21630,7 +21630,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 menu.host.last_cursor_shape = Some(shape);
                             }
                         }
-                        let hovered_id = hit.map(|TrayMenuAction::ClickItem(id)| id);
+                        let hovered_id = hit.map(TrayMenuAction::item_id);
                         if menu.view.set_hovered(hovered_id) {
                             if let Some((w, h)) = menu.host.configured {
                                 present_tray_menu(

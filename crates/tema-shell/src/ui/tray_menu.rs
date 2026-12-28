@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -10,37 +11,94 @@ use taffy::{
 
 use crate::{
     config::{AnimationStyle, BarPosition, Rgba, ShellConfig, ThemeConfig},
-    render::{GlesRenderer, RoundedRectStyle, TextEngine},
+    render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
     tray::MenuItem,
     ui::{
         anim::MotionFloat,
-        layout::{compute_layout, HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode},
+        layout::{
+            compute_layout, fade_rgba, HitId, LayoutOutput, TextSpec, UiBackground, UiContent,
+            UiNode,
+        },
     },
 };
 
 const OPEN_DURATION: Duration = Duration::from_millis(180);
 const CLOSE_DURATION: Duration = Duration::from_millis(130);
 
-const MENU_PAD_LOGICAL: u32 = 8;
-const ROW_HEIGHT_LOGICAL: u32 = 28;
-const ROW_GAP_LOGICAL: u32 = 2;
-const SEP_HEIGHT_LOGICAL: u32 = 9;
-const ROW_PAD_X_LOGICAL: u32 = 10;
-const INDENT_LOGICAL: u32 = 16;
-const MIN_MENU_WIDTH_LOGICAL: u32 = 180;
-const MAX_MENU_WIDTH_LOGICAL: u32 = 340;
+/// Transparent outer padding (logical px) reserved around the menu card for its drop shadow.
+pub const TRAY_MENU_SHADOW_PAD_LOGICAL: u32 = 14;
 
-/// Interactive action produced when clicking an enabled item in [`TrayMenuView`].
+const MENU_PAD_LOGICAL: u32 = 6;
+const HEADER_HEIGHT_LOGICAL: u32 = 30;
+const ROW_HEIGHT_LOGICAL: u32 = 30;
+const ROW_GAP_LOGICAL: u32 = 2;
+const SEP_HEIGHT_LOGICAL: u32 = 11;
+const ROW_PAD_X_LOGICAL: u32 = 9;
+const LEADING_SLOT_LOGICAL: u32 = 16;
+const LEADING_GAP_LOGICAL: u32 = 9;
+const CHEVRON_SLOT_LOGICAL: u32 = 14;
+const INDENT_LOGICAL: u32 = 16;
+const MIN_MENU_WIDTH_LOGICAL: u32 = 196;
+const MAX_MENU_WIDTH_LOGICAL: u32 = 360;
+const ICON_SENTINEL_BASE: u64 = u64::MAX - 10_000;
+const HEADER_ICON_SENTINEL: HitId = HitId(ICON_SENTINEL_BASE);
+
+/// Rendering mode for [`TrayMenuView`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TrayMenuMode {
+    /// Legacy inline-indented submenu flattening (default during M2–M3).
+    #[default]
+    Flat,
+    /// Single-level menu showing trailing `▸` chevrons on submenu rows (used with cascading flyouts).
+    SingleLevel,
+}
+
+/// Optional compact app header rendered at the top of the root tray menu.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrayMenuHeader {
+    pub title: String,
+    pub has_icon: bool,
+}
+
+/// Source descriptor for a 16px icon slot extracted during [`TrayMenuView::layout`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrayMenuIconSource {
+    Header,
+    IconName(String),
+    IconData(Arc<[u8]>),
+}
+
+/// Physical pixel rectangle and source for a menu icon to blit after painting `taffy` layout.
+#[derive(Clone, Debug)]
+pub struct TrayMenuIconSlot {
+    pub rect: RectF,
+    pub source: TrayMenuIconSource,
+}
+
+/// Interactive action produced when clicking or hovering an enabled item in [`TrayMenuView`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrayMenuAction {
     ClickItem(i32),
+    OpenSubmenu(i32),
+}
+
+impl TrayMenuAction {
+    /// Return the underlying DBusMenu item ID for either action variant.
+    pub fn item_id(self) -> i32 {
+        match self {
+            Self::ClickItem(id) | Self::OpenSubmenu(id) => id,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct TrayMenuLayoutCacheKey {
     theme: ThemeConfig,
     items: Vec<MenuItem>,
+    mode: TrayMenuMode,
+    header: Option<TrayMenuHeader>,
     hovered: Option<i32>,
+    active_submenu: Option<i32>,
     phys_w_bits: u32,
     phys_h_bits: u32,
     scale_bits: u32,
@@ -52,12 +110,17 @@ struct TrayMenuLayoutCacheKey {
 pub struct TrayMenuView {
     opened: bool,
     open_anim: MotionFloat,
+    mode: TrayMenuMode,
+    header: Option<TrayMenuHeader>,
     hovered: Option<i32>,
+    active_submenu: Option<i32>,
     last_layout: LayoutOutput,
     hit_actions: HashMap<HitId, TrayMenuAction>,
+    icon_slots: Vec<TrayMenuIconSlot>,
     cache_key: Option<TrayMenuLayoutCacheKey>,
     base_layout: LayoutOutput,
     base_hit_actions: HashMap<HitId, TrayMenuAction>,
+    base_icon_slots: Vec<TrayMenuIconSlot>,
     #[cfg(test)]
     layout_recompute_count: usize,
 }
@@ -79,12 +142,17 @@ impl TrayMenuView {
         Self {
             opened: false,
             open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
+            mode: TrayMenuMode::Flat,
+            header: None,
             hovered: None,
+            active_submenu: None,
             last_layout: LayoutOutput::default(),
             hit_actions: HashMap::new(),
+            icon_slots: Vec::new(),
             cache_key: None,
             base_layout: LayoutOutput::default(),
             base_hit_actions: HashMap::new(),
+            base_icon_slots: Vec::new(),
             #[cfg(test)]
             layout_recompute_count: 0,
         }
@@ -128,6 +196,29 @@ impl TrayMenuView {
             && self.open_anim.value() <= 0.001
     }
 
+    /// Set the menu rendering mode, returning `true` if it changed.
+    pub fn set_mode(&mut self, mode: TrayMenuMode) -> bool {
+        if self.mode == mode {
+            return false;
+        }
+        self.mode = mode;
+        true
+    }
+
+    /// Return the current menu rendering mode.
+    pub fn mode(&self) -> TrayMenuMode {
+        self.mode
+    }
+
+    /// Set the optional compact app header, returning `true` if it changed.
+    pub fn set_header(&mut self, header: Option<TrayMenuHeader>) -> bool {
+        if self.header == header {
+            return false;
+        }
+        self.header = header;
+        true
+    }
+
     /// Return the currently hovered DBusMenu item ID, if any.
     pub fn hovered(&self) -> Option<i32> {
         self.hovered
@@ -142,35 +233,93 @@ impl TrayMenuView {
         true
     }
 
-    /// Compute logical popup `(width, height)` for the visible flattened `items` tree.
-    pub fn preferred_size(items: &[MenuItem]) -> (u32, u32) {
-        let mut rows = Vec::new();
-        flatten_visible_items(items, 0, &mut rows);
+    /// Highlight the parent submenu item whose flyout is currently open, returning `true` on change.
+    pub fn set_active_submenu(&mut self, id: Option<i32>) -> bool {
+        if self.active_submenu == id {
+            return false;
+        }
+        self.active_submenu = id;
+        true
+    }
 
-        if rows.is_empty() {
-            return (MIN_MENU_WIDTH_LOGICAL, MENU_PAD_LOGICAL * 2 + ROW_HEIGHT_LOGICAL + 2);
+    /// Return extracted physical icon slot rectangles and sources for the latest frame.
+    pub fn icon_slots(&self) -> &[TrayMenuIconSlot] {
+        &self.icon_slots
+    }
+
+    /// Compute logical popup `(width, height)` (including outer shadow padding) for `items`.
+    pub fn preferred_size(items: &[MenuItem]) -> (u32, u32) {
+        Self::preferred_size_with_options(items, TrayMenuMode::Flat, None, None)
+    }
+
+    /// Compute logical popup `(width, height)` (including outer shadow padding) with mode,
+    /// optional header, and optional max card height clamping.
+    pub fn preferred_size_with_options(
+        items: &[MenuItem],
+        mode: TrayMenuMode,
+        header: Option<&TrayMenuHeader>,
+        max_height_logical: Option<u32>,
+    ) -> (u32, u32) {
+        let rows = collect_normalized_rows(items, mode);
+        let has_leading_slot = rows_have_leading_slot(&rows);
+        let leading_w =
+            if has_leading_slot { LEADING_SLOT_LOGICAL + LEADING_GAP_LOGICAL } else { 0 };
+
+        let mut max_card_w = MIN_MENU_WIDTH_LOGICAL;
+        if let Some(h) = header {
+            let header_leading =
+                if h.has_icon { LEADING_SLOT_LOGICAL + LEADING_GAP_LOGICAL } else { 0 };
+            let title_w = (h.title.chars().count() as f32 * 7.8).ceil() as u32;
+            let header_w =
+                MENU_PAD_LOGICAL * 2 + ROW_PAD_X_LOGICAL * 2 + header_leading + title_w + 12;
+            max_card_w = max_card_w.max(header_w);
         }
 
-        let mut max_row_w = MIN_MENU_WIDTH_LOGICAL;
-        let mut total_rows_h = 0u32;
-
+        let mut rows_h = 0u32;
         for row in &rows {
             if row.item.is_separator {
-                total_rows_h += SEP_HEIGHT_LOGICAL;
+                rows_h += SEP_HEIGHT_LOGICAL;
             } else {
-                total_rows_h += ROW_HEIGHT_LOGICAL;
-                let label = format_item_label(row.item);
-                let text_w = (label.chars().count() as f32 * 7.8).ceil() as u32;
+                rows_h += ROW_HEIGHT_LOGICAL;
+                let text_w = (row.item.label.chars().count() as f32 * 7.8).ceil() as u32;
+                let trailing_w = if mode == TrayMenuMode::SingleLevel && row.item.is_submenu() {
+                    CHEVRON_SLOT_LOGICAL + 8
+                } else if let Some(sc) = row.item.shortcut.as_deref() {
+                    sc.chars().count() as u32 * 7 + 16
+                } else {
+                    0
+                };
                 let indent = (row.depth as u32) * INDENT_LOGICAL;
-                let row_w = MENU_PAD_LOGICAL * 2 + ROW_PAD_X_LOGICAL * 2 + indent + text_w + 12;
-                max_row_w = max_row_w.max(row_w);
+                let row_w = MENU_PAD_LOGICAL * 2
+                    + ROW_PAD_X_LOGICAL * 2
+                    + indent
+                    + leading_w
+                    + text_w
+                    + trailing_w
+                    + 12;
+                max_card_w = max_card_w.max(row_w);
             }
         }
 
-        let gaps = (rows.len().saturating_sub(1) as u32) * ROW_GAP_LOGICAL;
-        let width = max_row_w.clamp(MIN_MENU_WIDTH_LOGICAL, MAX_MENU_WIDTH_LOGICAL);
-        let height = MENU_PAD_LOGICAL * 2 + total_rows_h + gaps + 2;
-        (width, height)
+        if rows.is_empty() {
+            rows_h = ROW_HEIGHT_LOGICAL;
+        } else {
+            rows_h += (rows.len().saturating_sub(1) as u32) * ROW_GAP_LOGICAL;
+        }
+
+        let card_w = max_card_w.clamp(MIN_MENU_WIDTH_LOGICAL, MAX_MENU_WIDTH_LOGICAL);
+        let header_h = if header.is_some() {
+            HEADER_HEIGHT_LOGICAL + SEP_HEIGHT_LOGICAL + ROW_GAP_LOGICAL * 2
+        } else {
+            0
+        };
+        let raw_card_h = MENU_PAD_LOGICAL * 2 + 2 + header_h + rows_h;
+        let card_h = match max_height_logical {
+            Some(max_h) => raw_card_h.min(max_h.max(MENU_PAD_LOGICAL * 2 + ROW_HEIGHT_LOGICAL + 2)),
+            None => raw_card_h,
+        };
+
+        (card_w + 2 * TRAY_MENU_SHADOW_PAD_LOGICAL, card_h + 2 * TRAY_MENU_SHADOW_PAD_LOGICAL)
     }
 
     /// Compute the `taffy` layout for `(phys_w, phys_h)` at `scale`.
@@ -189,7 +338,10 @@ impl TrayMenuView {
         let key = TrayMenuLayoutCacheKey {
             theme: config.theme.clone(),
             items: items.to_vec(),
+            mode: self.mode,
+            header: self.header.clone(),
             hovered: self.hovered,
+            active_submenu: self.active_submenu,
             phys_w_bits: w.to_bits(),
             phys_h_bits: h.to_bits(),
             scale_bits: s.to_bits(),
@@ -198,50 +350,87 @@ impl TrayMenuView {
 
         if self.cache_key.as_ref() != Some(&key) {
             self.base_hit_actions.clear();
+            self.base_icon_slots.clear();
 
+            let shadow_pad = TRAY_MENU_SHADOW_PAD_LOGICAL as f32 * s;
             let pad = MENU_PAD_LOGICAL as f32 * s;
             let gap = ROW_GAP_LOGICAL as f32 * s;
             let border_w = (1.0 * s).max(1.0);
             let theme = &config.theme;
 
-            let mut rows = Vec::new();
-            flatten_visible_items(items, 0, &mut rows);
+            let rows = collect_normalized_rows(items, self.mode);
+            let has_leading_slot = rows_have_leading_slot(&rows);
+            let content_w = (w - 2.0 * shadow_pad - 2.0 * (pad + border_w)).max(1.0);
 
-            let mut children = Vec::with_capacity(rows.len().max(1));
+            let mut pending_icon_sentinels: Vec<(HitId, TrayMenuIconSource)> = Vec::new();
+            let mut children = Vec::with_capacity(rows.len().max(1) + 2);
+
+            if let Some(header) = self.header.as_ref() {
+                if header.has_icon {
+                    pending_icon_sentinels.push((HEADER_ICON_SENTINEL, TrayMenuIconSource::Header));
+                }
+                children.push(build_header_row(theme, header, content_w, s));
+                children.push(build_separator_row(theme, s, border_w));
+            }
+
             if rows.is_empty() {
                 children.push(build_empty_row(theme, s));
             } else {
                 let mut next_hit_id = 1u64;
-                let content_w = (w - 2.0 * (pad + border_w)).max(1.0);
+                let mut sentinel_idx = 0u64;
                 for row in rows {
                     if row.item.is_separator {
                         children.push(build_separator_row(theme, s, border_w));
                         continue;
                     }
 
+                    let show_chevron =
+                        self.mode == TrayMenuMode::SingleLevel && row.item.is_submenu();
                     let hit_id = if row.item.enabled {
                         let id = HitId(next_hit_id);
                         next_hit_id += 1;
-                        self.base_hit_actions
-                            .insert(id, TrayMenuAction::ClickItem(row.item.id));
+                        let action = if show_chevron {
+                            TrayMenuAction::OpenSubmenu(row.item.id)
+                        } else {
+                            TrayMenuAction::ClickItem(row.item.id)
+                        };
+                        self.base_hit_actions.insert(id, action);
                         Some(id)
                     } else {
                         None
                     };
 
-                    let is_hovered = row.item.enabled && self.hovered == Some(row.item.id);
+                    let is_highlighted = row.item.enabled
+                        && (self.hovered == Some(row.item.id)
+                            || self.active_submenu == Some(row.item.id));
+                    let chevron_active =
+                        row.item.enabled && self.active_submenu == Some(row.item.id);
                     children.push(build_item_row(
-                        theme, row.item, row.depth, hit_id, is_hovered, content_w, s, border_w,
+                        theme,
+                        row.item,
+                        row.depth,
+                        hit_id,
+                        is_highlighted,
+                        show_chevron,
+                        chevron_active,
+                        has_leading_slot,
+                        content_w,
+                        s,
+                        &mut sentinel_idx,
+                        &mut pending_icon_sentinels,
                     ));
                 }
             }
 
-            let root = UiNode {
+            let card = UiNode {
                 style: Style {
                     display: Display::Flex,
                     flex_direction: FlexDirection::Column,
                     box_sizing: BoxSizing::BorderBox,
-                    size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+                    size: Size {
+                        width: Dimension::percent(1.0),
+                        height: Dimension::percent(1.0),
+                    },
                     padding: uniform_padding(pad),
                     border: uniform_padding(border_w),
                     gap: Size {
@@ -250,17 +439,47 @@ impl TrayMenuView {
                     },
                     ..Default::default()
                 },
-                background: UiBackground::RoundedRect(rounded_style(
-                    theme.background,
-                    12.0 * s,
-                    border_w,
-                    theme.accent,
-                )),
+                background: UiBackground::RoundedRect(RoundedRectStyle {
+                    fill: theme.background,
+                    radius: 12.0 * s,
+                    border_width: border_w,
+                    border_color: fade_rgba(theme.muted, 0.24),
+                    shadow_radius: 18.0 * s,
+                    shadow_offset_y: 6.0 * s,
+                    shadow_color: Rgba::new(0, 0, 0, 140),
+                }),
                 hit_id: None,
                 content: UiContent::Container(children),
             };
 
-            self.base_layout = compute_layout(&root, w, h, text);
+            let root = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+                    padding: uniform_padding(shadow_pad),
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(vec![card]),
+            };
+
+            let mut layout_out = compute_layout(&root, w, h, text);
+            let sentinel_map: HashMap<HitId, TrayMenuIconSource> =
+                pending_icon_sentinels.into_iter().collect();
+            layout_out.hit_rects.retain(|hr| {
+                if let Some(source) = sentinel_map.get(&hr.id) {
+                    self.base_icon_slots
+                        .push(TrayMenuIconSlot { rect: hr.rect, source: source.clone() });
+                    false
+                } else {
+                    true
+                }
+            });
+
+            self.base_layout = layout_out;
             self.cache_key = Some(key);
             #[cfg(test)]
             {
@@ -270,6 +489,7 @@ impl TrayMenuView {
 
         self.last_layout = self.base_layout.clone();
         self.hit_actions = self.base_hit_actions.clone();
+        self.icon_slots = self.base_icon_slots.clone();
 
         let p = self.open_anim.value();
         if (p - 1.0).abs() > 1e-4 {
@@ -287,6 +507,14 @@ impl TrayMenuView {
                 anim_scale,
                 p.clamp(0.0, 1.0),
             );
+            let cx = w * 0.5;
+            let cy = h * 0.5;
+            for slot in &mut self.icon_slots {
+                slot.rect.x = cx + (slot.rect.x - cx) * anim_scale;
+                slot.rect.y = cy + (slot.rect.y - cy) * anim_scale + offset_y;
+                slot.rect.width *= anim_scale;
+                slot.rect.height *= anim_scale;
+            }
         }
     }
 
@@ -330,29 +558,46 @@ fn flatten_visible_items<'a>(items: &'a [MenuItem], depth: usize, out: &mut Vec<
     }
 }
 
-fn format_item_label(item: &MenuItem) -> String {
-    let prefix = match item.toggle_type.as_deref() {
-        Some("checkmark") => {
-            if item.toggle_state == 1 {
-                "[x] "
-            } else {
-                "[ ] "
+fn collect_normalized_rows<'a>(items: &'a [MenuItem], mode: TrayMenuMode) -> Vec<FlattenedRow<'a>> {
+    let mut raw = Vec::new();
+    match mode {
+        TrayMenuMode::Flat => flatten_visible_items(items, 0, &mut raw),
+        TrayMenuMode::SingleLevel => {
+            for item in items {
+                if item.visible {
+                    raw.push(FlattenedRow { item, depth: 0 });
+                }
             }
         }
-        Some("radio") => {
-            if item.toggle_state == 1 {
-                "(o) "
-            } else {
-                "( ) "
-            }
-        }
-        _ => "",
-    };
-    if prefix.is_empty() {
-        item.label.clone()
-    } else {
-        format!("{prefix}{}", item.label)
     }
+
+    let mut normalized: Vec<FlattenedRow<'a>> = Vec::with_capacity(raw.len());
+    for row in raw {
+        if row.item.is_separator {
+            if normalized.is_empty() || normalized.last().is_some_and(|prev| prev.item.is_separator)
+            {
+                continue;
+            }
+        }
+        normalized.push(row);
+    }
+    while normalized.last().is_some_and(|last| last.item.is_separator) {
+        normalized.pop();
+    }
+    normalized
+}
+
+fn rows_have_leading_slot(rows: &[FlattenedRow<'_>]) -> bool {
+    rows.iter().any(|r| {
+        !r.item.is_separator
+            && (r.item.toggle_type.is_some()
+                || r.item.icon_name.is_some()
+                || r.item.icon_data.is_some())
+    })
+}
+
+fn is_danger_label(label: &str) -> bool {
+    matches!(label.trim().to_ascii_lowercase().as_str(), "quit" | "exit")
 }
 
 fn uniform_padding(v: f32) -> taffy::Rect<LengthPercentage> {
@@ -385,11 +630,13 @@ fn text_node(
     label: String,
     theme: &ThemeConfig,
     size_px: f32,
+    bold: bool,
     color: Rgba,
     max_width: Option<f32>,
 ) -> UiNode {
     UiNode {
         style: Style {
+            flex_shrink: 0.0,
             max_size: Size {
                 width: max_width
                     .map(LengthPercentageAuto::length)
@@ -404,7 +651,28 @@ fn text_node(
             text: label,
             font_family: theme.font.clone(),
             font_size_px: size_px,
-            bold: false,
+            bold,
+            color,
+        }),
+    }
+}
+
+fn icon_glyph_node(
+    glyph: &str,
+    theme: &ThemeConfig,
+    size_px: f32,
+    bold: bool,
+    color: Rgba,
+) -> UiNode {
+    UiNode {
+        style: Style::default(),
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Icon(TextSpec {
+            text: glyph.to_string(),
+            font_family: theme.font.clone(),
+            font_size_px: size_px,
+            bold,
             color,
         }),
     }
@@ -429,9 +697,75 @@ fn build_empty_row(theme: &ThemeConfig, s: f32) -> UiNode {
             "No menu items".to_string(),
             theme,
             11.5 * s,
+            false,
             theme.muted,
             None,
         )]),
+    }
+}
+
+fn build_header_row(
+    theme: &ThemeConfig,
+    header: &TrayMenuHeader,
+    content_w: f32,
+    s: f32,
+) -> UiNode {
+    let pad_x = ROW_PAD_X_LOGICAL as f32 * s;
+    let slot_px = LEADING_SLOT_LOGICAL as f32 * s;
+    let gap_px = LEADING_GAP_LOGICAL as f32 * s;
+    let leading_w = if header.has_icon { slot_px + gap_px } else { 0.0 };
+    let text_max_w = (content_w - 2.0 * pad_x - leading_w).max(20.0);
+
+    let mut row_children = Vec::with_capacity(2);
+    if header.has_icon {
+        row_children.push(UiNode {
+            style: Style {
+                flex_shrink: 0.0,
+                size: Size {
+                    width: Dimension::length(slot_px),
+                    height: Dimension::length(slot_px),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: Some(HEADER_ICON_SENTINEL),
+            content: UiContent::Container(Vec::new()),
+        });
+    }
+    row_children.push(text_node(
+        header.title.clone(),
+        theme,
+        12.0 * s,
+        true,
+        theme.text,
+        Some(text_max_w),
+    ));
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(HEADER_HEIGHT_LOGICAL as f32 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(pad_x),
+                right: LengthPercentage::length(pad_x),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
+            gap: Size {
+                width: LengthPercentage::length(gap_px),
+                height: LengthPercentage::ZERO,
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(row_children),
     }
 }
 
@@ -442,7 +776,7 @@ fn build_separator_row(theme: &ThemeConfig, s: f32, line_h: f32) -> UiNode {
             ..Default::default()
         },
         background: UiBackground::RoundedRect(rounded_style(
-            theme.accent,
+            fade_rgba(theme.muted, 0.22),
             0.0,
             0.0,
             Rgba::new(0, 0, 0, 0),
@@ -476,28 +810,273 @@ fn build_separator_row(theme: &ThemeConfig, s: f32, line_h: f32) -> UiNode {
     }
 }
 
+fn build_leading_slot(
+    theme: &ThemeConfig,
+    item: &MenuItem,
+    s: f32,
+    sentinel_idx: &mut u64,
+    pending_icon_sentinels: &mut Vec<(HitId, TrayMenuIconSource)>,
+) -> UiNode {
+    let slot_px = LEADING_SLOT_LOGICAL as f32 * s;
+    let box_px = 14.0 * s;
+    let stroke_w = 1.5 * s;
+    let muted_border = fade_rgba(theme.muted, 0.55);
+
+    match item.toggle_type.as_deref() {
+        Some("checkmark") => {
+            let checked = item.toggle_state == 1;
+            let box_style = if checked {
+                rounded_style(theme.accent, 4.0 * s, 0.0, Rgba::new(0, 0, 0, 0))
+            } else {
+                rounded_style(Rgba::new(0, 0, 0, 0), 4.0 * s, stroke_w, muted_border)
+            };
+            let box_children = if checked {
+                vec![icon_glyph_node("✓", theme, 10.0 * s, true, theme.background)]
+            } else {
+                Vec::new()
+            };
+            let inner = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::CENTER,
+                    align_items: AlignItems::CENTER,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size {
+                        width: Dimension::length(box_px),
+                        height: Dimension::length(box_px),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(box_style),
+                hit_id: None,
+                content: UiContent::Container(box_children),
+            };
+            UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::CENTER,
+                    align_items: AlignItems::CENTER,
+                    flex_shrink: 0.0,
+                    size: Size {
+                        width: Dimension::length(slot_px),
+                        height: Dimension::length(slot_px),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(vec![inner]),
+            }
+        }
+        Some("radio") => {
+            let selected = item.toggle_state == 1;
+            let border_color = if selected { theme.accent } else { muted_border };
+            let outer_children = if selected {
+                let dot_px = 6.0 * s;
+                vec![UiNode {
+                    style: Style {
+                        size: Size {
+                            width: Dimension::length(dot_px),
+                            height: Dimension::length(dot_px),
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::RoundedRect(rounded_style(
+                        theme.accent,
+                        3.0 * s,
+                        0.0,
+                        Rgba::new(0, 0, 0, 0),
+                    )),
+                    hit_id: None,
+                    content: UiContent::Container(Vec::new()),
+                }]
+            } else {
+                Vec::new()
+            };
+            let outer = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::CENTER,
+                    align_items: AlignItems::CENTER,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size {
+                        width: Dimension::length(box_px),
+                        height: Dimension::length(box_px),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    Rgba::new(0, 0, 0, 0),
+                    7.0 * s,
+                    stroke_w,
+                    border_color,
+                )),
+                hit_id: None,
+                content: UiContent::Container(outer_children),
+            };
+            UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::CENTER,
+                    align_items: AlignItems::CENTER,
+                    flex_shrink: 0.0,
+                    size: Size {
+                        width: Dimension::length(slot_px),
+                        height: Dimension::length(slot_px),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(vec![outer]),
+            }
+        }
+        _ if item.icon_data.is_some() || item.icon_name.is_some() => {
+            let sentinel = HitId(ICON_SENTINEL_BASE - 1 - *sentinel_idx);
+            *sentinel_idx += 1;
+            let source = if let Some(data) = item.icon_data.as_ref() {
+                TrayMenuIconSource::IconData(Arc::clone(data))
+            } else {
+                TrayMenuIconSource::IconName(item.icon_name.clone().unwrap_or_default())
+            };
+            pending_icon_sentinels.push((sentinel, source));
+            UiNode {
+                style: Style {
+                    flex_shrink: 0.0,
+                    size: Size {
+                        width: Dimension::length(slot_px),
+                        height: Dimension::length(slot_px),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: Some(sentinel),
+                content: UiContent::Container(Vec::new()),
+            }
+        }
+        _ => UiNode {
+            style: Style {
+                flex_shrink: 0.0,
+                size: Size {
+                    width: Dimension::length(slot_px),
+                    height: Dimension::length(slot_px),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(Vec::new()),
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_item_row(
     theme: &ThemeConfig,
     item: &MenuItem,
     depth: usize,
     hit_id: Option<HitId>,
-    is_hovered: bool,
+    is_highlighted: bool,
+    show_chevron: bool,
+    chevron_active: bool,
+    has_leading_slot: bool,
     content_w: f32,
     s: f32,
-    border_w: f32,
+    sentinel_idx: &mut u64,
+    pending_icon_sentinels: &mut Vec<(HitId, TrayMenuIconSource)>,
 ) -> UiNode {
     let pad_left = (ROW_PAD_X_LOGICAL as f32 + depth as f32 * INDENT_LOGICAL as f32) * s;
     let pad_right = ROW_PAD_X_LOGICAL as f32 * s;
-    let text_max_w = (content_w - pad_left - pad_right - 2.0 * border_w).max(20.0);
+    let gap_px = LEADING_GAP_LOGICAL as f32 * s;
+    let leading_w = if has_leading_slot { LEADING_SLOT_LOGICAL as f32 * s + gap_px } else { 0.0 };
+    let trailing_w = if show_chevron {
+        CHEVRON_SLOT_LOGICAL as f32 * s + gap_px
+    } else if let Some(sc) = item.shortcut.as_deref() {
+        (sc.chars().count() as f32 * 7.0 + 16.0) * s
+    } else {
+        0.0
+    };
+    let text_max_w = (content_w - pad_left - pad_right - leading_w - trailing_w).max(20.0);
 
-    let fg = if !item.enabled { theme.muted } else { theme.text };
+    let danger = is_danger_label(&item.label);
+    let fg = if !item.enabled {
+        theme.muted
+    } else if is_highlighted && danger {
+        Rgba::new(255, 165, 170, 255)
+    } else {
+        theme.text
+    };
 
-    let background = if is_hovered {
-        UiBackground::RoundedRect(rounded_style(theme.surface, 8.0 * s, border_w, theme.highlight))
+    let background = if is_highlighted {
+        let fill =
+            if danger { Rgba::new(240, 113, 120, 42) } else { fade_rgba(theme.accent, 0.16) };
+        UiBackground::RoundedRect(rounded_style(fill, 8.0 * s, 0.0, Rgba::new(0, 0, 0, 0)))
     } else {
         UiBackground::None
     };
+
+    let mut row_children = Vec::with_capacity(3);
+    if has_leading_slot {
+        row_children.push(build_leading_slot(theme, item, s, sentinel_idx, pending_icon_sentinels));
+    }
+
+    row_children.push(UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            flex_grow: 1.0,
+            flex_shrink: 1.0,
+            min_size: Size {
+                width: LengthPercentageAuto::length(0.0),
+                height: LengthPercentageAuto::auto(),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::None,
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(
+            item.label.clone(),
+            theme,
+            12.0 * s,
+            false,
+            fg,
+            Some(text_max_w),
+        )]),
+    });
+
+    if show_chevron {
+        let chevron_color = if chevron_active { theme.accent } else { theme.muted };
+        row_children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::FLEX_END,
+                align_items: AlignItems::CENTER,
+                flex_shrink: 0.0,
+                size: Size {
+                    width: Dimension::length(CHEVRON_SLOT_LOGICAL as f32 * s),
+                    height: Dimension::length(LEADING_SLOT_LOGICAL as f32 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![icon_glyph_node(
+                "▸",
+                theme,
+                12.0 * s,
+                false,
+                chevron_color,
+            )]),
+        });
+    } else if let Some(sc) = item.shortcut.as_ref() {
+        row_children.push(text_node(sc.clone(), theme, 11.0 * s, false, theme.muted, None));
+    }
 
     UiNode {
         style: Style {
@@ -515,24 +1094,55 @@ fn build_item_row(
                 top: LengthPercentage::length(4.0 * s),
                 bottom: LengthPercentage::length(4.0 * s),
             },
-            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::length(gap_px),
+                height: LengthPercentage::ZERO,
+            },
             ..Default::default()
         },
         background,
         hit_id,
-        content: UiContent::Container(vec![text_node(
-            format_item_label(item),
-            theme,
-            12.0 * s,
-            fg,
-            Some(text_max_w),
-        )]),
+        content: UiContent::Container(row_children),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use {super::*, crate::ui::layout::DrawOp};
+
+    fn make_item(id: i32, label: &str) -> MenuItem {
+        MenuItem {
+            id,
+            label: label.to_string(),
+            enabled: true,
+            visible: true,
+            is_separator: false,
+            toggle_type: None,
+            toggle_state: -1,
+            icon_name: None,
+            icon_data: None,
+            shortcut: None,
+            children_display: None,
+            children: Vec::new(),
+        }
+    }
+
+    fn make_separator(id: i32) -> MenuItem {
+        MenuItem {
+            id,
+            label: String::new(),
+            enabled: true,
+            visible: true,
+            is_separator: true,
+            toggle_type: None,
+            toggle_state: -1,
+            icon_name: None,
+            icon_data: None,
+            shortcut: None,
+            children_display: None,
+            children: Vec::new(),
+        }
+    }
 
     fn sample_menu() -> Vec<MenuItem> {
         vec![
@@ -563,20 +1173,7 @@ mod tests {
                     children: vec![],
                 }],
             },
-            MenuItem {
-                id: 3,
-                label: String::new(),
-                enabled: true,
-                visible: true,
-                is_separator: true,
-                toggle_type: None,
-                toggle_state: -1,
-                icon_name: None,
-                icon_data: None,
-                shortcut: None,
-                children_display: None,
-                children: vec![],
-            },
+            make_separator(3),
             MenuItem {
                 id: 4,
                 label: "Hidden Entry".to_string(),
@@ -589,20 +1186,7 @@ mod tests {
                 icon_data: None,
                 shortcut: None,
                 children_display: None,
-                children: vec![MenuItem {
-                    id: 5,
-                    label: "Hidden Child".to_string(),
-                    enabled: true,
-                    visible: true,
-                    is_separator: false,
-                    toggle_type: None,
-                    toggle_state: -1,
-                    icon_name: None,
-                    icon_data: None,
-                    shortcut: None,
-                    children_display: None,
-                    children: vec![],
-                }],
+                children: vec![make_item(5, "Hidden Child")],
             },
             MenuItem {
                 id: 6,
@@ -618,20 +1202,7 @@ mod tests {
                 children_display: None,
                 children: vec![],
             },
-            MenuItem {
-                id: 7,
-                label: "Quit".to_string(),
-                enabled: true,
-                visible: true,
-                is_separator: false,
-                toggle_type: None,
-                toggle_state: -1,
-                icon_name: None,
-                icon_data: None,
-                shortcut: None,
-                children_display: None,
-                children: vec![],
-            },
+            make_item(7, "Quit"),
         ]
     }
 
@@ -640,7 +1211,10 @@ mod tests {
         let config = ShellConfig::default();
         let items = sample_menu();
         let (w, h) = TrayMenuView::preferred_size(&items);
-        assert!(w >= MIN_MENU_WIDTH_LOGICAL && w <= MAX_MENU_WIDTH_LOGICAL);
+        assert!(
+            w >= MIN_MENU_WIDTH_LOGICAL + 2 * TRAY_MENU_SHADOW_PAD_LOGICAL
+                && w <= MAX_MENU_WIDTH_LOGICAL + 2 * TRAY_MENU_SHADOW_PAD_LOGICAL
+        );
 
         let mut text = TextEngine::new();
         let mut view = TrayMenuView::new();
@@ -663,38 +1237,73 @@ mod tests {
             })
             .collect();
 
-        assert_eq!(texts.len(), 4);
-        assert_eq!(format_item_label(&items[0]), "[x] Enable Wi-Fi");
-        assert_eq!(format_item_label(&items[0].children[0]), "(o) HomeNet");
+        // 5 total DrawOp::Text ops: "✓" in checkmark box + 4 item labels.
+        assert_eq!(texts.len(), 5);
+        let label_texts: Vec<(f32, f32, Rgba)> = texts
+            .iter()
+            .copied()
+            .filter(|(_, _, c)| *c != config.theme.background)
+            .collect();
+        assert_eq!(label_texts.len(), 4);
 
         // Submenu child is indented relative to top-level items.
-        assert!(texts[1].0 > texts[0].0);
+        assert!(label_texts[1].0 > label_texts[0].0);
 
-        // Disabled item uses muted foreground color.
-        assert_eq!(texts[2].2, config.theme.muted);
+        // Disabled item uses muted foreground color; hovered "Quit" uses danger text tint.
+        assert_eq!(label_texts[2].2, config.theme.muted);
+        assert_eq!(label_texts[3].2, Rgba::new(255, 165, 170, 255));
 
-        // Separator line uses theme.accent, and hovered item emits surface/highlight rounded rect.
         let rounded: Vec<_> = view
             .last_layout()
             .draw_ops
             .iter()
             .filter_map(|op| match op {
-                DrawOp::RoundedRect { style, .. } => Some(*style),
+                DrawOp::RoundedRect { rect, style } => Some((*rect, *style)),
                 _ => None,
             })
             .collect();
-        assert!(rounded.iter().any(|s| s.fill == config.theme.accent));
+
+        // Subtle separator line uses fade_rgba(theme.muted, 0.22).
+        let sep_color = fade_rgba(config.theme.muted, 0.22);
+        assert!(rounded.iter().any(|(_, s)| s.fill == sep_color));
+
+        // Hovered "Quit" emits soft borderless danger hover fill.
         assert!(rounded
             .iter()
-            .any(|s| s.fill == config.theme.surface && s.border_color == config.theme.highlight));
+            .any(|(_, s)| s.fill == Rgba::new(240, 113, 120, 42) && s.border_width == 0.0));
 
-        // Hit-testing enabled items returns ClickItem(id); disabled item and separator return None.
+        // Checkmark box and radio dot emit real RoundedRect ops using theme.accent.
+        assert!(rounded
+            .iter()
+            .any(|(r, s)| r.width == 14.0 && r.height == 14.0 && s.fill == config.theme.accent));
+        assert!(rounded
+            .iter()
+            .any(|(r, s)| r.width == 6.0 && r.height == 6.0 && s.fill == config.theme.accent));
+
+        // Hit-testing enabled items returns ClickItem(id); disabled item and shadow pad return None.
         let mid_x = w as f32 * 0.5;
-        assert_eq!(view.hit_test(mid_x, texts[0].1 + 4.0), Some(TrayMenuAction::ClickItem(1)));
-        assert_eq!(view.hit_test(mid_x, texts[1].1 + 4.0), Some(TrayMenuAction::ClickItem(2)));
-        assert_eq!(view.hit_test(mid_x, texts[2].1 + 4.0), None);
-        assert_eq!(view.hit_test(mid_x, texts[3].1 + 4.0), Some(TrayMenuAction::ClickItem(7)));
+        assert_eq!(
+            view.hit_test(mid_x, label_texts[0].1 + 4.0),
+            Some(TrayMenuAction::ClickItem(1))
+        );
+        assert_eq!(
+            view.hit_test(mid_x, label_texts[1].1 + 4.0),
+            Some(TrayMenuAction::ClickItem(2))
+        );
+        assert_eq!(view.hit_test(mid_x, label_texts[2].1 + 4.0), None);
+        assert_eq!(
+            view.hit_test(mid_x, label_texts[3].1 + 4.0),
+            Some(TrayMenuAction::ClickItem(7))
+        );
         assert_eq!(view.hit_test(2.0, 2.0), None);
+
+        // Hovering a normal item emits soft borderless accent hover fill.
+        assert!(view.set_hovered(Some(1)));
+        view.layout(&config, &items, w as f32, h as f32, 1.0, &mut text);
+        let accent_hover = fade_rgba(config.theme.accent, 0.16);
+        assert!(view.last_layout().draw_ops.iter().any(|op| {
+            matches!(op, DrawOp::RoundedRect { style, .. } if style.fill == accent_hover && style.border_width == 0.0)
+        }));
     }
 
     #[test]
@@ -725,15 +1334,15 @@ mod tests {
                 assert_eq!(style.fill.a, 0);
                 *rect
             }
-            _ => panic!("expected root RoundedRect"),
+            _ => panic!("expected card RoundedRect"),
         };
-        assert!(top_root.y < 0.0);
+        assert!(top_root.y < TRAY_MENU_SHADOW_PAD_LOGICAL as f32);
 
         config.bar.position = BarPosition::Bottom;
         view.layout(&config, &items, phys_w, phys_h, 1.0, &mut text);
         let bottom_root = match view.last_layout().draw_ops.first() {
             Some(DrawOp::RoundedRect { rect, .. }) => *rect,
-            _ => panic!("expected root RoundedRect"),
+            _ => panic!("expected card RoundedRect"),
         };
         assert!(bottom_root.y > top_root.y);
 
@@ -766,7 +1375,7 @@ mod tests {
                 view.layout(&config, &items, phys_w, phys_h, 1.0, &mut text);
                 if let Some(DrawOp::RoundedRect { rect, .. }) = view.last_layout().draw_ops.first()
                 {
-                    assert!(rect.width > phys_w);
+                    assert!(rect.width > phys_w - 2.0 * TRAY_MENU_SHADOW_PAD_LOGICAL as f32);
                 }
                 break;
             }
@@ -795,5 +1404,155 @@ mod tests {
         assert!(view.set_hovered(Some(7)));
         view.layout(&config, &items, phys_w, phys_h, 1.0, &mut text);
         assert_eq!(view.layout_recompute_count, 2);
+    }
+
+    #[test]
+    fn tray_menu_deduplicates_and_trims_separators() {
+        let mut hidden_between = make_item(3, "Hidden");
+        hidden_between.visible = false;
+
+        let mut submenu = make_item(5, "Submenu");
+        submenu.children = vec![make_item(6, "Child Item")];
+
+        let items = vec![
+            make_separator(1),
+            make_item(2, "First"),
+            make_separator(10),
+            hidden_between,
+            make_separator(11),
+            submenu,
+            make_separator(12),
+            make_separator(13),
+        ];
+
+        let flat = collect_normalized_rows(&items, TrayMenuMode::Flat);
+        let flat_ids: Vec<i32> = flat.iter().map(|r| r.item.id).collect();
+        assert_eq!(flat_ids, vec![2, 10, 5, 6]);
+
+        let single = collect_normalized_rows(&items, TrayMenuMode::SingleLevel);
+        let single_ids: Vec<i32> = single.iter().map(|r| r.item.id).collect();
+        assert_eq!(single_ids, vec![2, 10, 5]);
+
+        let config = ShellConfig::default();
+        let (w, h) = TrayMenuView::preferred_size_with_options(
+            &items,
+            TrayMenuMode::SingleLevel,
+            None,
+            None,
+        );
+        let mut text = TextEngine::new();
+        let mut view = TrayMenuView::new();
+        assert!(view.set_mode(TrayMenuMode::SingleLevel));
+        assert_eq!(view.mode(), TrayMenuMode::SingleLevel);
+        view.layout(&config, &items, w as f32, h as f32, 1.0, &mut text);
+
+        let sep_color = fade_rgba(config.theme.muted, 0.22);
+        let sep_ops = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .filter(|op| matches!(op, DrawOp::RoundedRect { style, .. } if style.fill == sep_color))
+            .count();
+        assert_eq!(sep_ops, 1);
+    }
+
+    #[test]
+    fn tray_menu_single_level_emits_open_submenu_and_extracts_icon_slots_without_shadowing_hits() {
+        let mut item_with_both_icons = make_item(1, "Status");
+        item_with_both_icons.icon_name = Some("fallback-icon".to_string());
+        item_with_both_icons.icon_data = Some(Arc::from([1u8, 2, 3, 4]));
+
+        let mut item_with_name_and_shortcut = make_item(2, "Preferences");
+        item_with_name_and_shortcut.icon_name = Some("preferences-system".to_string());
+        item_with_name_and_shortcut.shortcut = Some("Ctrl+P".to_string());
+
+        let mut submenu_item = make_item(3, "More Options");
+        submenu_item.children_display = Some("submenu".to_string());
+
+        let plain_item = make_item(4, "About");
+
+        let items =
+            vec![item_with_both_icons, item_with_name_and_shortcut, submenu_item, plain_item];
+
+        let header = TrayMenuHeader { title: "My App".to_string(), has_icon: true };
+        let config = ShellConfig::default();
+        let (w, h) = TrayMenuView::preferred_size_with_options(
+            &items,
+            TrayMenuMode::SingleLevel,
+            Some(&header),
+            None,
+        );
+
+        let mut text = TextEngine::new();
+        let mut view = TrayMenuView::new();
+        assert!(view.set_mode(TrayMenuMode::SingleLevel));
+        assert!(view.set_header(Some(header)));
+        assert!(view.set_active_submenu(Some(3)));
+        view.layout(&config, &items, w as f32, h as f32, 1.0, &mut text);
+
+        // Sentinels were stripped from hit_rects: only the 4 item rows remain.
+        assert_eq!(view.last_layout().hit_rects.len(), 4);
+        assert!(view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .all(|hr| hr.id.0 < ICON_SENTINEL_BASE - 10));
+
+        // Icon slots extracted in order: Header, IconData (preferred over IconName), IconName.
+        let slots = view.icon_slots();
+        assert_eq!(slots.len(), 3);
+        assert_eq!(slots[0].source, TrayMenuIconSource::Header);
+        assert_eq!(slots[1].source, TrayMenuIconSource::IconData(Arc::from([1u8, 2, 3, 4])));
+        assert_eq!(slots[2].source, TrayMenuIconSource::IconName("preferences-system".to_string()));
+
+        // Hit-testing directly over the item icon rects hits the underlying item rows (not shadowed).
+        let slot1_center = (
+            slots[1].rect.x + slots[1].rect.width * 0.5,
+            slots[1].rect.y + slots[1].rect.height * 0.5,
+        );
+        let slot2_center = (
+            slots[2].rect.x + slots[2].rect.width * 0.5,
+            slots[2].rect.y + slots[2].rect.height * 0.5,
+        );
+        assert_eq!(
+            view.hit_test(slot1_center.0, slot1_center.1),
+            Some(TrayMenuAction::ClickItem(1))
+        );
+        assert_eq!(
+            view.hit_test(slot2_center.0, slot2_center.1),
+            Some(TrayMenuAction::ClickItem(2))
+        );
+
+        // Submenu row emits OpenSubmenu(3) on hit_test and highlights active chevron with theme.accent.
+        let submenu_rect = view.last_layout().hit_rects[2].rect;
+        assert_eq!(
+            view.hit_test(
+                submenu_rect.x + submenu_rect.width * 0.5,
+                submenu_rect.y + submenu_rect.height * 0.5
+            ),
+            Some(TrayMenuAction::OpenSubmenu(3))
+        );
+        assert!(view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .any(|op| matches!(op, DrawOp::Text { color, .. } if *color == config.theme.accent)));
+
+        // Item label X coordinates align across icon row (1) and plain spacer row (4).
+        let text_xs: Vec<f32> = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text { x, color, .. } if *color == config.theme.text => Some(*x),
+                _ => None,
+            })
+            .collect();
+        // text_xs = [header title, Status, Preferences, More Options, About]
+        assert_eq!(text_xs.len(), 5);
+        assert!((text_xs[1] - text_xs[4]).abs() < 0.01);
+
+        assert_eq!(TrayMenuAction::ClickItem(7).item_id(), 7);
+        assert_eq!(TrayMenuAction::OpenSubmenu(42).item_id(), 42);
     }
 }
