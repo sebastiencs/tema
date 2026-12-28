@@ -114,11 +114,17 @@ pub(crate) fn set_all_outputs_power(state: &mut State, dispatcher: &mut Dispatch
     }
 }
 
-/// The single wake function: user input turns every powered-off output back on.
+/// The single wake function: user input turns every powered-off output back on,
+/// and asks `Udev` to reprobe awaiting DRM devices when at least one live DRM
+/// device has no connected monitor.
 /// Called at press, motion, scroll, gesture, touch-down and tablet sites, never
 /// for key or button releases. Called before the event is routed; the event is
-/// still delivered. Within `RETRY_AFTER_FAILURE` of a failed power on it does nothing.
+/// still delivered. Within `RETRY_AFTER_FAILURE` of a failed power on it does nothing
+/// for DPMS power-on.
 pub(crate) fn wake_on_input(state: &mut State, dispatcher: &mut Dispatcher) {
+    if state.session_active && state.has_awaiting_drm_monitor {
+        dispatcher.dispatch(crate::udev::UdevAction::ProbeAwaitingMonitors);
+    }
     if state
         .outputs
         .iter()
@@ -183,6 +189,38 @@ mod tests {
         wake_on_input(&mut state, &mut dispatcher);
         assert!(!dispatcher.test_has_queued_action(|action: &DrmAction| {
             matches!(action, DrmAction::SyncPower)
+        }));
+    }
+
+    #[test]
+    fn wake_on_input_probes_awaiting_monitors_when_session_active_and_awaiting() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        state.session_active = true;
+        state.has_awaiting_drm_monitor = true;
+        wake_on_input(&mut state, &mut dispatcher);
+        assert!(dispatcher.test_has_queued_action(|action: &crate::udev::UdevAction| {
+            matches!(action, crate::udev::UdevAction::ProbeAwaitingMonitors)
+        }));
+    }
+
+    #[test]
+    fn wake_on_input_does_not_probe_when_session_inactive_or_none_awaiting() {
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        state.session_active = false;
+        state.has_awaiting_drm_monitor = true;
+        wake_on_input(&mut state, &mut dispatcher);
+        assert!(!dispatcher.test_has_queued_action(|action: &crate::udev::UdevAction| {
+            matches!(action, crate::udev::UdevAction::ProbeAwaitingMonitors)
+        }));
+
+        let mut dispatcher = Dispatcher::default();
+        state.session_active = true;
+        state.has_awaiting_drm_monitor = false;
+        wake_on_input(&mut state, &mut dispatcher);
+        assert!(!dispatcher.test_has_queued_action(|action: &crate::udev::UdevAction| {
+            matches!(action, crate::udev::UdevAction::ProbeAwaitingMonitors)
         }));
     }
 
