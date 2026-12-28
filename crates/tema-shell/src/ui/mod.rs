@@ -107,8 +107,9 @@ pub use {
         COUNTDOWN_HIDE_LEAD, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN,
     },
     screenshot_overlay::{
-        OverlayCursorTarget, RecordingOverlayOptions, RecordingOverlayPressOutcome,
-        RecordingPickMode, ScreenshotOverlayView, WindowPickTarget,
+        CaptureHudKeyOutcome, CaptureHudMedia, CaptureHudOptions, CaptureHudPressOutcome,
+        CaptureHudTarget, OverlayCursorTarget, RecordingOverlayOptions,
+        RecordingOverlayPressOutcome, RecordingPickMode, ScreenshotOverlayView, WindowPickTarget,
     },
     settings::{
         CompositorUiData, SettingsAction, SettingsKeyOutcome, SettingsModal, SettingsPage,

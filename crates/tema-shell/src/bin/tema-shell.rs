@@ -99,16 +99,17 @@ use tema_shell::{
         calendar_popup_logical_width_with_agenda, fade_rgba, launcher_logical_size, layout::HitId,
         switcher_logical_size_for_cards, AnrBadgeView, AnrModalAction, AnrModalView,
         AudioPopupAction, AudioPopupSlider, AudioPopupTab, AudioPopupView, BarAction, BarView,
-        BentoMonitorView, CalendarPopupAction, CalendarPopupView, ClipboardKeyOutcome,
-        ClipboardUiAction, ClipboardView, ConfigErrorBannerView, ControlCenterAction,
-        ControlCenterDrawer, ControlCenterSlider, ControlCenterView, EmojiKeyOutcome,
-        EmojiUiAction, EmojiView, LauncherIconCache, LauncherUiAction, LauncherView,
-        LuksModalAction, LuksModalView, LuksUnlockRequest, MediaPopupAction, MediaPopupView,
-        MonitorAction, NotificationStackView, OsdController, OsdPayload, OsdTickOutcome,
-        OverlayCursorTarget, PasswordEvent, PasswordInput, PinentryKeyOutcome, PinentryModalAction,
-        PinentryModalState, PinentryModalView, PinentrySubmitOutcome, PolkitModalAction,
-        PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData, RecordingOverlayOptions,
-        RecordingOverlayPressOutcome, ScreenshotCountdownView, ScreenshotFeedbackAction,
+        BentoMonitorView, CalendarPopupAction, CalendarPopupView, CaptureHudKeyOutcome,
+        CaptureHudMedia, CaptureHudOptions, CaptureHudPressOutcome, CaptureHudTarget,
+        ClipboardKeyOutcome, ClipboardUiAction, ClipboardView, ConfigErrorBannerView,
+        ControlCenterAction, ControlCenterDrawer, ControlCenterSlider, ControlCenterView,
+        EmojiKeyOutcome, EmojiUiAction, EmojiView, LauncherIconCache, LauncherUiAction,
+        LauncherView, LuksModalAction, LuksModalView, LuksUnlockRequest, MediaPopupAction,
+        MediaPopupView, MonitorAction, NotificationStackView, OsdController, OsdPayload,
+        OsdTickOutcome, OverlayCursorTarget, PasswordEvent, PasswordInput, PinentryKeyOutcome,
+        PinentryModalAction, PinentryModalState, PinentryModalView, PinentrySubmitOutcome,
+        PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData,
+        RecordingOverlayOptions, ScreenshotCountdownView, ScreenshotFeedbackAction,
         ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData, ToastAction,
         TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
         WindowInspectorAction, WindowInspectorView, WindowPickTarget, WindowSwitcherAction,
@@ -1160,6 +1161,7 @@ struct PendingScreenshot {
     output_id: Option<u32>,
     run_at: Instant,
     delay_secs: u8,
+    paint_cursors: bool,
     target_toplevel_id: Option<String>,
     crop: Option<PendingZoneCrop>,
     feedback_source_rect: Option<(RectF, f32)>,
@@ -1180,8 +1182,7 @@ struct ActiveScreenshotCapture {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OverlayPurpose {
-    Screenshot { pick_delay_secs: u8, pick_edit: bool },
-    Record,
+    CaptureHud { edit: bool },
 }
 
 struct ScreenshotOverlaySurface {
@@ -1901,134 +1902,6 @@ fn stop_active_recording(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_selected_recording_from_overlay(
-    screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
-    active_recorder: &mut Option<RecorderSession>,
-    config: &ShellConfig,
-    client: &mut WaylandClient,
-    dbus: &DbusRuntime,
-    session_locked: bool,
-    internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
-    bars: &mut [BarSurface],
-    control_center: &mut Option<ControlCenterSurface>,
-    bars_dirty: &mut bool,
-) {
-    let Some(mut ov) = screenshot_overlay.take() else {
-        return;
-    };
-    let Some(options) = ov.view.recording_options() else {
-        cleanup_screenshot_overlay_surface(&mut ov, client);
-        return;
-    };
-    let output_id = ov.output_id;
-    let selected_zone = ov.view.selected_recording_zone();
-    let selected_toplevel_id = ov
-        .view
-        .selected_recording_window()
-        .and_then(|t| t.foreign_toplevel_id.clone());
-    let surf_phys = ov.configured.map(|(lw, lh)| {
-        let (_, surf_phys_w, surf_phys_h) = compute_surface_size(&ov.ids, ov.scale_120, lw, lh);
-        (surf_phys_w, surf_phys_h)
-    });
-    cleanup_screenshot_overlay_surface(&mut ov, client);
-    drop(ov);
-    let _ = client.flush();
-
-    let resolved_output_id = resolve_screenshot_output_id(output_id, bars, client);
-    match options.mode {
-        tema_shell::ui::RecordingPickMode::Output => {
-            if let Some(out_id) = resolved_output_id {
-                start_recording_session(
-                    active_recorder,
-                    CaptureSourceTarget::Output { output_id: out_id },
-                    None,
-                    options,
-                    config,
-                    client,
-                    dbus,
-                    session_locked,
-                    internal_toast_actions,
-                    bars,
-                    control_center,
-                    bars_dirty,
-                );
-            } else {
-                log::warn!("cannot start output recording: no Wayland output available");
-            }
-        }
-        tema_shell::ui::RecordingPickMode::Zone => {
-            if let (Some(out_id), Some(rect), Some((surf_phys_w, surf_phys_h))) =
-                (resolved_output_id, selected_zone, surf_phys)
-            {
-                let (dst_w, dst_h) = client
-                    .outputs()
-                    .iter()
-                    .find(|o| o.wl_output_id == out_id)
-                    .filter(|o| o.width > 0 && o.height > 0)
-                    .map(|o| (o.width as u32, o.height as u32))
-                    .unwrap_or((surf_phys_w, surf_phys_h));
-                let crop = scale_crop_rect(rect, surf_phys_w, surf_phys_h, dst_w, dst_h);
-                start_recording_session(
-                    active_recorder,
-                    CaptureSourceTarget::Output { output_id: out_id },
-                    Some(crop),
-                    options,
-                    config,
-                    client,
-                    dbus,
-                    session_locked,
-                    internal_toast_actions,
-                    bars,
-                    control_center,
-                    bars_dirty,
-                );
-            } else {
-                log::warn!("cannot start zone recording: missing selection or Wayland output");
-            }
-        }
-        tema_shell::ui::RecordingPickMode::Window => {
-            let capture_target = match selected_toplevel_id
-                .as_deref()
-                .and_then(|id| client.toplevel_handle_by_identifier(id))
-                .filter(|_| client.can_capture_toplevels())
-            {
-                Some(toplevel_handle_id) => {
-                    Some(CaptureSourceTarget::Toplevel { toplevel_handle_id })
-                }
-                None => {
-                    log::warn!(
-                        "selected window {:?} has no capturable toplevel handle; falling back to output capture",
-                        selected_toplevel_id
-                    );
-                    resolved_output_id
-                        .map(|out_id| CaptureSourceTarget::Output { output_id: out_id })
-                }
-            };
-            if let Some(target) = capture_target {
-                start_recording_session(
-                    active_recorder,
-                    target,
-                    None,
-                    options,
-                    config,
-                    client,
-                    dbus,
-                    session_locked,
-                    internal_toast_actions,
-                    bars,
-                    control_center,
-                    bars_dirty,
-                );
-            } else {
-                log::warn!(
-                    "cannot start window recording: no capturable toplevel or output available"
-                );
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn start_recording_session(
     active_recorder: &mut Option<RecorderSession>,
     target: CaptureSourceTarget,
@@ -2103,13 +1976,15 @@ fn start_recording_session(
     }
 }
 
-fn open_recording_overlay(
+#[allow(clippy::too_many_arguments)]
+fn open_capture_hud(
     screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
     client: &mut WaylandClient,
     bars: &[BarSurface],
     tema: &TemaState,
-    config: &ShellConfig,
     output_id: Option<u32>,
+    options: CaptureHudOptions,
+    edit: bool,
 ) -> Result<(), String> {
     if is_overlay_suppressed_by_lock(tema.session_locked) {
         return Ok(());
@@ -2120,15 +1995,14 @@ fn open_recording_overlay(
         resolved_output_scale_120(resolved_output_id, output_name.as_deref(), bars, tema, client);
     let initial_scale = scale_120 as f32 / 120.0;
     let targets = collect_window_pick_targets(tema, output_name.as_deref(), initial_scale);
-    let options = RecordingOverlayOptions::from_config(&config.recording);
     open_screenshot_overlay(
         screenshot_overlay,
         client,
         bars,
         tema,
         resolved_output_id,
-        ScreenshotOverlayView::new_recording(targets, options),
-        OverlayPurpose::Record,
+        ScreenshotOverlayView::new_capture_hud(targets, options),
+        OverlayPurpose::CaptureHud { edit },
     )?;
     if let Some(ov) = screenshot_overlay.as_mut() {
         let actual_scale = effective_scale(&ov.ids, ov.scale_120);
@@ -2137,6 +2011,219 @@ fn open_recording_overlay(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn schedule_capture_hud_photo(
+    pending_screenshot: &mut Option<PendingScreenshot>,
+    screenshot_countdown: &mut Option<ScreenshotCountdownSurface>,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    bars: &[BarSurface],
+    tema: &TemaState,
+    mode: ScreenshotMode,
+    output_id: Option<u32>,
+    options: CaptureHudOptions,
+    target_toplevel_id: Option<String>,
+    crop: Option<PendingZoneCrop>,
+    feedback_source_rect: Option<(RectF, f32)>,
+    edit: bool,
+) -> Result<(), String> {
+    let now = Instant::now();
+    let delay = screenshot_post_pick_delay(options.delay_secs);
+    *pending_screenshot = Some(PendingScreenshot {
+        mode,
+        output_id,
+        run_at: now + delay,
+        delay_secs: options.delay_secs,
+        paint_cursors: options.paint_cursors,
+        target_toplevel_id,
+        crop,
+        feedback_source_rect,
+        edit,
+    });
+    sync_screenshot_countdown(
+        screenshot_countdown,
+        pending_screenshot.as_ref(),
+        client,
+        gpu,
+        config,
+        bars,
+        tema,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_capture_hud_window_or_output_recording(
+    active_recorder: &mut Option<RecorderSession>,
+    config: &ShellConfig,
+    client: &mut WaylandClient,
+    dbus: &DbusRuntime,
+    session_locked: bool,
+    internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
+    bars: &mut [BarSurface],
+    control_center: &mut Option<ControlCenterSurface>,
+    bars_dirty: &mut bool,
+    output_id: Option<u32>,
+    options: CaptureHudOptions,
+    window_target: Option<&WindowPickTarget>,
+) {
+    let resolved_output_id = resolve_screenshot_output_id(output_id, bars, client);
+    let rec_options = options.to_recording_options();
+    let capture_target = if let Some(target) = window_target {
+        match target
+            .foreign_toplevel_id
+            .as_deref()
+            .and_then(|id| client.toplevel_handle_by_identifier(id))
+            .filter(|_| client.can_capture_toplevels())
+        {
+            Some(toplevel_handle_id) => Some(CaptureSourceTarget::Toplevel { toplevel_handle_id }),
+            None => {
+                log::warn!(
+                    "selected window {:?} has no capturable toplevel handle; falling back to output capture",
+                    target.foreign_toplevel_id
+                );
+                resolved_output_id.map(|out_id| CaptureSourceTarget::Output { output_id: out_id })
+            }
+        }
+    } else {
+        resolved_output_id.map(|out_id| CaptureSourceTarget::Output { output_id: out_id })
+    };
+    if let Some(target) = capture_target {
+        start_recording_session(
+            active_recorder,
+            target,
+            None,
+            rec_options,
+            config,
+            client,
+            dbus,
+            session_locked,
+            internal_toast_actions,
+            bars,
+            control_center,
+            bars_dirty,
+        );
+    } else if window_target.is_some() {
+        log::warn!("cannot start window recording: no capturable toplevel or output available");
+    } else {
+        log::warn!("cannot start output recording: no Wayland output available");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_capture_hud_trigger(
+    pending_screenshot: &mut Option<PendingScreenshot>,
+    screenshot_countdown: &mut Option<ScreenshotCountdownSurface>,
+    active_recorder: &mut Option<RecorderSession>,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    config: &ShellConfig,
+    dbus: &DbusRuntime,
+    tema: &TemaState,
+    internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
+    bars: &mut [BarSurface],
+    control_center: &mut Option<ControlCenterSurface>,
+    bars_dirty: &mut bool,
+    output_id: Option<u32>,
+    options: CaptureHudOptions,
+    edit: bool,
+    ov_scale: f32,
+    window_target: Option<WindowPickTarget>,
+) -> Result<(), String> {
+    match options.media {
+        CaptureHudMedia::Photo => {
+            if let Some(target) = window_target {
+                if let Some(toplevel_id) = target.foreign_toplevel_id {
+                    schedule_capture_hud_photo(
+                        pending_screenshot,
+                        screenshot_countdown,
+                        client,
+                        gpu,
+                        config,
+                        bars,
+                        tema,
+                        ScreenshotMode::Window,
+                        output_id,
+                        options,
+                        Some(toplevel_id),
+                        None,
+                        Some((target.rect, ov_scale)),
+                        edit,
+                    )
+                } else {
+                    log::warn!(
+                        "clicked window has no foreign_toplevel_id; falling back to output capture"
+                    );
+                    schedule_capture_hud_photo(
+                        pending_screenshot,
+                        screenshot_countdown,
+                        client,
+                        gpu,
+                        config,
+                        bars,
+                        tema,
+                        ScreenshotMode::Full,
+                        output_id,
+                        options,
+                        None,
+                        None,
+                        None,
+                        edit,
+                    )
+                }
+            } else {
+                schedule_capture_hud_photo(
+                    pending_screenshot,
+                    screenshot_countdown,
+                    client,
+                    gpu,
+                    config,
+                    bars,
+                    tema,
+                    ScreenshotMode::Full,
+                    output_id,
+                    options,
+                    None,
+                    None,
+                    None,
+                    edit,
+                )
+            }
+        }
+        CaptureHudMedia::Record => {
+            start_capture_hud_window_or_output_recording(
+                active_recorder,
+                config,
+                client,
+                dbus,
+                tema.session_locked,
+                internal_toast_actions,
+                bars,
+                control_center,
+                bars_dirty,
+                output_id,
+                options,
+                window_target.as_ref(),
+            );
+            Ok(())
+        }
+    }
+}
+
+fn open_recording_overlay(
+    screenshot_overlay: &mut Option<ScreenshotOverlaySurface>,
+    client: &mut WaylandClient,
+    bars: &[BarSurface],
+    tema: &TemaState,
+    config: &ShellConfig,
+    output_id: Option<u32>,
+    screenshot_delay_secs: u8,
+) -> Result<(), String> {
+    let options = CaptureHudOptions::for_record(&config.recording, screenshot_delay_secs);
+    open_capture_hud(screenshot_overlay, client, bars, tema, output_id, options, false)
 }
 
 fn cleanup_window_inspector_surface(ov: &mut WindowInspectorSurface, client: &mut WaylandClient) {
@@ -3005,10 +3092,11 @@ fn capture_window_output_fallback(
     active_screenshot_capture: &mut Option<ActiveScreenshotCapture>,
     client: &mut WaylandClient,
     edit: bool,
+    paint_cursors: bool,
 ) {
     if client.can_capture_outputs() {
         if let Some(out_id) = output_id {
-            match client.create_output_capture_session(out_id, true) {
+            match client.create_output_capture_session(out_id, paint_cursors) {
                 Ok((source_id, session_id)) => {
                     *active_screenshot_capture = Some(ActiveScreenshotCapture {
                         mode: ScreenshotMode::Window,
@@ -3042,6 +3130,7 @@ fn start_screenshot_capture(
     window_inspector: &mut Option<WindowInspectorSurface>,
     client: &mut WaylandClient,
     bars: &[BarSurface],
+    config: &ShellConfig,
     tema_ipc: &TemaIpcClient,
 ) -> Option<PendingScreenshot> {
     cleanup_active_screenshot_capture(active_screenshot_capture, client);
@@ -3064,7 +3153,7 @@ fn start_screenshot_capture(
                 log::warn!("cannot capture output screenshot: no Wayland output available");
                 return None;
             };
-            match client.create_output_capture_session(out_id, true) {
+            match client.create_output_capture_session(out_id, pending.paint_cursors) {
                 Ok((source_id, session_id)) => {
                     *active_screenshot_capture = Some(ActiveScreenshotCapture {
                         mode: ScreenshotMode::Full,
@@ -3101,7 +3190,7 @@ fn start_screenshot_capture(
                         return None;
                     }
                 }
-                match client.create_output_capture_session(out_id, true) {
+                match client.create_output_capture_session(out_id, pending.paint_cursors) {
                     Ok((source_id, session_id)) => {
                         *active_screenshot_capture = Some(ActiveScreenshotCapture {
                             mode: ScreenshotMode::Zone,
@@ -3117,26 +3206,28 @@ fn start_screenshot_capture(
                     }
                     Err(err) => log::warn!("failed to create output capture session: {err}"),
                 }
-            } else if let Err(err) = open_screenshot_overlay(
+            } else if let Err(err) = open_capture_hud(
                 screenshot_overlay,
                 client,
                 bars,
                 tema_ipc.state(),
                 Some(out_id),
-                ScreenshotOverlayView::new(),
-                OverlayPurpose::Screenshot {
-                    pick_delay_secs: pending.delay_secs,
-                    pick_edit: pending.edit,
-                },
+                CaptureHudOptions::for_photo(
+                    CaptureHudTarget::Zone,
+                    pending.delay_secs,
+                    &config.recording,
+                ),
+                pending.edit,
             ) {
-                log::warn!("failed to open zone screenshot overlay: {err}");
+                log::warn!("failed to open zone capture HUD: {err}");
             }
         }
         ScreenshotMode::Window => {
             if let Some(target_id) = pending.target_toplevel_id.as_deref() {
                 if let Some(handle) = client.toplevel_handle_by_identifier(target_id) {
                     if client.can_capture_toplevels() {
-                        match client.create_toplevel_capture_session(handle, true) {
+                        match client.create_toplevel_capture_session(handle, pending.paint_cursors)
+                        {
                             Ok((source_id, session_id)) => {
                                 *active_screenshot_capture = Some(ActiveScreenshotCapture {
                                     mode: ScreenshotMode::Window,
@@ -3168,6 +3259,7 @@ fn start_screenshot_capture(
                     active_screenshot_capture,
                     client,
                     pending.edit,
+                    pending.paint_cursors,
                 );
                 return None;
             }
@@ -3187,29 +3279,22 @@ fn start_screenshot_capture(
                 initial_scale,
             );
             if !targets.is_empty() {
-                match open_screenshot_overlay(
+                match open_capture_hud(
                     screenshot_overlay,
                     client,
                     bars,
                     tema_ipc.state(),
                     output_id,
-                    ScreenshotOverlayView::new_window_pick(targets),
-                    OverlayPurpose::Screenshot {
-                        pick_delay_secs: pending.delay_secs,
-                        pick_edit: pending.edit,
-                    },
+                    CaptureHudOptions::for_photo(
+                        CaptureHudTarget::Window,
+                        pending.delay_secs,
+                        &config.recording,
+                    ),
+                    pending.edit,
                 ) {
-                    Ok(()) => {
-                        if let Some(ov) = screenshot_overlay.as_mut() {
-                            let actual_scale = effective_scale(&ov.ids, ov.scale_120);
-                            if (actual_scale - initial_scale).abs() > 0.001 {
-                                ov.view.rescale_targets(actual_scale / initial_scale);
-                            }
-                        }
-                        return None;
-                    }
+                    Ok(()) => return None,
                     Err(err) => {
-                        log::warn!("failed to open window pick overlay ({err}), falling back");
+                        log::warn!("failed to open window capture HUD ({err}), falling back");
                     }
                 }
             }
@@ -3227,6 +3312,7 @@ fn start_screenshot_capture(
                         output_id,
                         run_at,
                         delay_secs: 0,
+                        paint_cursors: pending.paint_cursors,
                         target_toplevel_id: Some(toplevel_id),
                         crop: None,
                         feedback_source_rect: None,
@@ -3238,6 +3324,7 @@ fn start_screenshot_capture(
                         output_id,
                         run_at,
                         delay_secs: 0,
+                        paint_cursors: pending.paint_cursors,
                         target_toplevel_id: None,
                         crop: None,
                         feedback_source_rect: None,
@@ -3254,7 +3341,7 @@ fn start_screenshot_capture(
                 .and_then(|id| client.toplevel_handle_by_identifier(id));
             if let Some(handle) = toplevel_handle {
                 if client.can_capture_toplevels() {
-                    match client.create_toplevel_capture_session(handle, true) {
+                    match client.create_toplevel_capture_session(handle, pending.paint_cursors) {
                         Ok((source_id, session_id)) => {
                             *active_screenshot_capture = Some(ActiveScreenshotCapture {
                                 mode: ScreenshotMode::Window,
@@ -3282,6 +3369,7 @@ fn start_screenshot_capture(
                 active_screenshot_capture,
                 client,
                 pending.edit,
+                pending.paint_cursors,
             );
         }
     }
@@ -11197,7 +11285,6 @@ fn toggle_control_center(
     tema: &TemaState,
     bars: &[BarSurface],
     target_output: Option<(u32, Option<String>)>,
-    screenshot_delay_secs: u8,
     recording_active: bool,
     now: Instant,
 ) -> Result<(), String> {
@@ -11232,7 +11319,6 @@ fn toggle_control_center(
         tema,
         bars,
         target_output,
-        screenshot_delay_secs,
         recording_active,
         None,
         now,
@@ -11271,7 +11357,6 @@ fn toggle_control_center_with_drawer(
     tema: &TemaState,
     bars: &[BarSurface],
     target_output: Option<(u32, Option<String>)>,
-    screenshot_delay_secs: u8,
     recording_active: bool,
     initial_drawer: Option<ControlCenterDrawer>,
     now: Instant,
@@ -11399,7 +11484,6 @@ fn toggle_control_center_with_drawer(
 
     if let Some(cc) = control_center.as_mut() {
         cc.closing = false;
-        cc.view.set_screenshot_delay(screenshot_delay_secs);
         cc.view.set_recording_active(recording_active);
         if let Some(d) = initial_drawer {
             cc.view.set_expanded(Some(d));
@@ -11449,7 +11533,6 @@ fn toggle_control_center_with_drawer(
     let margin_gap = NOTIF_MARGIN_GAP;
 
     let mut view = ControlCenterView::new();
-    view.set_screenshot_delay(screenshot_delay_secs);
     view.set_recording_active(recording_active);
     if let Some(d) = initial_drawer {
         view.set_expanded(Some(d));
@@ -13650,7 +13733,6 @@ fn execute_launcher_activation(
     bars_dirty: &mut bool,
     device_rule_engine: &mut DeviceRuleEngine,
     power_policy: &mut PowerPolicyEngine,
-    screenshot_delay_secs: u8,
     recording_active: bool,
     weather: &WeatherRuntime,
     agenda: &AgendaRuntime,
@@ -13809,6 +13891,7 @@ fn execute_launcher_activation(
                     output_id,
                     run_at: act_now + delay,
                     delay_secs: 0,
+                    paint_cursors: true,
                     target_toplevel_id: None,
                     crop: None,
                     feedback_source_rect: None,
@@ -13858,7 +13941,6 @@ fn execute_launcher_activation(
                     tema_ipc.state(),
                     bars,
                     target_output,
-                    screenshot_delay_secs,
                     recording_active,
                     Instant::now(),
                 )?;
@@ -14020,7 +14102,6 @@ fn handle_launcher_key_dispatch(
     bars_dirty: &mut bool,
     device_rule_engine: &mut DeviceRuleEngine,
     power_policy: &mut PowerPolicyEngine,
-    screenshot_delay_secs: u8,
     recording_active: bool,
     weather: &WeatherRuntime,
     agenda: &AgendaRuntime,
@@ -14140,7 +14221,6 @@ fn handle_launcher_key_dispatch(
             bars_dirty,
             device_rule_engine,
             power_policy,
-            screenshot_delay_secs,
             recording_active,
             weather,
             agenda,
@@ -16738,7 +16818,6 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut bars_dirty,
                     &mut device_rule_engine,
                     &mut power_policy,
-                    screenshot_delay_secs,
                     active_recorder.is_some(),
                     &weather,
                     &agenda,
@@ -22223,201 +22302,135 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             if button == wl_pointer::BTN_RIGHT {
                                 cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
                             } else if button == wl_pointer::BTN_LEFT {
-                                let is_record = screenshot_overlay
-                                    .as_ref()
-                                    .is_some_and(|ov| ov.purpose == OverlayPurpose::Record);
-                                if is_record {
-                                    enum RecordClickAction {
-                                        None,
-                                        Present,
-                                        StartRecording,
-                                    }
+                                enum HudClickAction {
+                                    None,
+                                    Present,
+                                    Cancel,
+                                    Trigger {
+                                        output_id: Option<u32>,
+                                        options: CaptureHudOptions,
+                                        edit: bool,
+                                        ov_scale: f32,
+                                        window_target: Option<WindowPickTarget>,
+                                    },
+                                }
 
-                                    let click_action = if let Some(ov) = screenshot_overlay.as_mut()
-                                    {
-                                        if let Some((x, y)) = ov.pointer_pos {
-                                            let (lw, lh) = ov.configured.unwrap_or((1280, 720));
-                                            let (scale, phys_w, phys_h) =
-                                                compute_surface_size(&ov.ids, ov.scale_120, lw, lh);
-                                            let phys_x = (x as f32) * scale;
-                                            let phys_y = (y as f32) * scale;
-                                            match ov.view.on_press_recording(
-                                                phys_x,
-                                                phys_y,
-                                                phys_w as f32,
-                                                phys_h as f32,
-                                                scale,
-                                            ) {
-                                                RecordingOverlayPressOutcome::ToolbarUpdated => {
-                                                    if let Some(serial) = ov.pointer_enter_serial {
-                                                        let shape = overlay_cursor_shape(
-                                                            ov.view.cursor_target_at(
-                                                                phys_x,
-                                                                phys_y,
-                                                                phys_w as f32,
-                                                                phys_h as f32,
-                                                                scale,
-                                                            ),
-                                                        );
-                                                        if ov.last_cursor_shape != Some(shape) {
-                                                            client.set_cursor_shape(serial, shape);
-                                                            ov.last_cursor_shape = Some(shape);
+                                let click_action = if let Some(ov) = screenshot_overlay.as_mut() {
+                                    if let Some((x, y)) = ov.pointer_pos {
+                                        let (lw, lh) = ov.configured.unwrap_or((1280, 720));
+                                        let (scale, phys_w, phys_h) =
+                                            compute_surface_size(&ov.ids, ov.scale_120, lw, lh);
+                                        let phys_x = (x as f32) * scale;
+                                        let phys_y = (y as f32) * scale;
+                                        match ov.view.on_press_capture_hud(
+                                            phys_x,
+                                            phys_y,
+                                            phys_w as f32,
+                                            phys_h as f32,
+                                            scale,
+                                        ) {
+                                            CaptureHudPressOutcome::ToolbarUpdated {
+                                                delay_changed,
+                                            } => {
+                                                if delay_changed {
+                                                    if let Some(opts) =
+                                                        ov.view.capture_hud_options()
+                                                    {
+                                                        if opts.delay_secs != screenshot_delay_secs
+                                                        {
+                                                            screenshot_delay_secs = opts.delay_secs;
+                                                            screenshot::save_screenshot_delay(
+                                                                &screenshot_state_path,
+                                                                opts.delay_secs,
+                                                            );
                                                         }
                                                     }
-                                                    ov.dirty = true;
-                                                    RecordClickAction::Present
                                                 }
-                                                RecordingOverlayPressOutcome::StartRecording => {
-                                                    RecordClickAction::StartRecording
-                                                }
-                                                RecordingOverlayPressOutcome::CanvasPress => {
-                                                    if ov.view.is_window_pick() {
-                                                        ov.view.select_recording_window(
-                                                            phys_x, phys_y,
-                                                        );
-                                                        ov.dirty = true;
-                                                        RecordClickAction::Present
-                                                    } else {
-                                                        ov.view.on_press(phys_x, phys_y);
-                                                        ov.dirty = true;
-                                                        RecordClickAction::Present
+                                                if let Some(serial) = ov.pointer_enter_serial {
+                                                    let shape = overlay_cursor_shape(
+                                                        ov.view.cursor_target_at(
+                                                            phys_x,
+                                                            phys_y,
+                                                            phys_w as f32,
+                                                            phys_h as f32,
+                                                            scale,
+                                                        ),
+                                                    );
+                                                    if ov.last_cursor_shape != Some(shape) {
+                                                        client.set_cursor_shape(serial, shape);
+                                                        ov.last_cursor_shape = Some(shape);
                                                     }
                                                 }
+                                                ov.dirty = true;
+                                                HudClickAction::Present
                                             }
-                                        } else {
-                                            RecordClickAction::None
+                                            CaptureHudPressOutcome::StartZoneDrag => {
+                                                if let Some(serial) = ov.pointer_enter_serial {
+                                                    let shape = overlay_cursor_shape(
+                                                        ov.view.cursor_target_at(
+                                                            phys_x,
+                                                            phys_y,
+                                                            phys_w as f32,
+                                                            phys_h as f32,
+                                                            scale,
+                                                        ),
+                                                    );
+                                                    if ov.last_cursor_shape != Some(shape) {
+                                                        client.set_cursor_shape(serial, shape);
+                                                        ov.last_cursor_shape = Some(shape);
+                                                    }
+                                                }
+                                                ov.dirty = true;
+                                                HudClickAction::Present
+                                            }
+                                            CaptureHudPressOutcome::CaptureWindow(target) => {
+                                                let OverlayPurpose::CaptureHud { edit } =
+                                                    ov.purpose;
+                                                if let Some(options) = ov.view.capture_hud_options()
+                                                {
+                                                    HudClickAction::Trigger {
+                                                        output_id: ov.output_id,
+                                                        options,
+                                                        edit,
+                                                        ov_scale: scale,
+                                                        window_target: Some(target),
+                                                    }
+                                                } else {
+                                                    HudClickAction::Cancel
+                                                }
+                                            }
+                                            CaptureHudPressOutcome::CaptureFull
+                                            | CaptureHudPressOutcome::StartRecording => {
+                                                let OverlayPurpose::CaptureHud { edit } =
+                                                    ov.purpose;
+                                                if let Some(options) = ov.view.capture_hud_options()
+                                                {
+                                                    HudClickAction::Trigger {
+                                                        output_id: ov.output_id,
+                                                        options,
+                                                        edit,
+                                                        ov_scale: scale,
+                                                        window_target: None,
+                                                    }
+                                                } else {
+                                                    HudClickAction::Cancel
+                                                }
+                                            }
+                                            CaptureHudPressOutcome::Cancel => {
+                                                HudClickAction::Cancel
+                                            }
                                         }
                                     } else {
-                                        RecordClickAction::None
-                                    };
-
-                                    match click_action {
-                                        RecordClickAction::None => {}
-                                        RecordClickAction::Present => {
-                                            if let Some(ov) = screenshot_overlay.as_mut() {
-                                                if !ov.frame_pending {
-                                                    if let Some((w, h)) = ov.configured {
-                                                        present_screenshot_overlay(
-                                                            &mut client,
-                                                            gpu.as_mut(),
-                                                            ov,
-                                                            &config,
-                                                            None,
-                                                            w,
-                                                            h,
-                                                        )?;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        RecordClickAction::StartRecording => {
-                                            start_selected_recording_from_overlay(
-                                                &mut screenshot_overlay,
-                                                &mut active_recorder,
-                                                &config,
-                                                &mut client,
-                                                &dbus,
-                                                tema_ipc.state().session_locked,
-                                                &mut internal_toast_actions,
-                                                &mut bars,
-                                                &mut control_center,
-                                                &mut bars_dirty,
-                                            );
-                                        }
+                                        HudClickAction::None
                                     }
                                 } else {
-                                    let is_window_pick = screenshot_overlay
-                                        .as_ref()
-                                        .is_some_and(|ov| ov.view.is_window_pick());
-                                    if is_window_pick {
-                                        let picked = screenshot_overlay.as_mut().and_then(|ov| {
-                                            if let Some((x, y)) = ov.pointer_pos {
-                                                let scale = effective_scale(&ov.ids, ov.scale_120);
-                                                ov.view.on_motion(
-                                                    (x as f32) * scale,
-                                                    (y as f32) * scale,
-                                                );
-                                            }
-                                            let (delay_secs, pick_edit) = match ov.purpose {
-                                                OverlayPurpose::Screenshot {
-                                                    pick_delay_secs,
-                                                    pick_edit,
-                                                } => (pick_delay_secs, pick_edit),
-                                                OverlayPurpose::Record => (0, false),
-                                            };
-                                            ov.view.hovered_window_target().map(|target| {
-                                                (
-                                                    target.foreign_toplevel_id.clone(),
-                                                    ov.output_id,
-                                                    delay_secs,
-                                                    pick_edit,
-                                                    target.rect,
-                                                    effective_scale(&ov.ids, ov.scale_120),
-                                                )
-                                            })
-                                        });
-                                        if let Some((
-                                            target_toplevel_id,
-                                            output_id,
-                                            delay_secs,
-                                            pick_edit,
-                                            target_rect,
-                                            ov_scale,
-                                        )) = picked
-                                        {
-                                            cleanup_screenshot_overlay(
-                                                &mut screenshot_overlay,
-                                                &mut client,
-                                            );
-                                            let _ = client.flush();
-                                            let click_now = Instant::now();
-                                            let delay = screenshot_post_pick_delay(delay_secs);
-                                            if let Some(toplevel_id) = target_toplevel_id {
-                                                pending_screenshot = Some(PendingScreenshot {
-                                                    mode: ScreenshotMode::Window,
-                                                    output_id,
-                                                    run_at: click_now + delay,
-                                                    delay_secs,
-                                                    target_toplevel_id: Some(toplevel_id),
-                                                    crop: None,
-                                                    feedback_source_rect: Some((
-                                                        target_rect,
-                                                        ov_scale,
-                                                    )),
-                                                    edit: pick_edit,
-                                                });
-                                            } else {
-                                                log::warn!(
-                                                    "clicked window has no foreign_toplevel_id; falling back to output capture"
-                                                );
-                                                pending_screenshot = Some(PendingScreenshot {
-                                                    mode: ScreenshotMode::Full,
-                                                    output_id,
-                                                    run_at: click_now + delay,
-                                                    delay_secs,
-                                                    target_toplevel_id: None,
-                                                    crop: None,
-                                                    feedback_source_rect: None,
-                                                    edit: pick_edit,
-                                                });
-                                            }
-                                            sync_screenshot_countdown(
-                                                &mut screenshot_countdown,
-                                                pending_screenshot.as_ref(),
-                                                &mut client,
-                                                gpu.as_mut(),
-                                                &config,
-                                                &bars,
-                                                tema_ipc.state(),
-                                                click_now,
-                                            )?;
-                                        }
-                                    } else if let Some(ov) = screenshot_overlay.as_mut() {
-                                        if let Some((x, y)) = ov.pointer_pos {
-                                            let scale = effective_scale(&ov.ids, ov.scale_120);
-                                            ov.view
-                                                .on_press((x as f32) * scale, (y as f32) * scale);
-                                            ov.dirty = true;
+                                    HudClickAction::None
+                                };
+
+                                match click_action {
+                                    HudClickAction::None => {}
+                                    HudClickAction::Present => {
+                                        if let Some(ov) = screenshot_overlay.as_mut() {
                                             if !ov.frame_pending {
                                                 if let Some((w, h)) = ov.configured {
                                                     present_screenshot_overlay(
@@ -22433,44 +22446,55 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             }
                                         }
                                     }
-                                }
-                            }
-                        } else if button == wl_pointer::BTN_LEFT
-                            && screenshot_overlay
-                                .as_ref()
-                                .is_some_and(|ov| ov.purpose == OverlayPurpose::Record)
-                        {
-                            if let Some(ov) = screenshot_overlay.as_mut() {
-                                if ov.view.finish_recording_zone_drag() {
-                                    ov.dirty = true;
-                                    if !ov.frame_pending {
-                                        if let Some((w, h)) = ov.configured {
-                                            present_screenshot_overlay(
-                                                &mut client,
-                                                gpu.as_mut(),
-                                                ov,
-                                                &config,
-                                                None,
-                                                w,
-                                                h,
-                                            )?;
-                                        }
+                                    HudClickAction::Cancel => {
+                                        cleanup_screenshot_overlay(
+                                            &mut screenshot_overlay,
+                                            &mut client,
+                                        );
+                                    }
+                                    HudClickAction::Trigger {
+                                        output_id,
+                                        options,
+                                        edit,
+                                        ov_scale,
+                                        window_target,
+                                    } => {
+                                        cleanup_screenshot_overlay(
+                                            &mut screenshot_overlay,
+                                            &mut client,
+                                        );
+                                        let _ = client.flush();
+                                        execute_capture_hud_trigger(
+                                            &mut pending_screenshot,
+                                            &mut screenshot_countdown,
+                                            &mut active_recorder,
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            &config,
+                                            &dbus,
+                                            tema_ipc.state(),
+                                            &mut internal_toast_actions,
+                                            &mut bars,
+                                            &mut control_center,
+                                            &mut bars_dirty,
+                                            output_id,
+                                            options,
+                                            edit,
+                                            ov_scale,
+                                            window_target,
+                                        )?;
                                     }
                                 }
                             }
-                        } else if button == wl_pointer::BTN_LEFT
-                            && screenshot_overlay
-                                .as_ref()
-                                .is_some_and(|ov| !ov.view.is_window_pick())
-                        {
+                        } else if button == wl_pointer::BTN_LEFT {
                             let selection = screenshot_overlay
                                 .as_mut()
-                                .and_then(|ov| ov.view.on_release());
+                                .and_then(|ov| ov.view.on_release_capture_hud());
                             if let Some(rect) = selection {
                                 if let Some(mut ov) = screenshot_overlay.take() {
                                     let output_id = ov.output_id;
-                                    let purpose = ov.purpose;
-                                    let rec_options = ov.view.recording_options();
+                                    let OverlayPurpose::CaptureHud { edit } = ov.purpose;
+                                    let options = ov.view.capture_hud_options();
                                     let ov_scale = effective_scale(&ov.ids, ov.scale_120);
                                     let surf_phys = ov.configured.map(|(lw, lh)| {
                                         let (_, surf_phys_w, surf_phys_h) =
@@ -22480,103 +22504,124 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     cleanup_screenshot_overlay_surface(&mut ov, &mut client);
                                     drop(ov);
                                     let _ = client.flush();
-                                    match purpose {
-                                        OverlayPurpose::Screenshot {
-                                            pick_delay_secs: delay_secs,
-                                            pick_edit,
-                                        } => {
-                                            if let Some((surf_phys_w, surf_phys_h)) = surf_phys {
-                                                let release_now = Instant::now();
-                                                let delay = screenshot_post_pick_delay(delay_secs);
-                                                pending_screenshot = Some(PendingScreenshot {
-                                                    mode: ScreenshotMode::Zone,
-                                                    output_id,
-                                                    run_at: release_now + delay,
-                                                    delay_secs,
-                                                    target_toplevel_id: None,
-                                                    crop: Some(PendingZoneCrop {
+                                    if let Some(options) = options {
+                                        match options.media {
+                                            CaptureHudMedia::Photo => {
+                                                if let Some((surf_phys_w, surf_phys_h)) = surf_phys
+                                                {
+                                                    schedule_capture_hud_photo(
+                                                        &mut pending_screenshot,
+                                                        &mut screenshot_countdown,
+                                                        &mut client,
+                                                        gpu.as_mut(),
+                                                        &config,
+                                                        &bars,
+                                                        tema_ipc.state(),
+                                                        ScreenshotMode::Zone,
+                                                        output_id,
+                                                        options,
+                                                        None,
+                                                        Some(PendingZoneCrop {
+                                                            rect,
+                                                            surf_phys_w,
+                                                            surf_phys_h,
+                                                        }),
+                                                        Some((
+                                                            RectF {
+                                                                x: rect.0 as f32,
+                                                                y: rect.1 as f32,
+                                                                width: rect.2 as f32,
+                                                                height: rect.3 as f32,
+                                                            },
+                                                            ov_scale,
+                                                        )),
+                                                        edit,
+                                                    )?;
+                                                } else {
+                                                    log::warn!(
+                                                        "dropping zone screenshot: overlay was never configured"
+                                                    );
+                                                }
+                                            }
+                                            CaptureHudMedia::Record => {
+                                                if let (
+                                                    Some(out_id),
+                                                    Some((surf_phys_w, surf_phys_h)),
+                                                ) = (
+                                                    resolve_screenshot_output_id(
+                                                        output_id, &bars, &client,
+                                                    ),
+                                                    surf_phys,
+                                                ) {
+                                                    let (dst_w, dst_h) = client
+                                                        .outputs()
+                                                        .iter()
+                                                        .find(|o| o.wl_output_id == out_id)
+                                                        .filter(|o| o.width > 0 && o.height > 0)
+                                                        .map(|o| (o.width as u32, o.height as u32))
+                                                        .unwrap_or((surf_phys_w, surf_phys_h));
+                                                    let crop = scale_crop_rect(
                                                         rect,
                                                         surf_phys_w,
                                                         surf_phys_h,
-                                                    }),
-                                                    feedback_source_rect: Some((
-                                                        RectF {
-                                                            x: rect.0 as f32,
-                                                            y: rect.1 as f32,
-                                                            width: rect.2 as f32,
-                                                            height: rect.3 as f32,
+                                                        dst_w,
+                                                        dst_h,
+                                                    );
+                                                    start_recording_session(
+                                                        &mut active_recorder,
+                                                        CaptureSourceTarget::Output {
+                                                            output_id: out_id,
                                                         },
-                                                        ov_scale,
-                                                    )),
-                                                    edit: pick_edit,
-                                                });
-                                                sync_screenshot_countdown(
-                                                    &mut screenshot_countdown,
-                                                    pending_screenshot.as_ref(),
-                                                    &mut client,
-                                                    gpu.as_mut(),
-                                                    &config,
-                                                    &bars,
-                                                    tema_ipc.state(),
-                                                    release_now,
-                                                )?;
-                                            } else {
-                                                log::warn!(
-                                                    "dropping zone screenshot: overlay was never configured"
-                                                );
-                                            }
-                                        }
-                                        OverlayPurpose::Record => {
-                                            if let (
-                                                Some(out_id),
-                                                Some(options),
-                                                Some((surf_phys_w, surf_phys_h)),
-                                            ) = (
-                                                resolve_screenshot_output_id(
-                                                    output_id, &bars, &client,
-                                                ),
-                                                rec_options,
-                                                surf_phys,
-                                            ) {
-                                                let (dst_w, dst_h) = client
-                                                    .outputs()
-                                                    .iter()
-                                                    .find(|o| o.wl_output_id == out_id)
-                                                    .filter(|o| o.width > 0 && o.height > 0)
-                                                    .map(|o| (o.width as u32, o.height as u32))
-                                                    .unwrap_or((surf_phys_w, surf_phys_h));
-                                                let crop = scale_crop_rect(
-                                                    rect,
-                                                    surf_phys_w,
-                                                    surf_phys_h,
-                                                    dst_w,
-                                                    dst_h,
-                                                );
-                                                start_recording_session(
-                                                    &mut active_recorder,
-                                                    CaptureSourceTarget::Output {
-                                                        output_id: out_id,
-                                                    },
-                                                    Some(crop),
-                                                    options,
-                                                    &config,
-                                                    &mut client,
-                                                    &dbus,
-                                                    tema_ipc.state().session_locked,
-                                                    &mut internal_toast_actions,
-                                                    &mut bars,
-                                                    &mut control_center,
-                                                    &mut bars_dirty,
-                                                );
-                                            } else {
-                                                log::warn!(
-                                                    "dropping zone recording: overlay or output unavailable"
-                                                );
+                                                        Some(crop),
+                                                        options.to_recording_options(),
+                                                        &config,
+                                                        &mut client,
+                                                        &dbus,
+                                                        tema_ipc.state().session_locked,
+                                                        &mut internal_toast_actions,
+                                                        &mut bars,
+                                                        &mut control_center,
+                                                        &mut bars_dirty,
+                                                    );
+                                                } else {
+                                                    log::warn!(
+                                                        "dropping zone recording: overlay or output unavailable"
+                                                    );
+                                                }
                                             }
                                         }
                                     }
                                 }
                             } else if let Some(ov) = screenshot_overlay.as_mut() {
+                                if let (Some((lx, ly)), Some((lw, lh))) =
+                                    (ov.pointer_pos, ov.configured)
+                                {
+                                    let (scale, phys_w, phys_h) =
+                                        compute_surface_size(&ov.ids, ov.scale_120, lw, lh);
+                                    let phys_x = (lx as f32) * scale;
+                                    let phys_y = (ly as f32) * scale;
+                                    ov.view.on_toolbar_motion(
+                                        phys_x,
+                                        phys_y,
+                                        phys_w as f32,
+                                        phys_h as f32,
+                                        scale,
+                                        Instant::now(),
+                                    );
+                                    if let Some(serial) = ov.pointer_enter_serial {
+                                        let shape = overlay_cursor_shape(ov.view.cursor_target_at(
+                                            phys_x,
+                                            phys_y,
+                                            phys_w as f32,
+                                            phys_h as f32,
+                                            scale,
+                                        ));
+                                        if ov.last_cursor_shape != Some(shape) {
+                                            client.set_cursor_shape(serial, shape);
+                                            ov.last_cursor_shape = Some(shape);
+                                        }
+                                    }
+                                }
                                 ov.dirty = true;
                                 if !ov.frame_pending {
                                     if let Some((w, h)) = ov.configured {
@@ -23232,7 +23277,6 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut bars_dirty,
                                                 &mut device_rule_engine,
                                                 &mut power_policy,
-                                                screenshot_delay_secs,
                                                 active_recorder.is_some(),
                                                 &weather,
                                                 &agenda,
@@ -23670,11 +23714,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                                 StorageCommand::Refresh,
                                                             );
                                                         }
-                                                        Some(
-                                                            ControlCenterDrawer::Audio
-                                                            | ControlCenterDrawer::Screenshot,
-                                                        )
-                                                        | None => {}
+                                                        Some(ControlCenterDrawer::Audio) | None => {
+                                                        }
                                                     }
                                                     let audio_state = audio.state();
                                                     sync_control_center_height(
@@ -23882,43 +23923,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     }
                                                 }
                                             }
-                                            ControlCenterAction::SetScreenshotDelay(secs) => {
-                                                let secs =
-                                                    screenshot::normalize_screenshot_delay(secs);
-                                                if secs != screenshot_delay_secs {
-                                                    screenshot_delay_secs = secs;
-                                                    screenshot::save_screenshot_delay(
-                                                        &screenshot_state_path,
-                                                        secs,
-                                                    );
-                                                }
-                                                if let Some(cc) = control_center.as_mut() {
-                                                    if cc.view.screenshot_delay() != secs {
-                                                        cc.view.set_screenshot_delay(secs);
-                                                        if let Some((w, h)) = cc.host.configured {
-                                                            let audio_state = audio.state();
-                                                            present_control_center(
-                                                                &mut client,
-                                                                gpu.as_mut(),
-                                                                cc,
-                                                                &config,
-                                                                &audio_state,
-                                                                &dbus_snap,
-                                                                &ddc_snap,
-                                                                tema_ipc.state(),
-                                                                None,
-                                                                w,
-                                                                h,
-                                                                cc.view.has_active_animations(),
-                                                            )?;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            ControlCenterAction::TakeScreenshot {
-                                                mode,
-                                                delay_secs,
-                                            } => {
+                                            ControlCenterAction::OpenScreenshotHud => {
                                                 let output_id = control_center
                                                     .as_ref()
                                                     .and_then(|cc| cc.output_id)
@@ -23929,6 +23934,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                             .first()
                                                             .map(|o| o.wl_output_id)
                                                     });
+                                                pending_screenshot = None;
                                                 if screenshot_countdown.is_some() {
                                                     cleanup_screenshot_countdown(
                                                         &mut screenshot_countdown,
@@ -23966,29 +23972,22 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     tema_ipc.state(),
                                                     click_now,
                                                 )?;
-                                                let delay = screenshot_initial_delay(
-                                                    mode, delay_secs, true,
+                                                let options = CaptureHudOptions::for_photo(
+                                                    CaptureHudTarget::Zone,
+                                                    screenshot_delay_secs,
+                                                    &config.recording,
                                                 );
-                                                pending_screenshot = Some(PendingScreenshot {
-                                                    mode,
-                                                    output_id,
-                                                    run_at: click_now + delay,
-                                                    delay_secs,
-                                                    target_toplevel_id: None,
-                                                    crop: None,
-                                                    feedback_source_rect: None,
-                                                    edit: false,
-                                                });
-                                                sync_screenshot_countdown(
-                                                    &mut screenshot_countdown,
-                                                    pending_screenshot.as_ref(),
+                                                if let Err(err) = open_capture_hud(
+                                                    &mut screenshot_overlay,
                                                     &mut client,
-                                                    gpu.as_mut(),
-                                                    &config,
                                                     &bars,
                                                     tema_ipc.state(),
-                                                    click_now,
-                                                )?;
+                                                    output_id,
+                                                    options,
+                                                    false,
+                                                ) {
+                                                    log::warn!("failed to open capture HUD: {err}");
+                                                }
                                             }
                                             ControlCenterAction::ToggleRecording => {
                                                 let output_id = control_center
@@ -24047,6 +24046,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                         tema_ipc.state(),
                                                         &config,
                                                         output_id,
+                                                        screenshot_delay_secs,
                                                     ) {
                                                         log::warn!(
                                                             "failed to open recording overlay: {err}"
@@ -25162,7 +25162,6 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     tema_ipc.state(),
                                                     &bars,
                                                     Some((output_id, output_name)),
-                                                    screenshot_delay_secs,
                                                     active_recorder.is_some(),
                                                     Some(ControlCenterDrawer::Drives),
                                                     Instant::now(),
@@ -25208,7 +25207,6 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     tema_ipc.state(),
                                                     &bars,
                                                     Some((output_id, output_name)),
-                                                    screenshot_delay_secs,
                                                     active_recorder.is_some(),
                                                     Instant::now(),
                                                 )?;
@@ -25838,7 +25836,6 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut bars_dirty,
                             &mut device_rule_engine,
                             &mut power_policy,
-                            screenshot_delay_secs,
                             active_recorder.is_some(),
                             &weather,
                             &agenda,
@@ -25908,33 +25905,109 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         continue;
                     }
                     log::info!("key: keysym=0x{keysym:04x} utf8={utf8:?} pressed={pressed}");
-                    if pressed && (keysym == 0xff0d || keysym == 0xff8d) {
-                        if screenshot_overlay
-                            .as_ref()
-                            .is_some_and(|ov| ov.view.is_record_ready())
-                        {
-                            start_selected_recording_from_overlay(
-                                &mut screenshot_overlay,
-                                &mut active_recorder,
-                                &config,
-                                &mut client,
-                                &dbus,
-                                tema_ipc.state().session_locked,
-                                &mut internal_toast_actions,
-                                &mut bars,
-                                &mut control_center,
-                                &mut bars_dirty,
-                            );
-                            continue;
+                    if let Some(ov) = screenshot_overlay.as_mut() {
+                        let OverlayPurpose::CaptureHud { edit } = ov.purpose;
+                        match ov.view.handle_key_capture_hud(keysym, pressed) {
+                            CaptureHudKeyOutcome::Handled { delay_changed } => {
+                                if delay_changed {
+                                    if let Some(opts) = ov.view.capture_hud_options() {
+                                        if opts.delay_secs != screenshot_delay_secs {
+                                            screenshot_delay_secs = opts.delay_secs;
+                                            screenshot::save_screenshot_delay(
+                                                &screenshot_state_path,
+                                                opts.delay_secs,
+                                            );
+                                        }
+                                    }
+                                }
+                                if let (Some((lx, ly)), Some((lw, lh))) =
+                                    (ov.pointer_pos, ov.configured)
+                                {
+                                    let (scale, phys_w, phys_h) =
+                                        compute_surface_size(&ov.ids, ov.scale_120, lw, lh);
+                                    let phys_x = (lx as f32) * scale;
+                                    let phys_y = (ly as f32) * scale;
+                                    ov.view.on_motion(phys_x, phys_y);
+                                    ov.view.on_toolbar_motion(
+                                        phys_x,
+                                        phys_y,
+                                        phys_w as f32,
+                                        phys_h as f32,
+                                        scale,
+                                        Instant::now(),
+                                    );
+                                    if let Some(serial) = ov.pointer_enter_serial {
+                                        let shape = overlay_cursor_shape(ov.view.cursor_target_at(
+                                            phys_x,
+                                            phys_y,
+                                            phys_w as f32,
+                                            phys_h as f32,
+                                            scale,
+                                        ));
+                                        if ov.last_cursor_shape != Some(shape) {
+                                            client.set_cursor_shape(serial, shape);
+                                            ov.last_cursor_shape = Some(shape);
+                                        }
+                                    }
+                                }
+                                ov.dirty = true;
+                                if !ov.frame_pending {
+                                    if let Some((w, h)) = ov.configured {
+                                        present_screenshot_overlay(
+                                            &mut client,
+                                            gpu.as_mut(),
+                                            ov,
+                                            &config,
+                                            None,
+                                            w,
+                                            h,
+                                        )?;
+                                    }
+                                }
+                                continue;
+                            }
+                            CaptureHudKeyOutcome::TriggerCapture => {
+                                let output_id = ov.output_id;
+                                let options = ov.view.capture_hud_options();
+                                let ov_scale = effective_scale(&ov.ids, ov.scale_120);
+                                let hovered_window = options
+                                    .filter(|o| o.target == CaptureHudTarget::Window)
+                                    .and_then(|_| ov.view.hovered_window_target().cloned());
+                                cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
+                                let _ = client.flush();
+                                if let Some(options) = options {
+                                    execute_capture_hud_trigger(
+                                        &mut pending_screenshot,
+                                        &mut screenshot_countdown,
+                                        &mut active_recorder,
+                                        &mut client,
+                                        gpu.as_mut(),
+                                        &config,
+                                        &dbus,
+                                        tema_ipc.state(),
+                                        &mut internal_toast_actions,
+                                        &mut bars,
+                                        &mut control_center,
+                                        &mut bars_dirty,
+                                        output_id,
+                                        options,
+                                        edit,
+                                        ov_scale,
+                                        hovered_window,
+                                    )?;
+                                }
+                                continue;
+                            }
+                            CaptureHudKeyOutcome::Cancel => {
+                                cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
+                                continue;
+                            }
+                            CaptureHudKeyOutcome::Ignored => {}
                         }
                     }
                     if pressed && keysym == 0xff1b {
                         if window_inspector.is_some() {
                             cleanup_window_inspector(&mut window_inspector, &mut client);
-                            continue;
-                        }
-                        if screenshot_overlay.is_some() {
-                            cleanup_screenshot_overlay(&mut screenshot_overlay, &mut client);
                             continue;
                         }
                         let esc_now = Instant::now();
@@ -27518,6 +27591,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut window_inspector,
                     &mut client,
                     &bars,
+                    &config,
                     &tema_ipc,
                 );
             }
@@ -29194,7 +29268,6 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         tema_ipc.state(),
                         &bars,
                         target_output,
-                        screenshot_delay_secs,
                         active_recorder.is_some(),
                         Instant::now(),
                     )?;
@@ -29324,6 +29397,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         output_id,
                         run_at: ctl_now + effective_delay,
                         delay_secs,
+                        paint_cursors: true,
                         target_toplevel_id: None,
                         crop: None,
                         feedback_source_rect: None,
@@ -29374,6 +29448,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 tema_ipc.state(),
                                 &config,
                                 output_id,
+                                screenshot_delay_secs,
                             ) {
                                 log::warn!("failed to open recording overlay: {err}");
                             }
@@ -30847,6 +30922,7 @@ mod tests {
             output_id: Some(1),
             run_at: now + Duration::from_millis(delay_ms),
             delay_secs: 0,
+            paint_cursors: true,
             target_toplevel_id,
             crop,
             feedback_source_rect: None,
