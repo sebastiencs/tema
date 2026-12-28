@@ -363,7 +363,31 @@ impl DbusRuntime {
     }
 
     /// Queue a notification action, dismissal, DND, or history command.
+    ///
+    /// `Dismiss` updates `DbusSnapshot` synchronously and wakes the UI immediately so
+    /// expired or clicked toasts never get stuck behind slow D-Bus operations; only
+    /// `NotificationClosed` signal emission is queued to the D-Bus runtime thread.
     pub fn send_notification(&self, cmd: NotificationCommand) {
+        if let NotificationCommand::Dismiss { id, reason } = cmd {
+            let (removed, was_internal) = {
+                let mut snap = self
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let was_internal = snap.notifications.is_internal(id);
+                let removed = snap.notifications.dismiss(id);
+                (removed, was_internal)
+            };
+            if removed {
+                self.wakeup_handle().wake();
+                if !was_internal {
+                    let _ = self.cmd_tx.try_send(RuntimeCommand::Notifications(
+                        NotificationCommand::EmitClosed { id, reason },
+                    ));
+                }
+            }
+            return;
+        }
         let _ = self.cmd_tx.try_send(RuntimeCommand::Notifications(cmd));
     }
 
@@ -2702,5 +2726,86 @@ mod tests {
         if let Ok(conn) = zbus::block_on(connect_session_bus()) {
             assert_eq!(conn.method_timeout(), Some(DBUS_METHOD_TIMEOUT));
         }
+    }
+
+    #[test]
+    fn send_notification_dismiss_updates_snapshot_synchronously_and_queues_emit_closed() {
+        use crate::notifications::{Urgency, CLOSE_REASON_DISMISSED, CLOSE_REASON_EXPIRED};
+
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let write_arc = Arc::new(write_fd);
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let runtime_stub = DbusRuntime {
+            snapshot: Arc::clone(&snapshot),
+            wakeup_read_fd: Some(read_fd),
+            wakeup_write_fd: Some(Arc::downgrade(&write_arc)),
+            wakeup_closed: AtomicBool::new(false),
+            cmd_tx,
+            pending_pairing_replies: bluetooth::PendingPairingReplies::new(),
+            thread: None,
+        };
+
+        // External notification: Dismiss removes it synchronously, wakes UI, and queues EmitClosed.
+        let ext_id = snapshot.lock().unwrap().notifications.push_or_replace(
+            0,
+            "ext".to_string(),
+            "External".to_string(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            Instant::now(),
+        );
+        runtime_stub.send_notification(NotificationCommand::Dismiss {
+            id: ext_id,
+            reason: CLOSE_REASON_EXPIRED,
+        });
+        assert!(runtime_stub.snapshot().notifications.active.is_empty());
+        assert!(runtime_stub.drain_wakeup());
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(RuntimeCommand::Notifications(NotificationCommand::EmitClosed {
+                id,
+                reason: CLOSE_REASON_EXPIRED,
+            })) if id == ext_id
+        ));
+
+        // Second Dismiss for the same ID is a no-op (no wakeup, no duplicate EmitClosed).
+        runtime_stub.send_notification(NotificationCommand::Dismiss {
+            id: ext_id,
+            reason: CLOSE_REASON_DISMISSED,
+        });
+        assert!(!runtime_stub.drain_wakeup());
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Internal notification: Dismiss removes it synchronously and wakes UI without EmitClosed.
+        let int_id = runtime_stub
+            .push_internal_notification(
+                InternalNotificationSpec {
+                    replaces_id: 0,
+                    app_name: "tema-shell".to_string(),
+                    summary: "Internal".to_string(),
+                    body: String::new(),
+                    urgency: Urgency::Normal,
+                    resident: false,
+                    actions: vec![],
+                    expire_timeout_ms: -1,
+                    suppress_when_locked: false,
+                },
+                false,
+            )
+            .expect("internal toast should post");
+        assert!(runtime_stub.drain_wakeup());
+
+        runtime_stub.send_notification(NotificationCommand::Dismiss {
+            id: int_id,
+            reason: CLOSE_REASON_DISMISSED,
+        });
+        assert!(runtime_stub.snapshot().notifications.active.is_empty());
+        assert!(runtime_stub.drain_wakeup());
+        assert!(cmd_rx.try_recv().is_err());
     }
 }

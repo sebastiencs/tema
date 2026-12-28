@@ -502,8 +502,19 @@ impl NotificationState {
 /// Commands dispatched from the UI/control socket to the D-Bus notifications server.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NotificationCommand {
-    Dismiss { id: u32, reason: u32 },
-    InvokeAction { id: u32, action_key: String },
+    Dismiss {
+        id: u32,
+        reason: u32,
+    },
+    /// Internal command queued after synchronous dismissal to emit `NotificationClosed`.
+    EmitClosed {
+        id: u32,
+        reason: u32,
+    },
+    InvokeAction {
+        id: u32,
+        action_key: String,
+    },
     SetDnd(bool),
     ToggleDnd,
     ClearHistory,
