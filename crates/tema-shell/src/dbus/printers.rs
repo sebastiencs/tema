@@ -13,6 +13,33 @@ use {
     },
 };
 
+static PRINTER_OP_LOCK: Mutex<()> = Mutex::new(());
+
+fn is_printer_mutation(cmd: &PrinterCommand) -> bool {
+    match cmd {
+        PrinterCommand::PrintTestPage { .. }
+        | PrinterCommand::AddPrinter { .. }
+        | PrinterCommand::DeletePrinter { .. }
+        | PrinterCommand::SetDefault { .. }
+        | PrinterCommand::SetEnabled { .. }
+        | PrinterCommand::SetAcceptJobs { .. }
+        | PrinterCommand::ResumePrinter { .. }
+        | PrinterCommand::SetShared { .. }
+        | PrinterCommand::UpdateDetails { .. }
+        | PrinterCommand::SaveOptions { .. }
+        | PrinterCommand::CancelJob { .. }
+        | PrinterCommand::HoldJob { .. }
+        | PrinterCommand::ResumeJob { .. }
+        | PrinterCommand::RestartJob { .. } => true,
+        PrinterCommand::Refresh
+        | PrinterCommand::RefreshJobs
+        | PrinterCommand::DiscoverDevices
+        | PrinterCommand::LoadPpds
+        | PrinterCommand::LoadPrinterOptions { .. }
+        | PrinterCommand::ClearFeedback => false,
+    }
+}
+
 /// Spawns a detached worker thread (`"tema-printers-op"`) to run a printer command
 /// without blocking the D-Bus runtime loop or `DbusRuntime::drop()`.
 pub(super) fn spawn_printer_command(
@@ -21,19 +48,100 @@ pub(super) fn spawn_printer_command(
     wakeup_write_fd: Option<Arc<OwnedFd>>,
     cmd: PrinterCommand,
 ) {
+    if matches!(cmd, PrinterCommand::ClearFeedback) {
+        update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
+            let changed = snap.printers.last_error.is_some() || snap.printers.last_notice.is_some();
+            snap.printers.last_error = None;
+            snap.printers.last_notice = None;
+            changed
+        });
+        return;
+    }
+
+    if matches!(cmd, PrinterCommand::RefreshJobs) {
+        if PRINTER_OP_LOCK.try_lock().is_err() {
+            return;
+        }
+        let skip = {
+            let snap = snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            snap.printers.busy || snap.printers.discovering
+        };
+        if skip {
+            return;
+        }
+    }
+
+    let set_discovering = matches!(cmd, PrinterCommand::DiscoverDevices);
+    if set_discovering {
+        let already_discovering = {
+            let mut snap = snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if snap.printers.discovering {
+                true
+            } else {
+                snap.printers.discovering = true;
+                snap.printers.discovery_error = None;
+                false
+            }
+        };
+        if already_discovering {
+            return;
+        }
+        notify_wakeup(wakeup_write_fd.as_deref());
+    }
+
+    let set_busy = is_printer_mutation(&cmd);
+    if set_busy {
+        let already_busy = {
+            let mut snap = snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if snap.printers.busy {
+                true
+            } else {
+                snap.printers.busy = true;
+                snap.printers.last_error = None;
+                snap.printers.last_notice = None;
+                false
+            }
+        };
+        if already_busy {
+            return;
+        }
+        notify_wakeup(wakeup_write_fd.as_deref());
+    }
+
+    let snapshot_for_thread = Arc::clone(&snapshot);
+    let wakeup_for_thread = wakeup_write_fd.clone();
     if let Err(err) = thread::Builder::new()
         .name("tema-printers-op".to_string())
         .spawn(move || {
+            let _guard = PRINTER_OP_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             zbus::block_on(execute_printer_command(
                 system_conn,
                 Path::new(CUPS_SOCKET_PATH),
-                &snapshot,
-                wakeup_write_fd.as_deref(),
+                &snapshot_for_thread,
+                wakeup_for_thread.as_deref(),
                 cmd,
             ));
         })
     {
         log::warn!("failed to spawn tema-printers-op thread: {err}");
+        update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
+            if set_discovering {
+                snap.printers.discovering = false;
+            }
+            if set_busy {
+                snap.printers.busy = false;
+            }
+            snap.printers.last_error = Some(format!("Failed to start printer worker: {err}"));
+            true
+        });
     }
 }
 
@@ -107,21 +215,48 @@ pub(super) async fn execute_printer_command(
                 Some(helper_available),
             );
         }
-        PrinterCommand::RefreshJobs => match ipp::get_jobs(socket_path) {
-            Ok(jobs) => {
-                update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                    if snap.printers.jobs != jobs {
-                        snap.printers.jobs = jobs;
-                        true
+        PrinterCommand::RefreshJobs => {
+            let prev_job_count = snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .printers
+                .jobs
+                .len();
+            match ipp::get_jobs(socket_path) {
+                Ok(jobs) => {
+                    let refreshed_printers = if prev_job_count > jobs.len() {
+                        match ipp::get_printers(socket_path) {
+                            Ok(printers) => Some(printers),
+                            Err(err) => {
+                                log::debug!(
+                                    "failed to refresh CUPS printers after job completion: {err}"
+                                );
+                                None
+                            }
+                        }
                     } else {
-                        false
-                    }
-                });
+                        None
+                    };
+                    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                        let mut changed = false;
+                        if snap.printers.jobs != jobs {
+                            snap.printers.jobs = jobs;
+                            changed = true;
+                        }
+                        if let Some(printers) = refreshed_printers {
+                            if snap.printers.printers != printers {
+                                snap.printers.printers = printers;
+                                changed = true;
+                            }
+                        }
+                        changed
+                    });
+                }
+                Err(err) => {
+                    log::debug!("failed to refresh CUPS jobs: {err}");
+                }
             }
-            Err(err) => {
-                log::debug!("failed to refresh CUPS jobs: {err}");
-            }
-        },
+        }
         PrinterCommand::DiscoverDevices => {
             let Some(conn) = system_conn.as_ref() else {
                 update_snapshot(snapshot, wakeup_write_fd, |snap| {
@@ -296,6 +431,7 @@ async fn execute_helper_mutation(
 
     let mut deleted_name: Option<String> = None;
     let mut reload_options_for: Option<String> = None;
+    let mut needs_options_reload_on_error: Option<String> = None;
     let mut notice: Option<String> = None;
 
     let res = match cmd {
@@ -343,6 +479,16 @@ async fn execute_helper_mutation(
             }
             r
         }
+        PrinterCommand::ResumePrinter { name } => {
+            let r = match helper::printer_set_enabled(conn, &name, true).await {
+                Ok(()) => helper::printer_set_accept_jobs(conn, &name, true).await,
+                Err(err) => Err(err),
+            };
+            if r.is_ok() {
+                notice = Some(format!("Resumed printer {name}"));
+            }
+            r
+        }
         PrinterCommand::SetShared { name, shared } => {
             let r = helper::printer_set_shared(conn, &name, shared).await;
             if r.is_ok() {
@@ -355,6 +501,7 @@ async fn execute_helper_mutation(
             r
         }
         PrinterCommand::UpdateDetails { name, info, location, device_uri, shared, new_ppd } => {
+            needs_options_reload_on_error = Some(name.clone());
             let r = helper::printer_update_details(
                 conn,
                 &name,
@@ -372,6 +519,7 @@ async fn execute_helper_mutation(
             r
         }
         PrinterCommand::SaveOptions { name, changes } => {
+            needs_options_reload_on_error = Some(name.clone());
             let r = helper::printer_save_options(conn, &name, &changes).await;
             if r.is_ok() {
                 notice = Some(format!("Saved printing options for {name}"));
@@ -456,6 +604,24 @@ async fn execute_helper_mutation(
                 }
                 true
             });
+            if !helper_missing {
+                apply_refreshed_printers_and_jobs(snapshot, wakeup_write_fd, socket_path, None);
+                if let Some(printer_name) = needs_options_reload_on_error {
+                    match ipp::get_printer_options(socket_path, &printer_name) {
+                        Ok(opts) => {
+                            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                                snap.printers.loaded_options.insert(printer_name, opts);
+                                true
+                            });
+                        }
+                        Err(reload_err) => {
+                            log::debug!(
+                                "failed to reload options for printer {printer_name}: {reload_err}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -578,5 +744,288 @@ mod tests {
         assert_eq!(drain_fd(&read_fd), 0);
         assert!(snapshot.lock().unwrap().printers.ppds_loading);
         assert_eq!(snapshot.lock().unwrap().printers.ppds_error, None);
+    }
+
+    fn read_http_request(stream: &mut std::os::unix::net::UnixStream) -> Vec<u8> {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = stream.read(&mut tmp).unwrap();
+            assert!(n > 0, "EOF before HTTP headers");
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let header_str = std::str::from_utf8(&buf[..header_end + 2]).unwrap();
+        let content_length = header_str
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let mut body = buf[header_end + 4..].to_vec();
+        while body.len() < content_length {
+            let n = stream.read(&mut tmp).unwrap();
+            assert!(n > 0, "EOF before HTTP body");
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_length);
+        body
+    }
+
+    fn write_ipp_http_response(stream: &mut std::os::unix::net::UnixStream, payload: &[u8]) {
+        use std::io::Write;
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(hdr.as_bytes()).unwrap();
+        stream.write_all(payload).unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn push_ipp_attr(buf: &mut Vec<u8>, tag: u8, name: &str, value: &[u8]) {
+        buf.push(tag);
+        buf.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        buf.extend_from_slice(value);
+    }
+
+    fn build_ipp_response_header(status: u16, req_id: i32) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&[2, 0]);
+        buf.extend_from_slice(&status.to_be_bytes());
+        buf.extend_from_slice(&req_id.to_be_bytes());
+        buf.push(ipp::TAG_OPERATION_ATTRIBUTES);
+        push_ipp_attr(&mut buf, ipp::VAL_CHARSET, "attributes-charset", b"utf-8");
+        buf
+    }
+
+    #[test]
+    fn spawn_clear_feedback_is_sync_and_busy_guards_duplicate_mutations() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.printers.busy = true;
+            snap.printers.last_error = Some("Previous error".to_string());
+            snap.printers.last_notice = Some("Previous notice".to_string());
+        }
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let write_fd = Arc::new(write_fd);
+
+        // ClearFeedback runs synchronously even while busy == true.
+        spawn_printer_command(
+            None,
+            Arc::clone(&snapshot),
+            Some(Arc::clone(&write_fd)),
+            PrinterCommand::ClearFeedback,
+        );
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.printers.last_error, None);
+            assert_eq!(snap.printers.last_notice, None);
+            assert!(snap.printers.busy);
+        }
+        assert!(drain_fd(&read_fd) > 0);
+
+        // While busy == true, duplicate mutations and RefreshJobs return early without spawning.
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.printers.last_error = Some("Keep error".to_string());
+            snap.printers.last_notice = Some("Keep notice".to_string());
+        }
+        spawn_printer_command(
+            None,
+            Arc::clone(&snapshot),
+            Some(Arc::clone(&write_fd)),
+            PrinterCommand::ResumePrinter { name: "Office".to_string() },
+        );
+        spawn_printer_command(
+            None,
+            Arc::clone(&snapshot),
+            Some(Arc::clone(&write_fd)),
+            PrinterCommand::RefreshJobs,
+        );
+        {
+            let snap = snapshot.lock().unwrap();
+            assert!(snap.printers.busy);
+            assert_eq!(snap.printers.last_error.as_deref(), Some("Keep error"));
+            assert_eq!(snap.printers.last_notice.as_deref(), Some("Keep notice"));
+        }
+        assert_eq!(drain_fd(&read_fd), 0);
+
+        // While discovering == true, duplicate DiscoverDevices and RefreshJobs return early.
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.printers.busy = false;
+            snap.printers.discovering = true;
+            snap.printers.discovery_error = Some("Keep discovery error".to_string());
+        }
+        spawn_printer_command(
+            None,
+            Arc::clone(&snapshot),
+            Some(Arc::clone(&write_fd)),
+            PrinterCommand::DiscoverDevices,
+        );
+        spawn_printer_command(
+            None,
+            Arc::clone(&snapshot),
+            Some(Arc::clone(&write_fd)),
+            PrinterCommand::RefreshJobs,
+        );
+        {
+            let snap = snapshot.lock().unwrap();
+            assert!(snap.printers.discovering);
+            assert_eq!(snap.printers.discovery_error.as_deref(), Some("Keep discovery error"));
+        }
+        assert_eq!(drain_fd(&read_fd), 0);
+    }
+
+    #[test]
+    fn refresh_jobs_refreshes_printers_when_job_count_drops() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tema-printers-refresh-jobs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("cups.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = thread::spawn(move || {
+            // Request 1: OP_GET_JOBS returns 1 active job (count unchanged: 1 -> 1).
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let body = read_http_request(&mut stream);
+                let op_id = u16::from_be_bytes([body[2], body[3]]);
+                let req_id = i32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                assert_eq!(op_id, ipp::OP_GET_JOBS);
+
+                let mut resp = build_ipp_response_header(ipp::STATUS_OK, req_id);
+                resp.push(ipp::TAG_JOB_ATTRIBUTES);
+                push_ipp_attr(&mut resp, ipp::VAL_INTEGER, "job-id", &7i32.to_be_bytes());
+                push_ipp_attr(
+                    &mut resp,
+                    ipp::VAL_URI,
+                    "job-printer-uri",
+                    b"ipp://localhost:631/printers/Office",
+                );
+                push_ipp_attr(&mut resp, ipp::VAL_NAME_WITHOUT_LANG, "job-name", b"Report");
+                push_ipp_attr(&mut resp, ipp::VAL_ENUM, "job-state", &5i32.to_be_bytes());
+                resp.push(ipp::TAG_END_OF_ATTRIBUTES);
+                write_ipp_http_response(&mut stream, &resp);
+            }
+
+            // Request 2: OP_GET_JOBS returns 0 jobs (count drops: 1 -> 0).
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let body = read_http_request(&mut stream);
+                let op_id = u16::from_be_bytes([body[2], body[3]]);
+                let req_id = i32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                assert_eq!(op_id, ipp::OP_GET_JOBS);
+
+                let mut resp = build_ipp_response_header(ipp::STATUS_CLIENT_NOT_FOUND, req_id);
+                resp.push(ipp::TAG_END_OF_ATTRIBUTES);
+                write_ipp_http_response(&mut stream, &resp);
+            }
+
+            // Request 3 & 4: triggered automatically by get_printers(socket_path).
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let body = read_http_request(&mut stream);
+                let op_id = u16::from_be_bytes([body[2], body[3]]);
+                let req_id = i32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                assert_eq!(op_id, ipp::OP_CUPS_GET_DEFAULT);
+
+                let mut resp = build_ipp_response_header(ipp::STATUS_OK, req_id);
+                resp.push(ipp::TAG_PRINTER_ATTRIBUTES);
+                push_ipp_attr(&mut resp, ipp::VAL_NAME_WITHOUT_LANG, "printer-name", b"Office");
+                resp.push(ipp::TAG_END_OF_ATTRIBUTES);
+                write_ipp_http_response(&mut stream, &resp);
+            }
+
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let body = read_http_request(&mut stream);
+                let op_id = u16::from_be_bytes([body[2], body[3]]);
+                let req_id = i32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                assert_eq!(op_id, ipp::OP_CUPS_GET_PRINTERS);
+
+                let mut resp = build_ipp_response_header(ipp::STATUS_OK, req_id);
+                resp.push(ipp::TAG_PRINTER_ATTRIBUTES);
+                push_ipp_attr(&mut resp, ipp::VAL_NAME_WITHOUT_LANG, "printer-name", b"Office");
+                push_ipp_attr(&mut resp, ipp::VAL_ENUM, "printer-state", &3i32.to_be_bytes());
+                resp.push(ipp::TAG_END_OF_ATTRIBUTES);
+                write_ipp_http_response(&mut stream, &resp);
+            }
+        });
+
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.printers.printers = vec![crate::printers::PrinterInfo {
+                name: "Office".to_string(),
+                state: crate::printers::PrinterState::Processing,
+                ..Default::default()
+            }];
+            snap.printers.jobs = vec![crate::printers::PrintJob {
+                id: 7,
+                printer_name: "Office".to_string(),
+                title: "Report".to_string(),
+                state: crate::printers::JobState::Processing,
+                ..Default::default()
+            }];
+        }
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+
+        // First RefreshJobs: count stays at 1 -> does NOT call get_printers.
+        zbus::block_on(execute_printer_command(
+            None,
+            &sock_path,
+            &snapshot,
+            Some(&write_fd),
+            PrinterCommand::RefreshJobs,
+        ));
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.printers.jobs.len(), 1);
+            assert_eq!(snap.printers.printers[0].state, crate::printers::PrinterState::Processing);
+        }
+        let _ = drain_fd(&read_fd);
+
+        // Second RefreshJobs: job count drops 1 -> 0 -> calls get_printers and updates state to Idle.
+        zbus::block_on(execute_printer_command(
+            None,
+            &sock_path,
+            &snapshot,
+            Some(&write_fd),
+            PrinterCommand::RefreshJobs,
+        ));
+        server.join().unwrap();
+
+        {
+            let snap = snapshot.lock().unwrap();
+            assert!(snap.printers.jobs.is_empty());
+            assert_eq!(snap.printers.printers.len(), 1);
+            assert_eq!(snap.printers.printers[0].name, "Office");
+            assert_eq!(snap.printers.printers[0].state, crate::printers::PrinterState::Idle);
+            assert!(snap.printers.printers[0].is_default);
+        }
+        assert!(drain_fd(&read_fd) > 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

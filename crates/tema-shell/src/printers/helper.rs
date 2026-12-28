@@ -81,23 +81,30 @@ fn check_reply_error(err_str: String) -> Result<(), PrintersError> {
     }
 }
 
-async fn call_helper_msg<B>(
+async fn call_helper_with_auth<B, R>(
     conn: &zbus::Connection,
     method: &str,
     body: &B,
-) -> Result<zbus::Message, PrintersError>
+) -> Result<R, PrintersError>
 where
-    B: serde::Serialize + zbus::zvariant::DynamicType,
+    B: serde::ser::Serialize + zbus::zvariant::DynamicType,
+    R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
 {
-    conn.call_method(
-        Some(CUPS_PK_HELPER_DEST),
-        CUPS_PK_HELPER_PATH,
-        Some(CUPS_PK_HELPER_IFACE),
-        method,
-        body,
-    )
-    .await
-    .map_err(|err| classify_helper_error(&err.to_string()))
+    let proxy = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(conn)
+        .destination(CUPS_PK_HELPER_DEST)
+        .path(CUPS_PK_HELPER_PATH)
+        .interface(CUPS_PK_HELPER_IFACE)
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .map_err(|err| classify_helper_error(&err.to_string()))?;
+    let reply: Option<R> = proxy
+        .call_with_flags(method, zbus::proxy::MethodFlags::ALLOW_INTERACTIVE_AUTH, body)
+        .await
+        .map_err(|err| classify_helper_error(&err.to_string()))?;
+    reply.ok_or_else(|| {
+        PrintersError::OperationFailed(format!("cups-pk-helper {method} returned no reply"))
+    })
 }
 
 async fn call_helper_status<B>(
@@ -106,13 +113,9 @@ async fn call_helper_status<B>(
     body: &B,
 ) -> Result<(), PrintersError>
 where
-    B: serde::Serialize + zbus::zvariant::DynamicType,
+    B: serde::ser::Serialize + zbus::zvariant::DynamicType,
 {
-    let reply = call_helper_msg(conn, method, body).await?;
-    let err_str: String = reply
-        .body()
-        .deserialize()
-        .map_err(|err| PrintersError::OperationFailed(err.to_string()))?;
+    let err_str: String = call_helper_with_auth(conn, method, body).await?;
     check_reply_error(err_str)
 }
 
@@ -141,16 +144,12 @@ pub async fn devices_get(
     conn: &zbus::Connection,
     timeout_secs: i32,
 ) -> Result<Vec<DiscoveredDevice>, PrintersError> {
-    let reply = call_helper_msg(
+    let (err_str, raw_map): (String, HashMap<String, String>) = call_helper_with_auth(
         conn,
         "DevicesGet",
         &(timeout_secs, 0i32, Vec::<String>::new(), Vec::<String>::new()),
     )
     .await?;
-    let (err_str, raw_map): (String, HashMap<String, String>) = reply
-        .body()
-        .deserialize()
-        .map_err(|err| PrintersError::OperationFailed(err.to_string()))?;
     check_reply_error(err_str)?;
     Ok(parse_devices_map(&raw_map))
 }

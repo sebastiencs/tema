@@ -217,6 +217,9 @@ pub enum PrinterCommand {
         name: String,
         accepting: bool,
     },
+    ResumePrinter {
+        name: String,
+    },
     SetShared {
         name: String,
         shared: bool,
