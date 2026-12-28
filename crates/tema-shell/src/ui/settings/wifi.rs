@@ -22,7 +22,7 @@ use super::{
         card_row, copyable_text_button, ghost_button, grouped_card, growing_column,
         hairline_divider, icon_badge, icon_leading, kv_row, mono_text_node, pill_button,
         rounded_style, row_with_control, section_group, section_header_row, segmented_pills,
-        setting_header, status_pill, text_node, toggle_switch, uniform_padding,
+        setting_header, status_pill, text_node, toggle_switch, toggle_switch_opt, uniform_padding,
     },
     HoverTarget, SettingsAction, HIT_WIFI_LIST_SLOT,
 };
@@ -765,10 +765,11 @@ pub(super) fn build_wifi_page(
                 border_w,
             )
         };
-        let toggle = toggle_switch(
+        let ts_locked = ts.busy_op.is_some() || ts.operator_required;
+        let toggle = toggle_switch_opt(
             theme,
             is_running,
-            SettingsAction::TailscaleSetRunning(!is_running),
+            (!ts_locked).then_some(SettingsAction::TailscaleSetRunning(!is_running)),
             hovered,
             s,
             border_w,
@@ -796,14 +797,14 @@ pub(super) fn build_wifi_page(
 
         if ts.backend_state == TailscaleBackendState::NeedsLogin {
             let sign_in_action = match ts.auth_url.as_deref().filter(|u| !u.is_empty()) {
-                Some(url) => SettingsAction::OpenTailscaleAuthUrl(url.to_string()),
-                None => SettingsAction::TailscaleLogin,
+                Some(url) => Some(SettingsAction::OpenTailscaleAuthUrl(url.to_string())),
+                None => (!ts_locked).then_some(SettingsAction::TailscaleLogin),
             };
             let sign_in_btn = pill_button(
                 theme,
                 "Sign In",
                 true,
-                Some(sign_in_action),
+                sign_in_action,
                 hovered,
                 s,
                 border_w,
@@ -827,6 +828,25 @@ pub(super) fn build_wifi_page(
                     ),
                     sign_in_btn,
                 ],
+                s,
+            ));
+        }
+
+        if ts.backend_state == TailscaleBackendState::NeedsMachineAuth {
+            ts_rows.push(card_row(
+                vec![growing_column(
+                    vec![
+                        text_node("Machine approval required", theme, 12.5 * s, true, theme.text),
+                        text_node(
+                            "Approve this device in your Tailscale admin console",
+                            theme,
+                            11.0 * s,
+                            false,
+                            theme.muted,
+                        ),
+                    ],
+                    2.0 * s,
+                )],
                 s,
             ));
         }
@@ -868,7 +888,15 @@ pub(super) fn build_wifi_page(
                 !(ts.operator_required && err.contains("sudo tailscale set --operator=$USER"))
             })
         {
-            ts_rows.push(card_row(vec![text_node(err, theme, 11.5 * s, false, theme.danger)], s));
+            ts_rows.push(vpn_error_row(
+                theme,
+                err,
+                SettingsAction::ClearTailscaleError,
+                hovered,
+                s,
+                next_hit_id,
+                hits,
+            ));
         }
 
         if !ts.exit_nodes.is_empty() || ts.exit_node_id.is_some() {
@@ -877,7 +905,7 @@ pub(super) fn build_wifi_page(
                 theme,
                 "None",
                 ts.exit_node_id.is_none(),
-                Some(SettingsAction::TailscaleSetExitNode(None)),
+                (!ts_locked).then_some(SettingsAction::TailscaleSetExitNode(None)),
                 hovered,
                 s,
                 border_w,
@@ -899,7 +927,8 @@ pub(super) fn build_wifi_page(
                     theme,
                     &label,
                     active,
-                    Some(SettingsAction::TailscaleSetExitNode(Some(node.id.clone()))),
+                    (!ts_locked)
+                        .then_some(SettingsAction::TailscaleSetExitNode(Some(node.id.clone()))),
                     hovered,
                     s,
                     border_w,
@@ -916,7 +945,9 @@ pub(super) fn build_wifi_page(
                 "Allow LAN Access",
                 Some("Access local network devices while using an exit node"),
                 ts.exit_node_allow_lan,
-                SettingsAction::TailscaleSetExitNodeAllowLan(!ts.exit_node_allow_lan),
+                (!ts_locked).then_some(SettingsAction::TailscaleSetExitNodeAllowLan(
+                    !ts.exit_node_allow_lan,
+                )),
                 hovered,
                 s,
                 border_w,
@@ -950,7 +981,7 @@ pub(super) fn build_wifi_page(
                 title,
                 Some(subtitle),
                 enabled,
-                action,
+                (!ts_locked).then_some(action),
                 hovered,
                 s,
                 border_w,
@@ -976,7 +1007,8 @@ pub(super) fn build_wifi_page(
                         theme,
                         label,
                         active,
-                        Some(SettingsAction::TailscaleSwitchProfile(p.id.clone())),
+                        (!ts_locked)
+                            .then_some(SettingsAction::TailscaleSwitchProfile(p.id.clone())),
                         hovered,
                         s,
                         border_w,
@@ -1066,15 +1098,23 @@ pub(super) fn build_wifi_page(
 
     if vpn.mullvad.installed {
         let mv = &vpn.mullvad;
+        let mv_busy = mv.busy_op.is_some();
         let is_active = matches!(
             mv.state,
             MullvadConnectionState::Connected | MullvadConnectionState::Connecting
         );
-        let subtitle = mv
-            .relay_location
-            .as_deref()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| mv.state.label());
+        let subtitle = if mv.state == MullvadConnectionState::Blocked {
+            mv.blocked_reason
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .or_else(|| mv.relay_location.as_deref().filter(|v| !v.is_empty()))
+                .unwrap_or_else(|| mv.state.label())
+        } else {
+            mv.relay_location
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| mv.state.label())
+        };
         let (pill_fg, pill_fill, pill_border) = match mv.state {
             MullvadConnectionState::Connected => {
                 (theme.highlight, fade_rgba(theme.highlight, 0.18), theme.highlight)
@@ -1103,7 +1143,9 @@ pub(super) fn build_wifi_page(
             ),
             s,
         );
-        let status_badge = if matches!(
+        let status_badge = if let Some(op) = mv.busy_op {
+            spinner_pill(theme, op.label(), spinner_frame, s, border_w)
+        } else if matches!(
             mv.state,
             MullvadConnectionState::Connecting | MullvadConnectionState::Disconnecting
         ) {
@@ -1116,8 +1158,16 @@ pub(super) fn build_wifi_page(
         } else {
             SettingsAction::MullvadConnect
         };
-        let toggle =
-            toggle_switch(theme, is_active, toggle_action, hovered, s, border_w, next_hit_id, hits);
+        let toggle = toggle_switch_opt(
+            theme,
+            is_active,
+            (!mv_busy).then_some(toggle_action),
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        );
         let mut mv_rows =
             vec![card_row(vec![left_col, controls_row(vec![status_badge, toggle], s)], s)];
 
@@ -1135,7 +1185,8 @@ pub(super) fn build_wifi_page(
                         theme,
                         &country.name,
                         active,
-                        Some(SettingsAction::MullvadSetCountry(country.code.clone())),
+                        (!mv_busy)
+                            .then_some(SettingsAction::MullvadSetCountry(country.code.clone())),
                         hovered,
                         s,
                         border_w,
@@ -1187,10 +1238,10 @@ pub(super) fn build_wifi_page(
             });
         }
 
-        let lockdown_toggle = toggle_switch(
+        let lockdown_toggle = toggle_switch_opt(
             theme,
             mv.lockdown_mode,
-            SettingsAction::MullvadSetLockdown(!mv.lockdown_mode),
+            (!mv_busy).then_some(SettingsAction::MullvadSetLockdown(!mv.lockdown_mode)),
             hovered,
             s,
             border_w,
@@ -1233,7 +1284,15 @@ pub(super) fn build_wifi_page(
         ));
 
         if let Some(err) = mv.last_error.as_deref().filter(|v| !v.is_empty()) {
-            mv_rows.push(card_row(vec![text_node(err, theme, 11.5 * s, false, theme.danger)], s));
+            mv_rows.push(vpn_error_row(
+                theme,
+                err,
+                SettingsAction::ClearMullvadError,
+                hovered,
+                s,
+                next_hit_id,
+                hits,
+            ));
         }
 
         cards.push(section_group(
@@ -1245,6 +1304,7 @@ pub(super) fn build_wifi_page(
 
     if vpn.warp.installed {
         let warp = &vpn.warp;
+        let warp_busy = warp.busy_op.is_some();
         let is_active =
             matches!(warp.state, WarpConnectionState::Connected | WarpConnectionState::Connecting);
         let subtitle = warp
@@ -1257,6 +1317,11 @@ pub(super) fn build_wifi_page(
                 (theme.highlight, fade_rgba(theme.highlight, 0.18), theme.highlight)
             }
             WarpConnectionState::Connecting => (
+                theme.highlight,
+                fade_rgba(theme.highlight, 0.14),
+                fade_rgba(theme.highlight, 0.35),
+            ),
+            WarpConnectionState::Disconnecting => (
                 theme.highlight,
                 fade_rgba(theme.highlight, 0.14),
                 fade_rgba(theme.highlight, 0.35),
@@ -1280,15 +1345,28 @@ pub(super) fn build_wifi_page(
             ),
             s,
         );
-        let status_badge = if warp.state == WarpConnectionState::Connecting {
+        let status_badge = if let Some(op) = warp.busy_op {
+            spinner_pill(theme, op.label(), spinner_frame, s, border_w)
+        } else if matches!(
+            warp.state,
+            WarpConnectionState::Connecting | WarpConnectionState::Disconnecting
+        ) {
             spinner_pill(theme, warp.state.label(), spinner_frame, s, border_w)
         } else {
             status_pill(theme, warp.state.label(), pill_fg, pill_fill, pill_border, s, border_w)
         };
         let toggle_action =
             if is_active { SettingsAction::WarpDisconnect } else { SettingsAction::WarpConnect };
-        let toggle =
-            toggle_switch(theme, is_active, toggle_action, hovered, s, border_w, next_hit_id, hits);
+        let toggle = toggle_switch_opt(
+            theme,
+            is_active,
+            (!warp_busy).then_some(toggle_action),
+            hovered,
+            s,
+            border_w,
+            next_hit_id,
+            hits,
+        );
         let mode_pills = segmented_pills(
             theme,
             &[
@@ -1311,7 +1389,15 @@ pub(super) fn build_wifi_page(
             card_row(vec![row_with_control(theme, "Mode", None, mode_pills, s)], s),
         ];
         if let Some(err) = warp.last_error.as_deref().filter(|v| !v.is_empty()) {
-            warp_rows.push(card_row(vec![text_node(err, theme, 11.5 * s, false, theme.danger)], s));
+            warp_rows.push(vpn_error_row(
+                theme,
+                err,
+                SettingsAction::ClearWarpError,
+                hovered,
+                s,
+                next_hit_id,
+                hits,
+            ));
         }
 
         cards.push(section_group(
@@ -1370,19 +1456,47 @@ pub(super) fn controls_row(controls: Vec<UiNode>, s: f32) -> UiNode {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn vpn_error_row(
+    theme: &ThemeConfig,
+    err: &str,
+    dismiss_action: SettingsAction,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    card_row(
+        vec![
+            growing_column(vec![text_node(err, theme, 11.5 * s, false, theme.danger)], 0.0),
+            ghost_button(
+                theme,
+                "Dismiss",
+                false,
+                Some(dismiss_action),
+                hovered,
+                s,
+                next_hit_id,
+                hits,
+            ),
+        ],
+        s,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn ts_toggle_row(
     theme: &ThemeConfig,
     title: &str,
     subtitle: Option<&str>,
     enabled: bool,
-    action: SettingsAction,
+    action: Option<SettingsAction>,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> UiNode {
-    let toggle = toggle_switch(theme, enabled, action, hovered, s, border_w, next_hit_id, hits);
+    let toggle = toggle_switch_opt(theme, enabled, action, hovered, s, border_w, next_hit_id, hits);
     card_row(vec![row_with_control(theme, title, subtitle, toggle, s)], s)
 }
 

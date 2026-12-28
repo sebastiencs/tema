@@ -25,6 +25,8 @@ pub enum TailscaleError {
     PermissionDenied(String),
     #[error("tailscaled HTTP {status}: {body}")]
     Http { status: u16, body: String },
+    #[error("tailscaled LocalAPI timed out: {0}")]
+    Timeout(String),
     #[error("tailscaled protocol/parse error: {0}")]
     Parse(String),
 }
@@ -162,7 +164,7 @@ pub fn localapi_request(
             }
         })
         .and_then(|()| stream.flush())
-        .map_err(|e| TailscaleError::Parse(format!("failed writing LocalAPI request: {e}")))?;
+        .map_err(|e| map_io_error("failed writing LocalAPI request", e))?;
 
     read_http_response(&mut stream)
 }
@@ -479,6 +481,15 @@ fn apply_prefs(state: &mut TailscaleState, prefs: TailscalePrefs) {
     state.shields_up = prefs.shields_up;
 }
 
+fn map_io_error(context: &str, err: std::io::Error) -> TailscaleError {
+    match err.kind() {
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => {
+            TailscaleError::Timeout(format!("{context}: {err}"))
+        }
+        _ => TailscaleError::Parse(format!("{context}: {err}")),
+    }
+}
+
 fn map_connect_error(err: std::io::Error) -> TailscaleError {
     match err.kind() {
         ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
@@ -531,7 +542,7 @@ fn read_http_response(stream: &mut UnixStream) -> Result<(u16, String), Tailscal
         }
         let n = stream
             .read(&mut tmp)
-            .map_err(|e| TailscaleError::Parse(format!("failed reading HTTP headers: {e}")))?;
+            .map_err(|e| map_io_error("failed reading HTTP headers", e))?;
         if n == 0 {
             return Err(TailscaleError::Parse(
                 "unexpected EOF before HTTP response headers completed".into(),
@@ -635,7 +646,7 @@ fn read_exact_body<R: Read>(
         let to_read = remaining.min(tmp.len());
         let n = reader
             .read(&mut tmp[..to_read])
-            .map_err(|e| TailscaleError::Parse(format!("failed reading HTTP body: {e}")))?;
+            .map_err(|e| map_io_error("failed reading HTTP body", e))?;
         if n == 0 {
             return Err(TailscaleError::Parse("truncated HTTP body before Content-Length".into()));
         }
@@ -654,7 +665,7 @@ fn read_eof_body<R: Read>(reader: &mut R, initial: &[u8]) -> Result<Vec<u8>, Tai
     loop {
         let n = reader
             .read(&mut tmp)
-            .map_err(|e| TailscaleError::Parse(format!("failed reading HTTP body: {e}")))?;
+            .map_err(|e| map_io_error("failed reading HTTP body", e))?;
         if n == 0 {
             break;
         }
@@ -686,7 +697,7 @@ fn read_chunked_body<R: Read>(reader: &mut R, initial: &[u8]) -> Result<Vec<u8>,
             }
             let n = reader
                 .read(&mut tmp)
-                .map_err(|e| TailscaleError::Parse(format!("failed reading chunk header: {e}")))?;
+                .map_err(|e| map_io_error("failed reading chunk header", e))?;
             if n == 0 {
                 return Err(TailscaleError::Parse(
                     "unexpected EOF reading chunked HTTP body".into(),
@@ -713,9 +724,9 @@ fn read_chunked_body<R: Read>(reader: &mut R, initial: &[u8]) -> Result<Vec<u8>,
                         buf.drain(..cursor);
                         cursor = 0;
                     }
-                    let n = reader.read(&mut tmp).map_err(|e| {
-                        TailscaleError::Parse(format!("failed reading chunk trailer: {e}"))
-                    })?;
+                    let n = reader
+                        .read(&mut tmp)
+                        .map_err(|e| map_io_error("failed reading chunk trailer", e))?;
                     if n == 0 {
                         return Ok(out);
                     }
@@ -746,7 +757,7 @@ fn read_chunked_body<R: Read>(reader: &mut R, initial: &[u8]) -> Result<Vec<u8>,
             }
             let n = reader
                 .read(&mut tmp)
-                .map_err(|e| TailscaleError::Parse(format!("failed reading chunk data: {e}")))?;
+                .map_err(|e| map_io_error("failed reading chunk data", e))?;
             if n == 0 {
                 return Err(TailscaleError::Parse(
                     "unexpected EOF inside HTTP chunk payload".into(),
@@ -1334,5 +1345,18 @@ mod tests {
             .0
             .starts_with("POST /localapi/v0/profiles/prof-2 HTTP/1.1"));
         assert!(captured[7].1.is_empty());
+    }
+
+    #[test]
+    fn map_io_error_maps_timeout_and_would_block_to_timeout_variant() {
+        let timed_out = map_io_error("reading headers", std::io::Error::from(ErrorKind::TimedOut));
+        assert!(matches!(timed_out, TailscaleError::Timeout(_)));
+
+        let would_block = map_io_error("reading body", std::io::Error::from(ErrorKind::WouldBlock));
+        assert!(matches!(would_block, TailscaleError::Timeout(_)));
+
+        let broken_pipe =
+            map_io_error("writing request", std::io::Error::from(ErrorKind::BrokenPipe));
+        assert!(matches!(broken_pipe, TailscaleError::Parse(_)));
     }
 }

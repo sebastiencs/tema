@@ -143,10 +143,12 @@ pub struct MullvadState {
     pub installed: bool,
     pub state: MullvadConnectionState,
     pub relay_location: Option<String>,
+    pub blocked_reason: Option<String>,
     pub selected_country: Option<String>,
     pub countries: Vec<MullvadCountry>,
     pub lockdown_mode: bool,
     pub quantum_resistant: MullvadQuantumMode,
+    pub busy_op: Option<crate::network::VpnBusyOp>,
     pub last_error: Option<String>,
 }
 
@@ -156,6 +158,7 @@ pub enum WarpConnectionState {
     Disconnected,
     Connecting,
     Connected,
+    Disconnecting,
     Error,
 }
 
@@ -165,6 +168,7 @@ impl WarpConnectionState {
             Self::Disconnected => "Disconnected",
             Self::Connecting => "Connecting",
             Self::Connected => "Connected",
+            Self::Disconnecting => "Disconnecting",
             Self::Error => "Error",
         }
     }
@@ -194,6 +198,7 @@ pub struct WarpState {
     pub state: WarpConnectionState,
     pub mode: WarpMode,
     pub status_detail: Option<String>,
+    pub busy_op: Option<crate::network::VpnBusyOp>,
     pub last_error: Option<String>,
 }
 
@@ -207,6 +212,12 @@ pub struct VpnServicesState {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VpnCommand {
     RefreshAll,
+    RefreshTailscale,
+    RefreshMullvad,
+    RefreshWarp,
+    ClearTailscaleError,
+    ClearMullvadError,
+    ClearWarpError,
     TailscaleSetRunning(bool),
     TailscaleLoginInteractive,
     TailscaleSetExitNode(Option<String>),
