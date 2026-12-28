@@ -41,7 +41,7 @@ use tema_shell::{
     },
     ipc::TemaIpcClient,
     launcher::desktop,
-    network::{validate_wpa_psk, NetworkCommand},
+    network::{validate_wpa_psk, NetworkCommand, VpnConnectionState},
     printers::PrinterCommand,
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, SwapchainError,
@@ -900,6 +900,8 @@ fn apply_shell_action(
         | SettingsAction::ForgetWifi(_)
         | SettingsAction::ConnectVpn(_)
         | SettingsAction::DisconnectVpn(_)
+        | SettingsAction::CancelVpnConnect(_)
+        | SettingsAction::ClearVpnError
         | SettingsAction::OpenImportVpnModal
         | SettingsAction::SetImportVpnKind(_)
         | SettingsAction::SubmitImportVpn
@@ -1439,6 +1441,8 @@ fn apply_compositor_action(
         | SettingsAction::ForgetWifi(_)
         | SettingsAction::ConnectVpn(_)
         | SettingsAction::DisconnectVpn(_)
+        | SettingsAction::CancelVpnConnect(_)
+        | SettingsAction::ClearVpnError
         | SettingsAction::OpenImportVpnModal
         | SettingsAction::SetImportVpnKind(_)
         | SettingsAction::SubmitImportVpn
@@ -2126,6 +2130,12 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
         }
         SettingsAction::DisconnectVpn(path) => {
             dbus.send_network(NetworkCommand::DisconnectVpn(path));
+        }
+        SettingsAction::CancelVpnConnect(key) => {
+            dbus.send_network(NetworkCommand::CancelVpnConnect(key));
+        }
+        SettingsAction::ClearVpnError => {
+            dbus.send_network(NetworkCommand::ClearVpnError);
         }
         SettingsAction::OpenImportVpnModal => {
             window.dragging_slider = None;
@@ -3339,6 +3349,9 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             && (dbus_snap.wifi.scanning
                 || dbus_snap.wifi.connecting_ssid.is_some()
                 || dbus_snap.wifi.busy_vpn.is_some()
+                || dbus_snap.wifi.vpns.iter().any(|v| {
+                    v.state.is_connecting() || v.state == VpnConnectionState::Deactivating
+                })
                 || dbus_snap.vpn.tailscale.busy_op.is_some()
                 || dbus_snap.vpn.mullvad.busy_op.is_some()
                 || dbus_snap.vpn.warp.busy_op.is_some()
@@ -3390,7 +3403,11 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             window.layout_dirty = true;
         }
         if window.view.active_page() == SettingsPage::Wifi
-            && dbus_snap.wifi.connecting_ssid.is_some()
+            && (dbus_snap.wifi.connecting_ssid.is_some()
+                || dbus_snap.wifi.busy_vpn.is_some()
+                || dbus_snap.wifi.vpns.iter().any(|v| {
+                    v.state.is_connecting() || v.state == VpnConnectionState::Deactivating
+                }))
             && now.saturating_duration_since(last_wifi_connect_poll) >= Duration::from_secs(2)
         {
             dbus.send_network(NetworkCommand::Refresh);
@@ -3926,6 +3943,8 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::ForgetWifi(_)
                                 | SettingsAction::ConnectVpn(_)
                                 | SettingsAction::DisconnectVpn(_)
+                                | SettingsAction::CancelVpnConnect(_)
+                                | SettingsAction::ClearVpnError
                                 | SettingsAction::OpenImportVpnModal
                                 | SettingsAction::SetImportVpnKind(_)
                                 | SettingsAction::SubmitImportVpn

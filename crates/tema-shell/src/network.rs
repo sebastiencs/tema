@@ -240,9 +240,122 @@ pub struct ActiveNetworkDetails {
 pub struct WiredState {
     pub available: bool,
     pub connected: bool,
+    pub state: WiredDeviceState,
+    pub device_path: Option<String>,
     pub device_name: Option<String>,
     pub ipv4: Option<String>,
     pub mac: Option<String>,
+}
+
+/// NetworkManager `NMVpnConnectionState` / `NMActiveConnectionState` unified VPN state.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VpnConnectionState {
+    #[default]
+    Disconnected,
+    Prepare,
+    NeedAuth,
+    Connect,
+    IpConfigGet,
+    Activated,
+    Deactivating,
+    Failed,
+}
+
+impl VpnConnectionState {
+    pub fn from_nm(active_state: u32, vpn_state: Option<u32>) -> Self {
+        // NMActiveConnectionState::Deactivating (3) overrides NMVpnConnectionState
+        // because NM maps internal deactivating to VpnState::Activated (5).
+        if active_state == 3 {
+            return Self::Deactivating;
+        }
+        if let Some(vs) = vpn_state {
+            return match vs {
+                1 => Self::Prepare,
+                2 => Self::NeedAuth,
+                3 => Self::Connect,
+                4 => Self::IpConfigGet,
+                5 => Self::Activated,
+                6 => Self::Failed,
+                _ => Self::Disconnected,
+            };
+        }
+        // WireGuard / non-VPN.Connection active connections use NMActiveConnectionState.
+        match active_state {
+            1 => Self::Connect,
+            2 => Self::Activated,
+            3 => Self::Deactivating,
+            _ => Self::Disconnected,
+        }
+    }
+
+    pub fn is_connecting(self) -> bool {
+        matches!(self, Self::Prepare | Self::NeedAuth | Self::Connect | Self::IpConfigGet)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disconnected => "Disconnected",
+            Self::Prepare => "Preparing…",
+            Self::NeedAuth => "Authenticating…",
+            Self::Connect => "Connecting…",
+            Self::IpConfigGet => "Getting IP…",
+            Self::Activated => "Connected",
+            Self::Deactivating => "Disconnecting…",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+/// Map NetworkManager `NMVpnConnectionStateReason` to a concise user-facing error message.
+pub fn format_nm_vpn_reason(reason: u32) -> &'static str {
+    match reason {
+        3 => "Base network connection disconnected",
+        4 => "VPN service stopped",
+        5 => "Invalid VPN IP configuration",
+        6 => "VPN connection timed out",
+        7 => "VPN service timed out",
+        8 => "VPN service failed to start",
+        9 => "VPN credentials required (no secrets)",
+        10 => "VPN authentication failed",
+        11 => "VPN connection removed",
+        _ => "VPN connection failed",
+    }
+}
+
+/// Normalized NetworkManager wired Ethernet device state.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WiredDeviceState {
+    #[default]
+    Disconnected,
+    Unavailable,
+    Connecting,
+    Connected,
+    Failed,
+    Unmanaged,
+}
+
+impl WiredDeviceState {
+    pub fn from_nm_device_state(state: u32) -> Self {
+        match state {
+            10 => Self::Unmanaged,
+            20 => Self::Unavailable,
+            40 | 50 | 60 | 70 | 80 | 90 => Self::Connecting,
+            100 => Self::Connected,
+            120 => Self::Failed,
+            _ => Self::Disconnected,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unavailable => "No Cable",
+            Self::Disconnected => "Disconnected",
+            Self::Connecting => "Connecting…",
+            Self::Connected => "Connected",
+            Self::Failed => "Failed",
+            Self::Unmanaged => "Unmanaged",
+        }
+    }
 }
 
 /// Supported VPN configuration file formats for `nmcli connection import`.
@@ -383,6 +496,7 @@ pub struct VpnConnection {
     pub name: String,
     pub uuid: String,
     pub active: bool,
+    pub state: VpnConnectionState,
     pub connection_path: String,
     pub active_path: Option<String>,
     pub vpn_type: String,
@@ -422,6 +536,7 @@ pub struct WifiState {
     pub wired: WiredState,
     pub vpns: Vec<VpnConnection>,
     pub busy_vpn: Option<(String, VpnBusyOp)>,
+    pub vpn_last_error: Option<String>,
 }
 
 /// Grace window before clearing an in-flight `connecting_ssid` when NM has not yet entered a connect stage.
@@ -618,6 +733,8 @@ pub enum NetworkCommand {
     ClearError,
     ConnectVpn(String),
     DisconnectVpn(String),
+    CancelVpnConnect(String),
+    ClearVpnError,
     ImportVpn { path: String, kind: VpnImportKind },
     SetVpnAutoconnect { uuid: String, autoconnect: bool },
     DeleteVpn(String),
@@ -863,10 +980,12 @@ mod tests {
                 device_name: None,
                 ipv4: None,
                 mac: None,
+                ..Default::default()
             }
         );
         assert!(state.vpns.is_empty());
         assert_eq!(state.busy_vpn, None);
+        assert_eq!(state.vpn_last_error, None);
         assert_eq!(VpnBusyOp::Connecting.label(), "Connecting…");
         assert_eq!(VpnBusyOp::Disconnecting.label(), "Disconnecting…");
         assert_eq!(
@@ -884,8 +1003,110 @@ mod tests {
                 vpn_type: String::new(),
                 autoconnect: false,
                 ipv4: None,
+                ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn vpn_connection_state_maps_nm_states_and_deactivating_override() {
+        // NMActiveConnectionState::Deactivating (3) overrides NMVpnConnectionState::Activated (5).
+        assert_eq!(VpnConnectionState::from_nm(3, Some(5)), VpnConnectionState::Deactivating);
+        assert_eq!(VpnConnectionState::from_nm(3, Some(3)), VpnConnectionState::Deactivating);
+        assert_eq!(VpnConnectionState::from_nm(3, None), VpnConnectionState::Deactivating);
+
+        assert_eq!(VpnConnectionState::from_nm(1, Some(1)), VpnConnectionState::Prepare);
+        assert_eq!(VpnConnectionState::from_nm(1, Some(2)), VpnConnectionState::NeedAuth);
+        assert_eq!(VpnConnectionState::from_nm(1, Some(3)), VpnConnectionState::Connect);
+        assert_eq!(VpnConnectionState::from_nm(1, Some(4)), VpnConnectionState::IpConfigGet);
+        assert_eq!(VpnConnectionState::from_nm(2, Some(5)), VpnConnectionState::Activated);
+        assert_eq!(VpnConnectionState::from_nm(4, Some(6)), VpnConnectionState::Failed);
+        assert_eq!(VpnConnectionState::from_nm(4, Some(7)), VpnConnectionState::Disconnected);
+        assert_eq!(VpnConnectionState::from_nm(0, Some(0)), VpnConnectionState::Disconnected);
+
+        // WireGuard / non-VPN.Connection active connections use NMActiveConnectionState.
+        assert_eq!(VpnConnectionState::from_nm(1, None), VpnConnectionState::Connect);
+        assert_eq!(VpnConnectionState::from_nm(2, None), VpnConnectionState::Activated);
+        assert_eq!(VpnConnectionState::from_nm(0, None), VpnConnectionState::Disconnected);
+        assert_eq!(VpnConnectionState::from_nm(4, None), VpnConnectionState::Disconnected);
+
+        assert!(VpnConnectionState::Prepare.is_connecting());
+        assert!(VpnConnectionState::NeedAuth.is_connecting());
+        assert!(VpnConnectionState::Connect.is_connecting());
+        assert!(VpnConnectionState::IpConfigGet.is_connecting());
+        assert!(!VpnConnectionState::Disconnected.is_connecting());
+        assert!(!VpnConnectionState::Activated.is_connecting());
+        assert!(!VpnConnectionState::Deactivating.is_connecting());
+        assert!(!VpnConnectionState::Failed.is_connecting());
+
+        assert_eq!(VpnConnectionState::Disconnected.label(), "Disconnected");
+        assert_eq!(VpnConnectionState::Prepare.label(), "Preparing…");
+        assert_eq!(VpnConnectionState::NeedAuth.label(), "Authenticating…");
+        assert_eq!(VpnConnectionState::Connect.label(), "Connecting…");
+        assert_eq!(VpnConnectionState::IpConfigGet.label(), "Getting IP…");
+        assert_eq!(VpnConnectionState::Activated.label(), "Connected");
+        assert_eq!(VpnConnectionState::Deactivating.label(), "Disconnecting…");
+        assert_eq!(VpnConnectionState::Failed.label(), "Failed");
+
+        assert_eq!(format_nm_vpn_reason(3), "Base network connection disconnected");
+        assert_eq!(format_nm_vpn_reason(4), "VPN service stopped");
+        assert_eq!(format_nm_vpn_reason(5), "Invalid VPN IP configuration");
+        assert_eq!(format_nm_vpn_reason(6), "VPN connection timed out");
+        assert_eq!(format_nm_vpn_reason(7), "VPN service timed out");
+        assert_eq!(format_nm_vpn_reason(8), "VPN service failed to start");
+        assert_eq!(format_nm_vpn_reason(9), "VPN credentials required (no secrets)");
+        assert_eq!(format_nm_vpn_reason(10), "VPN authentication failed");
+        assert_eq!(format_nm_vpn_reason(11), "VPN connection removed");
+        assert_eq!(format_nm_vpn_reason(0), "VPN connection failed");
+    }
+
+    #[test]
+    fn wired_device_state_maps_nm_device_states() {
+        assert_eq!(
+            WiredDeviceState::from_nm_device_state(NM_DEVICE_STATE_UNMANAGED),
+            WiredDeviceState::Unmanaged
+        );
+        assert_eq!(
+            WiredDeviceState::from_nm_device_state(NM_DEVICE_STATE_UNAVAILABLE),
+            WiredDeviceState::Unavailable
+        );
+        assert_eq!(
+            WiredDeviceState::from_nm_device_state(NM_DEVICE_STATE_DISCONNECTED),
+            WiredDeviceState::Disconnected
+        );
+        for s in [
+            NM_DEVICE_STATE_PREPARE,
+            NM_DEVICE_STATE_CONFIG,
+            NM_DEVICE_STATE_NEED_AUTH,
+            NM_DEVICE_STATE_IP_CONFIG,
+            NM_DEVICE_STATE_IP_CHECK,
+            NM_DEVICE_STATE_SECONDARIES,
+        ] {
+            assert_eq!(WiredDeviceState::from_nm_device_state(s), WiredDeviceState::Connecting);
+        }
+        assert_eq!(
+            WiredDeviceState::from_nm_device_state(NM_DEVICE_STATE_ACTIVATED),
+            WiredDeviceState::Connected
+        );
+        assert_eq!(
+            WiredDeviceState::from_nm_device_state(NM_DEVICE_STATE_DEACTIVATING),
+            WiredDeviceState::Disconnected
+        );
+        assert_eq!(
+            WiredDeviceState::from_nm_device_state(NM_DEVICE_STATE_FAILED),
+            WiredDeviceState::Failed
+        );
+        assert_eq!(
+            WiredDeviceState::from_nm_device_state(NM_DEVICE_STATE_UNKNOWN),
+            WiredDeviceState::Disconnected
+        );
+
+        assert_eq!(WiredDeviceState::Unavailable.label(), "No Cable");
+        assert_eq!(WiredDeviceState::Disconnected.label(), "Disconnected");
+        assert_eq!(WiredDeviceState::Connecting.label(), "Connecting…");
+        assert_eq!(WiredDeviceState::Connected.label(), "Connected");
+        assert_eq!(WiredDeviceState::Failed.label(), "Failed");
+        assert_eq!(WiredDeviceState::Unmanaged.label(), "Unmanaged");
     }
 
     #[test]

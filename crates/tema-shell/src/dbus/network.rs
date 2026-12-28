@@ -8,16 +8,17 @@ use std::{
 use zbus::{
     fdo::{PropertiesChangedStream, PropertiesProxy},
     names::InterfaceName,
-    Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Variant,
+    Connection, MatchRule, ObjectPath, OwnedObjectPath, OwnedVariant, Variant,
 };
 
 use {
     super::{extract_bytes, extract_str, unwrap_variant, update_snapshot, DbusSnapshot},
     crate::network::{
-        classify_ap_security, decode_ssid, dedup_and_sort_aps, format_ipv4_nm_u32, format_vpn_type,
-        reconcile_wifi_connection_state, run_command_with_timeout, ActiveNetworkDetails,
-        NetworkCommand, VpnBusyOp, VpnConnection, WifiAccessPoint, WifiConnectionStage,
-        WifiErrorUpdate, WifiReconcileInput, WifiSecurity, WifiState, WiredState,
+        classify_ap_security, decode_ssid, dedup_and_sort_aps, format_ipv4_nm_u32,
+        format_nm_vpn_reason, format_vpn_type, reconcile_wifi_connection_state,
+        run_command_with_timeout, ActiveNetworkDetails, NetworkCommand, VpnBusyOp, VpnConnection,
+        VpnConnectionState, WifiAccessPoint, WifiConnectionStage, WifiErrorUpdate,
+        WifiReconcileInput, WifiSecurity, WifiState, WiredDeviceState, WiredState,
         NM_ACTIVE_CONN_IFACE, NM_AP_IFACE, NM_DEST, NM_DEVICE_IFACE, NM_DEVICE_STATE_ACTIVATED,
         NM_DEVICE_STATE_FAILED, NM_DEVICE_STATE_UNMANAGED, NM_DEVICE_TYPE_ETHERNET,
         NM_DEVICE_TYPE_WIFI, NM_IFACE, NM_IP4CONFIG_IFACE, NM_PATH, NM_SETTINGS_CONN_IFACE,
@@ -36,11 +37,17 @@ const NM_IP4CONFIG_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(NM_IP4CONFIG_IFACE);
 const NM_ACTIVE_CONN_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(NM_ACTIVE_CONN_IFACE);
+const NM_VPN_CONN_IFACE: &str = "org.freedesktop.NetworkManager.VPN.Connection";
+const NM_VPN_CONN_IFACE_NAME: InterfaceName<'static> =
+    InterfaceName::from_static_str_unchecked(NM_VPN_CONN_IFACE);
+const VPN_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct WifiTracker {
     pub(super) device_path: Option<String>,
+    pub(super) wired_device_path: Option<String>,
     pub(super) connecting_started: Option<Instant>,
+    pub(super) vpn_busy_started: Option<Instant>,
     pub(super) last_failure_reason: Option<u32>,
     /// Profile created by `AddAndActivateConnection` in the current attempt;
     /// deleted automatically if this attempt fails with an auth reason so
@@ -226,8 +233,9 @@ async fn fetch_ip4_config(
 async fn fetch_active_vpn_map(
     conn: &Connection,
     nm_props: &PropertiesProxy<'_>,
-) -> HashMap<String, (String, Option<String>)> {
-    let mut active_vpns = HashMap::new();
+) -> HashMap<String, (String, VpnConnectionState, Option<String>)> {
+    let mut active_vpns: HashMap<String, (String, VpnConnectionState, Option<String>)> =
+        HashMap::new();
     let active_paths: Vec<OwnedObjectPath> = nm_props
         .get(NM_IFACE_NAME, "ActiveConnections")
         .await
@@ -248,10 +256,11 @@ async fn fetch_active_vpn_map(
         let Ok(props) = active_props.get_all(NM_ACTIVE_CONN_IFACE_NAME).await else {
             continue;
         };
-        let is_vpn = props
+        let has_vpn_iface = props
             .get("Vpn")
             .and_then(|v| bool::try_from(unwrap_variant(v)).ok())
-            .unwrap_or(false)
+            .unwrap_or(false);
+        let is_vpn = has_vpn_iface
             || matches!(
                 props.get("Type").and_then(|v| extract_str(v)).as_deref(),
                 Some("vpn" | "wireguard")
@@ -264,15 +273,36 @@ async fn fetch_active_vpn_map(
             .and_then(|v| extract_str(v))
             .filter(|s| !s.is_empty())
         {
-            let ipv4 = match props
-                .get("Ip4Config")
-                .and_then(|v| extract_str(v))
-                .filter(|p| !p.is_empty() && p != "/")
-            {
-                Some(ip4_path) => fetch_ip4_config(conn, &ip4_path).await.0,
-                None => None,
+            let ac_state = props
+                .get("State")
+                .and_then(|v| u32::try_from(unwrap_variant(v)).ok())
+                .unwrap_or(0);
+            let raw_vpn_state = if has_vpn_iface {
+                active_props
+                    .get(NM_VPN_CONN_IFACE_NAME, "VpnState")
+                    .await
+                    .ok()
+                    .and_then(|v| u32::try_from(unwrap_variant(&v)).ok())
+            } else {
+                None
             };
-            active_vpns.insert(conn_path, (active_path.to_string(), ipv4));
+            let vpn_state = VpnConnectionState::from_nm(ac_state, raw_vpn_state);
+            let should_insert = !active_vpns.contains_key(&conn_path)
+                || !matches!(
+                    vpn_state,
+                    VpnConnectionState::Deactivating | VpnConnectionState::Disconnected
+                );
+            if should_insert {
+                let ipv4 = match props
+                    .get("Ip4Config")
+                    .and_then(|v| extract_str(v))
+                    .filter(|p| !p.is_empty() && p != "/")
+                {
+                    Some(ip4_path) => fetch_ip4_config(conn, &ip4_path).await.0,
+                    None => None,
+                };
+                active_vpns.insert(conn_path, (active_path.to_string(), vpn_state, ipv4));
+            }
         }
     }
 
@@ -328,12 +358,20 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32, Option<String>)
         }
     };
 
+    struct WiredCandidate {
+        device_path: String,
+        state: WiredDeviceState,
+        device_name: Option<String>,
+        mac: Option<String>,
+        ip4_path: Option<String>,
+    }
+
     let mut wifi_device_path: Option<OwnedObjectPath> = None;
     let mut wifi_device_managed = false;
     let mut wifi_dev_state_discovered: u32 = 0;
     let mut wifi_hw_address: Option<String> = None;
     let mut wifi_ip4_path: Option<String> = None;
-    let mut wired = WiredState::default();
+    let mut wired_candidates: Vec<WiredCandidate> = Vec::new();
 
     for dev_path in device_paths {
         let Ok(dev_props) = PropertiesProxy::builder(conn)
@@ -366,33 +404,65 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32, Option<String>)
                 wifi_device_managed = is_managed;
                 wifi_dev_state_discovered = state;
             }
-        } else if dev_type == Some(NM_DEVICE_TYPE_ETHERNET) && !wired.available {
+        } else if dev_type == Some(NM_DEVICE_TYPE_ETHERNET) {
+            let dev_state = props
+                .get("State")
+                .and_then(|v| u32::try_from(unwrap_variant(v)).ok())
+                .unwrap_or(0);
+            let state = WiredDeviceState::from_nm_device_state(dev_state);
             let device_name = props
                 .get("Interface")
                 .and_then(|v| extract_str(v))
                 .filter(|s| !s.is_empty());
-            let connected = props
-                .get("State")
-                .and_then(|v| u32::try_from(unwrap_variant(v)).ok())
-                == Some(NM_DEVICE_STATE_ACTIVATED);
             let mac = props
                 .get("HwAddress")
                 .and_then(|v| extract_str(v))
                 .filter(|s| !s.is_empty());
-            let ipv4 = if connected {
-                match props.get("Ip4Config").and_then(|v| extract_str(v)) {
-                    Some(ip4_path) => fetch_ip4_config(conn, &ip4_path).await.0,
-                    None => None,
-                }
-            } else {
-                None
-            };
-            wired = WiredState { available: true, connected, device_name, ipv4, mac };
-        }
-        if wifi_device_managed && wired.available {
-            break;
+            let ip4_path = props.get("Ip4Config").and_then(|v| extract_str(v));
+            wired_candidates.push(WiredCandidate {
+                device_path: dev_path.to_string(),
+                state,
+                device_name,
+                mac,
+                ip4_path,
+            });
         }
     }
+
+    let wired = if let Some(best) = wired_candidates.into_iter().max_by_key(|c| {
+        (
+            c.state == WiredDeviceState::Connected,
+            c.state == WiredDeviceState::Connecting,
+            c.state != WiredDeviceState::Unmanaged,
+            c.state != WiredDeviceState::Unavailable,
+            std::cmp::Reverse(
+                c.device_name
+                    .clone()
+                    .unwrap_or_else(|| "\u{10ffff}".to_string()),
+            ),
+        )
+    }) {
+        let connected = best.state == WiredDeviceState::Connected;
+        let ipv4 = if connected {
+            match best.ip4_path.as_deref() {
+                Some(ip4_path) => fetch_ip4_config(conn, ip4_path).await.0,
+                None => None,
+            }
+        } else {
+            None
+        };
+        WiredState {
+            available: true,
+            connected,
+            state: best.state,
+            device_path: Some(best.device_path),
+            device_name: best.device_name,
+            ipv4,
+            mac: best.mac,
+        }
+    } else {
+        WiredState::default()
+    };
 
     let (saved_wifi, saved_vpns) = list_saved_connections(conn).await;
     let mut saved_ssids: Vec<String> = saved_wifi.into_iter().map(|(_, ssid)| ssid).collect();
@@ -405,15 +475,16 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32, Option<String>)
         .map(|saved| {
             let conn_path_str = saved.path.to_string();
             let active_entry = active_vpns.remove(&conn_path_str);
-            let active = active_entry.is_some();
-            let (active_path, ipv4) = match active_entry {
-                Some((ap, ip)) => (Some(ap), ip),
-                None => (None, None),
+            let (active_path, vpn_state, ipv4) = match active_entry {
+                Some((ap, st, ip)) => (Some(ap), st, ip),
+                None => (None, VpnConnectionState::Disconnected, None),
             };
+            let active = vpn_state == VpnConnectionState::Activated;
             VpnConnection {
                 name: saved.name,
                 uuid: saved.uuid,
                 active,
+                state: vpn_state,
                 connection_path: conn_path_str,
                 active_path,
                 vpn_type: saved.vpn_type,
@@ -422,7 +493,12 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32, Option<String>)
             }
         })
         .collect();
-    vpns.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.name.cmp(&b.name)));
+    vpns.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| b.state.is_connecting().cmp(&a.state.is_connecting()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 
     let Some(dev_path) = wifi_device_path else {
         return (
@@ -469,6 +545,7 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32, Option<String>)
                 wired,
                 vpns,
                 busy_vpn: None,
+                vpn_last_error: None,
             },
             wifi_dev_state_discovered,
             None,
@@ -627,6 +704,7 @@ async fn fetch_wifi_state(conn: &Connection) -> (WifiState, u32, Option<String>)
             wired,
             vpns,
             busy_vpn: None,
+            vpn_last_error: None,
         },
         wifi_dev_state,
         nm_connecting_ssid,
@@ -697,6 +775,82 @@ pub(super) async fn setup_wifi_state_stream(
         .ok()
 }
 
+pub(super) async fn setup_wired_device_stream(
+    conn: &Connection,
+    dev_path: &str,
+) -> Option<PropertiesChangedStream> {
+    let path = ObjectPath::try_from(dev_path).ok()?;
+    let proxy = PropertiesProxy::builder(conn)
+        .destination(NM_DEST)
+        .path(path)
+        .build()
+        .await
+        .ok()?;
+    proxy.receive_properties_changed().await.ok()
+}
+
+pub(super) async fn setup_nm_vpn_signal_stream(conn: &Connection) -> Option<zbus::MessageStream> {
+    let rule = match MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(NM_DEST)
+        .interface(NM_VPN_CONN_IFACE)
+        .member("VpnStateChanged")
+        .build()
+    {
+        Ok(rule) => rule,
+        Err(err) => {
+            log::debug!("nm vpn VpnStateChanged match rule failed: {err}");
+            return None;
+        }
+    };
+    zbus::MessageStream::for_match_rule(rule, conn, None)
+        .await
+        .ok()
+}
+
+pub(super) async fn setup_nm_active_conn_signal_stream(
+    conn: &Connection,
+) -> Option<zbus::MessageStream> {
+    let rule = match MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(NM_DEST)
+        .interface(NM_ACTIVE_CONN_IFACE)
+        .member("StateChanged")
+        .build()
+    {
+        Ok(rule) => rule,
+        Err(err) => {
+            log::debug!("nm active conn StateChanged match rule failed: {err}");
+            return None;
+        }
+    };
+    zbus::MessageStream::for_match_rule(rule, conn, None)
+        .await
+        .ok()
+}
+
+pub(super) fn handle_nm_vpn_state_changed_signal(
+    msg: &zbus::Message,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+) {
+    let Ok((state, reason)) = msg.body().deserialize::<(u32, u32)>() else {
+        return;
+    };
+    if state == 6 {
+        let err_msg = format_nm_vpn_reason(reason).to_string();
+        update_snapshot(snapshot, wakeup_write_fd, |snap| {
+            let mut changed = snap.wifi.busy_vpn.take().is_some();
+            let next_err = Some(err_msg);
+            if snap.wifi.vpn_last_error != next_err {
+                snap.wifi.vpn_last_error = next_err;
+                changed = true;
+            }
+            changed
+        });
+    }
+}
+
 pub(super) fn handle_wifi_state_changed_signal(
     msg: &zbus::Message,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
@@ -749,11 +903,15 @@ fn apply_wifi_fetch_result(
     nm_connecting_ssid: Option<String>,
     clear_scanning: bool,
     cmd_error: Option<String>,
+    vpn_cmd_error: Option<String>,
 ) -> Option<OwnedObjectPath> {
     let mut broken_profile: Option<OwnedObjectPath> = None;
     let connecting_elapsed = tracker
         .as_deref()
         .and_then(|t| t.connecting_started.map(|s| s.elapsed()));
+    let vpn_busy_elapsed = tracker
+        .as_deref()
+        .and_then(|t| t.vpn_busy_started.map(|s| s.elapsed()));
     let last_failure_reason = tracker.as_deref().and_then(|t| t.last_failure_reason);
 
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
@@ -764,19 +922,47 @@ fn apply_wifi_fetch_result(
                 snap.wifi.scanning
             };
 
-        next.busy_vpn = snap.wifi.busy_vpn.as_ref().and_then(|(key, op)| {
-            if !next.nm_available {
-                return None;
-            }
-            let vpn = next.vpns.iter().find(|vpn| {
-                vpn.connection_path == *key || vpn.active_path.as_deref() == Some(key.as_str())
-            })?;
-            let reached = match op {
-                VpnBusyOp::Connecting => vpn.active,
-                VpnBusyOp::Disconnecting => !vpn.active,
-            };
-            (!reached).then(|| (key.clone(), *op))
+        let vpn_timed_out =
+            snap.wifi.busy_vpn.is_some() && vpn_busy_elapsed.is_some_and(|e| e >= VPN_BUSY_TIMEOUT);
+        next.busy_vpn = if !next.nm_available || vpn_cmd_error.is_some() || vpn_timed_out {
+            None
+        } else {
+            snap.wifi.busy_vpn.as_ref().and_then(|(key, op)| {
+                let vpn = next.vpns.iter().find(|vpn| {
+                    vpn.connection_path == *key || vpn.active_path.as_deref() == Some(key.as_str())
+                })?;
+                let reached = match op {
+                    VpnBusyOp::Connecting => matches!(
+                        vpn.state,
+                        VpnConnectionState::Activated | VpnConnectionState::Failed
+                    ),
+                    VpnBusyOp::Disconnecting => matches!(
+                        vpn.state,
+                        VpnConnectionState::Disconnected | VpnConnectionState::Failed
+                    ),
+                };
+                (!reached).then(|| (key.clone(), *op))
+            })
+        };
+
+        let any_vpn_activated = next.vpns.iter().any(|vpn| {
+            vpn.active
+                && snap
+                    .wifi
+                    .vpns
+                    .iter()
+                    .find(|prev| prev.connection_path == vpn.connection_path)
+                    .is_some_and(|prev| !prev.active)
         });
+        next.vpn_last_error = if let Some(err) = vpn_cmd_error {
+            Some(err)
+        } else if vpn_timed_out {
+            Some("VPN connection timed out".to_string())
+        } else if any_vpn_activated {
+            None
+        } else {
+            snap.wifi.vpn_last_error.clone()
+        };
 
         let out = reconcile_wifi_connection_state(WifiReconcileInput {
             prev_connecting_ssid: snap.wifi.connecting_ssid.as_deref(),
@@ -810,6 +996,9 @@ fn apply_wifi_fetch_result(
         };
 
         if let Some(t) = tracker.as_deref_mut() {
+            if next.busy_vpn.is_none() {
+                t.vpn_busy_started = None;
+            }
             if let Some(failed_ssid) = out.auth_failed_ssid.as_deref() {
                 if t.newly_created_profile
                     .as_ref()
@@ -875,6 +1064,7 @@ pub(super) async fn refresh_wifi(
         wifi_dev_state,
         nm_connecting_ssid,
         clear_scanning,
+        None,
         None,
     );
     delete_broken_profile(system_conn, broken_profile).await;
@@ -968,13 +1158,14 @@ async fn refresh_after_nmcli(
             wifi_dev_state,
             nm_connecting_ssid,
             false,
+            None,
             err_msg,
         );
     } else {
         let next_err = err_msg.or_else(|| Some("NetworkManager unavailable".to_string()));
         update_snapshot(snapshot, wakeup_write_fd, |snap| {
-            if snap.wifi.last_error != next_err {
-                snap.wifi.last_error = next_err;
+            if snap.wifi.vpn_last_error != next_err {
+                snap.wifi.vpn_last_error = next_err;
                 true
             } else {
                 false
@@ -1007,27 +1198,95 @@ fn spawn_nmcli_vpn_op(
         log::warn!("failed to spawn tema-nmcli-vpn thread: {err}");
         let err_msg = format!("Failed to run nmcli: {err}");
         update_snapshot(snapshot, wakeup_write_fd, |snap| {
-            let prev = snap.wifi.last_error.clone();
-            snap.wifi.last_error = Some(err_msg);
-            snap.wifi.last_error != prev
+            let prev = snap.wifi.vpn_last_error.clone();
+            snap.wifi.vpn_last_error = Some(err_msg);
+            snap.wifi.vpn_last_error != prev
+        });
+    }
+}
+
+fn spawn_nm_vpn_op<F, Fut>(
+    conn: Option<&Connection>,
+    fast_conn: Option<&Connection>,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&Arc<OwnedFd>>,
+    on_error_clear_busy: bool,
+    op_future: F,
+) where
+    F: FnOnce(Connection) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), String>> + Send,
+{
+    let Some(conn_bg) = conn.cloned() else {
+        update_snapshot(snapshot, wakeup_write_fd.map(Arc::as_ref), |snap| {
+            let mut changed = false;
+            if on_error_clear_busy && snap.wifi.busy_vpn.take().is_some() {
+                changed = true;
+            }
+            let next_err = Some("System D-Bus unavailable".to_string());
+            if snap.wifi.vpn_last_error != next_err {
+                snap.wifi.vpn_last_error = next_err;
+                changed = true;
+            }
+            changed
+        });
+        return;
+    };
+    let fast_bg = fast_conn.cloned().or_else(|| Some(conn_bg.clone()));
+    let snap_bg = Arc::clone(snapshot);
+    let wake_bg = wakeup_write_fd.cloned();
+    if let Err(err) = std::thread::Builder::new()
+        .name("tema-nm-vpn-op".to_string())
+        .spawn(move || {
+            let vpn_cmd_error = zbus::block_on(op_future(conn_bg)).err();
+            if let Some(fetch_conn) = fast_bg.as_ref() {
+                let (next, wifi_dev_state, nm_connecting_ssid) =
+                    zbus::block_on(fetch_wifi_state(fetch_conn));
+                apply_wifi_fetch_result(
+                    &snap_bg,
+                    wake_bg.as_deref(),
+                    None,
+                    next,
+                    wifi_dev_state,
+                    nm_connecting_ssid,
+                    false,
+                    None,
+                    vpn_cmd_error,
+                );
+            }
+        })
+    {
+        log::warn!("failed to spawn tema-nm-vpn-op thread: {err}");
+        update_snapshot(snapshot, wakeup_write_fd.map(Arc::as_ref), |snap| {
+            let mut changed = false;
+            if on_error_clear_busy && snap.wifi.busy_vpn.take().is_some() {
+                changed = true;
+            }
+            let next_err = Some(format!("Failed to start VPN worker: {err}"));
+            if snap.wifi.vpn_last_error != next_err {
+                snap.wifi.vpn_last_error = next_err;
+                changed = true;
+            }
+            changed
         });
     }
 }
 
 pub(super) async fn handle_network_command(
     system_conn: Option<&Connection>,
+    system_interactive_conn: Option<&Connection>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
+    wakeup_write_fd: Option<&Arc<OwnedFd>>,
     tracker: &mut WifiTracker,
     cmd: NetworkCommand,
 ) {
+    let wakeup_fd = wakeup_write_fd.map(Arc::as_ref);
     let mut cmd_error: Option<String> = None;
 
     match cmd {
         NetworkCommand::Refresh => {}
         NetworkCommand::SetWifiEnabled(enabled) => {
             if !enabled {
-                update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                update_snapshot(snapshot, wakeup_fd, |snap| {
                     let changed =
                         snap.wifi.connecting_ssid.is_some() || snap.wifi.connecting_stage.is_some();
                     snap.wifi.connecting_ssid = None;
@@ -1071,7 +1330,7 @@ pub(super) async fn handle_network_command(
                 .map(|s| s.wifi.device_path.clone())
                 .unwrap_or_else(|poisoned| poisoned.into_inner().wifi.device_path.clone());
             if let (Some(conn), Some(dev_path)) = (system_conn, device_path.as_deref()) {
-                update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                update_snapshot(snapshot, wakeup_fd, |snap| {
                     if !snap.wifi.scanning {
                         snap.wifi.scanning = true;
                         true
@@ -1098,7 +1357,7 @@ pub(super) async fn handle_network_command(
             }
         }
         NetworkCommand::ConnectSsid(ssid) => {
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+            update_snapshot(snapshot, wakeup_fd, |snap| {
                 snap.wifi.connecting_ssid = Some(ssid.clone());
                 snap.wifi.connecting_stage = Some(WifiConnectionStage::Connecting);
                 snap.wifi.last_error = None;
@@ -1180,7 +1439,7 @@ pub(super) async fn handle_network_command(
             }
         }
         NetworkCommand::ConnectWithPassword { ssid, password } => {
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+            update_snapshot(snapshot, wakeup_fd, |snap| {
                 snap.wifi.connecting_ssid = Some(ssid.clone());
                 snap.wifi.connecting_stage = Some(WifiConnectionStage::Connecting);
                 snap.wifi.last_error = None;
@@ -1246,7 +1505,7 @@ pub(super) async fn handle_network_command(
         }
         NetworkCommand::ForgetSsid(ssid) => {
             let mut cleared_connecting = false;
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+            update_snapshot(snapshot, wakeup_fd, |snap| {
                 if snap.wifi.connecting_ssid.as_deref() == Some(ssid.as_str()) {
                     snap.wifi.connecting_ssid = None;
                     snap.wifi.connecting_stage = None;
@@ -1297,7 +1556,7 @@ pub(super) async fn handle_network_command(
             }
         }
         NetworkCommand::Disconnect | NetworkCommand::CancelConnect => {
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+            update_snapshot(snapshot, wakeup_fd, |snap| {
                 let changed =
                     snap.wifi.connecting_ssid.is_some() || snap.wifi.connecting_stage.is_some();
                 snap.wifi.connecting_ssid = None;
@@ -1322,7 +1581,7 @@ pub(super) async fn handle_network_command(
             }
         }
         NetworkCommand::ClearError => {
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+            update_snapshot(snapshot, wakeup_fd, |snap| {
                 if snap.wifi.last_error.is_some() {
                     snap.wifi.last_error = None;
                     true
@@ -1333,42 +1592,47 @@ pub(super) async fn handle_network_command(
             return;
         }
         NetworkCommand::ConnectVpn(conn_path) => {
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                snap.wifi.busy_vpn = Some((conn_path.clone(), VpnBusyOp::Connecting));
-                snap.wifi.last_error = None;
+            let conn_path_bg = conn_path.clone();
+            update_snapshot(snapshot, wakeup_fd, |snap| {
+                snap.wifi.busy_vpn = Some((conn_path, VpnBusyOp::Connecting));
+                snap.wifi.vpn_last_error = None;
                 true
             });
-            if let Some(conn) = system_conn {
-                match ObjectPath::try_from(conn_path.as_str()) {
-                    Ok(path) => {
-                        let root = ObjectPath::from_static_str_unchecked("/");
-                        if let Err(err) = conn
-                            .call_method(
-                                Some(NM_DEST),
-                                NM_PATH,
-                                Some(NM_IFACE),
-                                "ActivateConnection",
-                                &(&path, &root, &root),
-                            )
-                            .await
-                        {
-                            log::warn!(
-                                "networkmanager ActivateConnection for VPN {conn_path:?} failed: {err}"
-                            );
-                            cmd_error = Some(format!("Failed to connect VPN: {err}"));
-                        }
-                    }
-                    Err(err) => {
-                        log::warn!("invalid VPN connection path {conn_path:?}: {err}");
-                        cmd_error = Some(format!("Invalid VPN connection path: {err}"));
-                    }
-                }
-            } else {
-                cmd_error = Some("System D-Bus unavailable".to_string());
-            }
+            tracker.vpn_busy_started = Some(Instant::now());
+            let vpn_conn = system_interactive_conn.or(system_conn);
+            spawn_nm_vpn_op(
+                vpn_conn,
+                system_conn,
+                snapshot,
+                wakeup_write_fd,
+                true,
+                move |conn| async move {
+                    let path = ObjectPath::try_from(conn_path_bg.as_str()).map_err(|err| {
+                        log::warn!("invalid VPN connection path {conn_path_bg:?}: {err}");
+                        format!("Invalid VPN connection path: {err}")
+                    })?;
+                    let root = ObjectPath::from_static_str_unchecked("/");
+                    conn.call_method(
+                        Some(NM_DEST),
+                        NM_PATH,
+                        Some(NM_IFACE),
+                        "ActivateConnection",
+                        &(&path, &root, &root),
+                    )
+                    .await
+                    .map_err(|err| {
+                        log::warn!(
+                            "networkmanager ActivateConnection for VPN {conn_path_bg:?} failed: {err}"
+                        );
+                        format!("Failed to connect VPN: {err}")
+                    })?;
+                    Ok(())
+                },
+            );
+            return;
         }
         NetworkCommand::DisconnectVpn(active_path) => {
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+            update_snapshot(snapshot, wakeup_fd, |snap| {
                 let key = snap
                     .wifi
                     .vpns
@@ -1377,42 +1641,98 @@ pub(super) async fn handle_network_command(
                     .map(|vpn| vpn.connection_path.clone())
                     .unwrap_or_else(|| active_path.clone());
                 snap.wifi.busy_vpn = Some((key, VpnBusyOp::Disconnecting));
-                snap.wifi.last_error = None;
+                snap.wifi.vpn_last_error = None;
                 true
             });
-            if let Some(conn) = system_conn {
-                match ObjectPath::try_from(active_path.as_str()) {
-                    Ok(path) => {
-                        if let Err(err) = conn
-                            .call_method(
-                                Some(NM_DEST),
-                                NM_PATH,
-                                Some(NM_IFACE),
-                                "DeactivateConnection",
-                                &(&path,),
-                            )
-                            .await
-                        {
-                            log::warn!(
-                                "networkmanager DeactivateConnection for VPN {active_path:?} failed: {err}"
-                            );
-                            cmd_error = Some(format!("Failed to disconnect VPN: {err}"));
-                        }
-                    }
-                    Err(err) => {
+            tracker.vpn_busy_started = Some(Instant::now());
+            let vpn_conn = system_interactive_conn.or(system_conn);
+            spawn_nm_vpn_op(
+                vpn_conn,
+                system_conn,
+                snapshot,
+                wakeup_write_fd,
+                true,
+                move |conn| async move {
+                    let path = ObjectPath::try_from(active_path.as_str()).map_err(|err| {
                         log::warn!("invalid active VPN path {active_path:?}: {err}");
-                        cmd_error = Some(format!("Invalid active VPN path: {err}"));
-                    }
-                }
-            } else {
-                cmd_error = Some("System D-Bus unavailable".to_string());
+                        format!("Invalid active VPN path: {err}")
+                    })?;
+                    conn.call_method(
+                        Some(NM_DEST),
+                        NM_PATH,
+                        Some(NM_IFACE),
+                        "DeactivateConnection",
+                        &(&path,),
+                    )
+                    .await
+                    .map_err(|err| {
+                        log::warn!(
+                            "networkmanager DeactivateConnection for VPN {active_path:?} failed: {err}"
+                        );
+                        format!("Failed to disconnect VPN: {err}")
+                    })?;
+                    Ok(())
+                },
+            );
+            return;
+        }
+        NetworkCommand::CancelVpnConnect(key) => {
+            let mut active_path: Option<String> = None;
+            update_snapshot(snapshot, wakeup_fd, |snap| {
+                active_path = snap
+                    .wifi
+                    .vpns
+                    .iter()
+                    .find(|vpn| {
+                        vpn.connection_path == key
+                            || vpn.active_path.as_deref() == Some(key.as_str())
+                    })
+                    .and_then(|vpn| vpn.active_path.clone());
+                snap.wifi.busy_vpn.take().is_some()
+            });
+            tracker.vpn_busy_started = None;
+            if let Some(ap) = active_path {
+                let vpn_conn = system_interactive_conn.or(system_conn);
+                spawn_nm_vpn_op(
+                    vpn_conn,
+                    system_conn,
+                    snapshot,
+                    wakeup_write_fd,
+                    false,
+                    move |conn| async move {
+                        if let Ok(path) = ObjectPath::try_from(ap.as_str()) {
+                            let _ = conn
+                                .call_method(
+                                    Some(NM_DEST),
+                                    NM_PATH,
+                                    Some(NM_IFACE),
+                                    "DeactivateConnection",
+                                    &(&path,),
+                                )
+                                .await;
+                        }
+                        Ok(())
+                    },
+                );
             }
+            return;
+        }
+        NetworkCommand::ClearVpnError => {
+            update_snapshot(snapshot, wakeup_fd, |snap| {
+                if snap.wifi.vpn_last_error.is_some() {
+                    snap.wifi.vpn_last_error = None;
+                    true
+                } else {
+                    false
+                }
+            });
+            return;
         }
         NetworkCommand::ImportVpn { path, kind } => {
             spawn_nmcli_vpn_op(
                 system_conn,
                 snapshot,
-                wakeup_write_fd,
+                wakeup_fd,
                 "nmcli import failed",
                 move || {
                     run_command_with_timeout(
@@ -1428,7 +1748,7 @@ pub(super) async fn handle_network_command(
             spawn_nmcli_vpn_op(
                 system_conn,
                 snapshot,
-                wakeup_write_fd,
+                wakeup_fd,
                 "nmcli connection modify failed",
                 move || {
                     let val = if autoconnect { "yes" } else { "no" };
@@ -1442,31 +1762,34 @@ pub(super) async fn handle_network_command(
             return;
         }
         NetworkCommand::DeleteVpn(conn_path) => {
-            if let Some(conn) = system_conn {
-                match ObjectPath::try_from(conn_path.as_str()) {
-                    Ok(path) => {
-                        if let Err(err) = conn
-                            .call_method(
-                                Some(NM_DEST),
-                                path,
-                                Some(NM_SETTINGS_CONN_IFACE),
-                                "Delete",
-                                &(),
-                            )
-                            .await
-                        {
-                            log::warn!("networkmanager Delete for VPN {conn_path:?} failed: {err}");
-                            cmd_error = Some(format!("Failed to delete VPN: {err}"));
-                        }
-                    }
-                    Err(err) => {
+            let vpn_conn = system_interactive_conn.or(system_conn);
+            spawn_nm_vpn_op(
+                vpn_conn,
+                system_conn,
+                snapshot,
+                wakeup_write_fd,
+                false,
+                move |conn| async move {
+                    let path = ObjectPath::try_from(conn_path.as_str()).map_err(|err| {
                         log::warn!("invalid VPN connection path {conn_path:?}: {err}");
-                        cmd_error = Some(format!("Invalid VPN connection path: {err}"));
-                    }
-                }
-            } else {
-                cmd_error = Some("System D-Bus unavailable".to_string());
-            }
+                        format!("Invalid VPN connection path: {err}")
+                    })?;
+                    conn.call_method(
+                        Some(NM_DEST),
+                        path,
+                        Some(NM_SETTINGS_CONN_IFACE),
+                        "Delete",
+                        &(),
+                    )
+                    .await
+                    .map_err(|err| {
+                        log::warn!("networkmanager Delete for VPN {conn_path:?} failed: {err}");
+                        format!("Failed to delete VPN: {err}")
+                    })?;
+                    Ok(())
+                },
+            );
+            return;
         }
     }
 
@@ -1476,13 +1799,14 @@ pub(super) async fn handle_network_command(
     };
     let broken_profile = apply_wifi_fetch_result(
         snapshot,
-        wakeup_write_fd,
+        wakeup_fd,
         Some(tracker),
         next,
         wifi_dev_state,
         nm_connecting_ssid,
         true,
         cmd_error,
+        None,
     );
     delete_broken_profile(system_conn, broken_profile).await;
 }
@@ -1534,6 +1858,7 @@ mod tests {
             Some("TargetNet".to_string()),
             false,
             None,
+            None,
         );
         assert!(broken.is_none());
 
@@ -1556,6 +1881,7 @@ mod tests {
                 name: "WorkVPN".to_string(),
                 connection_path: "/vpn/1".to_string(),
                 active: true,
+                state: VpnConnectionState::Activated,
                 ..Default::default()
             }],
             ..Default::default()
@@ -1568,6 +1894,7 @@ mod tests {
             NM_DEVICE_STATE_IP_CONFIG,
             Some("TargetNet".to_string()),
             true,
+            None,
             None,
         );
         let snap = snapshot.lock().unwrap();
@@ -1594,6 +1921,7 @@ mod tests {
             connecting_started: Some(Instant::now()),
             last_failure_reason: Some(NM_DEVICE_STATE_REASON_NO_SECRETS),
             newly_created_profile: Some(("CorpNet".to_string(), profile_path.clone())),
+            ..Default::default()
         };
 
         let next = WifiState {
@@ -1622,6 +1950,7 @@ mod tests {
             NM_DEVICE_STATE_FAILED,
             None,
             false,
+            None,
             None,
         );
         assert_eq!(broken, Some(profile_path));
@@ -1693,5 +2022,145 @@ mod tests {
         .unwrap();
         assert!(handle_wifi_state_changed_signal(&fail_msg, &snapshot, None, &mut tracker));
         assert_eq!(tracker.last_failure_reason, Some(NM_DEVICE_STATE_REASON_NO_SECRETS));
+    }
+
+    #[test]
+    fn vpn_error_clears_busy_vpn_without_aborting_wifi_connect() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.wifi.available = true;
+            snap.wifi.enabled = true;
+            snap.wifi.connecting_ssid = Some("HomeNet".to_string());
+            snap.wifi.connecting_stage = Some(WifiConnectionStage::ObtainingIp);
+            snap.wifi.busy_vpn = Some(("/vpn/1".to_string(), VpnBusyOp::Connecting));
+            snap.wifi.vpns = vec![VpnConnection {
+                name: "WorkVPN".to_string(),
+                connection_path: "/vpn/1".to_string(),
+                active: false,
+                state: VpnConnectionState::Disconnected,
+                ..Default::default()
+            }];
+        }
+
+        let mut tracker = WifiTracker {
+            device_path: Some("/org/freedesktop/NetworkManager/Devices/2".to_string()),
+            connecting_started: Some(Instant::now()),
+            vpn_busy_started: Some(Instant::now()),
+            ..Default::default()
+        };
+
+        let next = WifiState {
+            nm_available: true,
+            available: true,
+            enabled: true,
+            device_path: tracker.device_path.clone(),
+            device_state: NM_DEVICE_STATE_IP_CONFIG,
+            vpns: vec![VpnConnection {
+                name: "WorkVPN".to_string(),
+                connection_path: "/vpn/1".to_string(),
+                active: false,
+                state: VpnConnectionState::Disconnected,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        apply_wifi_fetch_result(
+            &snapshot,
+            None,
+            Some(&mut tracker),
+            next,
+            NM_DEVICE_STATE_IP_CONFIG,
+            Some("HomeNet".to_string()),
+            false,
+            None,
+            Some("Failed to connect VPN: polkit denied".to_string()),
+        );
+
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.wifi.busy_vpn, None);
+            assert!(tracker.vpn_busy_started.is_none());
+            assert_eq!(
+                snap.wifi.vpn_last_error.as_deref(),
+                Some("Failed to connect VPN: polkit denied")
+            );
+            assert_eq!(snap.wifi.connecting_ssid.as_deref(), Some("HomeNet"));
+            assert_eq!(snap.wifi.connecting_stage, Some(WifiConnectionStage::ObtainingIp));
+            assert_eq!(snap.wifi.last_error, None);
+            assert!(tracker.connecting_started.is_some());
+        }
+
+        // Transitioning !active -> active clears vpn_last_error without touching Wi-Fi last_error.
+        let next_active = WifiState {
+            nm_available: true,
+            available: true,
+            enabled: true,
+            device_path: tracker.device_path.clone(),
+            device_state: NM_DEVICE_STATE_IP_CONFIG,
+            vpns: vec![VpnConnection {
+                name: "WorkVPN".to_string(),
+                connection_path: "/vpn/1".to_string(),
+                active: true,
+                state: VpnConnectionState::Activated,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        apply_wifi_fetch_result(
+            &snapshot,
+            None,
+            Some(&mut tracker),
+            next_active,
+            NM_DEVICE_STATE_IP_CONFIG,
+            Some("HomeNet".to_string()),
+            false,
+            None,
+            None,
+        );
+        let snap = snapshot.lock().unwrap();
+        assert_eq!(snap.wifi.vpn_last_error, None);
+        assert_eq!(snap.wifi.connecting_ssid.as_deref(), Some("HomeNet"));
+    }
+
+    #[test]
+    fn nm_vpn_state_changed_failed_sets_vpn_last_error_and_clears_busy() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.wifi.busy_vpn = Some(("/vpn/1".to_string(), VpnBusyOp::Connecting));
+        }
+
+        let connect_msg = zbus::Message::signal(
+            "/org/freedesktop/NetworkManager/ActiveConnection/5",
+            NM_VPN_CONN_IFACE,
+            "VpnStateChanged",
+        )
+        .build(&(3u32, 0u32))
+        .unwrap();
+        handle_nm_vpn_state_changed_signal(&connect_msg, &snapshot, None);
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.wifi.busy_vpn, Some(("/vpn/1".to_string(), VpnBusyOp::Connecting)));
+            assert_eq!(snap.wifi.vpn_last_error, None);
+        }
+
+        let failed_msg = zbus::Message::signal(
+            "/org/freedesktop/NetworkManager/ActiveConnection/5",
+            NM_VPN_CONN_IFACE,
+            "VpnStateChanged",
+        )
+        .build(&(6u32, 9u32))
+        .unwrap();
+        handle_nm_vpn_state_changed_signal(&failed_msg, &snapshot, None);
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.wifi.busy_vpn, None);
+            assert_eq!(
+                snap.wifi.vpn_last_error.as_deref(),
+                Some("VPN credentials required (no secrets)")
+            );
+        }
     }
 }
