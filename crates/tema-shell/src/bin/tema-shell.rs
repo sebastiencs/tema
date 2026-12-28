@@ -700,6 +700,7 @@ struct PreviewSurface {
     bar_position: BarPosition,
     top_margin: i32,
     bottom_margin: i32,
+    last_sent_margins: Option<(i32, i32, i32, i32)>,
     ids: LayerSurfaceIds,
     configured: Option<(u32, u32)>,
     logical_size: (u32, u32),
@@ -9658,14 +9659,25 @@ fn compute_preview_target_x(bar: &BarSurface, hit: HitId, popup_w: u32) -> f32 {
     (badge_center_x - popup_w as f32 * 0.5).clamp(min_x, max_x)
 }
 
-fn sync_preview_margins(preview: &PreviewSurface, client: &mut WaylandClient) {
-    client.set_layer_margins(
-        preview.ids.layer_surface_id,
-        preview.top_margin,
-        0,
-        preview.bottom_margin,
-        preview.view.glide_x().round() as i32,
-    );
+fn preview_margins_to_send(
+    last_sent: &mut Option<(i32, i32, i32, i32)>,
+    next: (i32, i32, i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
+    if *last_sent == Some(next) {
+        return None;
+    }
+    *last_sent = Some(next);
+    Some(next)
+}
+
+fn sync_preview_margins(preview: &mut PreviewSurface, client: &mut WaylandClient) {
+    let next =
+        (preview.top_margin, 0, preview.bottom_margin, preview.view.glide_x().round() as i32);
+    if let Some((top, right, bottom, left)) =
+        preview_margins_to_send(&mut preview.last_sent_margins, next)
+    {
+        client.set_layer_margins(preview.ids.layer_surface_id, top, right, bottom, left);
+    }
 }
 
 fn start_preview_captures(
@@ -10378,6 +10390,7 @@ fn handle_bar_hover(
         bar_position: bar_cfg.position,
         top_margin,
         bottom_margin,
+        last_sent_margins: None,
         ids,
         configured: None,
         logical_size: (popup_w, popup_h),
@@ -10400,7 +10413,7 @@ fn handle_bar_hover(
         close_at: None,
         capture_jobs: Vec::new(),
     };
-    sync_preview_margins(&preview, client);
+    sync_preview_margins(&mut preview, client);
     start_preview_captures(&mut preview, client, live_capture);
     *preview_popup = Some(preview);
 
@@ -16477,7 +16490,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .iter_mut()
                         .find(|w| w.ids.surface_id == surface_id)
                     {
-                        log::info!(
+                        log::debug!(
                             "fractional scale: surface={surface_id} scale_120={scale_120} ({:.2}x)",
                             scale_120 as f64 / 120.0
                         );
@@ -16507,7 +16520,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .iter_mut()
                         .find(|w| w.ids.surface_id == surface_id)
                     {
-                        log::info!(
+                        log::debug!(
                             "layer configured: surface={surface_id} serial={serial} {width}x{height}"
                         );
                         wp.configured = Some((width, height));
@@ -18334,7 +18347,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                 }
                 ShellEvent::LayerConfigured { surface_id, serial, width, height } => {
-                    log::info!(
+                    log::debug!(
                         "layer configured: surface={surface_id} serial={serial} {width}x{height}"
                     );
                     if backdrop
@@ -19027,7 +19040,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                 }
                 ShellEvent::LayerClosed { surface_id } => {
-                    log::info!("layer closed: surface={surface_id}");
+                    log::debug!("layer closed: surface={surface_id}");
                     if let Some(modal) = polkit_modal.as_ref() {
                         if backdrop.surface_id() == Some(surface_id)
                             || modal.host.surface_id() == surface_id
@@ -19462,7 +19475,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                 }
                 ShellEvent::FractionalScale { surface_id, scale_120 } => {
-                    log::info!(
+                    log::debug!(
                         "fractional scale: surface={surface_id} scale_120={scale_120} ({:.2}x)",
                         scale_120 as f64 / 120.0
                     );
@@ -23012,7 +23025,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                 }
                 ShellEvent::PointerButton { surface_id, button, pressed } => {
-                    log::info!(
+                    log::debug!(
                         "pointer button: surface={surface_id} button={button} pressed={pressed}"
                     );
                     if !pressed && button == wl_pointer::BTN_LEFT {
@@ -27045,7 +27058,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         }
                         continue;
                     }
-                    log::info!("key: keysym=0x{keysym:04x} utf8={utf8:?} pressed={pressed}");
+                    log::debug!("key: keysym=0x{keysym:04x} pressed={pressed}");
                     if let Some(ov) = screenshot_overlay.as_mut() {
                         let OverlayPurpose::CaptureHud { edit } = ov.purpose;
                         match ov.view.handle_key_capture_hud(keysym, pressed) {
@@ -32270,6 +32283,15 @@ mod tests {
             vec![make_job("tl-1", None), make_job("tl-2", Some(t1)), make_job("tl-3", Some(t2))];
         assert_eq!(next_preview_capture_deadline(false, &armed), Some(t2));
         assert_eq!(next_preview_capture_deadline(true, &armed), None);
+    }
+
+    #[test]
+    fn preview_margins_to_send_skips_identical_and_emits_on_change() {
+        let mut last = None;
+        assert_eq!(preview_margins_to_send(&mut last, (0, 0, 44, 120)), Some((0, 0, 44, 120)));
+        assert_eq!(preview_margins_to_send(&mut last, (0, 0, 44, 120)), None);
+        assert_eq!(preview_margins_to_send(&mut last, (0, 0, 44, 132)), Some((0, 0, 44, 132)));
+        assert_eq!(preview_margins_to_send(&mut last, (0, 0, 44, 132)), None);
     }
 
     #[test]
