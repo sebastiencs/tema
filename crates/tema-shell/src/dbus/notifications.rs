@@ -194,6 +194,9 @@ pub(super) async fn handle_notification_command(
                 emit_notification_closed(session_conn, id, reason).await;
             }
         }
+        NotificationCommand::EmitClosed { id, reason } => {
+            emit_notification_closed(session_conn, id, reason).await;
+        }
         NotificationCommand::InvokeAction { id, action_key } => {
             let mut matched = false;
             let mut should_dismiss = false;
