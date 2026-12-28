@@ -1,6 +1,7 @@
 pub mod about;
 pub mod agenda;
 pub mod annotate;
+pub mod app_scope;
 pub mod audio;
 pub mod autostart;
 pub mod battery;
