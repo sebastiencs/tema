@@ -387,6 +387,11 @@ impl TrayMenuView {
         &self.body_layout
     }
 
+    /// Physical pixel rectangle of the scrollable body viewport for the latest frame.
+    pub fn body_rect_phys(&self) -> Option<RectF> {
+        self.body_rect_phys
+    }
+
     /// Compute logical popup `(width, height)` (including outer shadow padding) for `items`.
     pub fn preferred_size(items: &[MenuItem]) -> (u32, u32) {
         Self::preferred_size_with_options(items, TrayMenuMode::Flat, None, None)

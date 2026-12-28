@@ -111,14 +111,15 @@ use tema_shell::{
         PolkitModalAction, PolkitModalView, PopupBackdrop, PreviewAction, PreviewCardData,
         RecordingOverlayOptions, ScreenshotCountdownView, ScreenshotFeedbackAction,
         ScreenshotFeedbackView, ScreenshotOverlayView, SwitcherCardData, ToastAction,
-        TrayMenuAction, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
-        WindowInspectorAction, WindowInspectorView, WindowPickTarget, WindowSwitcherAction,
-        WindowSwitcherView, WorkspacePreviewView, ANR_BADGE_LOGICAL_H, ANR_BADGE_LOGICAL_W,
-        ANR_LOGICAL_H, ANR_LOGICAL_W, AUDIO_POPUP_LOGICAL_W, BENTO_LOGICAL_H, BENTO_LOGICAL_W,
-        CC_LOGICAL_W, CLIPBOARD_LOGICAL_H, CLIPBOARD_LOGICAL_W, COUNTDOWN_LOGICAL_H,
-        COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN, EMOJI_LOGICAL_H, EMOJI_LOGICAL_W,
-        LUKS_LOGICAL_H, LUKS_LOGICAL_W, MEDIA_LOGICAL_W, OSD_LOGICAL_H, OSD_LOGICAL_W,
-        PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W,
+        TrayMenuAction, TrayMenuHeader, TrayMenuIconSource, TrayMenuView, WallpaperRenderer,
+        WindowInspectTarget, WindowInspectorAction, WindowInspectorView, WindowPickTarget,
+        WindowSwitcherAction, WindowSwitcherView, WorkspacePreviewView, ANR_BADGE_LOGICAL_H,
+        ANR_BADGE_LOGICAL_W, ANR_LOGICAL_H, ANR_LOGICAL_W, AUDIO_POPUP_LOGICAL_W, BENTO_LOGICAL_H,
+        BENTO_LOGICAL_W, CC_LOGICAL_W, CLIPBOARD_LOGICAL_H, CLIPBOARD_LOGICAL_W,
+        COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN, EMOJI_LOGICAL_H,
+        EMOJI_LOGICAL_W, LUKS_LOGICAL_H, LUKS_LOGICAL_W, MEDIA_LOGICAL_W, OSD_LOGICAL_H,
+        OSD_LOGICAL_W, PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W,
+        TRAY_MENU_SHADOW_PAD_LOGICAL,
     },
     wayland::{
         client::{
@@ -557,6 +558,91 @@ struct CaptureJob {
     pending_constraints: Option<CaptureConstraints>,
 }
 
+#[derive(Default)]
+struct TrayMenuIconCache {
+    name_cache: HashMap<(String, u32), Option<Rc<GlesTexture>>>,
+    data_cache: HashMap<(usize, u64), Option<Rc<GlesTexture>>>,
+    header_texture: Option<Rc<GlesTexture>>,
+    header_loaded: bool,
+}
+
+impl TrayMenuIconCache {
+    fn get_name_texture(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        name: &str,
+        size_px: u32,
+        extra_dir: Option<&Path>,
+    ) -> Option<Rc<GlesTexture>> {
+        let key = (name.to_string(), size_px);
+        if let Some(cached) = self.name_cache.get(&key) {
+            return cached.clone();
+        }
+        let tex = tema_shell::icons::load_icon(name, size_px, extra_dir).and_then(|icon| {
+            renderer
+                .upload_rgba_texture(icon.width, icon.height, &icon.rgba)
+                .ok()
+                .map(Rc::new)
+        });
+        self.name_cache.insert(key, tex.clone());
+        tex
+    }
+
+    fn get_data_texture(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        bytes: &Arc<[u8]>,
+    ) -> Option<Rc<GlesTexture>> {
+        let mut hasher = DefaultHasher::new();
+        bytes.as_ref().hash(&mut hasher);
+        let key = (bytes.len(), hasher.finish());
+        if let Some(cached) = self.data_cache.get(&key) {
+            return cached.clone();
+        }
+        let tex = image::load_from_memory(bytes)
+            .ok()
+            .map(|img| img.to_rgba8())
+            .and_then(|rgba| {
+                renderer
+                    .upload_rgba_texture(rgba.width(), rgba.height(), rgba.as_raw())
+                    .ok()
+                    .map(Rc::new)
+            });
+        self.data_cache.insert(key, tex.clone());
+        tex
+    }
+
+    fn get_header_texture(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        pixmap: Option<&(u32, u32, Vec<u8>)>,
+        icon_name: &str,
+        icon_theme_path: Option<&str>,
+        size_px: u32,
+    ) -> Option<Rc<GlesTexture>> {
+        if self.header_loaded {
+            return self.header_texture.clone();
+        }
+        self.header_loaded = true;
+        let tex = pixmap
+            .and_then(|(w, h, rgba)| renderer.upload_rgba_texture(*w, *h, rgba).ok().map(Rc::new))
+            .or_else(|| {
+                if icon_name.is_empty() {
+                    None
+                } else {
+                    self.get_name_texture(
+                        renderer,
+                        icon_name,
+                        size_px,
+                        icon_theme_path.map(Path::new),
+                    )
+                }
+            });
+        self.header_texture = tex.clone();
+        tex
+    }
+}
+
 struct TrayMenuSurface {
     output_id: u32,
     output_name: Option<String>,
@@ -566,10 +652,15 @@ struct TrayMenuSurface {
     bar_height: u32,
     bar_width: u32,
     slot_center_x: f32,
+    output_h: u32,
     host: OverlaySurfaceHost,
     logical_size: (u32, u32),
     view: TrayMenuView,
     items: Vec<MenuItem>,
+    header_icon_name: String,
+    header_icon_pixmap: Option<(u32, u32, Vec<u8>)>,
+    icon_theme_path: Option<String>,
+    icon_cache: TrayMenuIconCache,
     closing: bool,
 }
 
@@ -580,6 +671,7 @@ struct TrayMenuAnchor {
     bar_height: u32,
     bar_width: u32,
     slot_center_x: f32,
+    output_h: u32,
     bus_name: String,
     menu_path: String,
 }
@@ -12367,6 +12459,39 @@ fn toggle_calendar_popup(
     )
 }
 
+fn logical_output_height(client: &WaylandClient, output_id: u32, scale_120: u32) -> u32 {
+    client
+        .outputs()
+        .iter()
+        .find(|o| o.wl_output_id == output_id && o.height > 0)
+        .map(|o| ((o.height as u64 * 120) / (scale_120.max(60) as u64)).max(320) as u32)
+        .unwrap_or(900)
+}
+
+fn max_tray_menu_card_height(output_h: u32, bar_height: u32) -> u32 {
+    let usable = output_h
+        .saturating_sub(bar_height)
+        .saturating_sub(POPUP_BAR_GAP.max(0) as u32 + 24);
+    ((usable as f32) * 0.78).round().max(180.0) as u32
+}
+
+fn tray_menu_input_rect(logical_size: (u32, u32)) -> (i32, i32, i32, i32) {
+    let pad = TRAY_MENU_SHADOW_PAD_LOGICAL as i32;
+    let card_w = logical_size
+        .0
+        .saturating_sub(2 * TRAY_MENU_SHADOW_PAD_LOGICAL)
+        .max(1) as i32;
+    let card_h = logical_size
+        .1
+        .saturating_sub(2 * TRAY_MENU_SHADOW_PAD_LOGICAL)
+        .max(1) as i32;
+    (pad, pad, card_w, card_h)
+}
+
+fn apply_tray_menu_input_region(menu: &TrayMenuSurface, client: &mut WaylandClient) {
+    client.set_input_region(menu.host.surface_id(), &[tray_menu_input_rect(menu.logical_size)]);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn present_tray_menu(
     client: &mut WaylandClient,
@@ -12378,6 +12503,12 @@ fn present_tray_menu(
     logical_h: u32,
     request_frame: bool,
 ) -> Result<(), String> {
+    let view = &mut menu.view;
+    let items = &menu.items;
+    let icon_cache = &mut menu.icon_cache;
+    let header_pixmap = menu.header_icon_pixmap.as_ref();
+    let header_icon_name = menu.header_icon_name.as_str();
+    let icon_theme_path = menu.icon_theme_path.as_deref();
     let _ = menu.host.present(
         client,
         gpu.map(GpuState::overlay_parts),
@@ -12387,15 +12518,57 @@ fn present_tray_menu(
         request_frame,
         config.theme.surface,
         |renderer, text, scale, phys_w, phys_h| {
-            menu.view.build_and_render(
+            view.build_and_render(
                 config,
-                &menu.items,
+                items,
                 phys_w as f32,
                 phys_h as f32,
                 scale,
                 renderer,
                 text,
             );
+            let alpha = (view.open_progress() * 255.0).round().clamp(0.0, 255.0) as u8;
+            let tint = Rgba::new(255, 255, 255, alpha);
+            let icon_px = (16.0 * scale.max(0.5)).round().clamp(16.0, 64.0) as u32;
+            let slots = view.icon_slots().to_vec();
+            let body_clip = view.body_rect_phys();
+            for slot in &slots {
+                if let TrayMenuIconSource::Header = &slot.source {
+                    if let Some(tex) = icon_cache.get_header_texture(
+                        renderer,
+                        header_pixmap,
+                        header_icon_name,
+                        icon_theme_path,
+                        icon_px,
+                    ) {
+                        renderer.draw_texture(slot.rect, 0.0, &tex, tint);
+                    }
+                }
+            }
+            if slots
+                .iter()
+                .any(|s| !matches!(s.source, TrayMenuIconSource::Header))
+            {
+                renderer.set_clip(body_clip);
+                for slot in &slots {
+                    let tex = match &slot.source {
+                        TrayMenuIconSource::Header => None,
+                        TrayMenuIconSource::IconName(name) => icon_cache.get_name_texture(
+                            renderer,
+                            name,
+                            icon_px,
+                            icon_theme_path.map(Path::new),
+                        ),
+                        TrayMenuIconSource::IconData(bytes) => {
+                            icon_cache.get_data_texture(renderer, bytes)
+                        }
+                    };
+                    if let Some(tex) = tex {
+                        renderer.draw_texture(slot.rect, 0.0, &tex, tint);
+                    }
+                }
+                renderer.set_clip(None);
+            }
         },
     )?;
     Ok(())
@@ -12408,17 +12581,20 @@ fn tray_menu_margins(
     slot_center_x: f32,
     popup_w: u32,
 ) -> (Anchor, i32, i32, i32) {
+    let pad = TRAY_MENU_SHADOW_PAD_LOGICAL as i32;
     let (anchor, top_margin, bottom_margin) = match bar_position {
-        BarPosition::Top => (Anchor::LEFT | Anchor::TOP, POPUP_BAR_GAP, 0),
-        BarPosition::Bottom => (Anchor::LEFT | Anchor::BOTTOM, 0, POPUP_BAR_GAP),
+        BarPosition::Top => (Anchor::LEFT | Anchor::TOP, POPUP_BAR_GAP - pad, 0),
+        BarPosition::Bottom => (Anchor::LEFT | Anchor::BOTTOM, 0, POPUP_BAR_GAP - pad),
     };
     let edge_pad = 8.0_f32;
-    let bar_w = bar_width.max(popup_w) as f32;
-    let max_x = (bar_w - popup_w as f32 - edge_pad).max(0.0);
+    let card_w = popup_w
+        .saturating_sub(2 * TRAY_MENU_SHADOW_PAD_LOGICAL)
+        .max(1) as f32;
+    let bar_w = (bar_width as f32).max(card_w);
+    let max_x = (bar_w - card_w - edge_pad).max(0.0);
     let min_x = edge_pad.min(max_x);
-    let left_margin = (slot_center_x - popup_w as f32 * 0.5)
-        .clamp(min_x, max_x)
-        .round() as i32;
+    let card_x = (slot_center_x - card_w * 0.5).clamp(min_x, max_x);
+    let left_margin = card_x.round() as i32 - pad;
     (anchor, top_margin, bottom_margin, left_margin)
 }
 
@@ -12442,6 +12618,7 @@ fn apply_tray_menu_margins(menu: &TrayMenuSurface, client: &mut WaylandClient) {
 #[allow(clippy::too_many_arguments)]
 fn sync_open_tray_menu(
     open_menu: Option<OpenTrayMenu>,
+    tray_items: &[TrayItem],
     polkit_modal: &Option<PolkitModalSurface>,
     pinentry_modal: &Option<PinentryModalSurface>,
     anr_modal: &Option<AnrModalSurface>,
@@ -12500,12 +12677,35 @@ fn sync_open_tray_menu(
         );
     };
 
+    let tray_item = tray_items.iter().find(|t| {
+        t.bus_name == open_menu.bus_name
+            && t.menu_path.as_deref() == Some(open_menu.menu_path.as_str())
+    });
+    let header = tray_item.and_then(|item| {
+        if item.title.is_empty() {
+            None
+        } else {
+            Some(TrayMenuHeader {
+                title: item.title.clone(),
+                has_icon: item.icon_pixmap.is_some() || !item.icon_name.is_empty(),
+            })
+        }
+    });
+
     if let Some(menu) = tray_menu_popup.as_mut() {
         if menu.bus_name == open_menu.bus_name && menu.menu_path == open_menu.menu_path {
             menu.closing = false;
             menu.view.set_open(true, config.animations.style, now);
             menu.items = open_menu.items;
-            let (popup_w, popup_h) = TrayMenuView::preferred_size(&menu.items);
+            let max_card_h = max_tray_menu_card_height(menu.output_h, menu.bar_height);
+            menu.view.set_max_height(Some(max_card_h));
+            menu.view.set_header(header.clone());
+            let (popup_w, popup_h) = TrayMenuView::preferred_size_with_options(
+                &menu.items,
+                menu.view.mode(),
+                header.as_ref(),
+                Some(max_card_h),
+            );
             if menu.logical_size != (popup_w, popup_h) {
                 menu.logical_size = (popup_w, popup_h);
                 client.set_layer_size(menu.host.ids.layer_surface_id, popup_w, popup_h);
@@ -12513,6 +12713,7 @@ fn sync_open_tray_menu(
                     menu.host.configured = Some((popup_w, popup_h));
                 }
                 apply_tray_menu_margins(menu, client);
+                apply_tray_menu_input_region(menu, client);
             }
             if let Some((w, h)) = menu.host.configured {
                 present_tray_menu(
@@ -12616,6 +12817,7 @@ fn sync_open_tray_menu(
                     bar_height: bar_cfg.height,
                     bar_width: bar_w,
                     slot_center_x: 16.0,
+                    output_h: logical_output_height(client, bar.output_id, bar.scale_120),
                     bus_name: open_menu.bus_name.clone(),
                     menu_path: open_menu.menu_path.clone(),
                 }
@@ -12629,7 +12831,18 @@ fn sync_open_tray_menu(
         .open(client, Some(anchor.output_id))
         .map_err(|e| format!("open tray menu backdrop: {e}"))?;
 
-    let (popup_w, popup_h) = TrayMenuView::preferred_size(&open_menu.items);
+    let max_card_h = max_tray_menu_card_height(anchor.output_h, anchor.bar_height);
+    let mut view = TrayMenuView::new();
+    view.set_max_height(Some(max_card_h));
+    view.set_header(header.clone());
+    view.set_open(true, config.animations.style, now);
+
+    let (popup_w, popup_h) = TrayMenuView::preferred_size_with_options(
+        &open_menu.items,
+        view.mode(),
+        header.as_ref(),
+        Some(max_card_h),
+    );
     let (anchor_flags, top_margin, bottom_margin, left_margin) = tray_menu_margins(
         anchor.bar_position,
         anchor.bar_height,
@@ -12678,8 +12891,6 @@ fn sync_open_tray_menu(
         .find(|b| b.output_id == anchor.output_id)
         .map(|b| b.scale_120)
         .unwrap_or(120);
-    let mut view = TrayMenuView::new();
-    view.set_open(true, config.animations.style, now);
 
     *tray_menu_popup = Some(TrayMenuSurface {
         output_id: anchor.output_id,
@@ -12690,12 +12901,20 @@ fn sync_open_tray_menu(
         bar_height: anchor.bar_height,
         bar_width: anchor.bar_width,
         slot_center_x: anchor.slot_center_x,
+        output_h: anchor.output_h,
         host: OverlaySurfaceHost::new(ids, scale_120),
         logical_size: (popup_w, popup_h),
         view,
         items: open_menu.items,
+        header_icon_name: tray_item.map(|t| t.icon_name.clone()).unwrap_or_default(),
+        header_icon_pixmap: tray_item.and_then(|t| t.icon_pixmap.clone()),
+        icon_theme_path: tray_item.and_then(|t| t.icon_theme_path.clone()),
+        icon_cache: TrayMenuIconCache::default(),
         closing: false,
     });
+    if let Some(menu) = tray_menu_popup.as_ref() {
+        apply_tray_menu_input_region(menu, client);
+    }
 
     Ok(())
 }
@@ -24990,6 +25209,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut pending_tray_menu_anchor,
                                                     false,
                                                 );
+                                                let scale_120 = bars
+                                                    .iter()
+                                                    .find(|b| b.output_id == output_id)
+                                                    .map(|b| b.scale_120)
+                                                    .unwrap_or(120);
+                                                let output_h = logical_output_height(
+                                                    &client, output_id, scale_120,
+                                                );
                                                 pending_tray_menu_anchor = Some(TrayMenuAnchor {
                                                     output_id,
                                                     output_name,
@@ -24997,6 +25224,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     bar_height: bar_h,
                                                     bar_width: bar_w,
                                                     slot_center_x: cx,
+                                                    output_h,
                                                     bus_name: item.bus_name.clone(),
                                                     menu_path: menu_path.clone(),
                                                 });
@@ -28144,6 +28372,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             )?;
             sync_open_tray_menu(
                 open_menu,
+                &dbus_snap.tray.items,
                 &polkit_modal,
                 &pinentry_modal,
                 &anr_modal,
@@ -30600,10 +30829,11 @@ mod tests {
 
     #[test]
     fn tray_menu_and_monitor_alignment_use_snug_bar_gap_and_stats_pill_center() {
+        let pad = TRAY_MENU_SHADOW_PAD_LOGICAL as i32;
         let (anchor, top_m, bottom_m, left_m) =
             tray_menu_margins(BarPosition::Top, 36, 1920, 1600.0, 220);
         assert_eq!(anchor, Anchor::LEFT | Anchor::TOP);
-        assert_eq!(top_m, 8);
+        assert_eq!(top_m, POPUP_BAR_GAP - pad);
         assert_eq!(bottom_m, 0);
         assert_eq!(left_m, 1490);
 
@@ -30611,7 +30841,7 @@ mod tests {
             tray_menu_margins(BarPosition::Bottom, 40, 1920, 1600.0, 220);
         assert_eq!(anchor, Anchor::LEFT | Anchor::BOTTOM);
         assert_eq!(top_m, 0);
-        assert_eq!(bottom_m, 8);
+        assert_eq!(bottom_m, POPUP_BAR_GAP - pad);
         assert_eq!(left_m, 1490);
 
         // Monitor aligns under Stats pill on top bar (HiDPI scale = 2.0).
