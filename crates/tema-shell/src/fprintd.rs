@@ -65,6 +65,7 @@ pub fn parse_verify_status(result: &str) -> VerifySignal {
         "verify-no-match" => VerifySignal::NoMatch,
         "verify-retry-scan" => VerifySignal::Retry("Scan failed — try again".to_string()),
         "verify-swipe-too-short" => VerifySignal::Retry("Swipe too short — try again".to_string()),
+        "verify-too-fast" => VerifySignal::Retry("Swipe too fast — try again".to_string()),
         "verify-finger-not-centered" => {
             VerifySignal::Retry("Finger not centered — try again".to_string())
         }
@@ -85,6 +86,13 @@ pub fn parse_enroll_status(result: &str) -> EnrollSignal {
         "enroll-failed" => EnrollSignal::Failed,
         "enroll-retry-scan" => EnrollSignal::Retry("Scan failed — try again".to_string()),
         "enroll-swipe-too-short" => EnrollSignal::Retry("Swipe too short — try again".to_string()),
+        "enroll-too-fast" => EnrollSignal::Retry("Swipe too fast — try again".to_string()),
+        "enroll-data-full" => EnrollSignal::UnknownError(
+            "Sensor storage is full — delete existing fingerprints first".to_string(),
+        ),
+        "enroll-duplicate" => {
+            EnrollSignal::UnknownError("This finger is already enrolled".to_string())
+        }
         "enroll-finger-not-centered" => {
             EnrollSignal::Retry("Finger not centered — try again".to_string())
         }
@@ -614,5 +622,27 @@ mod tests {
         assert!(matches!(cmd_rx.try_recv(), Ok(FprintVerifyCommand::Resume)));
         assert!(matches!(cmd_rx.try_recv(), Ok(FprintVerifyCommand::Stop)));
         assert!(matches!(cmd_rx.try_recv(), Ok(FprintVerifyCommand::Stop)));
+    }
+
+    #[test]
+    fn parse_verify_and_enroll_handle_too_fast_data_full_and_duplicate() {
+        assert_eq!(
+            parse_verify_status("verify-too-fast"),
+            VerifySignal::Retry("Swipe too fast — try again".to_string())
+        );
+        assert_eq!(
+            parse_enroll_status("enroll-too-fast"),
+            EnrollSignal::Retry("Swipe too fast — try again".to_string())
+        );
+        assert_eq!(
+            parse_enroll_status("enroll-data-full"),
+            EnrollSignal::UnknownError(
+                "Sensor storage is full — delete existing fingerprints first".to_string()
+            )
+        );
+        assert_eq!(
+            parse_enroll_status("enroll-duplicate"),
+            EnrollSignal::UnknownError("This finger is already enrolled".to_string())
+        );
     }
 }

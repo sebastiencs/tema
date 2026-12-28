@@ -231,8 +231,6 @@ impl FprintSettingsActor {
             }
         };
 
-        let (total_stages, scan_type) = query_device_properties(conn, &device_path).await;
-
         let rule = match MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
             .sender(FPRINT_DEST)
@@ -262,6 +260,8 @@ impl FprintSettingsActor {
             set_enroll_failed(snapshot, wakeup_fd, finger, format_dbus_error(&err));
             return;
         }
+
+        let (total_stages, scan_type) = query_device_properties(conn, &device_path).await;
 
         if let Err(err) =
             call_device_method(conn, &device_path, "EnrollStart", &(finger.as_str(),)).await
@@ -351,7 +351,7 @@ impl FprintSettingsActor {
             match call_device_method(conn, &device_path, "DeleteEnrolledFingers2", &()).await {
                 Ok(_) => Ok(()),
                 Err(err) if is_no_enrolled_prints_error(&err) => Ok(()),
-                Err(_) => {
+                Err(err) if is_unknown_method_error(&err) => {
                     match call_device_method(
                         conn,
                         &device_path,
@@ -365,6 +365,7 @@ impl FprintSettingsActor {
                         Err(err) => Err(err),
                     }
                 }
+                Err(err) => Err(err),
             };
 
         let _ = call_device_method(conn, &device_path, "Release", &()).await;
@@ -570,6 +571,24 @@ fn is_no_enrolled_prints_error(err: &zbus::Error) -> bool {
     )
 }
 
+fn is_unknown_method_error(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::FDO(fdo_err) => matches!(fdo_err.as_ref(), zbus::fdo::Error::UnknownMethod(_)),
+        zbus::Error::MethodError(name, _, _) => {
+            name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
+        }
+        _ => false,
+    }
+}
+
+fn parse_num_enroll_stages(raw: i32) -> u32 {
+    if raw > 0 {
+        raw as u32
+    } else {
+        DEFAULT_ENROLL_STAGES
+    }
+}
+
 fn format_dbus_error(err: &zbus::Error) -> String {
     if let zbus::Error::MethodError(_, Some(detail), _) = err {
         let trimmed = detail.trim();
@@ -598,15 +617,18 @@ async fn call_device_method<B: serde::ser::Serialize + zbus::zvariant::DynamicTy
     device_path: &OwnedObjectPath,
     method: &str,
     body: &B,
-) -> Result<zbus::Message, zbus::Error> {
-    conn.call_method(
-        Some(FPRINT_DEST),
-        device_path.as_ref(),
-        Some(FPRINT_DEVICE_IFACE),
-        method,
-        body,
-    )
-    .await
+) -> Result<(), zbus::Error> {
+    let proxy = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(conn)
+        .destination(FPRINT_DEST)
+        .path(device_path.as_ref())
+        .interface(FPRINT_DEVICE_IFACE)
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await?;
+    proxy
+        .call_with_flags::<_, _, ()>(method, zbus::proxy::MethodFlags::ALLOW_INTERACTIVE_AUTH, body)
+        .await?;
+    Ok(())
 }
 
 async fn list_enrolled_fingers_or_empty(
@@ -614,7 +636,16 @@ async fn list_enrolled_fingers_or_empty(
     device_path: &OwnedObjectPath,
     username: &str,
 ) -> Result<Vec<String>, zbus::Error> {
-    match call_device_method(conn, device_path, "ListEnrolledFingers", &(username,)).await {
+    match conn
+        .call_method(
+            Some(FPRINT_DEST),
+            device_path.as_ref(),
+            Some(FPRINT_DEVICE_IFACE),
+            "ListEnrolledFingers",
+            &(username,),
+        )
+        .await
+    {
         Ok(reply) => reply.body().deserialize::<Vec<String>>(),
         Err(err) if is_no_enrolled_prints_error(&err) => Ok(Vec::new()),
         Err(err) => Err(err),
@@ -640,7 +671,7 @@ async fn query_device_properties(
     {
         Ok(val) => i32::try_from(unwrap_variant(&val))
             .ok()
-            .map(|v| v.max(1) as u32)
+            .map(parse_num_enroll_stages)
             .unwrap_or(DEFAULT_ENROLL_STAGES),
         Err(_) => DEFAULT_ENROLL_STAGES,
     };
@@ -910,5 +941,51 @@ mod tests {
                 message: "Enrollment ended unexpectedly".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn parse_num_enroll_stages_falls_back_on_negative_or_zero() {
+        assert_eq!(parse_num_enroll_stages(-1), DEFAULT_ENROLL_STAGES);
+        assert_eq!(parse_num_enroll_stages(0), DEFAULT_ENROLL_STAGES);
+        assert_eq!(parse_num_enroll_stages(1), 1);
+        assert_eq!(parse_num_enroll_stages(8), 8);
+    }
+
+    #[test]
+    fn is_unknown_method_error_matches_only_unknown_method() {
+        let dummy_msg = zbus::Message::method_call("/test", "Ping")
+            .build(&())
+            .expect("valid dummy message");
+
+        let unknown_fdo =
+            zbus::Error::FDO(Box::new(zbus::fdo::Error::UnknownMethod("missing".to_string())));
+        assert!(is_unknown_method_error(&unknown_fdo));
+
+        let other_fdo =
+            zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied("denied".to_string())));
+        assert!(!is_unknown_method_error(&other_fdo));
+
+        let unknown_name =
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.UnknownMethod")
+                .unwrap();
+        let unknown_method_err = zbus::Error::MethodError(unknown_name, None, dummy_msg.clone());
+        assert!(is_unknown_method_error(&unknown_method_err));
+
+        let access_denied_name =
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.AccessDenied")
+                .unwrap();
+        let access_denied_err = zbus::Error::MethodError(access_denied_name, None, dummy_msg);
+        assert!(!is_unknown_method_error(&access_denied_err));
+
+        let no_enrolled_name =
+            zbus::names::OwnedErrorName::try_from(FPRINT_ERROR_NO_ENROLLED_PRINTS).unwrap();
+        let no_enrolled_err = zbus::Error::MethodError(
+            no_enrolled_name,
+            None,
+            zbus::Message::method_call("/test", "Ping")
+                .build(&())
+                .unwrap(),
+        );
+        assert!(!is_unknown_method_error(&no_enrolled_err));
     }
 }
