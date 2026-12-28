@@ -10,6 +10,7 @@ Type=simple
 Slice=session.slice
 SyslogIdentifier=tema-shell
 ExecStart=/usr/local/bin/tema-shell
+KillMode=process
 Restart=on-failure
 RestartSec=1
 
