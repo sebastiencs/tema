@@ -50,21 +50,19 @@ impl InteractiveSizeConstraints {
 
     pub fn clamp(self, width: i32, height: i32) -> (i32, i32) {
         let (mut width, mut height) = (width.max(1), height.max(1));
-        if let Some((min_width, min_height)) = self.min_size {
-            if min_width > 0 {
-                width = width.max(min_width);
-            }
-            if min_height > 0 {
-                height = height.max(min_height);
-            }
+        let (min_w, min_h) = self.min_size.unwrap_or((0, 0));
+        let (max_w, max_h) = self.max_size.unwrap_or((0, 0));
+        if min_w > 0 {
+            width = width.max(min_w);
         }
-        if let Some((max_width, max_height)) = self.max_size {
-            if max_width > 0 {
-                width = width.min(max_width);
-            }
-            if max_height > 0 {
-                height = height.min(max_height);
-            }
+        if min_h > 0 {
+            height = height.max(min_h);
+        }
+        if max_w > 0 && (min_w <= 0 || max_w >= min_w) {
+            width = width.min(max_w);
+        }
+        if max_h > 0 && (min_h <= 0 || max_h >= min_h) {
+            height = height.min(max_h);
         }
         (width, height)
     }
@@ -538,6 +536,27 @@ mod tests {
         let constraints = InteractiveSizeConstraints::new(Some((40, 20)), Some((100, 80)));
         assert_eq!(constraints.clamp(10, 90), (40, 80));
         assert_eq!(InteractiveSizeConstraints::default().clamp(0, 0), (1, 1));
+    }
+
+    #[test]
+    fn interactive_size_constraints_clamp_ignores_contradictory_max_per_axis() {
+        let normal = InteractiveSizeConstraints::new(Some((100, 200)), Some((500, 600)));
+        assert_eq!(normal.clamp(50, 700), (100, 600));
+        assert_eq!(normal.clamp(300, 400), (300, 400));
+
+        let contradictory_width =
+            InteractiveSizeConstraints::new(Some((500, 100)), Some((300, 400)));
+        assert_eq!(contradictory_width.clamp(200, 50), (500, 100));
+        assert_eq!(contradictory_width.clamp(200, 500), (500, 400));
+        assert_eq!(contradictory_width.clamp(700, 250), (700, 250));
+
+        let zero_axes = InteractiveSizeConstraints::new(Some((0, 150)), Some((300, 0)));
+        assert_eq!(zero_axes.clamp(400, 50), (300, 150));
+        assert_eq!(zero_axes.clamp(100, 500), (100, 500));
+
+        let contradictory_with_zero_max =
+            InteractiveSizeConstraints::new(Some((500, 0)), Some((0, 300)));
+        assert_eq!(contradictory_with_zero_max.clamp(200, 400), (500, 300));
     }
 
     fn toplevel_request(
