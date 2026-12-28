@@ -19,7 +19,7 @@ use super::{
         card_row, ghost_button, grouped_card, growing_column, icon_badge, icon_leading,
         modal_single_input_box, mono_text_node, pill_button, rounded_style, row_with_control,
         section_group, section_header_row, segmented_pills, select_row, setting_header,
-        status_pill, text_node, toggle_switch, uniform_padding, zero_rgba,
+        status_pill, text_node, toggle_switch_opt, uniform_padding, zero_rgba,
     },
     DropdownId, DropdownOption, DropdownRegistry, HoverTarget, SettingsAction, FIRST_MODAL_HIT_ID,
     HIT_MODAL_BACKDROP, HIT_MODAL_CARD,
@@ -71,18 +71,19 @@ pub(super) fn build_firewall_sections(
         theme,
         "Refresh",
         false,
-        Some(SettingsAction::RefreshFirewall),
+        if fw.busy { None } else { Some(SettingsAction::RefreshFirewall) },
         hovered,
         s,
         next_hit_id,
         hits,
     );
 
-    let (status_label, status_color, status_subtitle) = if fw.panic_mode {
+    let (status_label, status_color, default_subtitle) = if fw.panic_mode {
         ("Panic Mode Active", theme.danger, "All incoming and outgoing traffic is blocked")
     } else {
         ("Active", theme.success, "firewalld packet filtering is active")
     };
+    let status_subtitle = if fw.busy { "Updating firewall…" } else { default_subtitle };
     let status_badge = status_pill(
         theme,
         status_label,
@@ -107,10 +108,10 @@ pub(super) fn build_firewall_sections(
         s,
     );
 
-    let panic_toggle = toggle_switch(
+    let panic_toggle = toggle_switch_opt(
         theme,
         fw.panic_mode,
-        SettingsAction::SetFirewallPanicMode(!fw.panic_mode),
+        if fw.busy { None } else { Some(SettingsAction::SetFirewallPanicMode(!fw.panic_mode)) },
         hovered,
         s,
         border_w,
@@ -243,13 +244,17 @@ pub(super) fn build_firewall_sections(
     for (svc_id, display_name) in COMMON_FIREWALL_SERVICES {
         seen_services.insert(*svc_id);
         let allowed = zone_services.iter().any(|svc| svc == svc_id);
-        let toggle = toggle_switch(
+        let toggle = toggle_switch_opt(
             theme,
             allowed,
-            SettingsAction::ToggleFirewallService {
-                zone: zone_name.to_string(),
-                service: (*svc_id).to_string(),
-                allowed: !allowed,
+            if fw.busy {
+                None
+            } else {
+                Some(SettingsAction::ToggleFirewallService {
+                    zone: zone_name.to_string(),
+                    service: (*svc_id).to_string(),
+                    allowed: !allowed,
+                })
             },
             hovered,
             s,
@@ -267,13 +272,17 @@ pub(super) fn build_firewall_sections(
         if !seen_services.insert(extra_svc.as_str()) {
             continue;
         }
-        let toggle = toggle_switch(
+        let toggle = toggle_switch_opt(
             theme,
             true,
-            SettingsAction::ToggleFirewallService {
-                zone: zone_name.to_string(),
-                service: extra_svc.clone(),
-                allowed: false,
+            if fw.busy {
+                None
+            } else {
+                Some(SettingsAction::ToggleFirewallService {
+                    zone: zone_name.to_string(),
+                    service: extra_svc.clone(),
+                    allowed: false,
+                })
             },
             hovered,
             s,
@@ -297,7 +306,11 @@ pub(super) fn build_firewall_sections(
         theme,
         "+ Add Port",
         false,
-        Some(SettingsAction::OpenAddFirewallPortModal(zone_name.to_string())),
+        if fw.busy {
+            None
+        } else {
+            Some(SettingsAction::OpenAddFirewallPortModal(zone_name.to_string()))
+        },
         hovered,
         s,
         next_hit_id,
@@ -319,11 +332,15 @@ pub(super) fn build_firewall_sections(
                     theme,
                     "Remove",
                     true,
-                    Some(SettingsAction::RemoveFirewallPort {
-                        zone: zone_name.to_string(),
-                        port: p.port.clone(),
-                        protocol: p.protocol,
-                    }),
+                    if fw.busy {
+                        None
+                    } else {
+                        Some(SettingsAction::RemoveFirewallPort {
+                            zone: zone_name.to_string(),
+                            port: p.port.clone(),
+                            protocol: p.protocol,
+                        })
+                    },
                     hovered,
                     s,
                     next_hit_id,
@@ -729,5 +746,73 @@ mod tests {
             .values()
             .any(|a| *a == SettingsAction::SubmitAddFirewallPort));
         assert!(hits.values().any(|a| *a == SettingsAction::CancelModal));
+    }
+
+    #[test]
+    fn firewall_busy_disables_all_mutation_controls() {
+        let theme = ThemeConfig::default();
+        let fw = FirewallState {
+            initialized: true,
+            available: true,
+            busy: true,
+            panic_mode: false,
+            default_zone: "public".to_string(),
+            zones: vec![
+                FirewallZoneInfo {
+                    name: "public".to_string(),
+                    interfaces: vec!["wlan0".to_string()],
+                    services: vec!["ssh".to_string(), "custom-svc".to_string()],
+                    ports: vec![FirewallPort {
+                        port: "8080".to_string(),
+                        protocol: FirewallProtocol::Tcp,
+                    }],
+                },
+                FirewallZoneInfo {
+                    name: "trusted".to_string(),
+                    interfaces: vec![],
+                    services: vec![],
+                    ports: vec![],
+                },
+            ],
+            last_error: None,
+        };
+
+        let mut hits = HashMap::new();
+        let mut dropdowns = HashMap::new();
+        let mut next_hit_id = 1000;
+
+        let nodes = build_firewall_sections(
+            &fw,
+            None,
+            &theme,
+            None,
+            1.0,
+            1.0,
+            None,
+            &mut dropdowns,
+            &mut next_hit_id,
+            &mut hits,
+        );
+        let texts = collect_all_texts(&nodes);
+
+        assert!(texts.iter().any(|t| t == "Updating firewall…"));
+        assert!(!hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::RefreshFirewall)));
+        assert!(!hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::SetFirewallPanicMode(_))));
+        assert!(!hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::ToggleFirewallService { .. })));
+        assert!(!hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::OpenAddFirewallPortModal(_))));
+        assert!(!hits
+            .values()
+            .any(|a| matches!(a, SettingsAction::RemoveFirewallPort { .. })));
+        assert!(hits
+            .values()
+            .any(|a| *a == SettingsAction::ToggleDropdown(DropdownId::FirewallZone)));
     }
 }

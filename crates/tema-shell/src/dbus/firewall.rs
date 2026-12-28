@@ -176,6 +176,20 @@ fn apply_error(
     });
 }
 
+fn apply_refresh_error(
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    err_msg: String,
+) {
+    update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        snap.firewall.initialized = true;
+        snap.firewall.available = true;
+        snap.firewall.busy = false;
+        snap.firewall.last_error = Some(err_msg);
+        true
+    });
+}
+
 async fn get_zone_config_path(
     conn: &zbus::Connection,
     zone: &str,
@@ -220,11 +234,12 @@ async fn call_ignorable_method<
 }
 
 async fn refresh_firewall(
-    system_conn: Option<&zbus::Connection>,
+    conn: Option<&zbus::Connection>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
+    preserved_error: Option<String>,
 ) {
-    let Some(conn) = system_conn else {
+    let Some(conn) = conn else {
         apply_unavailable(snapshot, wakeup_write_fd);
         return;
     };
@@ -267,12 +282,20 @@ async fn refresh_firewall(
         Ok(reply) => match reply.body().deserialize::<bool>() {
             Ok(enabled) => enabled,
             Err(err) => {
-                apply_error(snapshot, wakeup_write_fd, format_dbus_error(&err));
+                apply_refresh_error(
+                    snapshot,
+                    wakeup_write_fd,
+                    preserved_error.unwrap_or_else(|| format_dbus_error(&err)),
+                );
                 return;
             }
         },
         Err(err) => {
-            apply_error(snapshot, wakeup_write_fd, format_dbus_error(&err));
+            apply_refresh_error(
+                snapshot,
+                wakeup_write_fd,
+                preserved_error.unwrap_or_else(|| format_dbus_error(&err)),
+            );
             return;
         }
     };
@@ -293,12 +316,20 @@ async fn refresh_firewall(
         {
             Ok(map) => map,
             Err(err) => {
-                apply_error(snapshot, wakeup_write_fd, format_dbus_error(&err));
+                apply_refresh_error(
+                    snapshot,
+                    wakeup_write_fd,
+                    preserved_error.unwrap_or_else(|| format_dbus_error(&err)),
+                );
                 return;
             }
         },
         Err(err) => {
-            apply_error(snapshot, wakeup_write_fd, format_dbus_error(&err));
+            apply_refresh_error(
+                snapshot,
+                wakeup_write_fd,
+                preserved_error.unwrap_or_else(|| format_dbus_error(&err)),
+            );
             return;
         }
     };
@@ -335,12 +366,20 @@ async fn refresh_firewall(
             Ok(reply) => match reply.body().deserialize::<Vec<String>>() {
                 Ok(list) => list,
                 Err(err) => {
-                    apply_error(snapshot, wakeup_write_fd, format_dbus_error(&err));
+                    apply_refresh_error(
+                        snapshot,
+                        wakeup_write_fd,
+                        preserved_error.unwrap_or_else(|| format_dbus_error(&err)),
+                    );
                     return;
                 }
             },
             Err(err) => {
-                apply_error(snapshot, wakeup_write_fd, format_dbus_error(&err));
+                apply_refresh_error(
+                    snapshot,
+                    wakeup_write_fd,
+                    preserved_error.unwrap_or_else(|| format_dbus_error(&err)),
+                );
                 return;
             }
         };
@@ -358,12 +397,20 @@ async fn refresh_firewall(
             Ok(reply) => match reply.body().deserialize::<Vec<Vec<String>>>() {
                 Ok(list) => list,
                 Err(err) => {
-                    apply_error(snapshot, wakeup_write_fd, format_dbus_error(&err));
+                    apply_refresh_error(
+                        snapshot,
+                        wakeup_write_fd,
+                        preserved_error.unwrap_or_else(|| format_dbus_error(&err)),
+                    );
                     return;
                 }
             },
             Err(err) => {
-                apply_error(snapshot, wakeup_write_fd, format_dbus_error(&err));
+                apply_refresh_error(
+                    snapshot,
+                    wakeup_write_fd,
+                    preserved_error.unwrap_or_else(|| format_dbus_error(&err)),
+                );
                 return;
             }
         };
@@ -384,7 +431,7 @@ async fn refresh_firewall(
             panic_mode,
             default_zone,
             zones,
-            last_error: None,
+            last_error: preserved_error,
         };
         true
     });
@@ -505,6 +552,7 @@ pub(super) fn spawn_firewall_command(
             false
         } else {
             snap.firewall.busy = true;
+            snap.firewall.last_error = None;
             should_spawn = true;
             true
         }
@@ -539,7 +587,7 @@ pub(super) async fn execute_firewall_command(
 ) {
     match cmd {
         FirewallCommand::Refresh => {
-            refresh_firewall(conn.as_ref(), snapshot, wakeup_fd).await;
+            refresh_firewall(conn.as_ref(), snapshot, wakeup_fd, None).await;
         }
         mutation => {
             let Some(system_conn) = conn.as_ref() else {
@@ -547,10 +595,10 @@ pub(super) async fn execute_firewall_command(
                 return;
             };
             match run_mutation(system_conn, mutation).await {
-                Ok(()) => refresh_firewall(Some(system_conn), snapshot, wakeup_fd).await,
+                Ok(()) => refresh_firewall(Some(system_conn), snapshot, wakeup_fd, None).await,
                 Err(err_msg) => {
                     log::warn!("firewalld operation failed: {err_msg}");
-                    apply_error(snapshot, wakeup_fd, err_msg);
+                    refresh_firewall(Some(system_conn), snapshot, wakeup_fd, Some(err_msg)).await;
                 }
             }
         }
@@ -884,5 +932,24 @@ mod tests {
                 .await
                 .expect("client and server firewall calls");
         });
+    }
+
+    #[test]
+    fn apply_refresh_error_keeps_firewall_available_and_visible() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.firewall.busy = true;
+        }
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+
+        apply_refresh_error(&snapshot, Some(&write_fd), "queryPanicMode failed".to_string());
+
+        let snap = snapshot.lock().unwrap();
+        assert!(snap.firewall.initialized);
+        assert!(snap.firewall.available);
+        assert!(!snap.firewall.busy);
+        assert_eq!(snap.firewall.last_error.as_deref(), Some("queryPanicMode failed"));
+        assert!(drain_fd(&read_fd) > 0);
     }
 }

@@ -1538,22 +1538,35 @@ pub(super) fn build_dropdown_option_rows(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn toggle_switch(
+pub(super) fn toggle_switch_opt(
     theme: &ThemeConfig,
     enabled: bool,
-    action: SettingsAction,
+    action: Option<SettingsAction>,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
     next_hit_id: &mut u64,
     hits: &mut HashMap<HitId, SettingsAction>,
 ) -> UiNode {
-    let is_hovered = is_action_hovered(hovered, &action);
-    let hit_id = alloc_hit(next_hit_id, hits, action);
-
-    let track_fill = if enabled { theme.highlight } else { theme.background };
-    let border_color = if is_hovered || enabled { theme.highlight } else { theme.accent };
-    let knob_color = if enabled { theme.background } else { theme.text };
+    let (hit_id, track_fill, border_color, knob_color) = if let Some(act) = action {
+        let is_hovered = is_action_hovered(hovered, &act);
+        let hit_id = alloc_hit(next_hit_id, hits, act);
+        let track_fill = if enabled { theme.highlight } else { theme.background };
+        let border_color = if is_hovered || enabled { theme.highlight } else { theme.accent };
+        let knob_color = if enabled { theme.background } else { theme.text };
+        (Some(hit_id), track_fill, border_color, knob_color)
+    } else {
+        (
+            None,
+            if enabled {
+                fade_rgba(theme.highlight, 0.45)
+            } else {
+                fade_rgba(theme.background, 0.6)
+            },
+            fade_rgba(theme.accent, 0.45),
+            fade_rgba(if enabled { theme.background } else { theme.text }, 0.55),
+        )
+    };
 
     let knob = UiNode {
         style: Style {
@@ -1605,9 +1618,23 @@ pub(super) fn toggle_switch(
             border_w,
             border_color,
         )),
-        hit_id: Some(hit_id),
+        hit_id,
         content: UiContent::Container(vec![knob]),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn toggle_switch(
+    theme: &ThemeConfig,
+    enabled: bool,
+    action: SettingsAction,
+    hovered: Option<&HoverTarget>,
+    s: f32,
+    border_w: f32,
+    next_hit_id: &mut u64,
+    hits: &mut HashMap<HitId, SettingsAction>,
+) -> UiNode {
+    toggle_switch_opt(theme, enabled, Some(action), hovered, s, border_w, next_hit_id, hits)
 }
 
 #[allow(clippy::too_many_arguments)]
