@@ -45,6 +45,9 @@ const STRIP_CARD_GAP_LOGICAL: u32 = 18;
 const STRIP_PILL_HEIGHT_LOGICAL: u32 = 44;
 const STRIP_ROW_PILL_GAP_LOGICAL: u32 = 22;
 const STRIP_VIEWPORT_MARGIN_X_LOGICAL: f32 = 48.0;
+const RECEDED_CARD_SCALE: f32 = 0.72;
+const RECEDED_CARD_ALPHA: f32 = 0.48;
+const STRIP_DIVIDER_W_LOGICAL: u32 = 2;
 const HEADER_HEIGHT_LOGICAL: u32 = 26;
 const SECTION_GAP_LOGICAL: u32 = 12;
 const ICON_SLOT_LOGICAL: f32 = 20.0;
@@ -90,6 +93,8 @@ pub struct SwitcherCardData {
     pub aspect_ratio: Option<f32>,
     pub selected: bool,
     pub xwayland: bool,
+    pub other_workspace: bool,
+    pub receded: bool,
 }
 
 /// Interactive action emitted when clicking inside [`WindowSwitcherView`].
@@ -109,7 +114,7 @@ fn strip_thumb_height_logical(card_width: u32) -> u32 {
 fn strip_card_thumb_size(card: &SwitcherCardData, max_thumb_h: u32, fallback_w: u32) -> (u32, u32) {
     let min_w = ((max_thumb_h as f32 * MIN_SWITCHER_ASPECT).round() as u32).max(96);
     let max_w = ((max_thumb_h as f32 * 1.78).round() as u32).max(min_w);
-    match card.aspect_ratio {
+    let (w, h) = match card.aspect_ratio {
         Some(r) if r.is_finite() && r > 0.1 => {
             let ar = r.clamp(MIN_SWITCHER_ASPECT, MAX_SWITCHER_ASPECT);
             let natural_w = (max_thumb_h as f32) * ar;
@@ -128,7 +133,22 @@ fn strip_card_thumb_size(card: &SwitcherCardData, max_thumb_h: u32, fallback_w: 
             let w = ((fallback_w as f32 * 1.35).round() as u32).clamp(min_w, max_w);
             (w, max_thumb_h)
         }
+    };
+    if card.receded {
+        (
+            ((w as f32 * RECEDED_CARD_SCALE).round() as u32).max(64),
+            ((h as f32 * RECEDED_CARD_SCALE).round() as u32).max(56),
+        )
+    } else {
+        (w, h)
     }
+}
+
+fn count_workspace_dividers(slice: &[SwitcherCardData]) -> usize {
+    slice
+        .windows(2)
+        .filter(|pair| pair[0].other_workspace != pair[1].other_workspace)
+        .count()
 }
 
 fn strip_card_thumb_width(card: &SwitcherCardData, thumb_h: u32, fallback_w: u32) -> u32 {
@@ -190,7 +210,9 @@ pub fn switcher_strip_logical_size_for_cards(
         .map(|c| strip_card_thumb_width(c, thumb_h, card_w))
         .sum();
     let gaps_w = (slice.len() as u32).saturating_sub(1) * STRIP_CARD_GAP_LOGICAL;
-    let total_w = (OUTER_PAD_LOGICAL * 2 + cards_w + gaps_w).max(360);
+    let dividers_w =
+        count_workspace_dividers(slice) as u32 * (STRIP_DIVIDER_W_LOGICAL + STRIP_CARD_GAP_LOGICAL);
+    let total_w = (OUTER_PAD_LOGICAL * 2 + cards_w + gaps_w + dividers_w).max(360);
     (total_w, total_h)
 }
 
@@ -628,13 +650,17 @@ impl WindowSwitcherView {
 
                         let max_row_w_phys =
                             (w - STRIP_VIEWPORT_MARGIN_X_LOGICAL * 2.0 * s).max(200.0 * s);
+                        let divider_count = count_workspace_dividers(visible_cards);
                         let natural_row_w_phys: f32 = natural_sizes
                             .iter()
                             .map(|&(cw, _)| cw as f32 * s)
                             .sum::<f32>()
                             + visible_cards.len().saturating_sub(1) as f32
                                 * STRIP_CARD_GAP_LOGICAL as f32
-                                * s;
+                                * s
+                            + divider_count as f32
+                                * (STRIP_DIVIDER_W_LOGICAL as f32 * s
+                                    + STRIP_CARD_GAP_LOGICAL as f32 * s);
                         let fit_scale =
                             if natural_row_w_phys > max_row_w_phys && natural_row_w_phys > 0.0 {
                                 max_row_w_phys / natural_row_w_phys
@@ -645,10 +671,39 @@ impl WindowSwitcherView {
                         let row_gap_phys = STRIP_CARD_GAP_LOGICAL as f32 * s * fit_scale;
 
                         let sel = selected_index.min(cards.len() - 1);
-                        let mut card_nodes = Vec::with_capacity(visible_cards.len());
+                        let mut card_nodes =
+                            Vec::with_capacity(visible_cards.len() + divider_count);
                         for (slot_idx, (card, &(card_w_logical, card_h_logical))) in
                             visible_cards.iter().zip(natural_sizes.iter()).enumerate()
                         {
+                            if slot_idx > 0
+                                && visible_cards[slot_idx - 1].other_workspace
+                                    != card.other_workspace
+                            {
+                                card_nodes.push(UiNode {
+                                    style: Style {
+                                        display: Display::Flex,
+                                        flex_shrink: 0.0,
+                                        size: Size {
+                                            width: Dimension::length(
+                                                (1.5 * s * fit_scale).max(1.0),
+                                            ),
+                                            height: Dimension::length(
+                                                (thumb_h_phys * 0.62).max(16.0),
+                                            ),
+                                        },
+                                        ..Default::default()
+                                    },
+                                    background: UiBackground::RoundedRect(rounded_style(
+                                        fade_rgba(theme.muted, 0.45),
+                                        1.0 * s,
+                                        0.0,
+                                        Rgba::new(0, 0, 0, 0),
+                                    )),
+                                    hit_id: None,
+                                    content: UiContent::Container(Vec::new()),
+                                });
+                            }
                             let card_idx = range.start + slot_idx;
                             let card_w_phys = card_w_logical as f32 * s * fit_scale;
                             let card_h_phys = card_h_logical as f32 * s * fit_scale;
@@ -715,6 +770,8 @@ impl WindowSwitcherView {
                         };
 
                         icon_sentinel_cards.push((HEADER_ICON_SENTINEL, sel));
+                        let has_other_workspaces = cards.iter().any(|c| c.other_workspace);
+                        let include_other_workspaces = !cards.iter().any(|c| c.receded);
                         let spotlight_pill = build_strip_spotlight_pill(
                             theme,
                             &cards[sel],
@@ -725,6 +782,8 @@ impl WindowSwitcherView {
                             s,
                             1.0,
                             text,
+                            has_other_workspaces,
+                            include_other_workspaces,
                         );
                         vec![strip_row, spotlight_pill]
                     };
@@ -1055,6 +1114,7 @@ impl WindowSwitcherView {
             }
 
             let card_radius = 13.0 * s;
+            let has_other_workspaces = cards.iter().any(|c| c.other_workspace);
             for idx in draw_order {
                 let (ft_id, resting_rect) = &self.thumb_rects[idx];
                 let Some(&card_idx) = self.thumb_card_indices.get(idx) else {
@@ -1074,6 +1134,7 @@ impl WindowSwitcherView {
                 let mut draw_rect =
                     strip_animated_card_rect(*resting_rect, t, config.switcher.animation, s);
                 draw_rect.y += (1.0 - open_t) * 6.0 * s;
+                let card_open_t = if card.receded { open_t * RECEDED_CARD_ALPHA } else { open_t };
 
                 let (border_width, border_color) = match config.switcher.animation {
                     SwitcherAnimation::Lift => {
@@ -1083,7 +1144,7 @@ impl WindowSwitcherView {
                             (1.0 * s).max(1.0)
                         };
                         let bc = if is_hovered && t <= 0.02 {
-                            fade_rgba(config.theme.accent, 0.75 * open_t)
+                            fade_rgba(config.theme.accent, 0.75 * card_open_t)
                         } else {
                             fade_rgba(
                                 lerp_rgba(
@@ -1091,7 +1152,7 @@ impl WindowSwitcherView {
                                     config.theme.highlight,
                                     t,
                                 ),
-                                open_t,
+                                card_open_t,
                             )
                         };
                         (bw, bc)
@@ -1104,7 +1165,7 @@ impl WindowSwitcherView {
                             } else {
                                 Rgba::new(0xFF, 0xFF, 0xFF, 0x22)
                             },
-                            open_t,
+                            card_open_t,
                         );
                         (bw, bc)
                     }
@@ -1113,7 +1174,7 @@ impl WindowSwitcherView {
                 renderer.draw_rounded_rect(
                     draw_rect,
                     RoundedRectStyle {
-                        fill: fade_rgba(Rgba::rgb(0x0D, 0x11, 0x1A), open_t),
+                        fill: fade_rgba(Rgba::rgb(0x0D, 0x11, 0x1A), card_open_t),
                         radius: card_radius,
                         border_width,
                         border_color,
@@ -1121,13 +1182,14 @@ impl WindowSwitcherView {
                         shadow_offset_y: (6.0 + 6.0 * t) * s,
                         shadow_color: fade_rgba(
                             Rgba::new(0, 0, 0, ((0x78 as f32) + (0x40 as f32) * t).round() as u8),
-                            open_t,
+                            card_open_t,
                         ),
                     },
                 );
 
                 let inner = inset_rect(draw_rect, border_width);
-                let alpha = (if is_hovered && t < 0.5 { 0.88 } else { 0.70 + 0.30 * t }) * open_t;
+                let alpha =
+                    (if is_hovered && t < 0.5 { 0.88 } else { 0.70 + 0.30 * t }) * card_open_t;
                 let tint =
                     Rgba::new(0xFF, 0xFF, 0xFF, (alpha * 255.0).round().clamp(0.0, 255.0) as u8);
                 if let Some(tex) = ft_id.as_deref().and_then(|id| thumbnails.get(id)) {
@@ -1160,7 +1222,7 @@ impl WindowSwitcherView {
                     let gx = inner.x + (inner.width - shaped.width) * 0.5;
                     let gy = inner.y + (inner.height - shaped.height) * 0.5;
                     let monogram_alpha =
-                        (if t < 0.5 { 0.6 + 0.4 * (t * 2.0) } else { 1.0 }) * open_t;
+                        (if t < 0.5 { 0.6 + 0.4 * (t * 2.0) } else { 1.0 }) * card_open_t;
                     pending_monograms.push((
                         gx,
                         gy,
@@ -1183,15 +1245,21 @@ impl WindowSwitcherView {
                     let pill_x = right_cursor - pill_w;
                     let (fill, fg, border_c) = if is_selected {
                         (
-                            fade_rgba(config.theme.highlight, open_t),
-                            fade_rgba(config.theme.background, open_t),
+                            fade_rgba(config.theme.highlight, card_open_t),
+                            fade_rgba(config.theme.background, card_open_t),
                             Rgba::new(0, 0, 0, 0),
+                        )
+                    } else if !card.other_workspace && has_other_workspaces {
+                        (
+                            fade_rgba(config.theme.highlight, 0.22 * card_open_t),
+                            fade_rgba(config.theme.highlight, card_open_t),
+                            fade_rgba(config.theme.highlight, 0.55 * card_open_t),
                         )
                     } else {
                         (
-                            fade_rgba(Rgba::new(0x0C, 0x10, 0x18, 0xCC), open_t),
-                            fade_rgba(config.theme.secondary_text, open_t),
-                            fade_rgba(Rgba::new(0xFF, 0xFF, 0xFF, 0x22), open_t),
+                            fade_rgba(Rgba::new(0x0C, 0x10, 0x18, 0xCC), card_open_t),
+                            fade_rgba(config.theme.secondary_text, card_open_t),
+                            fade_rgba(Rgba::new(0xFF, 0xFF, 0xFF, 0x22), card_open_t),
                         )
                     };
                     renderer.draw_rounded_rect(
@@ -1209,17 +1277,17 @@ impl WindowSwitcherView {
                     renderer.draw_rounded_rect(
                         RectF { x: pill_x, y: top_y, width: pill_w, height: pill_h },
                         rounded_style(
-                            fade_rgba(Rgba::new(0x0C, 0x10, 0x18, 0xCC), open_t),
+                            fade_rgba(Rgba::new(0x0C, 0x10, 0x18, 0xCC), card_open_t),
                             5.0 * s,
                             (1.0 * s).max(1.0),
-                            fade_rgba(Rgba::new(0xFF, 0xFF, 0xFF, 0x22), open_t),
+                            fade_rgba(Rgba::new(0xFF, 0xFF, 0xFF, 0x22), card_open_t),
                         ),
                     );
                     pending_monograms.push((
                         pill_x + badge_pad_x,
                         top_y + badge_pad_y,
                         shaped,
-                        fade_rgba(config.theme.secondary_text, open_t),
+                        fade_rgba(config.theme.secondary_text, card_open_t),
                     ));
                 }
             }
@@ -1477,6 +1545,8 @@ fn build_strip_spotlight_pill(
     s: f32,
     open_t: f32,
     text: &mut TextEngine,
+    has_other_workspaces: bool,
+    include_other_workspaces: bool,
 ) -> UiNode {
     let border_w = (1.0 * s).max(1.0);
     let pad_x = 16.0 * s;
@@ -1521,6 +1591,23 @@ fn build_strip_spotlight_pill(
         ws_pill_node_faded(&ws_label, theme, s, border_w, open_t)
     });
 
+    let scope_node = has_other_workspaces.then(|| {
+        let scope_label = if include_other_workspaces { "All WS" } else { "Space/↑↓: All WS" };
+        let scope_w = text
+            .shape_line(scope_label, &theme.font, 10.5 * s, false, None)
+            .width;
+        reserved_w += scope_w + gap;
+        let mut node = text_node(
+            scope_label.to_string(),
+            theme,
+            10.5 * s,
+            false,
+            fade_rgba(theme.muted, open_t),
+        );
+        node.style.flex_shrink = 0.0;
+        node
+    });
+
     let title_max_w = (max_pill_w - reserved_w).max(40.0 * s);
     let title_text = truncate_single_line_to_width(
         card_display_title(card),
@@ -1538,13 +1625,16 @@ fn build_strip_spotlight_pill(
         text_node(counter_label, theme, 11.5 * s, false, fade_rgba(theme.secondary_text, open_t));
     counter_node.style.flex_shrink = 0.0;
 
-    let mut children = Vec::with_capacity(4);
+    let mut children = Vec::with_capacity(5);
     children.push(icon_slot);
     children.push(title_node);
     if let Some(ws_pill) = ws_node {
         children.push(ws_pill);
     }
     children.push(counter_node);
+    if let Some(scope_node) = scope_node {
+        children.push(scope_node);
+    }
 
     UiNode {
         style: Style {
@@ -2209,6 +2299,8 @@ mod tests {
                 selected: i == selected_idx,
                 aspect_ratio: None,
                 xwayland: i % 2 == 1,
+                other_workspace: false,
+                receded: false,
             })
             .collect()
     }
@@ -2749,5 +2841,61 @@ mod tests {
 
         view.layout(&mut text, &config, &cards, 1, 1920, 1080, 1.5);
         assert_eq!(view.layout_recompute_count, 3);
+    }
+
+    #[test]
+    fn receded_cards_render_smaller_than_current_workspace_and_add_dividers() {
+        let config = ShellConfig::default();
+        let fallback_w = config
+            .switcher
+            .card_width
+            .clamp(MIN_CARD_WIDTH_LOGICAL, MAX_CARD_WIDTH_LOGICAL);
+        let thumb_h = strip_thumb_height_logical(fallback_w);
+
+        let mut cards = sample_cards(4, 1);
+        cards[0].other_workspace = true;
+        cards[0].receded = true;
+        cards[1].other_workspace = false;
+        cards[1].receded = false;
+        cards[2].other_workspace = false;
+        cards[2].receded = false;
+        cards[3].other_workspace = true;
+        cards[3].receded = true;
+
+        let (receded_w, receded_h) = strip_card_thumb_size(&cards[0], thumb_h, fallback_w);
+        let (normal_w, normal_h) = strip_card_thumb_size(&cards[1], thumb_h, fallback_w);
+        assert!(receded_w < normal_w);
+        assert!(receded_h < normal_h);
+        assert_eq!(receded_w, ((normal_w as f32 * RECEDED_CARD_SCALE).round() as u32).max(64));
+        assert_eq!(receded_h, ((normal_h as f32 * RECEDED_CARD_SCALE).round() as u32).max(56));
+
+        assert_eq!(count_workspace_dividers(&cards), 2);
+        assert_eq!(count_workspace_dividers(&cards[1..]), 1);
+        assert_eq!(count_workspace_dividers(&cards[1..3]), 0);
+
+        let (receded_strip_w, _) = switcher_strip_logical_size_for_cards(
+            &cards,
+            0..cards.len(),
+            config.switcher.card_width,
+        );
+
+        let mut promoted = cards.clone();
+        for c in &mut promoted {
+            c.receded = false;
+        }
+        let (promoted_strip_w, _) = switcher_strip_logical_size_for_cards(
+            &promoted,
+            0..promoted.len(),
+            config.switcher.card_width,
+        );
+        assert!(promoted_strip_w > receded_strip_w);
+
+        let mut text = TextEngine::new();
+        let mut view = WindowSwitcherView::new();
+        view.layout(&mut text, &config, &cards, 1, 1920, 1080, 1.0);
+        assert_eq!(view.thumb_rects().len(), 4);
+        assert!(view.thumb_rects()[0].1.width < view.thumb_rects()[1].1.width);
+        assert!(view.thumb_rects()[0].1.height < view.thumb_rects()[1].1.height);
+        assert!(view.thumb_rects()[3].1.width < view.thumb_rects()[2].1.width);
     }
 }

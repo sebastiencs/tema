@@ -9475,6 +9475,8 @@ fn build_switcher_cards(
 ) -> (Vec<SwitcherCardData>, usize) {
     let mut cards = Vec::with_capacity(state.window_switcher.window_ids.len());
     let mut selected_index = 0;
+    let current_ws = state.window_switcher.current_workspace_index;
+    let include_other = state.window_switcher.include_other_workspaces;
     for &id in &state.window_switcher.window_ids {
         let Some(w) = state.windows.iter().find(|w| w.id == id) else {
             continue;
@@ -9487,6 +9489,8 @@ fn build_switcher_cards(
             .rect
             .filter(|r| r.width > 0 && r.height > 0)
             .map(|r| r.width as f32 / r.height as f32);
+        let other_workspace = current_ws.is_some_and(|cur| w.workspace_index != Some(cur));
+        let receded = other_workspace && !include_other;
         cards.push(SwitcherCardData {
             window_id: w.id,
             title: w.title.clone(),
@@ -9497,6 +9501,8 @@ fn build_switcher_cards(
             aspect_ratio,
             selected,
             xwayland: w.xwayland,
+            other_workspace,
+            receded,
         });
     }
     (cards, selected_index)
@@ -31125,6 +31131,8 @@ mod tests {
         assert_eq!(cards.len(), 3);
         assert_eq!(cards[0].window_id, 30);
         assert!(!cards[0].selected);
+        assert!(!cards[0].other_workspace);
+        assert!(!cards[0].receded);
         assert_eq!(cards[1].window_id, 20);
         assert!(cards[1].selected);
         assert!(cards[1].xwayland);
@@ -31132,6 +31140,27 @@ mod tests {
         assert_eq!(cards[1].icon_key.as_deref(), Some("chromium"));
         assert_eq!(cards[2].window_id, 10);
         assert!(!cards[2].selected);
+
+        let mut scoped_locked = state.clone();
+        scoped_locked.window_switcher.current_workspace_index = Some(2);
+        scoped_locked.window_switcher.include_other_workspaces = false;
+        let (cards, _) = build_switcher_cards(&scoped_locked, &[]);
+        assert!(cards[0].other_workspace);
+        assert!(cards[0].receded);
+        assert!(!cards[1].other_workspace);
+        assert!(!cards[1].receded);
+        assert!(cards[2].other_workspace);
+        assert!(cards[2].receded);
+
+        let mut scoped_unlocked = scoped_locked;
+        scoped_unlocked.window_switcher.include_other_workspaces = true;
+        let (cards, _) = build_switcher_cards(&scoped_unlocked, &[]);
+        assert!(cards[0].other_workspace);
+        assert!(!cards[0].receded);
+        assert!(!cards[1].other_workspace);
+        assert!(!cards[1].receded);
+        assert!(cards[2].other_workspace);
+        assert!(!cards[2].receded);
 
         let mut missing_selected = state;
         missing_selected.window_switcher.selected_id = Some(999);
