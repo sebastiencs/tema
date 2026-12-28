@@ -1,11 +1,10 @@
 use std::{
     collections::{HashMap, HashSet},
     env,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     io::ErrorKind,
     os::fd::{AsRawFd, RawFd},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
 use inotify::{Inotify, WatchDescriptor, WatchMask};
@@ -609,19 +608,16 @@ pub fn spawn_desktop_entry(
         .split_first()
         .ok_or("empty desktop entry Exec command")?;
 
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    if let Some(dir) = entry.working_dir.as_deref().filter(|d| d.is_dir()) {
-        cmd.current_dir(dir);
-    }
-
-    let child = cmd
-        .spawn()
-        .map_err(|err| format!("failed to spawn {program}: {err}"))?;
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let child = crate::app_scope::spawn_scoped_command(
+        program,
+        &os_args,
+        &entry.id,
+        Some(&entry.name),
+        entry.working_dir.as_deref(),
+        false,
+    )
+    .map_err(|err| format!("failed to spawn {program}: {err}"))?;
     reap_child_detached(child);
     Ok(())
 }
@@ -632,14 +628,17 @@ pub fn spawn_shell_command(command: &str) -> Result<(), String> {
         return Err("empty shell command".to_string());
     }
 
-    let child = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(trimmed)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| format!("failed to spawn shell command: {err}"))?;
+    let app_id = trimmed.split_whitespace().next().unwrap_or("shell");
+    let args = [OsString::from("-c"), OsString::from(trimmed)];
+    let child = crate::app_scope::spawn_scoped_command(
+        "/bin/sh",
+        &args,
+        app_id,
+        Some(trimmed),
+        None,
+        false,
+    )
+    .map_err(|err| format!("failed to spawn shell command: {err}"))?;
     reap_child_detached(child);
     Ok(())
 }

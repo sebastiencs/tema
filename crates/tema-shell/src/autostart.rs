@@ -1,10 +1,9 @@
 use std::{
     collections::{BTreeMap, HashSet},
     env,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
     io::{ErrorKind, Write},
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -715,34 +714,16 @@ fn spawn_autostart_entry(
         return Err("empty autostart Exec command".to_string());
     };
 
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    if let Some(dir) = entry
-        .working_dir
-        .as_deref()
-        .map(Path::new)
-        .filter(|d| d.is_dir())
-    {
-        cmd.current_dir(dir);
-    }
-
-    // SAFETY: `setsid()` is async-signal-safe and detaches the child into its own session.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    let child = cmd
-        .spawn()
-        .map_err(|err| format!("failed to spawn {program}: {err}"))?;
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let child = crate::app_scope::spawn_scoped_command(
+        program,
+        &os_args,
+        &entry.filename,
+        Some(&entry.name),
+        entry.working_dir.as_deref().map(Path::new),
+        true,
+    )
+    .map_err(|err| format!("failed to spawn {program}: {err}"))?;
     reap_child_detached(child);
     Ok(())
 }

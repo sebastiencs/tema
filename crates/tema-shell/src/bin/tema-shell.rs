@@ -1,6 +1,7 @@
 use std::{
     collections::{hash_map::DefaultHasher, HashMap, HashSet},
     env,
+    ffi::OsString,
     hash::{Hash, Hasher},
     io::Write,
     os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
@@ -6777,14 +6778,14 @@ fn spawn_annotate(path: &Path) {
         .and_then(|exe| exe.parent().map(|dir| dir.join("tema-annotate")))
         .filter(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from("tema-annotate"));
-    let mut cmd = Command::new(&annotate_bin);
-    cmd.arg(path);
-    match cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+    match tema_shell::app_scope::spawn_scoped_command(
+        &annotate_bin,
+        &[path.as_os_str().to_os_string()],
+        "tema-annotate",
+        Some("Tema Annotate"),
+        None,
+        false,
+    ) {
         Ok(mut child) => {
             std::thread::spawn(move || {
                 let _ = child.wait();
@@ -6802,16 +6803,18 @@ fn spawn_settings(page: Option<&str>) {
         .and_then(|exe| exe.parent().map(|dir| dir.join("tema-settings")))
         .filter(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from("tema-settings"));
-    let mut cmd = Command::new(&settings_bin);
-    if let Some(page) = page {
-        cmd.args(["--page", page]);
-    }
-    match cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+    let args: Vec<OsString> = match page {
+        Some(page) => vec![OsString::from("--page"), OsString::from(page)],
+        None => Vec::new(),
+    };
+    match tema_shell::app_scope::spawn_scoped_command(
+        &settings_bin,
+        &args,
+        "tema-settings",
+        Some("Tema Settings"),
+        None,
+        false,
+    ) {
         Ok(mut child) => {
             std::thread::spawn(move || {
                 let _ = child.wait();
@@ -6836,11 +6839,14 @@ fn spawn_monitor() -> std::io::Result<()> {
         .and_then(|exe| exe.parent().map(|dir| dir.join("tema-monitor")))
         .filter(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from("tema-monitor"));
-    let mut child = Command::new(&monitor_bin)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let mut child = tema_shell::app_scope::spawn_scoped_command(
+        &monitor_bin,
+        &[],
+        "tema-monitor",
+        Some("Tema System Monitor"),
+        None,
+        false,
+    )?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });
@@ -14484,13 +14490,14 @@ fn open_path_in_file_manager(config: &ShellConfig, path: &str) {
     if let Err(err) = std::thread::Builder::new()
         .name("tema-open-dir".into())
         .spawn(move || {
-            let mut child = match Command::new(&program)
-                .arg(&path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
+            let mut child = match tema_shell::app_scope::spawn_scoped_command(
+                &program,
+                &[OsString::from(&path)],
+                &program,
+                Some("File Manager"),
+                None,
+                false,
+            ) {
                 Ok(child) => child,
                 Err(err) => {
                     log::warn!("failed to launch file manager {program} for {path}: {err}");
@@ -14529,14 +14536,15 @@ fn open_path_in_terminal(config: &ShellConfig, path: &str) {
     if let Err(err) = std::thread::Builder::new()
         .name("tema-open-term".into())
         .spawn(move || {
-            let mut child = match Command::new(&argv[0])
-                .args(&argv[1..])
-                .current_dir(&path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
+            let args: Vec<OsString> = argv[1..].iter().map(OsString::from).collect();
+            let mut child = match tema_shell::app_scope::spawn_scoped_command(
+                &argv[0],
+                &args,
+                &argv[0],
+                Some("Terminal"),
+                Some(Path::new(&path)),
+                false,
+            ) {
                 Ok(child) => child,
                 Err(err) => {
                     log::warn!("failed to launch terminal {} for {path}: {err}", argv[0]);
