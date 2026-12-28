@@ -873,6 +873,143 @@ mod tests {
     }
 
     #[test]
+    fn unsealed_mapping_stays_mapped_and_registered_until_worker_drops_it() {
+        let width = 8;
+        let height = 4;
+        let bpp = 4;
+        let stride = width * bpp;
+        let pool_offset = 64;
+        let src_bytes = make_pattern_pool(pool_offset, width, height, stride, bpp);
+        let (_fd, shm) = create_memfd(&src_bytes, false);
+        let backing = shm.read_backing(pool_offset, stride * height);
+        let weak = match &backing {
+            ShmReadBacking::Unsealed { mapping, .. } => Arc::downgrade(mapping),
+            ShmReadBacking::Sealed { .. } => unreachable!("expected Unsealed backing"),
+        };
+        drop(shm);
+        assert_eq!(weak.strong_count(), 1);
+
+        let worker = CpuWorker::new(1).unwrap();
+        let gate_entered = Arc::new(Barrier::new(2));
+        let gate_release = Arc::new(Barrier::new(2));
+        let entered_clone = Arc::clone(&gate_entered);
+        let release_clone = Arc::clone(&gate_release);
+        *worker.shared.test_before_execute.lock().unwrap() = Some(Arc::new(move |_job_id| {
+            entered_clone.wait();
+            release_clone.wait();
+        }));
+
+        let mut dst = vec![0u8; stride * height];
+        let handle = worker.submit(ShmCopyJob {
+            tag: 42,
+            backing,
+            width,
+            height,
+            src_stride: stride,
+            bpp,
+            dst: unsafe { RawDstSlice::new(dst.as_mut_ptr(), dst.len(), stride) },
+            rects: vec![RectI { x: 0, y: 0, width: width as i32, height: height as i32 }],
+        });
+
+        gate_entered.wait();
+        assert_eq!(weak.strong_count(), 1);
+        gate_release.wait();
+
+        assert_eq!(
+            wait_for_completions(&worker, 1),
+            vec![CpuJobCompletion { id: handle.id(), tag: 42, outcome: CpuJobOutcome::Completed }]
+        );
+        assert_eq!(dst, src_bytes[pool_offset..pool_offset + stride * height]);
+
+        drop(worker);
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn concurrent_workers_faulting_on_same_truncated_unsealed_pool_all_report_truncated() {
+        let width = 16;
+        let height = 128;
+        let bpp = 4;
+        let stride = width * bpp;
+        let pool_bytes = stride * height;
+        assert_eq!(pool_bytes, 8192);
+        let src_bytes = vec![0x55u8; pool_bytes];
+        let (fd, shm) = create_memfd(&src_bytes, false);
+        let backing = shm.read_backing(0, pool_bytes);
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 0) }, 0);
+
+        let worker = CpuWorker::new(4).unwrap();
+        let sync_start = Arc::new(Barrier::new(4));
+        *worker.shared.test_before_execute.lock().unwrap() = Some(Arc::new(move |_job_id| {
+            sync_start.wait();
+        }));
+
+        let mut dsts = vec![vec![0u8; pool_bytes]; 4];
+        let mut handles = Vec::with_capacity(4);
+        for (i, dst) in dsts.iter_mut().enumerate() {
+            handles.push(worker.submit(ShmCopyJob {
+                tag: 100 + i as u64,
+                backing: backing.clone(),
+                width,
+                height,
+                src_stride: stride,
+                bpp,
+                dst: unsafe { RawDstSlice::new(dst.as_mut_ptr(), dst.len(), stride) },
+                rects: vec![RectI { x: 0, y: 0, width: width as i32, height: height as i32 }],
+            }));
+        }
+
+        let completions = wait_for_completions(&worker, 4);
+        assert_eq!(completions.len(), 4);
+        for handle in &handles {
+            let completion = completions
+                .iter()
+                .find(|c| c.id == handle.id())
+                .expect("missing completion for submitted job");
+            assert_eq!(completion.outcome, CpuJobOutcome::Failed(ShmCopyError::Truncated));
+        }
+        assert!(shm.faulted());
+    }
+
+    #[test]
+    fn already_faulted_unsealed_mapping_short_circuits_with_truncated() {
+        let width = 8;
+        let height = 4;
+        let bpp = 4;
+        let stride = width * bpp;
+        let src_bytes = vec![0x55u8; 4096];
+        let (fd, shm) = create_memfd(&src_bytes, false);
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 0) }, 0);
+
+        assert_eq!(shm.bytes_at(0, 4), &[0u8; 4]);
+        assert!(shm.faulted());
+
+        let backing = shm.read_backing(0, stride * height);
+        let worker = CpuWorker::new(1).unwrap();
+        let mut dst = vec![0xCCu8; stride * height];
+        let handle = worker.submit(ShmCopyJob {
+            tag: 77,
+            backing,
+            width,
+            height,
+            src_stride: stride,
+            bpp,
+            dst: unsafe { RawDstSlice::new(dst.as_mut_ptr(), dst.len(), stride) },
+            rects: vec![RectI { x: 0, y: 0, width: width as i32, height: height as i32 }],
+        });
+
+        assert_eq!(
+            wait_for_completions(&worker, 1),
+            vec![CpuJobCompletion {
+                id: handle.id(),
+                tag: 77,
+                outcome: CpuJobOutcome::Failed(ShmCopyError::Truncated),
+            }]
+        );
+        assert!(dst.iter().all(|&b| b == 0xCC));
+    }
+
+    #[test]
     fn cancelled_job_skips_copy_and_reports_cancelled() {
         let width = 4;
         let height = 4;
