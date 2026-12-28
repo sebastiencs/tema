@@ -35,6 +35,8 @@ impl WindowSwitcherSession {
                 .map(WindowId::as_u64)
                 .collect(),
             output: self.output.clone(),
+            current_workspace_index: None,
+            include_other_workspaces: false,
         }
     }
 }

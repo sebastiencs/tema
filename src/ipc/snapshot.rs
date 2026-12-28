@@ -539,6 +539,8 @@ mod tests {
             selected_id: Some(w2.as_u64()),
             window_ids: vec![w1.as_u64(), w2.as_u64()],
             output: Some("DP-1".to_string()),
+            current_workspace_index: None,
+            include_other_workspaces: false,
         };
         assert_eq!(snapshot.window_switcher, expected);
         assert_eq!(

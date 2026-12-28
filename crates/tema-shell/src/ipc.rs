@@ -877,6 +877,8 @@ mod tests {
             selected_id: Some(42),
             window_ids: vec![42, 7],
             output: Some("DP-1".to_string()),
+            current_workspace_index: None,
+            include_other_workspaces: false,
         };
         assert!(apply_event(&mut state, Event::WindowSwitcher(active.clone())));
         assert_eq!(state.window_switcher, active);

@@ -31114,6 +31114,8 @@ mod tests {
                 selected_id: Some(20),
                 window_ids: vec![30, 999, 20, 10],
                 output: Some("DP-1".to_string()),
+                current_workspace_index: None,
+                include_other_workspaces: false,
             },
             ..Default::default()
         };

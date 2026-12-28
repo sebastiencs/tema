@@ -241,6 +241,12 @@ pub struct WindowSwitcherState {
     pub window_ids: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    /// 1-based workspace index active on the triggering seat when the switcher opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_workspace_index: Option<u32>,
+    /// True when all workspaces are unlocked for Tab cycling (false = current workspace only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_other_workspaces: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1255,6 +1261,8 @@ mod tests {
             selected_id: Some(42),
             window_ids: vec![12, 42, 7],
             output: Some("DP-1".to_string()),
+            current_workspace_index: None,
+            include_other_workspaces: false,
         };
         assert_json(
             &Event::WindowSwitcher(active.clone()),
@@ -1268,6 +1276,26 @@ mod tests {
             )
             .unwrap(),
             active
+        );
+
+        let scoped = WindowSwitcherState {
+            active: true,
+            selected_id: Some(42),
+            window_ids: vec![12, 42, 7],
+            output: Some("DP-1".to_string()),
+            current_workspace_index: Some(2),
+            include_other_workspaces: true,
+        };
+        assert_json(
+            &Event::WindowSwitcher(scoped.clone()),
+            r#"{"event":"window_switcher","active":true,"selected_id":42,"window_ids":[12,42,7],"output":"DP-1","current_workspace_index":2,"include_other_workspaces":true}"#,
+        );
+        assert_eq!(
+            serde_json::from_str::<WindowSwitcherState>(
+                r#"{"active":true,"selected_id":42,"window_ids":[12,42,7],"output":"DP-1","current_workspace_index":2,"include_other_workspaces":true}"#
+            )
+            .unwrap(),
+            scoped
         );
     }
 
