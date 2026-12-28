@@ -240,11 +240,7 @@ impl BluezAgent {
         let pin = self
             .prompt_user(device, BluetoothPairingKind::RequestPinCode)
             .await?;
-        let trimmed = pin.as_deref().map(str::trim).unwrap_or("");
-        if trimmed.is_empty() {
-            return Err(BluezAgentError::Rejected("PIN cannot be empty".to_string()));
-        }
-        Ok(trimmed.to_string())
+        validate_bluez_pin_code(pin.as_deref())
     }
 
     async fn request_passkey(&self, device: ObjectPath<'_>) -> Result<u32, BluezAgentError> {
@@ -329,6 +325,17 @@ impl BluezAgent {
             .await
             .map(|_| ())
     }
+}
+
+fn validate_bluez_pin_code(pin: Option<&str>) -> Result<String, BluezAgentError> {
+    let trimmed = pin.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return Err(BluezAgentError::Rejected("PIN cannot be empty".to_string()));
+    }
+    if trimmed.len() > 16 {
+        return Err(BluezAgentError::Rejected("PIN must be at most 16 characters".to_string()));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Re-export / re-register `org.bluez.Agent1` safely (idempotent if the object
@@ -735,6 +742,8 @@ pub(super) struct BluetoothOpState {
     /// Whether this D-Bus client currently owns an active `Adapter1.StartDiscovery`
     /// reference count in BlueZ.
     discovery_owned: Arc<AtomicBool>,
+    /// Whether a `StartDiscovery` D-Bus call is currently in flight.
+    discovery_starting: Arc<AtomicBool>,
 }
 
 impl BluetoothOpState {
@@ -744,6 +753,7 @@ impl BluetoothOpState {
 
     pub(super) fn clear_discovery_owned(&self) {
         self.discovery_owned.store(false, Ordering::Relaxed);
+        self.discovery_starting.store(false, Ordering::Release);
     }
 }
 
@@ -769,22 +779,43 @@ fn format_bluez_error_msg(action: &str, msg: &str) -> String {
     if lower.contains("authenticationfailed") {
         return "Authentication failed".to_string();
     }
-    if lower.contains("pagetimeout") || lower.contains("br-connection-page-timeout") {
+    if lower.contains("pagetimeout")
+        || lower.contains("page timeout")
+        || lower.contains("br-connection-page-timeout")
+    {
         return "Device did not respond (out of range or powered off)".to_string();
     }
-    if lower.contains("alreadyconnected") {
+    if lower.contains("key-missing") {
+        return "Pairing key missing — remove and re-pair the device".to_string();
+    }
+    if lower.contains("profileunavailable")
+        || lower.contains("profile-unavailable")
+        || lower.contains("no more profiles")
+    {
+        return "No compatible Bluetooth audio/profile service available".to_string();
+    }
+    if lower.contains("alreadyconnected") || lower.contains("already-connected") {
         return "Device is already connected".to_string();
+    }
+    if lower.contains("alreadyexists") || lower.contains("already paired") {
+        return "Device is already paired".to_string();
+    }
+    if lower.contains("connection-refused") {
+        return "Connection refused by device".to_string();
     }
     if lower.contains("inprogress") {
         return "Another Bluetooth operation is already in progress".to_string();
     }
-    if lower.contains("notready") {
+    if lower.contains("error.busy") || lower.contains("connection-busy") {
+        return "Bluetooth adapter or device is busy".to_string();
+    }
+    if lower.contains("notready") || lower.contains("adapter-not-powered") {
         return "Bluetooth adapter is not ready".to_string();
     }
     if lower.contains("doesnotexist") {
         return "Bluetooth device no longer available".to_string();
     }
-    if lower.contains("noreply") || lower.contains("timed out") {
+    if lower.contains("noreply") || lower.contains("timed out") || lower.contains("timeout") {
         return format!("{action} timed out");
     }
     format!("{action} failed: {msg}")
@@ -853,10 +884,24 @@ pub(super) async fn refresh_bluetooth(
                         p.kind,
                         BluetoothPairingKind::DisplayPasskey { .. }
                             | BluetoothPairingKind::DisplayPinCode(_)
-                    ) && next
+                    ) && (next
                         .devices
                         .iter()
-                        .any(|d| d.object_path == p.device_path && d.paired) =>
+                        .any(|d| d.object_path == p.device_path && d.paired)
+                        || (snap
+                            .bluetooth
+                            .devices
+                            .iter()
+                            .any(|prev| prev.object_path == p.device_path)
+                            && !next.devices.iter().any(|d| d.object_path == p.device_path))
+                        || (snap
+                            .bluetooth
+                            .devices
+                            .iter()
+                            .any(|prev| prev.object_path == p.device_path && prev.connected)
+                            && next.devices.iter().any(|d| {
+                                d.object_path == p.device_path && !d.connected && !d.paired
+                            }))) =>
                 {
                     None
                 }
@@ -888,19 +933,23 @@ fn spawn_bt_worker(
     clear_busy: bool,
     clear_power_busy: bool,
     f: impl FnOnce() + Send + 'static,
-) {
-    if let Err(err) = std::thread::Builder::new().name(name.to_string()).spawn(f) {
-        log::warn!("failed to spawn {name} thread: {err}");
-        update_snapshot(snapshot, wakeup.map(Arc::as_ref), |snap| {
-            if clear_busy {
-                snap.bluetooth.busy_device = None;
-            }
-            if clear_power_busy {
-                snap.bluetooth.power_busy = false;
-            }
-            snap.bluetooth.last_error = Some("Failed to start Bluetooth worker".to_string());
-            true
-        });
+) -> bool {
+    match std::thread::Builder::new().name(name.to_string()).spawn(f) {
+        Ok(_) => true,
+        Err(err) => {
+            log::warn!("failed to spawn {name} thread: {err}");
+            update_snapshot(snapshot, wakeup.map(Arc::as_ref), |snap| {
+                if clear_busy {
+                    snap.bluetooth.busy_device = None;
+                }
+                if clear_power_busy {
+                    snap.bluetooth.power_busy = false;
+                }
+                snap.bluetooth.last_error = Some("Failed to start Bluetooth worker".to_string());
+                true
+            });
+            false
+        }
     }
 }
 
@@ -952,7 +1001,6 @@ pub(super) fn dispatch_bluetooth_command(
             if !powered {
                 replies.cancel_all(snapshot, wakeup_write_fd.map(Arc::as_ref));
                 op_state.op_seq.fetch_add(1, Ordering::AcqRel);
-                op_state.clear_discovery_owned();
             }
             let adapter_path = snapshot_adapter_path(snapshot);
             let op_conn = system_interactive_conn.or(system_conn).cloned();
@@ -971,7 +1019,6 @@ pub(super) fn dispatch_bluetooth_command(
             update_snapshot(snapshot, wakeup_write_fd.map(Arc::as_ref), |snap| {
                 if !powered {
                     snap.bluetooth.busy_device = None;
-                    snap.bluetooth.discovery_owned = false;
                 }
                 snap.bluetooth.power_busy = true;
                 snap.bluetooth.last_error = None;
@@ -992,8 +1039,14 @@ pub(super) fn dispatch_bluetooth_command(
                         "Bluetooth power",
                     )
                     .await;
+                    if !powered && cmd_error.is_none() {
+                        op_state_bg.clear_discovery_owned();
+                    }
                     update_snapshot(&snap_bg, wakeup_bg.as_deref(), |snap| {
                         snap.bluetooth.power_busy = false;
+                        if !powered && cmd_error.is_none() {
+                            snap.bluetooth.discovery_owned = false;
+                        }
                         if let Some(err) = cmd_error {
                             snap.bluetooth.last_error = Some(err);
                         }
@@ -1035,7 +1088,7 @@ pub(super) fn dispatch_bluetooth_command(
                 });
                 return;
             }
-            if op_state.discovery_owned.load(Ordering::Relaxed) {
+            if op_state.discovery_owned.load(Ordering::Acquire) {
                 dispatch_bluetooth_command(
                     system_conn,
                     system_interactive_conn,
@@ -1057,10 +1110,13 @@ pub(super) fn dispatch_bluetooth_command(
                 });
                 return;
             };
+            if op_state.discovery_starting.swap(true, Ordering::AcqRel) {
+                return;
+            }
             let snap_bg = Arc::clone(snapshot);
             let wakeup_bg = wakeup_write_fd.cloned();
             let op_state_bg = op_state.clone();
-            spawn_bt_worker("tema-bt-op", snapshot, wakeup_write_fd, false, false, move || {
+            if !spawn_bt_worker("tema-bt-op", snapshot, wakeup_write_fd, false, false, move || {
                 zbus::block_on(async move {
                     let cmd_error = match conn
                         .call_method(
@@ -1073,10 +1129,16 @@ pub(super) fn dispatch_bluetooth_command(
                         .await
                     {
                         Ok(_) => {
-                            op_state_bg.discovery_owned.store(true, Ordering::Relaxed);
+                            op_state_bg.discovery_owned.store(true, Ordering::Release);
+                            op_state_bg
+                                .discovery_starting
+                                .store(false, Ordering::Release);
                             None
                         }
                         Err(err) => {
+                            op_state_bg
+                                .discovery_starting
+                                .store(false, Ordering::Release);
                             log::warn!("bluez Adapter1.StartDiscovery on {path} failed: {err}");
                             Some(format_bluez_error("Start scan", &err))
                         }
@@ -1092,7 +1154,9 @@ pub(super) fn dispatch_bluetooth_command(
                     refresh_bluetooth(Some(&conn), &snap_bg, wakeup_bg.as_deref(), &op_state_bg)
                         .await;
                 });
-            });
+            }) {
+                op_state.discovery_starting.store(false, Ordering::Release);
+            }
         }
         BluetoothCommand::StopDiscovery => {
             if !op_state.discovery_owned.swap(false, Ordering::AcqRel) {
@@ -2030,5 +2094,81 @@ mod tests {
             .expect("display_pin_code should set pending_pairing");
         assert_ne!(pin_prompt.request_id, replaced.request_id);
         assert_eq!(pin_prompt.kind, BluetoothPairingKind::DisplayPinCode("1234".to_string()));
+    }
+
+    #[test]
+    fn format_bluez_error_covers_upstream_bluez_errors() {
+        assert_eq!(
+            format_bluez_error_msg("Connect", "org.bluez.Error.Failed: Page Timeout"),
+            "Device did not respond (out of range or powered off)"
+        );
+        assert_eq!(
+            format_bluez_error_msg("Connect", "br-connection-key-missing"),
+            "Pairing key missing — remove and re-pair the device"
+        );
+        assert_eq!(
+            format_bluez_error_msg("Connect", "org.bluez.Error.BREDR.ProfileUnavailable"),
+            "No compatible Bluetooth audio/profile service available"
+        );
+        assert_eq!(
+            format_bluez_error_msg("Connect", "br-connection-profile-unavailable"),
+            "No compatible Bluetooth audio/profile service available"
+        );
+        assert_eq!(
+            format_bluez_error_msg("Connect", "No more profiles available"),
+            "No compatible Bluetooth audio/profile service available"
+        );
+        assert_eq!(
+            format_bluez_error_msg("Connect", "br-connection-already-connected"),
+            "Device is already connected"
+        );
+        assert_eq!(
+            format_bluez_error_msg("Pair", "org.bluez.Error.AlreadyExists"),
+            "Device is already paired"
+        );
+        assert_eq!(format_bluez_error_msg("Pair", "Already Paired"), "Device is already paired");
+        assert_eq!(
+            format_bluez_error_msg("Connect", "le-connection-refused"),
+            "Connection refused by device"
+        );
+        assert_eq!(
+            format_bluez_error_msg("Connect", "org.bluez.Error.Busy"),
+            "Bluetooth adapter or device is busy"
+        );
+        assert_eq!(
+            format_bluez_error_msg("Connect", "br-connection-busy"),
+            "Bluetooth adapter or device is busy"
+        );
+        assert_eq!(
+            format_bluez_error_msg("Connect", "br-connection-adapter-not-powered"),
+            "Bluetooth adapter is not ready"
+        );
+        assert_eq!(
+            format_bluez_error_msg("Pair", "org.bluez.Error.AuthenticationTimeout"),
+            "Pair timed out"
+        );
+    }
+
+    #[test]
+    fn validate_bluez_pin_code_enforces_1_to_16_bytes() {
+        assert!(matches!(
+            validate_bluez_pin_code(None),
+            Err(BluezAgentError::Rejected(msg)) if msg == "PIN cannot be empty"
+        ));
+        assert!(matches!(
+            validate_bluez_pin_code(Some("   \t\n ")),
+            Err(BluezAgentError::Rejected(msg)) if msg == "PIN cannot be empty"
+        ));
+        assert_eq!(validate_bluez_pin_code(Some("  1234  ")).unwrap(), "1234");
+        assert_eq!(validate_bluez_pin_code(Some("1234567890123456")).unwrap(), "1234567890123456");
+        assert!(matches!(
+            validate_bluez_pin_code(Some("12345678901234567")),
+            Err(BluezAgentError::Rejected(msg)) if msg == "PIN must be at most 16 characters"
+        ));
+        // 17 bytes via multi-byte UTF-8 even though char count is < 16.
+        assert!(matches!(
+            validate_bluez_pin_code(Some("ééééééééa")),
+            Err(BluezAgentError::Rejected(msg)) if msg == "PIN must be at most 16 characters"
+        ));
     }
 }
