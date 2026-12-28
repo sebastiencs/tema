@@ -1261,6 +1261,11 @@ pub(super) fn build_wifi_page(
                 fade_rgba(theme.highlight, 0.14),
                 fade_rgba(theme.highlight, 0.35),
             ),
+            WarpConnectionState::Disconnecting => (
+                theme.highlight,
+                fade_rgba(theme.highlight, 0.14),
+                fade_rgba(theme.highlight, 0.35),
+            ),
             WarpConnectionState::Disconnected => {
                 (theme.secondary_text, fade_rgba(theme.text, 0.05), fade_rgba(theme.text, 0.12))
             }

@@ -10161,6 +10161,7 @@ mod tests {
                 lockdown_mode: true,
                 quantum_resistant: MullvadQuantumMode::On,
                 last_error: Some("relay refresh warning".to_string()),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -10342,6 +10343,7 @@ mod tests {
                 mode: WarpMode::WarpWithDoh,
                 status_detail: None,
                 last_error: None,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -10404,6 +10406,7 @@ mod tests {
                 mode: WarpMode::Doh,
                 status_detail: Some("Registration Missing".to_string()),
                 last_error: Some("warp-cli mode failed".to_string()),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -10459,6 +10462,7 @@ mod tests {
                 mode: WarpMode::Warp,
                 status_detail: None,
                 last_error: None,
+                ..Default::default()
             },
             ..Default::default()
         };

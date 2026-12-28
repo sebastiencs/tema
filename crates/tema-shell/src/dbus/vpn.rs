@@ -1,7 +1,10 @@
 use std::{
     os::fd::OwnedFd,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     thread,
 };
 
@@ -20,42 +23,56 @@ use {
 const OPERATOR_PERMISSION_HINT: &str =
     "Tailscale operator permission required. Run: sudo tailscale set --operator=$USER";
 
-/// Spawns a detached worker thread (`"tema-vpn-op"`) to execute a VPN command
-/// without blocking the D-Bus runtime loop or `DbusRuntime::drop()`.
-pub(super) fn spawn_vpn_command(
-    snapshot: Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<Arc<OwnedFd>>,
-    cmd: VpnCommand,
-) {
-    if let Err(err) = thread::Builder::new()
-        .name("tema-vpn-op".to_string())
-        .spawn(move || {
-            execute_vpn_command(
-                Path::new(TAILSCALE_SOCKET_PATH),
-                &snapshot,
-                wakeup_write_fd.as_deref(),
-                cmd,
-            );
-        })
-    {
-        log::warn!("failed to spawn tema-vpn-op thread: {err}");
+struct VpnCoordinator {
+    tailscale_lock: Mutex<()>,
+    mullvad_lock: Mutex<()>,
+    warp_lock: Mutex<()>,
+    tailscale_gen: AtomicU64,
+    mullvad_gen: AtomicU64,
+    warp_gen: AtomicU64,
+}
+
+impl VpnCoordinator {
+    const fn new() -> Self {
+        Self {
+            tailscale_lock: Mutex::new(()),
+            mullvad_lock: Mutex::new(()),
+            warp_lock: Mutex::new(()),
+            tailscale_gen: AtomicU64::new(0),
+            mullvad_gen: AtomicU64::new(0),
+            warp_gen: AtomicU64::new(0),
+        }
     }
 }
 
-pub(super) fn execute_vpn_command(
-    socket_path: &Path,
+static VPN_COORD: VpnCoordinator = VpnCoordinator::new();
+
+fn clear_backend_error(
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
-    cmd: VpnCommand,
+    cmd: &VpnCommand,
 ) {
+    update_snapshot(snapshot, wakeup_write_fd, |snap| match cmd {
+        VpnCommand::ClearTailscaleError => snap.vpn.tailscale.last_error.take().is_some(),
+        VpnCommand::ClearMullvadError => snap.vpn.mullvad.last_error.take().is_some(),
+        VpnCommand::ClearWarpError => snap.vpn.warp.last_error.take().is_some(),
+        _ => false,
+    });
+}
+
+fn prepare_backend_command(
+    coord: &VpnCoordinator,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    cmd: &VpnCommand,
+) -> u64 {
     match cmd {
-        VpnCommand::RefreshAll => {
-            refresh_tailscale(socket_path, snapshot, wakeup_write_fd);
-            refresh_mullvad(snapshot, wakeup_write_fd);
-            refresh_warp(snapshot, wakeup_write_fd);
-        }
+        VpnCommand::RefreshTailscale => coord.tailscale_gen.load(Ordering::Acquire),
+        VpnCommand::RefreshMullvad => coord.mullvad_gen.load(Ordering::Acquire),
+        VpnCommand::RefreshWarp => coord.warp_gen.load(Ordering::Acquire),
         VpnCommand::TailscaleSetRunning(running) => {
-            let op = if running { VpnBusyOp::Connecting } else { VpnBusyOp::Disconnecting };
+            let expected_gen = coord.tailscale_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            let op = if *running { VpnBusyOp::Connecting } else { VpnBusyOp::Disconnecting };
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
                 let prev = snap.vpn.tailscale.busy_op;
                 let prev_err = snap.vpn.tailscale.last_error.clone();
@@ -63,68 +80,430 @@ pub(super) fn execute_vpn_command(
                 snap.vpn.tailscale.last_error = None;
                 snap.vpn.tailscale.busy_op != prev || snap.vpn.tailscale.last_error != prev_err
             });
-            let res = tailscale::set_want_running(socket_path, running);
-            handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
+            expected_gen
         }
-        VpnCommand::TailscaleLoginInteractive => {
-            let res = tailscale::login_interactive(socket_path);
-            handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
+        VpnCommand::TailscaleLoginInteractive
+        | VpnCommand::TailscaleSetExitNode(_)
+        | VpnCommand::TailscaleSetExitNodeAllowLan(_)
+        | VpnCommand::TailscaleSetCorpDns(_)
+        | VpnCommand::TailscaleSetRouteAll(_)
+        | VpnCommand::TailscaleSetShieldsUp(_)
+        | VpnCommand::TailscaleSwitchProfile(_) => {
+            coord.tailscale_gen.fetch_add(1, Ordering::AcqRel) + 1
         }
-        VpnCommand::TailscaleSetExitNode(exit_node_id) => {
-            let res = tailscale::set_exit_node(socket_path, exit_node_id.as_deref());
-            handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
+        VpnCommand::MullvadConnect | VpnCommand::MullvadDisconnect => {
+            let expected_gen = coord.mullvad_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            let op = if matches!(cmd, VpnCommand::MullvadConnect) {
+                VpnBusyOp::Connecting
+            } else {
+                VpnBusyOp::Disconnecting
+            };
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                let prev = snap.vpn.mullvad.busy_op;
+                let prev_err = snap.vpn.mullvad.last_error.clone();
+                snap.vpn.mullvad.busy_op = Some(op);
+                snap.vpn.mullvad.last_error = None;
+                snap.vpn.mullvad.busy_op != prev || snap.vpn.mullvad.last_error != prev_err
+            });
+            expected_gen
         }
-        VpnCommand::TailscaleSetExitNodeAllowLan(allow) => {
-            let res = tailscale::set_exit_node_allow_lan(socket_path, allow);
-            handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
+        VpnCommand::MullvadSetCountry(_)
+        | VpnCommand::MullvadSetLockdown(_)
+        | VpnCommand::MullvadSetQuantum(_) => coord.mullvad_gen.fetch_add(1, Ordering::AcqRel) + 1,
+        VpnCommand::WarpConnect | VpnCommand::WarpDisconnect => {
+            let expected_gen = coord.warp_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            let op = if matches!(cmd, VpnCommand::WarpConnect) {
+                VpnBusyOp::Connecting
+            } else {
+                VpnBusyOp::Disconnecting
+            };
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                let prev = snap.vpn.warp.busy_op;
+                let prev_err = snap.vpn.warp.last_error.clone();
+                snap.vpn.warp.busy_op = Some(op);
+                snap.vpn.warp.last_error = None;
+                snap.vpn.warp.busy_op != prev || snap.vpn.warp.last_error != prev_err
+            });
+            expected_gen
         }
-        VpnCommand::TailscaleSetCorpDns(enabled) => {
-            let res = tailscale::set_corp_dns(socket_path, enabled);
-            handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
+        VpnCommand::WarpSetMode(_) => coord.warp_gen.fetch_add(1, Ordering::AcqRel) + 1,
+        VpnCommand::RefreshAll
+        | VpnCommand::ClearTailscaleError
+        | VpnCommand::ClearMullvadError
+        | VpnCommand::ClearWarpError => 0,
+    }
+}
+
+fn record_spawn_error(
+    coord: &VpnCoordinator,
+    expected_gen: u64,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    cmd: &VpnCommand,
+    err: std::io::Error,
+) {
+    let msg = format!("failed to spawn VPN worker: {err}");
+    update_snapshot(snapshot, wakeup_write_fd, |snap| match cmd {
+        VpnCommand::RefreshTailscale
+        | VpnCommand::TailscaleSetRunning(_)
+        | VpnCommand::TailscaleLoginInteractive
+        | VpnCommand::TailscaleSetExitNode(_)
+        | VpnCommand::TailscaleSetExitNodeAllowLan(_)
+        | VpnCommand::TailscaleSetCorpDns(_)
+        | VpnCommand::TailscaleSetRouteAll(_)
+        | VpnCommand::TailscaleSetShieldsUp(_)
+        | VpnCommand::TailscaleSwitchProfile(_) => {
+            if coord.tailscale_gen.load(Ordering::Acquire) != expected_gen {
+                return false;
+            }
+            let prev = snap.vpn.tailscale.clone();
+            snap.vpn.tailscale.busy_op = None;
+            snap.vpn.tailscale.last_error = Some(msg.clone());
+            snap.vpn.tailscale != prev
         }
-        VpnCommand::TailscaleSetRouteAll(enabled) => {
-            let res = tailscale::set_route_all(socket_path, enabled);
-            handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
+        VpnCommand::RefreshMullvad
+        | VpnCommand::MullvadConnect
+        | VpnCommand::MullvadDisconnect
+        | VpnCommand::MullvadSetCountry(_)
+        | VpnCommand::MullvadSetLockdown(_)
+        | VpnCommand::MullvadSetQuantum(_) => {
+            if coord.mullvad_gen.load(Ordering::Acquire) != expected_gen {
+                return false;
+            }
+            let prev = snap.vpn.mullvad.clone();
+            snap.vpn.mullvad.busy_op = None;
+            snap.vpn.mullvad.last_error = Some(msg.clone());
+            snap.vpn.mullvad != prev
         }
-        VpnCommand::TailscaleSetShieldsUp(enabled) => {
-            let res = tailscale::set_shields_up(socket_path, enabled);
-            handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
+        VpnCommand::RefreshWarp
+        | VpnCommand::WarpConnect
+        | VpnCommand::WarpDisconnect
+        | VpnCommand::WarpSetMode(_) => {
+            if coord.warp_gen.load(Ordering::Acquire) != expected_gen {
+                return false;
+            }
+            let prev = snap.vpn.warp.clone();
+            snap.vpn.warp.busy_op = None;
+            snap.vpn.warp.last_error = Some(msg.clone());
+            snap.vpn.warp != prev
         }
-        VpnCommand::TailscaleSwitchProfile(profile_id) => {
-            let res = tailscale::switch_profile(socket_path, &profile_id);
-            handle_tailscale_mutation(socket_path, snapshot, wakeup_write_fd, res);
+        VpnCommand::RefreshAll
+        | VpnCommand::ClearTailscaleError
+        | VpnCommand::ClearMullvadError
+        | VpnCommand::ClearWarpError => false,
+    });
+}
+
+fn spawn_single_backend_command(
+    snapshot: Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<Arc<OwnedFd>>,
+    cmd: VpnCommand,
+) {
+    let expected_gen =
+        prepare_backend_command(&VPN_COORD, &snapshot, wakeup_write_fd.as_deref(), &cmd);
+    let snap_bg = Arc::clone(&snapshot);
+    let wake_bg = wakeup_write_fd.clone();
+    let cmd_bg = cmd.clone();
+    if let Err(err) = thread::Builder::new()
+        .name("tema-vpn-op".to_string())
+        .spawn(move || {
+            execute_backend_command(
+                &VPN_COORD,
+                expected_gen,
+                Path::new(TAILSCALE_SOCKET_PATH),
+                &snap_bg,
+                wake_bg.as_deref(),
+                cmd_bg,
+            );
+        })
+    {
+        log::warn!("failed to spawn tema-vpn-op thread: {err}");
+        record_spawn_error(
+            &VPN_COORD,
+            expected_gen,
+            &snapshot,
+            wakeup_write_fd.as_deref(),
+            &cmd,
+            err,
+        );
+    }
+}
+
+/// Spawns detached per-backend worker threads (`"tema-vpn-op"`) to execute a VPN command
+/// without blocking the D-Bus runtime loop or `DbusRuntime::drop()`.
+pub(super) fn spawn_vpn_command(
+    snapshot: Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<Arc<OwnedFd>>,
+    cmd: VpnCommand,
+) {
+    match cmd {
+        VpnCommand::ClearTailscaleError
+        | VpnCommand::ClearMullvadError
+        | VpnCommand::ClearWarpError => {
+            clear_backend_error(&snapshot, wakeup_write_fd.as_deref(), &cmd);
         }
-        VpnCommand::MullvadConnect => {
-            let res = mullvad::connect();
-            handle_mullvad_mutation(snapshot, wakeup_write_fd, res);
+        VpnCommand::RefreshAll => {
+            for sub in
+                [VpnCommand::RefreshTailscale, VpnCommand::RefreshMullvad, VpnCommand::RefreshWarp]
+            {
+                spawn_single_backend_command(Arc::clone(&snapshot), wakeup_write_fd.clone(), sub);
+            }
         }
-        VpnCommand::MullvadDisconnect => {
-            let res = mullvad::disconnect();
-            handle_mullvad_mutation(snapshot, wakeup_write_fd, res);
+        other => spawn_single_backend_command(snapshot, wakeup_write_fd, other),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn execute_vpn_command(
+    socket_path: &Path,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    cmd: VpnCommand,
+) {
+    let coord = VpnCoordinator::new();
+    match cmd {
+        VpnCommand::ClearTailscaleError
+        | VpnCommand::ClearMullvadError
+        | VpnCommand::ClearWarpError => {
+            clear_backend_error(snapshot, wakeup_write_fd, &cmd);
         }
-        VpnCommand::MullvadSetCountry(code) => {
-            let res = mullvad::set_country(&code);
-            handle_mullvad_mutation(snapshot, wakeup_write_fd, res);
+        VpnCommand::RefreshAll => {
+            for sub in
+                [VpnCommand::RefreshTailscale, VpnCommand::RefreshMullvad, VpnCommand::RefreshWarp]
+            {
+                let expected_gen = prepare_backend_command(&coord, snapshot, wakeup_write_fd, &sub);
+                execute_backend_command(
+                    &coord,
+                    expected_gen,
+                    socket_path,
+                    snapshot,
+                    wakeup_write_fd,
+                    sub,
+                );
+            }
         }
-        VpnCommand::MullvadSetLockdown(enabled) => {
-            let res = mullvad::set_lockdown(enabled);
-            handle_mullvad_mutation(snapshot, wakeup_write_fd, res);
+        other => {
+            let expected_gen = prepare_backend_command(&coord, snapshot, wakeup_write_fd, &other);
+            execute_backend_command(
+                &coord,
+                expected_gen,
+                socket_path,
+                snapshot,
+                wakeup_write_fd,
+                other,
+            );
         }
-        VpnCommand::MullvadSetQuantum(mode) => {
-            let res = mullvad::set_quantum(mode);
-            handle_mullvad_mutation(snapshot, wakeup_write_fd, res);
+    }
+}
+
+fn execute_backend_command(
+    coord: &VpnCoordinator,
+    expected_gen: u64,
+    socket_path: &Path,
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    cmd: VpnCommand,
+) {
+    match cmd {
+        VpnCommand::ClearTailscaleError
+        | VpnCommand::ClearMullvadError
+        | VpnCommand::ClearWarpError => {
+            clear_backend_error(snapshot, wakeup_write_fd, &cmd);
         }
-        VpnCommand::WarpConnect => {
-            let res = warp::connect();
-            handle_warp_mutation(snapshot, wakeup_write_fd, res);
+        VpnCommand::RefreshAll => {
+            for sub in
+                [VpnCommand::RefreshTailscale, VpnCommand::RefreshMullvad, VpnCommand::RefreshWarp]
+            {
+                let sub_gen = match sub {
+                    VpnCommand::RefreshTailscale => coord.tailscale_gen.load(Ordering::Acquire),
+                    VpnCommand::RefreshMullvad => coord.mullvad_gen.load(Ordering::Acquire),
+                    VpnCommand::RefreshWarp => coord.warp_gen.load(Ordering::Acquire),
+                    _ => 0,
+                };
+                execute_backend_command(
+                    coord,
+                    sub_gen,
+                    socket_path,
+                    snapshot,
+                    wakeup_write_fd,
+                    sub,
+                );
+            }
         }
-        VpnCommand::WarpDisconnect => {
-            let res = warp::disconnect();
-            handle_warp_mutation(snapshot, wakeup_write_fd, res);
+        VpnCommand::RefreshTailscale
+        | VpnCommand::TailscaleSetRunning(_)
+        | VpnCommand::TailscaleLoginInteractive
+        | VpnCommand::TailscaleSetExitNode(_)
+        | VpnCommand::TailscaleSetExitNodeAllowLan(_)
+        | VpnCommand::TailscaleSetCorpDns(_)
+        | VpnCommand::TailscaleSetRouteAll(_)
+        | VpnCommand::TailscaleSetShieldsUp(_)
+        | VpnCommand::TailscaleSwitchProfile(_) => {
+            let _guard = coord
+                .tailscale_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if coord.tailscale_gen.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
+            match cmd {
+                VpnCommand::RefreshTailscale => {
+                    refresh_tailscale(socket_path, snapshot, wakeup_write_fd, coord, expected_gen);
+                }
+                VpnCommand::TailscaleSetRunning(running) => {
+                    let res = tailscale::set_want_running(socket_path, running);
+                    handle_tailscale_mutation(
+                        socket_path,
+                        snapshot,
+                        wakeup_write_fd,
+                        res,
+                        coord,
+                        expected_gen,
+                    );
+                }
+                VpnCommand::TailscaleLoginInteractive => {
+                    let res = tailscale::login_interactive(socket_path);
+                    handle_tailscale_mutation(
+                        socket_path,
+                        snapshot,
+                        wakeup_write_fd,
+                        res,
+                        coord,
+                        expected_gen,
+                    );
+                }
+                VpnCommand::TailscaleSetExitNode(exit_node_id) => {
+                    let res = tailscale::set_exit_node(socket_path, exit_node_id.as_deref());
+                    handle_tailscale_mutation(
+                        socket_path,
+                        snapshot,
+                        wakeup_write_fd,
+                        res,
+                        coord,
+                        expected_gen,
+                    );
+                }
+                VpnCommand::TailscaleSetExitNodeAllowLan(allow) => {
+                    let res = tailscale::set_exit_node_allow_lan(socket_path, allow);
+                    handle_tailscale_mutation(
+                        socket_path,
+                        snapshot,
+                        wakeup_write_fd,
+                        res,
+                        coord,
+                        expected_gen,
+                    );
+                }
+                VpnCommand::TailscaleSetCorpDns(enabled) => {
+                    let res = tailscale::set_corp_dns(socket_path, enabled);
+                    handle_tailscale_mutation(
+                        socket_path,
+                        snapshot,
+                        wakeup_write_fd,
+                        res,
+                        coord,
+                        expected_gen,
+                    );
+                }
+                VpnCommand::TailscaleSetRouteAll(enabled) => {
+                    let res = tailscale::set_route_all(socket_path, enabled);
+                    handle_tailscale_mutation(
+                        socket_path,
+                        snapshot,
+                        wakeup_write_fd,
+                        res,
+                        coord,
+                        expected_gen,
+                    );
+                }
+                VpnCommand::TailscaleSetShieldsUp(enabled) => {
+                    let res = tailscale::set_shields_up(socket_path, enabled);
+                    handle_tailscale_mutation(
+                        socket_path,
+                        snapshot,
+                        wakeup_write_fd,
+                        res,
+                        coord,
+                        expected_gen,
+                    );
+                }
+                VpnCommand::TailscaleSwitchProfile(profile_id) => {
+                    let res = tailscale::switch_profile(socket_path, &profile_id);
+                    handle_tailscale_mutation(
+                        socket_path,
+                        snapshot,
+                        wakeup_write_fd,
+                        res,
+                        coord,
+                        expected_gen,
+                    );
+                }
+                _ => unreachable!(),
+            }
         }
-        VpnCommand::WarpSetMode(mode) => {
-            let res = warp::set_mode(mode);
-            handle_warp_mutation(snapshot, wakeup_write_fd, res);
+        VpnCommand::RefreshMullvad
+        | VpnCommand::MullvadConnect
+        | VpnCommand::MullvadDisconnect
+        | VpnCommand::MullvadSetCountry(_)
+        | VpnCommand::MullvadSetLockdown(_)
+        | VpnCommand::MullvadSetQuantum(_) => {
+            let _guard = coord.mullvad_lock.lock().unwrap_or_else(|p| p.into_inner());
+            if coord.mullvad_gen.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
+            match cmd {
+                VpnCommand::RefreshMullvad => {
+                    refresh_mullvad(snapshot, wakeup_write_fd, coord, expected_gen);
+                }
+                VpnCommand::MullvadConnect => {
+                    let res = mullvad::connect();
+                    handle_mullvad_mutation(snapshot, wakeup_write_fd, res, coord, expected_gen);
+                }
+                VpnCommand::MullvadDisconnect => {
+                    let res = mullvad::disconnect();
+                    handle_mullvad_mutation(snapshot, wakeup_write_fd, res, coord, expected_gen);
+                }
+                VpnCommand::MullvadSetCountry(code) => {
+                    let res = mullvad::set_country(&code);
+                    handle_mullvad_mutation(snapshot, wakeup_write_fd, res, coord, expected_gen);
+                }
+                VpnCommand::MullvadSetLockdown(enabled) => {
+                    let res = mullvad::set_lockdown(enabled);
+                    handle_mullvad_mutation(snapshot, wakeup_write_fd, res, coord, expected_gen);
+                }
+                VpnCommand::MullvadSetQuantum(mode) => {
+                    let res = mullvad::set_quantum(mode);
+                    handle_mullvad_mutation(snapshot, wakeup_write_fd, res, coord, expected_gen);
+                }
+                _ => unreachable!(),
+            }
+        }
+        VpnCommand::RefreshWarp
+        | VpnCommand::WarpConnect
+        | VpnCommand::WarpDisconnect
+        | VpnCommand::WarpSetMode(_) => {
+            let _guard = coord.warp_lock.lock().unwrap_or_else(|p| p.into_inner());
+            if coord.warp_gen.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
+            match cmd {
+                VpnCommand::RefreshWarp => {
+                    refresh_warp(snapshot, wakeup_write_fd, coord, expected_gen);
+                }
+                VpnCommand::WarpConnect => {
+                    let res = warp::connect();
+                    handle_warp_mutation(snapshot, wakeup_write_fd, res, coord, expected_gen);
+                }
+                VpnCommand::WarpDisconnect => {
+                    let res = warp::disconnect();
+                    handle_warp_mutation(snapshot, wakeup_write_fd, res, coord, expected_gen);
+                }
+                VpnCommand::WarpSetMode(mode) => {
+                    let res = warp::set_mode(mode);
+                    handle_warp_mutation(snapshot, wakeup_write_fd, res, coord, expected_gen);
+                }
+                _ => unreachable!(),
+            }
         }
     }
 }
@@ -132,8 +511,13 @@ pub(super) fn execute_vpn_command(
 fn set_tailscale_unavailable(
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
+    coord: &VpnCoordinator,
+    expected_gen: u64,
 ) {
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        if coord.tailscale_gen.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
         let next = TailscaleState::default();
         if snap.vpn.tailscale != next {
             snap.vpn.tailscale = next;
@@ -147,8 +531,13 @@ fn set_tailscale_unavailable(
 fn set_tailscale_permission_denied(
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
+    coord: &VpnCoordinator,
+    expected_gen: u64,
 ) {
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        if coord.tailscale_gen.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
         let prev = snap.vpn.tailscale.clone();
         snap.vpn.tailscale.available = true;
         snap.vpn.tailscale.operator_required = true;
@@ -162,10 +551,15 @@ fn refresh_tailscale(
     socket_path: &Path,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
+    coord: &VpnCoordinator,
+    expected_gen: u64,
 ) {
     match tailscale::fetch_state(socket_path) {
         Ok(ts) => {
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                if coord.tailscale_gen.load(Ordering::Acquire) != expected_gen {
+                    return false;
+                }
                 if snap.vpn.tailscale != ts {
                     snap.vpn.tailscale = ts;
                     true
@@ -176,17 +570,19 @@ fn refresh_tailscale(
         }
         Err(TailscaleError::Unavailable(err)) => {
             log::debug!("tailscaled unavailable: {err}");
-            set_tailscale_unavailable(snapshot, wakeup_write_fd);
+            set_tailscale_unavailable(snapshot, wakeup_write_fd, coord, expected_gen);
         }
         Err(TailscaleError::PermissionDenied(err)) => {
             log::debug!("tailscale operator permission denied during refresh: {err}");
-            set_tailscale_permission_denied(snapshot, wakeup_write_fd);
+            set_tailscale_permission_denied(snapshot, wakeup_write_fd, coord, expected_gen);
         }
         Err(err) => {
             log::debug!("tailscale refresh failed: {err}");
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                if coord.tailscale_gen.load(Ordering::Acquire) != expected_gen {
+                    return false;
+                }
                 let prev = snap.vpn.tailscale.clone();
-                snap.vpn.tailscale.available = true;
                 snap.vpn.tailscale.busy_op = None;
                 snap.vpn.tailscale.last_error = Some(err.to_string());
                 snap.vpn.tailscale != prev
@@ -200,20 +596,25 @@ fn handle_tailscale_mutation(
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
     result: Result<(), TailscaleError>,
+    coord: &VpnCoordinator,
+    expected_gen: u64,
 ) {
     match result {
-        Ok(()) => refresh_tailscale(socket_path, snapshot, wakeup_write_fd),
+        Ok(()) => refresh_tailscale(socket_path, snapshot, wakeup_write_fd, coord, expected_gen),
         Err(TailscaleError::PermissionDenied(err)) => {
             log::debug!("tailscale operator permission denied: {err}");
-            set_tailscale_permission_denied(snapshot, wakeup_write_fd);
+            set_tailscale_permission_denied(snapshot, wakeup_write_fd, coord, expected_gen);
         }
         Err(TailscaleError::Unavailable(err)) => {
             log::debug!("tailscaled unavailable during command: {err}");
-            set_tailscale_unavailable(snapshot, wakeup_write_fd);
+            set_tailscale_unavailable(snapshot, wakeup_write_fd, coord, expected_gen);
         }
         Err(err) => {
             log::debug!("tailscale command failed: {err}");
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                if coord.tailscale_gen.load(Ordering::Acquire) != expected_gen {
+                    return false;
+                }
                 let prev = snap.vpn.tailscale.clone();
                 snap.vpn.tailscale.busy_op = None;
                 snap.vpn.tailscale.last_error = Some(err.to_string());
@@ -223,9 +624,17 @@ fn handle_tailscale_mutation(
     }
 }
 
-fn refresh_mullvad(snapshot: &Arc<Mutex<DbusSnapshot>>, wakeup_write_fd: Option<&OwnedFd>) {
+fn refresh_mullvad(
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    coord: &VpnCoordinator,
+    expected_gen: u64,
+) {
     let next = mullvad::fetch_state();
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        if coord.mullvad_gen.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
         if snap.vpn.mullvad != next {
             snap.vpn.mullvad = next;
             true
@@ -239,13 +648,19 @@ fn handle_mullvad_mutation(
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
     result: Result<(), String>,
+    coord: &VpnCoordinator,
+    expected_gen: u64,
 ) {
     match result {
-        Ok(()) => refresh_mullvad(snapshot, wakeup_write_fd),
+        Ok(()) => refresh_mullvad(snapshot, wakeup_write_fd, coord, expected_gen),
         Err(err) => {
             log::debug!("mullvad command failed: {err}");
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                if coord.mullvad_gen.load(Ordering::Acquire) != expected_gen {
+                    return false;
+                }
                 let prev = snap.vpn.mullvad.clone();
+                snap.vpn.mullvad.busy_op = None;
                 snap.vpn.mullvad.last_error = Some(err);
                 snap.vpn.mullvad != prev
             });
@@ -253,9 +668,17 @@ fn handle_mullvad_mutation(
     }
 }
 
-fn refresh_warp(snapshot: &Arc<Mutex<DbusSnapshot>>, wakeup_write_fd: Option<&OwnedFd>) {
+fn refresh_warp(
+    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    wakeup_write_fd: Option<&OwnedFd>,
+    coord: &VpnCoordinator,
+    expected_gen: u64,
+) {
     let next = warp::fetch_state();
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        if coord.warp_gen.load(Ordering::Acquire) != expected_gen {
+            return false;
+        }
         if snap.vpn.warp != next {
             snap.vpn.warp = next;
             true
@@ -269,13 +692,19 @@ fn handle_warp_mutation(
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
     result: Result<(), String>,
+    coord: &VpnCoordinator,
+    expected_gen: u64,
 ) {
     match result {
-        Ok(()) => refresh_warp(snapshot, wakeup_write_fd),
+        Ok(()) => refresh_warp(snapshot, wakeup_write_fd, coord, expected_gen),
         Err(err) => {
             log::debug!("warp command failed: {err}");
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                if coord.warp_gen.load(Ordering::Acquire) != expected_gen {
+                    return false;
+                }
                 let prev = snap.vpn.warp.clone();
+                snap.vpn.warp.busy_op = None;
                 snap.vpn.warp.last_error = Some(err);
                 snap.vpn.warp != prev
             });
@@ -492,10 +921,13 @@ mod tests {
             &snapshot,
             Some(&write_fd),
             Err("mullvad daemon unreachable".to_string()),
+            &VpnCoordinator::new(),
+            0,
         );
 
         let snap = snapshot.lock().unwrap();
         assert!(snap.vpn.mullvad.installed);
+        assert_eq!(snap.vpn.mullvad.busy_op, None);
         assert_eq!(snap.vpn.mullvad.last_error.as_deref(), Some("mullvad daemon unreachable"));
         assert!(drain_fd(&read_fd) > 0);
     }
@@ -506,6 +938,7 @@ mod tests {
         {
             let mut snap = snapshot.lock().unwrap();
             snap.vpn.warp.installed = true;
+            snap.vpn.warp.busy_op = Some(VpnBusyOp::Connecting);
         }
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
@@ -513,10 +946,13 @@ mod tests {
             &snapshot,
             Some(&write_fd),
             Err("warp-cli mode failed: daemon unavailable".to_string()),
+            &VpnCoordinator::new(),
+            0,
         );
 
         let snap = snapshot.lock().unwrap();
         assert!(snap.vpn.warp.installed);
+        assert_eq!(snap.vpn.warp.busy_op, None);
         assert_eq!(
             snap.vpn.warp.last_error.as_deref(),
             Some("warp-cli mode failed: daemon unavailable")
@@ -539,6 +975,8 @@ mod tests {
             &snapshot,
             Some(&write_fd),
             Err(TailscaleError::Parse("bad json".to_string())),
+            &VpnCoordinator::new(),
+            0,
         );
         {
             let snap = snapshot.lock().unwrap();
@@ -557,12 +995,120 @@ mod tests {
             snap.vpn.tailscale.busy_op = Some(VpnBusyOp::Disconnecting);
             snap.vpn.tailscale.last_error = None;
         }
-        set_tailscale_permission_denied(&snapshot, Some(&write_fd));
+        set_tailscale_permission_denied(&snapshot, Some(&write_fd), &VpnCoordinator::new(), 0);
         {
             let snap = snapshot.lock().unwrap();
             assert_eq!(snap.vpn.tailscale.busy_op, None);
             assert!(snap.vpn.tailscale.operator_required);
         }
         assert!(drain_fd(&read_fd) > 0);
+    }
+
+    #[test]
+    fn clear_error_commands_clear_errors_synchronously() {
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.vpn.tailscale.available = true;
+            snap.vpn.tailscale.last_error = Some("ts err".to_string());
+            snap.vpn.mullvad.installed = true;
+            snap.vpn.mullvad.last_error = Some("mv err".to_string());
+            snap.vpn.warp.installed = true;
+            snap.vpn.warp.last_error = Some("warp err".to_string());
+        }
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let sock = temp_socket_path("clear-err");
+
+        execute_vpn_command(&sock, &snapshot, Some(&write_fd), VpnCommand::ClearTailscaleError);
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.vpn.tailscale.last_error, None);
+            assert_eq!(snap.vpn.mullvad.last_error.as_deref(), Some("mv err"));
+            assert_eq!(snap.vpn.warp.last_error.as_deref(), Some("warp err"));
+        }
+        assert!(drain_fd(&read_fd) > 0);
+
+        execute_vpn_command(&sock, &snapshot, Some(&write_fd), VpnCommand::ClearMullvadError);
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.vpn.mullvad.last_error, None);
+            assert_eq!(snap.vpn.warp.last_error.as_deref(), Some("warp err"));
+        }
+        assert!(drain_fd(&read_fd) > 0);
+
+        execute_vpn_command(&sock, &snapshot, Some(&write_fd), VpnCommand::ClearWarpError);
+        {
+            let snap = snapshot.lock().unwrap();
+            assert_eq!(snap.vpn.warp.last_error, None);
+        }
+        assert!(drain_fd(&read_fd) > 0);
+
+        // Clearing when already None does not trigger a wakeup.
+        execute_vpn_command(&sock, &snapshot, Some(&write_fd), VpnCommand::ClearWarpError);
+        assert_eq!(drain_fd(&read_fd), 0);
+    }
+
+    #[test]
+    fn stale_tailscale_refresh_does_not_overwrite_newer_generation() {
+        let coord = Arc::new(VpnCoordinator::new());
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let sock = temp_socket_path("stale-gen");
+
+        // 1. Pre-I/O skip when generation already advanced.
+        coord.tailscale_gen.store(1, Ordering::Release);
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.vpn.tailscale.available = true;
+            snap.vpn.tailscale.busy_op = Some(VpnBusyOp::Connecting);
+        }
+        execute_backend_command(
+            &coord,
+            0,
+            &sock,
+            &snapshot,
+            Some(&write_fd),
+            VpnCommand::RefreshTailscale,
+        );
+        {
+            let snap = snapshot.lock().unwrap();
+            assert!(snap.vpn.tailscale.available);
+            assert_eq!(snap.vpn.tailscale.busy_op, Some(VpnBusyOp::Connecting));
+        }
+        assert_eq!(drain_fd(&read_fd), 0);
+
+        // 2. Post-I/O update_snapshot guard when generation advances mid-flight.
+        coord.tailscale_gen.store(0, Ordering::Release);
+        let coord_for_server = Arc::clone(&coord);
+        let snap_for_server = Arc::clone(&snapshot);
+        let status_json = r#"{"BackendState":"Stopped"}"#;
+        let prefs_json = r#"{"WantRunning":false}"#;
+        let server = spawn_mock_localapi(&sock, 4, move |method, path| match (method, path) {
+            ("GET", "/localapi/v0/status") => {
+                // Simulate a newer mutation arriving while refresh I/O is in flight.
+                coord_for_server.tailscale_gen.store(1, Ordering::Release);
+                snap_for_server.lock().unwrap().vpn.tailscale.busy_op = Some(VpnBusyOp::Connecting);
+                ("200 OK", status_json)
+            }
+            ("GET", "/localapi/v0/prefs") => ("200 OK", prefs_json),
+            ("GET", "/localapi/v0/profiles/") => ("200 OK", "[]"),
+            ("GET", "/localapi/v0/profiles/current") => ("200 OK", "null"),
+            other => panic!("unexpected mock LocalAPI request: {other:?}"),
+        });
+
+        execute_backend_command(
+            &coord,
+            0,
+            &sock,
+            &snapshot,
+            Some(&write_fd),
+            VpnCommand::RefreshTailscale,
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+
+        let snap = snapshot.lock().unwrap();
+        assert_eq!(snap.vpn.tailscale.busy_op, Some(VpnBusyOp::Connecting));
+        assert_eq!(drain_fd(&read_fd), 0);
     }
 }

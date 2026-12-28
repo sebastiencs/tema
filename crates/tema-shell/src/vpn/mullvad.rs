@@ -11,29 +11,50 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 const MUTATION_TIMEOUT: Duration = Duration::from_secs(4);
 
+fn is_binary_missing_err(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("no such file") || lower.contains("not found") || lower.contains("os error 2")
+}
+
 /// Query current Mullvad CLI availability, connection state, relays, lockdown mode, and
 /// quantum-resistant tunnel setting.
 pub fn fetch_state() -> MullvadState {
-    if !matches!(
-        run_command_with_timeout("mullvad", &["version"], VERSION_TIMEOUT),
-        Ok((true, _, _))
-    ) {
-        return MullvadState::default();
+    match run_command_with_timeout("mullvad", &["version"], VERSION_TIMEOUT) {
+        Ok((true, _, _)) => {}
+        Ok((false, out, err)) => {
+            return MullvadState {
+                installed: true,
+                last_error: Some(format_cli_failure(&["version"], &out, &err)),
+                ..Default::default()
+            };
+        }
+        Err(err) if is_binary_missing_err(&err) => return MullvadState::default(),
+        Err(err) => {
+            return MullvadState { installed: true, last_error: Some(err), ..Default::default() };
+        }
     }
 
     let mut state = MullvadState { installed: true, ..Default::default() };
 
     match run_command_with_timeout("mullvad", &["status", "--json"], QUERY_TIMEOUT) {
         Ok((true, out, _)) => {
-            if let Some((conn_state, relay_location)) = parse_status_json(&out) {
+            if let Some((conn_state, detail)) = parse_status_json(&out) {
                 state.state = conn_state;
-                state.relay_location = relay_location;
+                if conn_state == MullvadConnectionState::Blocked {
+                    state.blocked_reason = detail;
+                } else {
+                    state.relay_location = detail;
+                }
             } else {
                 query_status_text(&mut state);
             }
         }
         Ok((false, _, _)) => query_status_text(&mut state),
         Err(err) => state.last_error = Some(err),
+    }
+
+    if state.last_error.is_some() {
+        return state;
     }
 
     if let Ok((true, out, _)) =
@@ -66,9 +87,13 @@ pub fn fetch_state() -> MullvadState {
 fn query_status_text(state: &mut MullvadState) {
     match run_command_with_timeout("mullvad", &["status"], QUERY_TIMEOUT) {
         Ok((true, out, _)) => {
-            let (conn_state, relay_location) = parse_status_text(&out);
+            let (conn_state, detail) = parse_status_text(&out);
             state.state = conn_state;
-            state.relay_location = relay_location;
+            if conn_state == MullvadConnectionState::Blocked {
+                state.blocked_reason = detail;
+            } else {
+                state.relay_location = detail;
+            }
         }
         Ok((false, out, err)) => {
             state.last_error = Some(format_cli_failure(&["status"], &out, &err));
@@ -173,6 +198,10 @@ pub fn parse_status_json(raw: &str) -> Option<(MullvadConnectionState, Option<St
         _ => return None,
     };
 
+    if conn_state == MullvadConnectionState::Blocked {
+        return Some((conn_state, extract_blocked_reason_json(&val, state_val)));
+    }
+
     if !matches!(conn_state, MullvadConnectionState::Connected | MullvadConnectionState::Connecting)
     {
         return Some((conn_state, None));
@@ -211,6 +240,47 @@ pub fn parse_status_json(raw: &str) -> Option<(MullvadConnectionState, Option<St
 
     let relay_location = format_relay_and_place(hostname, place.as_deref());
     Some((conn_state, relay_location))
+}
+
+fn non_empty_json_str(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn extract_blocked_reason_json(val: &Value, state_val: &Value) -> Option<String> {
+    if let Value::Object(map) = state_val {
+        for key in ["blocked", "error"] {
+            if let Some(inner) = map.get(key) {
+                if let Some(s) = non_empty_json_str(Some(inner)) {
+                    return Some(s);
+                }
+                if let Value::Object(inner_map) = inner {
+                    for field in ["reason", "details", "message"] {
+                        if let Some(s) = non_empty_json_str(inner_map.get(field)) {
+                            return Some(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(details) = val.get("details") {
+        if let Some(s) = non_empty_json_str(Some(details)) {
+            return Some(s);
+        }
+        if let Value::Object(details_map) = details {
+            for field in ["reason", "details", "message"] {
+                if let Some(s) = non_empty_json_str(details_map.get(field)) {
+                    return Some(s);
+                }
+            }
+        }
+    }
+
+    non_empty_json_str(val.get("reason"))
 }
 
 fn parse_state_keyword(raw: &str) -> Option<MullvadConnectionState> {
@@ -254,6 +324,15 @@ pub fn parse_status_text(raw: &str) -> (MullvadConnectionState, Option<String>) 
     } else {
         MullvadConnectionState::Disconnected
     };
+
+    if conn_state == MullvadConnectionState::Blocked {
+        let reason = first_line
+            .split_once(':')
+            .map(|(_, rest)| rest.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        return (conn_state, reason);
+    }
 
     if !matches!(conn_state, MullvadConnectionState::Connected | MullvadConnectionState::Connecting)
     {
@@ -493,7 +572,7 @@ mod tests {
         );
         assert_eq!(
             parse_status_text("Blocked: Failure to configure tunnel"),
-            (MullvadConnectionState::Blocked, None)
+            (MullvadConnectionState::Blocked, Some("Failure to configure tunnel".to_string()))
         );
 
         let relay_list = "\
@@ -541,5 +620,27 @@ Tunnel options:
         assert_eq!(parse_quantum_get(tunnel_get_on), MullvadQuantumMode::On);
         assert_eq!(parse_quantum_get("Quantum resistance: off"), MullvadQuantumMode::Off);
         assert_eq!(parse_quantum_get("Quantum-resistant tunnel: auto"), MullvadQuantumMode::Auto);
+    }
+
+    #[test]
+    fn parse_status_text_preserves_blocked_reason() {
+        assert_eq!(
+            parse_status_text("Blocked: Failure to configure tunnel"),
+            (MullvadConnectionState::Blocked, Some("Failure to configure tunnel".to_string()))
+        );
+        assert_eq!(parse_status_text("Blocked:   "), (MullvadConnectionState::Blocked, None));
+        assert_eq!(parse_status_text("Blocked"), (MullvadConnectionState::Blocked, None));
+        assert_eq!(
+            parse_status_json(r#"{"state":"blocked","details":{"reason":"Firewall active"}}"#),
+            Some((MullvadConnectionState::Blocked, Some("Firewall active".to_string())))
+        );
+        assert_eq!(
+            parse_status_json(r#"{"state":{"error":{"reason":"Daemon error"}}}"#),
+            Some((MullvadConnectionState::Blocked, Some("Daemon error".to_string())))
+        );
+        assert!(is_binary_missing_err(
+            "failed to run mullvad: No such file or directory (os error 2)"
+        ));
+        assert!(!is_binary_missing_err("command timed out after 2s"));
     }
 }

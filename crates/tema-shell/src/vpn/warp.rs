@@ -58,7 +58,9 @@ pub fn parse_status_output(output: &str) -> (WarpConnectionState, Option<String>
     };
 
     let lower = text.to_ascii_lowercase();
-    let state = if lower.contains("disconnected") {
+    let state = if lower.contains("disconnecting") {
+        WarpConnectionState::Disconnecting
+    } else if lower.contains("disconnected") {
         WarpConnectionState::Disconnected
     } else if lower.contains("connecting") {
         WarpConnectionState::Connecting
@@ -134,10 +136,12 @@ pub fn fetch_state() -> WarpState {
         Ok((false, out, err)) => {
             state.state = WarpConnectionState::Error;
             state.last_error = Some(first_non_empty(&err, &out, "warp-cli status failed"));
+            return state;
         }
         Err(err) => {
             state.state = WarpConnectionState::Error;
             state.last_error = Some(err);
+            return state;
         }
     }
 
@@ -246,10 +250,27 @@ mod tests {
         assert_eq!(WarpConnectionState::Disconnected.label(), "Disconnected");
         assert_eq!(WarpConnectionState::Connecting.label(), "Connecting");
         assert_eq!(WarpConnectionState::Connected.label(), "Connected");
+        assert_eq!(WarpConnectionState::Disconnecting.label(), "Disconnecting");
         assert_eq!(WarpConnectionState::Error.label(), "Error");
 
         assert_eq!(WarpMode::Warp.cli_arg(), "warp");
         assert_eq!(WarpMode::Doh.cli_arg(), "doh");
         assert_eq!(WarpMode::WarpWithDoh.cli_arg(), "warp+doh");
+    }
+
+    #[test]
+    fn parse_status_output_distinguishes_disconnecting_from_connecting() {
+        assert_eq!(
+            parse_status_output("Status update: Disconnecting\n"),
+            (WarpConnectionState::Disconnecting, None)
+        );
+        assert_eq!(
+            parse_status_output("Status update: Disconnecting\nReason: User request\n"),
+            (WarpConnectionState::Disconnecting, Some("User request".to_string()))
+        );
+        assert_eq!(
+            parse_status_output("Status update: Connecting\n"),
+            (WarpConnectionState::Connecting, None)
+        );
     }
 }
