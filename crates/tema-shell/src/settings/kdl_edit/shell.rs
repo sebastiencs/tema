@@ -3,10 +3,10 @@ use std::{fs, io::ErrorKind, path::Path};
 use kdl::{KdlDocument, KdlEntry, KdlIdentifier, KdlNode, KdlNodeFormat, KdlValue};
 
 use crate::config::{
-    AnimationStyle, BarPosition, CriticalBatteryAction, GeoCoord, LauncherLayout, LidCloseAction,
-    LockScreenNotificationMode, NotificationAppMode, NotificationAppRule, NotificationMonitor,
-    NotificationPosition, NotificationSoundPreset, SwitcherAnimation, SwitcherStyle,
-    TemperatureUnit, ThemePreset, WallpaperMode, WindSpeedUnit,
+    AnimationStyle, BarPosition, BarWorkspacesPosition, CriticalBatteryAction, GeoCoord,
+    LauncherLayout, LidCloseAction, LockScreenNotificationMode, NotificationAppMode,
+    NotificationAppRule, NotificationMonitor, NotificationPosition, NotificationSoundPreset,
+    SwitcherAnimation, SwitcherStyle, TemperatureUnit, ThemePreset, WallpaperMode, WindSpeedUnit,
 };
 
 use super::{
@@ -23,6 +23,7 @@ pub struct ShellSettingsPatch {
     pub theme_preset: Option<ThemePreset>,
     pub wallpaper: Option<Option<WallpaperMode>>,
     pub bar_position: Option<BarPosition>,
+    pub bar_workspaces_position: Option<BarWorkspacesPosition>,
     pub bar_height: Option<u32>,
     pub bar_radius: Option<u32>,
     pub bar_clock_format: Option<String>,
@@ -366,6 +367,7 @@ fn shell_patch_has_upserts(patch: &ShellSettingsPatch) -> bool {
     patch.theme_preset.is_some()
         || matches!(patch.wallpaper, Some(Some(_)))
         || patch.bar_position.is_some()
+        || patch.bar_workspaces_position.is_some()
         || patch.bar_height.is_some()
         || patch.bar_radius.is_some()
         || patch.bar_clock_format.is_some()
@@ -427,22 +429,238 @@ fn build_default_pill_node(indent: &str, child_indent: &str) -> KdlNode {
     pill
 }
 
+fn ensure_node_terminated(node: &mut KdlNode) {
+    let has_children = node.children().is_some();
+    match node.format_mut() {
+        None => {
+            node.set_format(KdlNodeFormat {
+                terminator: "\n".into(),
+                before_children: if has_children { " ".into() } else { String::new() },
+                ..Default::default()
+            });
+        }
+        Some(fmt) => {
+            if fmt.terminator.trim() != ";" && !fmt.terminator.ends_with('\n') {
+                fmt.terminator.push('\n');
+            }
+        }
+    }
+}
+
 fn ensure_last_child_terminated(doc: &mut KdlDocument) {
     if let Some(last) = doc.nodes_mut().last_mut() {
-        let has_children = last.children().is_some();
-        match last.format_mut() {
-            None => {
-                last.set_format(KdlNodeFormat {
-                    terminator: "\n".into(),
-                    before_children: if has_children { " ".into() } else { String::new() },
-                    ..Default::default()
-                });
+        ensure_node_terminated(last);
+    }
+}
+
+fn ensure_section_children(section_node: &mut KdlNode) -> &mut KdlDocument {
+    if section_node.children().is_none() {
+        let mut fmt = section_node
+            .format()
+            .cloned()
+            .unwrap_or_else(|| KdlNodeFormat { terminator: "\n".into(), ..Default::default() });
+        if fmt.before_children.is_empty() {
+            fmt.before_children = " ".into();
+        }
+        section_node.set_format(fmt);
+    }
+    section_node.ensure_children()
+}
+
+fn extract_workspaces_from_doc(doc: &mut KdlDocument) -> Option<KdlNode> {
+    let mut preserved = None;
+    let mut i = 0;
+    let nodes = doc.nodes_mut();
+    while i < nodes.len() {
+        let key = normalize_shell_key(nodes[i].name().value());
+        if key == "workspaces" {
+            let removed = nodes.remove(i);
+            if preserved.is_none() {
+                preserved = Some(removed);
             }
-            Some(fmt) => {
-                if fmt.terminator.trim() != ";" && !fmt.terminator.ends_with('\n') {
-                    fmt.terminator.push('\n');
+            continue;
+        }
+        if key == "pill" {
+            if let Some(children) = nodes[i].children_mut() {
+                if let Some(found) = extract_workspaces_from_doc(children) {
+                    if preserved.is_none() {
+                        preserved = Some(found);
+                    }
                 }
             }
+        }
+        i += 1;
+    }
+    preserved
+}
+
+fn extract_workspaces_from_section(section_node: &mut KdlNode) -> Option<KdlNode> {
+    let mut preserved = None;
+    if let Some(children) = section_node.children_mut() {
+        preserved = extract_workspaces_from_doc(children);
+    }
+
+    section_node.entries_mut().retain(|e| {
+        !(e.name().is_none()
+            && e.value()
+                .as_string()
+                .is_some_and(|s| normalize_shell_key(s) == "workspaces"))
+    });
+
+    preserved
+}
+
+fn is_positional_tray(entry: &KdlEntry) -> bool {
+    entry.name().is_none()
+        && entry
+            .value()
+            .as_string()
+            .is_some_and(|s| normalize_shell_key(s) == "tray")
+}
+
+fn insert_workspaces_into_existing_section(
+    section: &mut KdlNode,
+    ws_node: KdlNode,
+    after_tray: bool,
+) {
+    let ws_is_plain = ws_node.entries().is_empty() && ws_node.children().is_none();
+    let has_positional = section.entries().iter().any(|e| e.name().is_none());
+
+    if section.children().is_none() && has_positional && ws_is_plain {
+        let insert_idx =
+            usize::from(after_tray && section.entries().first().is_some_and(is_positional_tray));
+        section
+            .entries_mut()
+            .insert(insert_idx, KdlEntry::new(KdlValue::String("workspaces".into())));
+        return;
+    }
+
+    let children = ensure_section_children(section);
+    let insert_idx = usize::from(
+        after_tray
+            && children
+                .nodes()
+                .first()
+                .is_some_and(|n| normalize_shell_key(n.name().value()) == "tray"),
+    );
+    if insert_idx > 0 {
+        ensure_node_terminated(&mut children.nodes_mut()[insert_idx - 1]);
+    }
+    children.nodes_mut().insert(insert_idx, ws_node);
+}
+
+fn apply_bar_workspaces_position(doc: &mut KdlDocument, pos: BarWorkspacesPosition, indent: &str) {
+    let section_indent = format!("{indent}    ");
+    let module_indent = format!("{indent}        ");
+
+    let mut preserved_ws: Option<KdlNode> = None;
+    for node in doc.nodes_mut() {
+        if normalize_shell_key(node.name().value()) != "bar" {
+            continue;
+        }
+        if let Some(bar_children) = node.children_mut() {
+            for child in bar_children.nodes_mut() {
+                if matches!(child.name().value(), "left" | "center" | "right") {
+                    if let Some(found) = extract_workspaces_from_section(child) {
+                        if preserved_ws.is_none() {
+                            preserved_ws = Some(found);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let bar_children = ensure_nested_block(doc, "bar", indent);
+    let has_left = bar_children
+        .nodes()
+        .iter()
+        .any(|n| n.name().value() == "left");
+    let has_center = bar_children
+        .nodes()
+        .iter()
+        .any(|n| n.name().value() == "center");
+
+    let ws_node = match preserved_ws {
+        Some(mut node) => {
+            let has_children = node.children().is_some();
+            match node.format_mut() {
+                None => {
+                    node.set_format(KdlNodeFormat {
+                        leading: module_indent.clone(),
+                        before_children: if has_children { " ".into() } else { String::new() },
+                        terminator: "\n".into(),
+                        ..Default::default()
+                    });
+                }
+                Some(fmt) => {
+                    fmt.leading = module_indent.clone();
+                    if !fmt.terminator.ends_with('\n') {
+                        fmt.terminator = "\n".into();
+                    }
+                    if has_children && fmt.before_children.is_empty() {
+                        fmt.before_children = " ".into();
+                    }
+                }
+            }
+            node
+        }
+        None => build_plain_node("workspaces", &module_indent),
+    };
+    let mut ws_node = Some(ws_node);
+
+    if !has_left {
+        let left_children = ensure_nested_block(bar_children, "left", &section_indent);
+        ensure_last_child_terminated(left_children);
+        left_children
+            .nodes_mut()
+            .push(build_plain_node("tray", &module_indent));
+        if pos == BarWorkspacesPosition::Left {
+            left_children
+                .nodes_mut()
+                .push(ws_node.take().expect("workspaces node"));
+        }
+        left_children
+            .nodes_mut()
+            .push(build_plain_node("title", &module_indent));
+    } else if pos == BarWorkspacesPosition::Left {
+        if let Some(left_node) = bar_children
+            .nodes_mut()
+            .iter_mut()
+            .rev()
+            .find(|n| n.name().value() == "left")
+        {
+            insert_workspaces_into_existing_section(
+                left_node,
+                ws_node.take().expect("workspaces node"),
+                true,
+            );
+        }
+    }
+
+    if !has_center {
+        let center_children = ensure_nested_block(bar_children, "center", &section_indent);
+        ensure_last_child_terminated(center_children);
+        if pos == BarWorkspacesPosition::Center {
+            center_children
+                .nodes_mut()
+                .push(ws_node.take().expect("workspaces node"));
+        }
+        center_children
+            .nodes_mut()
+            .push(build_plain_node("media", &module_indent));
+    } else if pos == BarWorkspacesPosition::Center {
+        if let Some(center_node) = bar_children
+            .nodes_mut()
+            .iter_mut()
+            .rev()
+            .find(|n| n.name().value() == "center")
+        {
+            insert_workspaces_into_existing_section(
+                center_node,
+                ws_node.take().expect("workspaces node"),
+                false,
+            );
         }
     }
 }
@@ -625,6 +843,10 @@ fn apply_shell_patch_to_doc(doc: &mut KdlDocument, patch: &ShellSettingsPatch, i
         if let Some(radius) = patch.bar_radius {
             upsert_property(node, "radius", KdlValue::Integer(i128::from(radius)));
         }
+    }
+
+    if let Some(pos) = patch.bar_workspaces_position {
+        apply_bar_workspaces_position(doc, pos, indent);
     }
 
     if let Some(fmt) = &patch.bar_clock_format {
@@ -1133,7 +1355,10 @@ pub fn edit_unified_shell_config_file(
 mod tests {
     use {
         super::*,
-        crate::config::{parse_kdl, parse_unified_kdl, CriticalBatteryAction, LidCloseAction},
+        crate::config::{
+            parse_kdl, parse_unified_kdl, BarConfig, BarModule, CriticalBatteryAction,
+            LidCloseAction,
+        },
     };
 
     #[test]
@@ -1330,5 +1555,206 @@ weather enabled=#false latitude=0.0 longitude=0.0 location-name="Old"
         assert_eq!(cleared_cfg.weather.location, None);
         assert_eq!(cleared_cfg.weather.location_name, None);
         assert!(cleared_cfg.weather.enabled);
+    }
+
+    #[test]
+    fn bar_workspaces_position_center_and_back_to_left_from_empty_config() {
+        // Standalone config: empty -> Center -> Left
+        let centered = apply_shell_patch_to_str(
+            "",
+            &ShellSettingsPatch {
+                bar_workspaces_position: Some(BarWorkspacesPosition::Center),
+                ..Default::default()
+            },
+        )
+        .expect("center from empty");
+        let parsed_center = parse_kdl(&centered).expect("parse centered");
+        assert_eq!(parsed_center.bar.workspaces_position(), BarWorkspacesPosition::Center);
+        assert_eq!(parsed_center.bar.left, vec![BarModule::Tray, BarModule::Title]);
+        assert_eq!(
+            parsed_center.bar.center,
+            vec![
+                BarModule::Workspaces {
+                    count: None,
+                    preview_enabled: true,
+                    preview_live: true,
+                    card_width: 248,
+                },
+                BarModule::Media,
+            ]
+        );
+        assert_eq!(parsed_center.bar.right, BarConfig::default().right);
+
+        let back_left = apply_shell_patch_to_str(
+            &centered,
+            &ShellSettingsPatch {
+                bar_workspaces_position: Some(BarWorkspacesPosition::Left),
+                ..Default::default()
+            },
+        )
+        .expect("back to left");
+        let parsed_left = parse_kdl(&back_left).expect("parse back to left");
+        assert_eq!(parsed_left.bar.workspaces_position(), BarWorkspacesPosition::Left);
+        assert_eq!(parsed_left.bar.left, BarConfig::default().left);
+        assert_eq!(parsed_left.bar.center, vec![BarModule::Media]);
+
+        // Unified config: creates shell -> bar -> left/center without touching compositor nodes.
+        let unified_src = "general {\n    outer-gap 4\n}\n";
+        let unified_centered = apply_unified_shell_patch_to_str(
+            unified_src,
+            &ShellSettingsPatch {
+                bar_workspaces_position: Some(BarWorkspacesPosition::Center),
+                ..Default::default()
+            },
+        )
+        .expect("unified center");
+        assert!(unified_centered.contains("outer-gap 4"));
+        let (unified_cfg, saw_shell) =
+            parse_unified_kdl(&unified_centered).expect("parse unified centered");
+        assert!(saw_shell);
+        assert_eq!(unified_cfg.bar.workspaces_position(), BarWorkspacesPosition::Center);
+        assert_eq!(unified_cfg.bar.left, vec![BarModule::Tray, BarModule::Title]);
+        assert_eq!(unified_cfg.bar.center.len(), 2);
+
+        let unified_left = apply_unified_shell_patch_to_str(
+            &unified_centered,
+            &ShellSettingsPatch {
+                bar_workspaces_position: Some(BarWorkspacesPosition::Left),
+                ..Default::default()
+            },
+        )
+        .expect("unified left");
+        let (unified_left_cfg, _) = parse_unified_kdl(&unified_left).expect("parse unified left");
+        assert_eq!(unified_left_cfg.bar.workspaces_position(), BarWorkspacesPosition::Left);
+        assert_eq!(unified_left_cfg.bar.left, BarConfig::default().left);
+        assert_eq!(unified_left_cfg.bar.center, vec![BarModule::Media]);
+    }
+
+    #[test]
+    fn bar_workspaces_position_preserves_custom_workspaces_properties_and_right_section() {
+        // Single-line `left { tray; workspaces count=5 }` + custom `center` and `right`.
+        let source = r#"bar position="top" {
+    left { tray; workspaces count=5 }
+    center
+    right {
+        clock format="%H:%M:%S"
+    }
+}
+"#;
+        let centered = apply_shell_patch_to_str(
+            source,
+            &ShellSettingsPatch {
+                bar_workspaces_position: Some(BarWorkspacesPosition::Center),
+                ..Default::default()
+            },
+        )
+        .expect("move custom workspaces to center");
+        assert!(!centered.contains("center{"), "expected space before center block: {centered}");
+        let parsed_center = parse_kdl(&centered).expect("parse centered custom");
+        assert_eq!(parsed_center.bar.position, BarPosition::Top);
+        assert_eq!(parsed_center.bar.workspaces_position(), BarWorkspacesPosition::Center);
+        assert_eq!(parsed_center.bar.left, vec![BarModule::Tray]);
+        assert_eq!(
+            parsed_center.bar.center,
+            vec![BarModule::Workspaces {
+                count: Some(5),
+                preview_enabled: true,
+                preview_live: true,
+                card_width: 248,
+            }]
+        );
+        assert_eq!(parsed_center.bar.right, vec![BarModule::Clock { format: "%H:%M:%S".into() }]);
+
+        // Move back to single-line `left { tray }`: preserves `count=5` and ensures `tray` is terminated.
+        let back_left = apply_shell_patch_to_str(
+            &centered,
+            &ShellSettingsPatch {
+                bar_workspaces_position: Some(BarWorkspacesPosition::Left),
+                ..Default::default()
+            },
+        )
+        .expect("move custom workspaces back to left");
+        let parsed_left = parse_kdl(&back_left).expect("parse left custom");
+        assert_eq!(parsed_left.bar.workspaces_position(), BarWorkspacesPosition::Left);
+        assert_eq!(
+            parsed_left.bar.left,
+            vec![
+                BarModule::Tray,
+                BarModule::Workspaces {
+                    count: Some(5),
+                    preview_enabled: true,
+                    preview_live: true,
+                    card_width: 248,
+                },
+            ]
+        );
+        assert!(parsed_left.bar.center.is_empty());
+
+        // Semicolon-terminated `workspaces count=7; tray` inside single-line `left` emits clean
+        // multi-line terminator when moved to `center`.
+        let semi_source = "bar {\n    left { workspaces count=7; tray }\n}\n";
+        let semi_centered = apply_shell_patch_to_str(
+            semi_source,
+            &ShellSettingsPatch {
+                bar_workspaces_position: Some(BarWorkspacesPosition::Center),
+                ..Default::default()
+            },
+        )
+        .expect("move semicolon workspaces");
+        assert!(
+            !semi_centered.contains("count=7;"),
+            "moved workspaces should not keep trailing semicolon: {semi_centered}"
+        );
+        let parsed_semi = parse_kdl(&semi_centered).expect("parse semi centered");
+        assert_eq!(parsed_semi.bar.workspaces_position(), BarWorkspacesPosition::Center);
+        assert!(matches!(
+            parsed_semi.bar.center.first(),
+            Some(BarModule::Workspaces { count: Some(7), .. })
+        ));
+    }
+
+    #[test]
+    fn bar_workspaces_position_handles_positional_shorthand_sections() {
+        let source = r#"bar {
+    left "tray" "workspaces" "title"
+    center "media"
+}
+"#;
+        let centered = apply_shell_patch_to_str(
+            source,
+            &ShellSettingsPatch {
+                bar_workspaces_position: Some(BarWorkspacesPosition::Center),
+                ..Default::default()
+            },
+        )
+        .expect("positional to center");
+        let parsed_center = parse_kdl(&centered).expect("parse positional center");
+        assert_eq!(parsed_center.bar.workspaces_position(), BarWorkspacesPosition::Center);
+        assert_eq!(parsed_center.bar.left, vec![BarModule::Tray, BarModule::Title]);
+        assert_eq!(
+            parsed_center.bar.center,
+            vec![
+                BarModule::Workspaces {
+                    count: None,
+                    preview_enabled: true,
+                    preview_live: true,
+                    card_width: 248,
+                },
+                BarModule::Media,
+            ]
+        );
+
+        let back_left = apply_shell_patch_to_str(
+            &centered,
+            &ShellSettingsPatch {
+                bar_workspaces_position: Some(BarWorkspacesPosition::Left),
+                ..Default::default()
+            },
+        )
+        .expect("positional back to left");
+        let parsed_left = parse_kdl(&back_left).expect("parse positional left");
+        assert_eq!(parsed_left.bar.workspaces_position(), BarWorkspacesPosition::Left);
+        assert_eq!(parsed_left.bar.left, BarConfig::default().left);
+        assert_eq!(parsed_left.bar.center, vec![BarModule::Media]);
     }
 }

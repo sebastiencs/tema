@@ -19,6 +19,14 @@ pub enum BarPosition {
     Bottom,
 }
 
+/// Horizontal bar section hosting the `workspaces` module.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BarWorkspacesPosition {
+    #[default]
+    Left,
+    Center,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ThemePreset {
     #[default]
@@ -139,6 +147,27 @@ impl Default for BarConfig {
             ],
         }
     }
+}
+
+impl BarConfig {
+    /// Returns [`BarWorkspacesPosition::Center`] when `BarModule::Workspaces` is present
+    /// anywhere in `self.center` (including inside a `BarModule::Pill`), otherwise
+    /// [`BarWorkspacesPosition::Left`].
+    pub fn workspaces_position(&self) -> BarWorkspacesPosition {
+        if modules_contain_workspaces(&self.center) {
+            BarWorkspacesPosition::Center
+        } else {
+            BarWorkspacesPosition::Left
+        }
+    }
+}
+
+fn modules_contain_workspaces(modules: &[BarModule]) -> bool {
+    modules.iter().any(|m| match m {
+        BarModule::Workspaces { .. } => true,
+        BarModule::Pill { children, .. } => modules_contain_workspaces(children),
+        _ => false,
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -5537,5 +5566,41 @@ mod tests {
             parse_kdl(r#"weather { wind-unit "knots" }"#),
             Err(ConfigError::InvalidValue { ref field, .. }) if field == "weather.wind_unit"
         ));
+    }
+
+    #[test]
+    fn bar_workspaces_position_detects_left_center_and_pill() {
+        assert_eq!(BarConfig::default().workspaces_position(), BarWorkspacesPosition::Left);
+
+        let default_ws = BarModule::Workspaces {
+            count: None,
+            preview_enabled: true,
+            preview_live: true,
+            card_width: 248,
+        };
+
+        let in_center = BarConfig {
+            left: vec![BarModule::Tray, BarModule::Title],
+            center: vec![default_ws.clone(), BarModule::Media],
+            ..BarConfig::default()
+        };
+        assert_eq!(in_center.workspaces_position(), BarWorkspacesPosition::Center);
+
+        let in_center_pill = BarConfig {
+            left: vec![BarModule::Tray, BarModule::Title],
+            center: vec![BarModule::Pill {
+                spacing: 8,
+                children: vec![default_ws, BarModule::Media],
+            }],
+            ..BarConfig::default()
+        };
+        assert_eq!(in_center_pill.workspaces_position(), BarWorkspacesPosition::Center);
+
+        let absent_from_both = BarConfig {
+            left: vec![BarModule::Tray, BarModule::Title],
+            center: vec![BarModule::Media],
+            ..BarConfig::default()
+        };
+        assert_eq!(absent_from_both.workspaces_position(), BarWorkspacesPosition::Left);
     }
 }
