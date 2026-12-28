@@ -42,6 +42,7 @@ const MIN_MENU_WIDTH_LOGICAL: u32 = 196;
 const MAX_MENU_WIDTH_LOGICAL: u32 = 360;
 const ICON_SENTINEL_BASE: u64 = u64::MAX - 10_000;
 const HEADER_ICON_SENTINEL: HitId = HitId(ICON_SENTINEL_BASE);
+const BODY_SENTINEL: HitId = HitId(ICON_SENTINEL_BASE - 9_999);
 
 /// Rendering mode for [`TrayMenuView`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -99,6 +100,8 @@ struct TrayMenuLayoutCacheKey {
     header: Option<TrayMenuHeader>,
     hovered: Option<i32>,
     active_submenu: Option<i32>,
+    max_height_logical: Option<u32>,
+    scroll_y_bits: u32,
     phys_w_bits: u32,
     phys_h_bits: u32,
     scale_bits: u32,
@@ -114,13 +117,27 @@ pub struct TrayMenuView {
     header: Option<TrayMenuHeader>,
     hovered: Option<i32>,
     active_submenu: Option<i32>,
+    max_height_logical: Option<u32>,
+    scroll_y: f32,
+    max_scroll: f32,
+    pending_scroll_to_selected: Option<i32>,
+    last_scale: f32,
     last_layout: LayoutOutput,
-    hit_actions: HashMap<HitId, TrayMenuAction>,
+    body_rect_phys: Option<RectF>,
+    body_layout: LayoutOutput,
+    body_hit_actions: HashMap<HitId, TrayMenuAction>,
     icon_slots: Vec<TrayMenuIconSlot>,
+    scrollbar_rect_phys: Option<RectF>,
     cache_key: Option<TrayMenuLayoutCacheKey>,
     base_layout: LayoutOutput,
-    base_hit_actions: HashMap<HitId, TrayMenuAction>,
-    base_icon_slots: Vec<TrayMenuIconSlot>,
+    base_card_rect_phys: RectF,
+    base_body_rect_phys: Option<RectF>,
+    base_body_layout: LayoutOutput,
+    base_body_hit_actions: HashMap<HitId, TrayMenuAction>,
+    base_row_rects_phys: HashMap<i32, RectF>,
+    base_header_icon_slot: Option<TrayMenuIconSlot>,
+    base_body_icon_slots: Vec<TrayMenuIconSlot>,
+    base_scrollbar_rect_phys: Option<RectF>,
     #[cfg(test)]
     layout_recompute_count: usize,
 }
@@ -146,13 +163,27 @@ impl TrayMenuView {
             header: None,
             hovered: None,
             active_submenu: None,
+            max_height_logical: None,
+            scroll_y: 0.0,
+            max_scroll: 0.0,
+            pending_scroll_to_selected: None,
+            last_scale: 1.0,
             last_layout: LayoutOutput::default(),
-            hit_actions: HashMap::new(),
+            body_rect_phys: None,
+            body_layout: LayoutOutput::default(),
+            body_hit_actions: HashMap::new(),
             icon_slots: Vec::new(),
+            scrollbar_rect_phys: None,
             cache_key: None,
             base_layout: LayoutOutput::default(),
-            base_hit_actions: HashMap::new(),
-            base_icon_slots: Vec::new(),
+            base_card_rect_phys: RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+            base_body_rect_phys: None,
+            base_body_layout: LayoutOutput::default(),
+            base_body_hit_actions: HashMap::new(),
+            base_row_rects_phys: HashMap::new(),
+            base_header_icon_slot: None,
+            base_body_icon_slots: Vec::new(),
+            base_scrollbar_rect_phys: None,
             #[cfg(test)]
             layout_recompute_count: 0,
         }
@@ -247,6 +278,115 @@ impl TrayMenuView {
         &self.icon_slots
     }
 
+    /// Set optional maximum logical card height (excluding shadow padding). Clamps `scroll_y`.
+    pub fn set_max_height(&mut self, max_height_logical: Option<u32>) -> bool {
+        if self.max_height_logical == max_height_logical {
+            return false;
+        }
+        self.max_height_logical = max_height_logical;
+        if max_height_logical.is_none() {
+            self.max_scroll = 0.0;
+        }
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
+        true
+    }
+
+    /// Scroll vertically by `delta_logical` (positive = scroll down), clamped to `0..=max_scroll`.
+    pub fn scroll_by(&mut self, delta_logical: f32) -> bool {
+        if !delta_logical.is_finite() || self.max_scroll <= 0.0 {
+            return false;
+        }
+        let next = (self.scroll_y + delta_logical).clamp(0.0, self.max_scroll);
+        if (next - self.scroll_y).abs() <= 0.01 {
+            return false;
+        }
+        self.scroll_y = next;
+        true
+    }
+
+    /// Whether the current menu content overflows its viewport and can scroll.
+    pub fn is_scrollable(&self) -> bool {
+        self.max_scroll > 0.0
+    }
+
+    /// Move keyboard/hover selection by `delta` (+1 down, -1 up), skipping separators and
+    /// disabled items, wrapping at ends, and queuing auto-scroll into view on next `layout`.
+    /// When nothing is currently selected (or the selected ID is no longer present),
+    /// `delta > 0` selects the first enabled item, `delta < 0` selects the last enabled item,
+    /// and `delta == 0` is a no-op.
+    pub fn move_selection(&mut self, items: &[MenuItem], delta: isize) -> Option<i32> {
+        let rows = collect_normalized_rows(items, self.mode);
+        let selectable: Vec<i32> = rows
+            .into_iter()
+            .filter(|r| !r.item.is_separator && r.item.enabled)
+            .map(|r| r.item.id)
+            .collect();
+
+        if delta == 0 {
+            return self.hovered.filter(|id| selectable.contains(id));
+        }
+        if selectable.is_empty() {
+            self.hovered = None;
+            self.pending_scroll_to_selected = None;
+            return None;
+        }
+
+        let len = selectable.len() as isize;
+        let next_idx = match self
+            .hovered
+            .and_then(|id| selectable.iter().position(|&x| x == id))
+        {
+            Some(cur_idx) => (cur_idx as isize + delta).rem_euclid(len) as usize,
+            None if delta > 0 => 0,
+            None => selectable.len() - 1,
+        };
+        let next_id = selectable[next_idx];
+        self.hovered = Some(next_id);
+        self.pending_scroll_to_selected = Some(next_id);
+        Some(next_id)
+    }
+
+    /// Currently highlighted item ID (from hover or keyboard navigation).
+    pub fn focused_item_id(&self) -> Option<i32> {
+        self.hovered
+    }
+
+    /// Visual card bounds in logical pixels (inside the surface, excluding shadow padding).
+    /// Used by `tema-shell` for `set_input_region`.
+    pub fn card_rect_logical(&self) -> RectF {
+        let s = self.last_scale.max(0.5);
+        RectF {
+            x: self.base_card_rect_phys.x / s,
+            y: self.base_card_rect_phys.y / s,
+            width: self.base_card_rect_phys.width / s,
+            height: self.base_card_rect_phys.height / s,
+        }
+    }
+
+    /// Logical rect of item `id` relative to the visual card's top-left corner (accounting for
+    /// `scroll_y`), or `None` if `id` is not laid out or currently scrolled out of view.
+    /// Used by `tema-shell` to anchor cascading flyout submenus.
+    pub fn row_rect_logical(&self, id: i32) -> Option<RectF> {
+        let s = self.last_scale.max(0.5);
+        let r = *self.base_row_rects_phys.get(&id)?;
+        let clip = self.base_body_rect_phys?;
+        if r.y + r.height <= clip.y || r.y >= clip.y + clip.height {
+            return None;
+        }
+        let card = self.base_card_rect_phys;
+        Some(RectF {
+            x: (r.x - card.x) / s,
+            y: (r.y - card.y) / s,
+            width: r.width / s,
+            height: r.height / s,
+        })
+    }
+
+    /// Access the most recently computed scrollable body [`LayoutOutput`].
+    pub fn body_layout(&self) -> &LayoutOutput {
+        &self.body_layout
+    }
+
     /// Compute logical popup `(width, height)` (including outer shadow padding) for `items`.
     pub fn preferred_size(items: &[MenuItem]) -> (u32, u32) {
         Self::preferred_size_with_options(items, TrayMenuMode::Flat, None, None)
@@ -333,24 +473,33 @@ impl TrayMenuView {
         text: &mut TextEngine,
     ) {
         let s = scale.max(0.5);
+        self.last_scale = s;
         let w = phys_w.max(1.0);
         let h = phys_h.max(1.0);
-        let key = TrayMenuLayoutCacheKey {
+        let mut key = TrayMenuLayoutCacheKey {
             theme: config.theme.clone(),
             items: items.to_vec(),
             mode: self.mode,
             header: self.header.clone(),
             hovered: self.hovered,
             active_submenu: self.active_submenu,
+            max_height_logical: self.max_height_logical,
+            scroll_y_bits: self.scroll_y.to_bits(),
             phys_w_bits: w.to_bits(),
             phys_h_bits: h.to_bits(),
             scale_bits: s.to_bits(),
             atlas_generation: text.atlas().generation(),
         };
 
-        if self.cache_key.as_ref() != Some(&key) {
-            self.base_hit_actions.clear();
-            self.base_icon_slots.clear();
+        if self.cache_key.as_ref() != Some(&key) || self.pending_scroll_to_selected.is_some() {
+            self.base_body_hit_actions.clear();
+            self.base_row_rects_phys.clear();
+            self.base_header_icon_slot = None;
+            self.base_body_icon_slots.clear();
+            self.base_body_rect_phys = None;
+            self.base_body_layout = LayoutOutput::default();
+            self.base_scrollbar_rect_phys = None;
+            self.max_scroll = 0.0;
 
             let shadow_pad = TRAY_MENU_SHADOW_PAD_LOGICAL as f32 * s;
             let pad = MENU_PAD_LOGICAL as f32 * s;
@@ -362,65 +511,35 @@ impl TrayMenuView {
             let has_leading_slot = rows_have_leading_slot(&rows);
             let content_w = (w - 2.0 * shadow_pad - 2.0 * (pad + border_w)).max(1.0);
 
-            let mut pending_icon_sentinels: Vec<(HitId, TrayMenuIconSource)> = Vec::new();
-            let mut children = Vec::with_capacity(rows.len().max(1) + 2);
+            let avail_card_h = (h - 2.0 * shadow_pad).max(1.0);
+            let card_h = match self.max_height_logical {
+                Some(max_h) => {
+                    let min_cap = (MENU_PAD_LOGICAL * 2 + ROW_HEIGHT_LOGICAL + 2) as f32 * s;
+                    avail_card_h.min((max_h as f32 * s).max(min_cap))
+                }
+                None => avail_card_h,
+            };
 
+            let mut header_icon_present = false;
+            let mut outer_children = Vec::with_capacity(3);
             if let Some(header) = self.header.as_ref() {
-                if header.has_icon {
-                    pending_icon_sentinels.push((HEADER_ICON_SENTINEL, TrayMenuIconSource::Header));
-                }
-                children.push(build_header_row(theme, header, content_w, s));
-                children.push(build_separator_row(theme, s, border_w));
+                header_icon_present = header.has_icon;
+                outer_children.push(build_header_row(theme, header, content_w, s));
+                outer_children.push(build_separator_row(theme, s, border_w));
             }
-
-            if rows.is_empty() {
-                children.push(build_empty_row(theme, s));
-            } else {
-                let mut next_hit_id = 1u64;
-                let mut sentinel_idx = 0u64;
-                for row in rows {
-                    if row.item.is_separator {
-                        children.push(build_separator_row(theme, s, border_w));
-                        continue;
-                    }
-
-                    let show_chevron =
-                        self.mode == TrayMenuMode::SingleLevel && row.item.is_submenu();
-                    let hit_id = if row.item.enabled {
-                        let id = HitId(next_hit_id);
-                        next_hit_id += 1;
-                        let action = if show_chevron {
-                            TrayMenuAction::OpenSubmenu(row.item.id)
-                        } else {
-                            TrayMenuAction::ClickItem(row.item.id)
-                        };
-                        self.base_hit_actions.insert(id, action);
-                        Some(id)
-                    } else {
-                        None
-                    };
-
-                    let is_highlighted = row.item.enabled
-                        && (self.hovered == Some(row.item.id)
-                            || self.active_submenu == Some(row.item.id));
-                    let chevron_active =
-                        row.item.enabled && self.active_submenu == Some(row.item.id);
-                    children.push(build_item_row(
-                        theme,
-                        row.item,
-                        row.depth,
-                        hit_id,
-                        is_highlighted,
-                        show_chevron,
-                        chevron_active,
-                        has_leading_slot,
-                        content_w,
-                        s,
-                        &mut sentinel_idx,
-                        &mut pending_icon_sentinels,
-                    ));
-                }
-            }
+            outer_children.push(UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    flex_grow: 1.0,
+                    flex_basis: Dimension::length(0.0),
+                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: Some(BODY_SENTINEL),
+                content: UiContent::Container(Vec::new()),
+            });
 
             let card = UiNode {
                 style: Style {
@@ -429,7 +548,7 @@ impl TrayMenuView {
                     box_sizing: BoxSizing::BorderBox,
                     size: Size {
                         width: Dimension::percent(1.0),
-                        height: Dimension::percent(1.0),
+                        height: Dimension::length(card_h),
                     },
                     padding: uniform_padding(pad),
                     border: uniform_padding(border_w),
@@ -449,7 +568,7 @@ impl TrayMenuView {
                     shadow_color: Rgba::new(0, 0, 0, 140),
                 }),
                 hit_id: None,
-                content: UiContent::Container(children),
+                content: UiContent::Container(outer_children),
             };
 
             let root = UiNode {
@@ -467,19 +586,191 @@ impl TrayMenuView {
             };
 
             let mut layout_out = compute_layout(&root, w, h, text);
-            let sentinel_map: HashMap<HitId, TrayMenuIconSource> =
-                pending_icon_sentinels.into_iter().collect();
+            self.base_card_rect_phys = layout_out
+                .draw_ops
+                .iter()
+                .find_map(|op| match op {
+                    crate::ui::layout::DrawOp::RoundedRect { rect, .. } => Some(*rect),
+                    _ => None,
+                })
+                .unwrap_or(RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 });
+
             layout_out.hit_rects.retain(|hr| {
-                if let Some(source) = sentinel_map.get(&hr.id) {
-                    self.base_icon_slots
-                        .push(TrayMenuIconSlot { rect: hr.rect, source: source.clone() });
+                if hr.id == HEADER_ICON_SENTINEL {
+                    if header_icon_present {
+                        self.base_header_icon_slot = Some(TrayMenuIconSlot {
+                            rect: hr.rect,
+                            source: TrayMenuIconSource::Header,
+                        });
+                    }
+                    false
+                } else if hr.id == BODY_SENTINEL {
+                    self.base_body_rect_phys = Some(hr.rect);
                     false
                 } else {
                     true
                 }
             });
-
             self.base_layout = layout_out;
+
+            if let Some(body_rect) = self.base_body_rect_phys {
+                let mut pending_icon_sentinels: Vec<(HitId, TrayMenuIconSource)> = Vec::new();
+                let mut body_children = Vec::with_capacity(rows.len().max(1));
+                let mut row_hit_ids: Vec<(i32, HitId)> = Vec::new();
+                let mut full_content_h = 0.0_f32;
+
+                if rows.is_empty() {
+                    body_children.push(build_empty_row(theme, s));
+                    full_content_h = ROW_HEIGHT_LOGICAL as f32 * s;
+                } else {
+                    let mut next_hit_id = 1u64;
+                    let mut sentinel_idx = 0u64;
+                    let row_count = rows.len();
+                    for row in rows {
+                        if row.item.is_separator {
+                            body_children.push(build_separator_row(theme, s, border_w));
+                            full_content_h += SEP_HEIGHT_LOGICAL as f32 * s;
+                            continue;
+                        }
+
+                        let show_chevron =
+                            self.mode == TrayMenuMode::SingleLevel && row.item.is_submenu();
+                        let hit_id = if row.item.enabled {
+                            let id = HitId(next_hit_id);
+                            next_hit_id += 1;
+                            let action = if show_chevron {
+                                TrayMenuAction::OpenSubmenu(row.item.id)
+                            } else {
+                                TrayMenuAction::ClickItem(row.item.id)
+                            };
+                            self.base_body_hit_actions.insert(id, action);
+                            row_hit_ids.push((row.item.id, id));
+                            Some(id)
+                        } else {
+                            None
+                        };
+
+                        let is_highlighted = row.item.enabled
+                            && (self.hovered == Some(row.item.id)
+                                || self.active_submenu == Some(row.item.id));
+                        let chevron_active =
+                            row.item.enabled && self.active_submenu == Some(row.item.id);
+                        body_children.push(build_item_row(
+                            theme,
+                            row.item,
+                            row.depth,
+                            hit_id,
+                            is_highlighted,
+                            show_chevron,
+                            chevron_active,
+                            has_leading_slot,
+                            content_w,
+                            s,
+                            &mut sentinel_idx,
+                            &mut pending_icon_sentinels,
+                        ));
+                        full_content_h += ROW_HEIGHT_LOGICAL as f32 * s;
+                    }
+                    full_content_h += row_count.saturating_sub(1) as f32 * gap;
+                }
+
+                let body_node = UiNode {
+                    style: Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        box_sizing: BoxSizing::BorderBox,
+                        size: Size {
+                            width: Dimension::length(body_rect.width.max(1.0)),
+                            height: Dimension::length(full_content_h.max(1.0)),
+                        },
+                        gap: Size {
+                            width: LengthPercentage::ZERO,
+                            height: LengthPercentage::length(gap),
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Container(body_children),
+                };
+
+                let mut body_out = compute_layout(
+                    &body_node,
+                    body_rect.width.max(1.0),
+                    full_content_h.max(1.0),
+                    text,
+                );
+
+                self.max_scroll = ((full_content_h - body_rect.height) / s).max(0.0);
+                self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
+
+                if let Some(target_id) = self.pending_scroll_to_selected.take() {
+                    if self.max_scroll > 0.0 {
+                        if let Some(&(_, hit_id)) =
+                            row_hit_ids.iter().find(|&&(id, _)| id == target_id)
+                        {
+                            if let Some(hr) = body_out.hit_rects.iter().find(|hr| hr.id == hit_id) {
+                                let row_top = hr.rect.y / s;
+                                let row_bottom = (hr.rect.y + hr.rect.height) / s;
+                                let view_h = body_rect.height / s;
+                                if row_top < self.scroll_y {
+                                    self.scroll_y = row_top;
+                                } else if row_bottom > self.scroll_y + view_h {
+                                    self.scroll_y = row_bottom - view_h;
+                                }
+                                self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
+                            }
+                        }
+                    }
+                }
+                key.scroll_y_bits = self.scroll_y.to_bits();
+
+                body_out.apply_motion_transform(
+                    0.0,
+                    0.0,
+                    body_rect.x,
+                    body_rect.y - self.scroll_y * s,
+                    1.0,
+                    1.0,
+                );
+
+                let sentinel_map: HashMap<HitId, TrayMenuIconSource> =
+                    pending_icon_sentinels.into_iter().collect();
+                body_out.hit_rects.retain(|hr| {
+                    if let Some(source) = sentinel_map.get(&hr.id) {
+                        self.base_body_icon_slots
+                            .push(TrayMenuIconSlot { rect: hr.rect, source: source.clone() });
+                        false
+                    } else {
+                        true
+                    }
+                });
+
+                for hr in &body_out.hit_rects {
+                    if let Some(action) = self.base_body_hit_actions.get(&hr.id) {
+                        self.base_row_rects_phys.insert(action.item_id(), hr.rect);
+                    }
+                }
+
+                self.base_body_layout = body_out;
+
+                if self.max_scroll > 0.0 && full_content_h > 0.0 {
+                    let sb_pad = 3.0 * s;
+                    let track_h = (body_rect.height - 2.0 * sb_pad).max(8.0 * s);
+                    let visible_frac = (body_rect.height / full_content_h).clamp(0.0, 1.0);
+                    let thumb_h = (track_h * visible_frac).clamp((18.0 * s).min(track_h), track_h);
+                    let scroll_frac = (self.scroll_y / self.max_scroll).clamp(0.0, 1.0);
+                    let thumb_y = body_rect.y + sb_pad + (track_h - thumb_h) * scroll_frac;
+                    let thumb_w = 3.0 * s;
+                    let thumb_x = body_rect.x + body_rect.width - thumb_w - 1.5 * s;
+                    self.base_scrollbar_rect_phys =
+                        Some(RectF { x: thumb_x, y: thumb_y, width: thumb_w, height: thumb_h });
+                }
+            } else {
+                self.pending_scroll_to_selected = None;
+                key.scroll_y_bits = self.scroll_y.to_bits();
+            }
+
             self.cache_key = Some(key);
             #[cfg(test)]
             {
@@ -488,8 +779,13 @@ impl TrayMenuView {
         }
 
         self.last_layout = self.base_layout.clone();
-        self.hit_actions = self.base_hit_actions.clone();
-        self.icon_slots = self.base_icon_slots.clone();
+        self.body_rect_phys = self.base_body_rect_phys;
+        self.body_layout = self.base_body_layout.clone();
+        self.body_hit_actions = self.base_body_hit_actions.clone();
+        self.scrollbar_rect_phys = self.base_scrollbar_rect_phys;
+
+        let mut header_slot = self.base_header_icon_slot.clone();
+        let mut body_slots = self.base_body_icon_slots.clone();
 
         let p = self.open_anim.value();
         if (p - 1.0).abs() > 1e-4 {
@@ -499,21 +795,43 @@ impl TrayMenuView {
             };
             let offset_y = dir * 12.0 * s * (1.0 - p);
             let anim_scale = (0.95 + 0.05 * p).max(0.0);
-            self.last_layout.apply_motion_transform(
-                w,
-                h,
-                0.0,
-                offset_y,
-                anim_scale,
-                p.clamp(0.0, 1.0),
-            );
+            let opacity = p.clamp(0.0, 1.0);
             let cx = w * 0.5;
             let cy = h * 0.5;
-            for slot in &mut self.icon_slots {
-                slot.rect.x = cx + (slot.rect.x - cx) * anim_scale;
-                slot.rect.y = cy + (slot.rect.y - cy) * anim_scale + offset_y;
-                slot.rect.width *= anim_scale;
-                slot.rect.height *= anim_scale;
+            let transform_rect = |r: &mut RectF| {
+                r.x = cx + (r.x - cx) * anim_scale;
+                r.y = cy + (r.y - cy) * anim_scale + offset_y;
+                r.width *= anim_scale;
+                r.height *= anim_scale;
+            };
+
+            self.last_layout
+                .apply_motion_transform(w, h, 0.0, offset_y, anim_scale, opacity);
+            self.body_layout
+                .apply_motion_transform(w, h, 0.0, offset_y, anim_scale, opacity);
+            if let Some(rect) = &mut self.body_rect_phys {
+                transform_rect(rect);
+            }
+            if let Some(sb) = &mut self.scrollbar_rect_phys {
+                transform_rect(sb);
+            }
+            if let Some(slot) = &mut header_slot {
+                transform_rect(&mut slot.rect);
+            }
+            for slot in &mut body_slots {
+                transform_rect(&mut slot.rect);
+            }
+        }
+
+        self.icon_slots.clear();
+        if let Some(slot) = header_slot {
+            self.icon_slots.push(slot);
+        }
+        if let Some(clip) = self.body_rect_phys {
+            for slot in body_slots {
+                if slot.rect.y + slot.rect.height > clip.y && slot.rect.y < clip.y + clip.height {
+                    self.icon_slots.push(slot);
+                }
             }
         }
     }
@@ -532,12 +850,36 @@ impl TrayMenuView {
     ) {
         self.layout(config, items, phys_w, phys_h, scale, text);
         self.last_layout.paint(renderer, text);
+        if let Some(clip) = self.body_rect_phys {
+            renderer.set_clip(Some(clip));
+            self.body_layout.paint(renderer, text);
+            if let Some(sb) = self.scrollbar_rect_phys {
+                renderer.draw_rounded_rect(
+                    sb,
+                    rounded_style(
+                        fade_rgba(config.theme.muted, 0.35 * self.open_progress()),
+                        1.5 * scale.max(0.5),
+                        0.0,
+                        Rgba::new(0, 0, 0, 0),
+                    ),
+                );
+            }
+            renderer.set_clip(None);
+        }
     }
 
     /// Hit-test enabled menu items at physical coordinates `(phys_x, phys_y)`.
     pub fn hit_test(&self, phys_x: f32, phys_y: f32) -> Option<TrayMenuAction> {
-        let id = self.last_layout.hit_test(phys_x, phys_y)?;
-        self.hit_actions.get(&id).copied()
+        let clip = self.body_rect_phys?;
+        let inside = phys_x >= clip.x
+            && phys_x < clip.x + clip.width
+            && phys_y >= clip.y
+            && phys_y < clip.y + clip.height;
+        if !inside {
+            return None;
+        }
+        let id = self.body_layout.hit_test(phys_x, phys_y)?;
+        self.body_hit_actions.get(&id).copied()
     }
 
     /// Access the most recently computed [`LayoutOutput`].
@@ -1225,10 +1567,10 @@ mod tests {
         view.layout(&config, &items, w as f32, h as f32, 1.0, &mut text);
 
         // Hidden item + hidden child are skipped; disabled item has no HitId -> 3 clickable items (1, 2, 7).
-        assert_eq!(view.last_layout().hit_rects.len(), 3);
+        assert_eq!(view.body_layout().hit_rects.len(), 3);
 
         let texts: Vec<(f32, f32, Rgba)> = view
-            .last_layout()
+            .body_layout()
             .draw_ops
             .iter()
             .filter_map(|op| match op {
@@ -1254,7 +1596,7 @@ mod tests {
         assert_eq!(label_texts[3].2, Rgba::new(255, 165, 170, 255));
 
         let rounded: Vec<_> = view
-            .last_layout()
+            .body_layout()
             .draw_ops
             .iter()
             .filter_map(|op| match op {
@@ -1301,7 +1643,7 @@ mod tests {
         assert!(view.set_hovered(Some(1)));
         view.layout(&config, &items, w as f32, h as f32, 1.0, &mut text);
         let accent_hover = fade_rgba(config.theme.accent, 0.16);
-        assert!(view.last_layout().draw_ops.iter().any(|op| {
+        assert!(view.body_layout().draw_ops.iter().any(|op| {
             matches!(op, DrawOp::RoundedRect { style, .. } if style.fill == accent_hover && style.border_width == 0.0)
         }));
     }
@@ -1448,7 +1790,7 @@ mod tests {
 
         let sep_color = fade_rgba(config.theme.muted, 0.22);
         let sep_ops = view
-            .last_layout()
+            .body_layout()
             .draw_ops
             .iter()
             .filter(|op| matches!(op, DrawOp::RoundedRect { style, .. } if style.fill == sep_color))
@@ -1490,10 +1832,11 @@ mod tests {
         assert!(view.set_active_submenu(Some(3)));
         view.layout(&config, &items, w as f32, h as f32, 1.0, &mut text);
 
-        // Sentinels were stripped from hit_rects: only the 4 item rows remain.
-        assert_eq!(view.last_layout().hit_rects.len(), 4);
+        // Sentinels were stripped from both outer and body hit_rects: only the 4 item rows remain in body.
+        assert!(view.last_layout().hit_rects.is_empty());
+        assert_eq!(view.body_layout().hit_rects.len(), 4);
         assert!(view
-            .last_layout()
+            .body_layout()
             .hit_rects
             .iter()
             .all(|hr| hr.id.0 < ICON_SENTINEL_BASE - 10));
@@ -1524,7 +1867,7 @@ mod tests {
         );
 
         // Submenu row emits OpenSubmenu(3) on hit_test and highlights active chevron with theme.accent.
-        let submenu_rect = view.last_layout().hit_rects[2].rect;
+        let submenu_rect = view.body_layout().hit_rects[2].rect;
         assert_eq!(
             view.hit_test(
                 submenu_rect.x + submenu_rect.width * 0.5,
@@ -1533,14 +1876,14 @@ mod tests {
             Some(TrayMenuAction::OpenSubmenu(3))
         );
         assert!(view
-            .last_layout()
+            .body_layout()
             .draw_ops
             .iter()
             .any(|op| matches!(op, DrawOp::Text { color, .. } if *color == config.theme.accent)));
 
         // Item label X coordinates align across icon row (1) and plain spacer row (4).
         let text_xs: Vec<f32> = view
-            .last_layout()
+            .body_layout()
             .draw_ops
             .iter()
             .filter_map(|op| match op {
@@ -1548,11 +1891,189 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // text_xs = [header title, Status, Preferences, More Options, About]
-        assert_eq!(text_xs.len(), 5);
-        assert!((text_xs[1] - text_xs[4]).abs() < 0.01);
+        // text_xs = [Status, Preferences, More Options, About]
+        assert_eq!(text_xs.len(), 4);
+        assert!((text_xs[0] - text_xs[3]).abs() < 0.01);
 
         assert_eq!(TrayMenuAction::ClickItem(7).item_id(), 7);
         assert_eq!(TrayMenuAction::OpenSubmenu(42).item_id(), 42);
+    }
+
+    #[test]
+    fn tray_menu_scroll_clamps_height_and_clips_hit_tests() {
+        let items: Vec<MenuItem> = (1..=30)
+            .map(|id| {
+                let mut item = make_item(id, &format!("Item {id}"));
+                if id == 1 || id == 30 {
+                    item.icon_name = Some("emblem-default".to_string());
+                }
+                item
+            })
+            .collect();
+
+        let config = ShellConfig::default();
+        let (w, h) =
+            TrayMenuView::preferred_size_with_options(&items, TrayMenuMode::Flat, None, Some(220));
+        assert_eq!(h, 220 + 2 * TRAY_MENU_SHADOW_PAD_LOGICAL);
+
+        let mut text = TextEngine::new();
+        let mut view = TrayMenuView::new();
+        assert!(view.set_max_height(Some(220)));
+        assert!(!view.set_max_height(Some(220)));
+        view.layout(&config, &items, w as f32, h as f32, 1.0, &mut text);
+
+        assert!(view.is_scrollable());
+        assert!(view.scrollbar_rect_phys.is_some());
+        assert!(!view.scroll_by(f32::NAN));
+        assert!(!view.scroll_by(-10.0));
+        // Only the first item's icon is inside the initial viewport; item 30's icon is clipped out.
+        assert_eq!(view.icon_slots().len(), 1);
+
+        let first_rect = view.body_layout().hit_rects[0].rect;
+        let last_rect = view.body_layout().hit_rects[29].rect;
+        assert_eq!(
+            view.hit_test(first_rect.x + first_rect.width * 0.5, first_rect.y + 4.0),
+            Some(TrayMenuAction::ClickItem(1))
+        );
+        // Out-of-viewport item 30 and outside-body shadow pad must not hit-test.
+        assert_eq!(view.hit_test(last_rect.x + last_rect.width * 0.5, last_rect.y + 4.0), None);
+        assert_eq!(view.hit_test(w as f32 * 0.5, 2.0), None);
+
+        // Scroll to the bottom and re-layout.
+        assert!(view.scroll_by(10_000.0));
+        assert!(!view.scroll_by(10.0));
+        view.layout(&config, &items, w as f32, h as f32, 1.0, &mut text);
+
+        let first_after = view.body_layout().hit_rects[0].rect;
+        let last_after = view.body_layout().hit_rects[29].rect;
+        assert_eq!(
+            view.hit_test(first_after.x + first_after.width * 0.5, first_after.y + 4.0),
+            None
+        );
+        assert_eq!(
+            view.hit_test(last_after.x + last_after.width * 0.5, last_after.y + 4.0),
+            Some(TrayMenuAction::ClickItem(30))
+        );
+        // Now item 30's icon is in view and item 1's icon is clipped out.
+        assert_eq!(view.icon_slots().len(), 1);
+
+        // Clearing max_height resets scroll state on layout.
+        assert!(view.set_max_height(None));
+        let (full_w, full_h) = TrayMenuView::preferred_size(&items);
+        view.layout(&config, &items, full_w as f32, full_h as f32, 1.0, &mut text);
+        assert!(!view.is_scrollable());
+        assert_eq!(view.icon_slots().len(), 2);
+    }
+
+    #[test]
+    fn tray_menu_move_selection_skips_disabled_and_separators_and_wraps() {
+        let mut disabled = make_item(2, "Disabled");
+        disabled.enabled = false;
+        let mut hidden = make_item(4, "Hidden");
+        hidden.visible = false;
+        let mut disabled_tail = make_item(6, "Disabled Tail");
+        disabled_tail.enabled = false;
+
+        let items = vec![
+            make_separator(10),
+            make_item(1, "First"),
+            disabled,
+            make_separator(11),
+            make_item(3, "Middle"),
+            hidden,
+            make_item(5, "Last"),
+            disabled_tail,
+            make_separator(12),
+        ];
+
+        let mut view = TrayMenuView::new();
+        assert_eq!(view.move_selection(&items, 0), None);
+        assert_eq!(view.focused_item_id(), None);
+
+        // From None: delta < 0 selects last enabled, delta > 0 selects first enabled.
+        assert_eq!(view.move_selection(&items, -1), Some(5));
+        assert_eq!(view.focused_item_id(), Some(5));
+        assert_eq!(view.move_selection(&items, 0), Some(5));
+
+        let mut fresh = TrayMenuView::new();
+        assert_eq!(fresh.move_selection(&items, 1), Some(1));
+        assert_eq!(fresh.focused_item_id(), Some(1));
+        assert_eq!(fresh.move_selection(&items, 1), Some(3));
+        assert_eq!(fresh.move_selection(&items, 1), Some(5));
+        // Wrap forward from last enabled -> first enabled.
+        assert_eq!(fresh.move_selection(&items, 1), Some(1));
+        // Wrap backward from first enabled -> last enabled.
+        assert_eq!(fresh.move_selection(&items, -1), Some(5));
+        assert_eq!(fresh.move_selection(&items, -1), Some(3));
+
+        // Auto-scroll into view when overflowing.
+        let long_items: Vec<MenuItem> = (1..=20)
+            .map(|id| make_item(id, &format!("Row {id}")))
+            .collect();
+        let config = ShellConfig::default();
+        let (w, h) = TrayMenuView::preferred_size_with_options(
+            &long_items,
+            TrayMenuMode::Flat,
+            None,
+            Some(180),
+        );
+        let mut text = TextEngine::new();
+        let mut scroll_view = TrayMenuView::new();
+        scroll_view.set_max_height(Some(180));
+        scroll_view.layout(&config, &long_items, w as f32, h as f32, 1.0, &mut text);
+        assert!(scroll_view.row_rect_logical(20).is_none());
+
+        assert_eq!(scroll_view.move_selection(&long_items, -1), Some(20));
+        scroll_view.layout(&config, &long_items, w as f32, h as f32, 1.0, &mut text);
+        assert!(scroll_view.scroll_y > 0.0);
+        assert!(scroll_view.row_rect_logical(20).is_some());
+        assert!(scroll_view.row_rect_logical(1).is_none());
+
+        assert_eq!(scroll_view.move_selection(&long_items, 1), Some(1));
+        scroll_view.layout(&config, &long_items, w as f32, h as f32, 1.0, &mut text);
+        assert_eq!(scroll_view.scroll_y, 0.0);
+        assert!(scroll_view.row_rect_logical(1).is_some());
+    }
+
+    #[test]
+    fn tray_menu_reports_card_rect_and_row_rect_logical() {
+        let items: Vec<MenuItem> = (1..=15)
+            .map(|id| make_item(id, &format!("Entry {id}")))
+            .collect();
+        let config = ShellConfig::default();
+        let (w, h) =
+            TrayMenuView::preferred_size_with_options(&items, TrayMenuMode::Flat, None, Some(200));
+        let scale = 2.0_f32;
+        let mut text = TextEngine::new();
+        let mut view = TrayMenuView::new();
+        view.set_max_height(Some(200));
+
+        // Even mid-animation (p == 0.0), card_rect_logical and row_rect_logical report resting bounds.
+        let t0 = Instant::now();
+        view.set_open(true, AnimationStyle::Smooth, t0);
+        view.layout(&config, &items, w as f32 * scale, h as f32 * scale, scale, &mut text);
+
+        let card = view.card_rect_logical();
+        assert!((card.x - TRAY_MENU_SHADOW_PAD_LOGICAL as f32).abs() < 0.01);
+        assert!((card.y - TRAY_MENU_SHADOW_PAD_LOGICAL as f32).abs() < 0.01);
+        assert!((card.width - (w - 2 * TRAY_MENU_SHADOW_PAD_LOGICAL) as f32).abs() < 0.01);
+        assert!((card.height - 200.0).abs() < 0.01);
+
+        let row1 = view.row_rect_logical(1).expect("row 1 visible");
+        let row2 = view.row_rect_logical(2).expect("row 2 visible");
+        assert!((row1.x - (MENU_PAD_LOGICAL as f32 + 1.0)).abs() < 0.01);
+        assert!((row1.y - (MENU_PAD_LOGICAL as f32 + 1.0)).abs() < 0.01);
+        assert!(
+            (row2.y - (row1.y + ROW_HEIGHT_LOGICAL as f32 + ROW_GAP_LOGICAL as f32)).abs() < 0.01
+        );
+        assert!(view.row_rect_logical(15).is_none());
+
+        assert!(view.scroll_by(40.0));
+        view.layout(&config, &items, w as f32 * scale, h as f32 * scale, scale, &mut text);
+        let row2_scrolled = view
+            .row_rect_logical(2)
+            .expect("row 2 still visible after 40px scroll");
+        assert!((row2_scrolled.y - (row2.y - 40.0)).abs() < 0.01);
+        assert!(view.row_rect_logical(1).is_none());
     }
 }
