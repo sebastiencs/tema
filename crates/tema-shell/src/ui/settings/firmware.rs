@@ -13,8 +13,8 @@ use crate::{
 
 use super::{
     widgets::{
-        card_row, grouped_card, growing_column, pill_button, rounded_style, section_header_row,
-        setting_header, status_pill, text_node, uniform_padding, zero_rgba,
+        card_row, ghost_button, grouped_card, growing_column, pill_button, rounded_style,
+        section_header_row, setting_header, status_pill, text_node, uniform_padding, zero_rgba,
     },
     HoverTarget, SettingsAction,
 };
@@ -387,16 +387,32 @@ pub(super) fn build_firmware_page(
         return vec![section];
     }
 
-    let subtitle = if !fw.initialized {
-        "Checking fwupd service…"
+    let (header_action, subtitle) = if !fw.initialized {
+        (None, "Checking fwupd service…")
     } else {
-        "fwupd service is not available on this system."
+        let retry_btn = ghost_button(
+            theme,
+            "Retry",
+            false,
+            (!fw.busy).then_some(SettingsAction::RefreshFirmware),
+            hovered,
+            s,
+            next_hit_id,
+            hits,
+        );
+        (Some(retry_btn), "fwupd service is not available on this system.")
     };
+    let mut info_col = vec![setting_header(theme, "Firmware Updates", Some(subtitle), s)];
+    if fw.initialized {
+        if let Some(err) = fw.last_error.as_deref().filter(|e| !e.trim().is_empty()) {
+            info_col.push(text_node(err, theme, 11.5 * s, false, theme.danger));
+        }
+    }
     vec![
-        section_header_row(theme, "Firmware Updates", None, s),
+        section_header_row(theme, "Firmware Updates", header_action, s),
         grouped_card(
             theme,
-            vec![card_row(vec![setting_header(theme, "Firmware Updates", Some(subtitle), s)], s)],
+            vec![card_row(vec![growing_column(info_col, 4.0 * s)], s)],
             s,
             border_w,
         ),
@@ -534,7 +550,79 @@ mod tests {
         assert!(unavailable_texts
             .iter()
             .any(|t| t == "fwupd service is not available on this system."));
-        assert!(unavailable_hits.is_empty());
+        assert!(unavailable_texts.iter().any(|t| t == "Retry"));
+        assert!(unavailable_hits
+            .values()
+            .any(|a| *a == SettingsAction::RefreshFirmware));
+
+        // While busy after initialization, Retry button stays visible without an interactive hit.
+        unavailable_dbus.firmware.busy = true;
+        let mut busy_unavailable_hits = HashMap::new();
+        let _ = pages::build_page_content(
+            SettingsPage::Firmware,
+            &config,
+            &compositor,
+            &unavailable_dbus,
+            &audio,
+            &about,
+            &desktop,
+            None,
+            1.0,
+            1.0,
+            &mut busy_unavailable_hits,
+        );
+        assert!(busy_unavailable_hits.is_empty());
+    }
+
+    #[test]
+    fn firmware_unavailable_page_renders_retry_button() {
+        let theme = ThemeConfig::default();
+        let fw_idle = FirmwareState {
+            initialized: true,
+            available: false,
+            busy: false,
+            last_error: Some("fwupd GetDevices failed: ServiceUnknown".to_string()),
+            ..Default::default()
+        };
+        let mut hits = HashMap::new();
+        let mut next_hit_id = 1000;
+        let nodes =
+            build_firmware_page(&fw_idle, 0, &theme, None, 1.0, 1.0, &mut next_hit_id, &mut hits);
+        let mut texts = Vec::new();
+        for node in &nodes {
+            collect_texts(node, &mut texts);
+        }
+        assert!(texts.iter().any(|t| t == "Retry"));
+        assert!(texts
+            .iter()
+            .any(|t| t == "fwupd GetDevices failed: ServiceUnknown"));
+        assert!(hits.values().any(|a| *a == SettingsAction::RefreshFirmware));
+
+        let fw_busy = FirmwareState {
+            initialized: true,
+            available: false,
+            busy: true,
+            last_error: None,
+            ..Default::default()
+        };
+        let mut busy_hits = HashMap::new();
+        let mut next_busy_id = 1000;
+        let busy_nodes = build_firmware_page(
+            &fw_busy,
+            0,
+            &theme,
+            None,
+            1.0,
+            1.0,
+            &mut next_busy_id,
+            &mut busy_hits,
+        );
+        let mut busy_texts = Vec::new();
+        for node in &busy_nodes {
+            collect_texts(node, &mut busy_texts);
+        }
+        assert!(busy_texts.iter().any(|t| t == "Retry"));
+        assert!(busy_hits.is_empty());
     }
 
     #[test]

@@ -83,8 +83,27 @@ impl FprintSettingsActor {
         next_opt(&mut self.enroll_stream).await
     }
 
-    pub(super) fn clear_enroll_stream(&mut self) {
-        self.enroll_stream = None;
+    pub(super) async fn handle_enroll_stream_closed(
+        &mut self,
+        conn: Option<&Connection>,
+        snapshot: &Arc<Mutex<DbusSnapshot>>,
+        wakeup_fd: Option<&OwnedFd>,
+    ) {
+        let finger = self.enrolling_finger.clone();
+        self.release_if_claimed(conn).await;
+        if let Some(finger) = finger {
+            update_snapshot(snapshot, wakeup_fd, |snap| {
+                let prev = snap.fingerprint.clone();
+                if matches!(snap.fingerprint.enroll, FingerprintEnrollPhase::Enrolling { .. }) {
+                    snap.fingerprint.enroll = FingerprintEnrollPhase::Failed {
+                        finger,
+                        message: "Fingerprint enrollment connection interrupted".to_string(),
+                    };
+                }
+                snap.fingerprint.busy = false;
+                snap.fingerprint != prev
+            });
+        }
     }
 
     pub(super) async fn shutdown(&mut self, conn: Option<&Connection>) {
@@ -155,6 +174,7 @@ impl FprintSettingsActor {
         set_busy(snapshot, wakeup_fd, true);
 
         let Ok(device_path) = get_default_device(conn).await else {
+            self.release_if_claimed(Some(conn)).await;
             update_snapshot(snapshot, wakeup_fd, |snap| {
                 let prev = snap.fingerprint.clone();
                 snap.fingerprint.probed = true;
@@ -162,6 +182,7 @@ impl FprintSettingsActor {
                 snap.fingerprint.scan_type.clear();
                 snap.fingerprint.num_enroll_stages = 0;
                 snap.fingerprint.enrolled_fingers.clear();
+                snap.fingerprint.enroll = FingerprintEnrollPhase::Idle;
                 snap.fingerprint.busy = false;
                 snap.fingerprint.error = None;
                 snap.fingerprint != prev
@@ -306,7 +327,6 @@ impl FprintSettingsActor {
                 update_snapshot(snapshot, wakeup_fd, |snap| {
                     let prev = snap.fingerprint.clone();
                     snap.fingerprint.probed = true;
-                    snap.fingerprint.available = false;
                     snap.fingerprint.busy = false;
                     snap.fingerprint.error = Some(format_dbus_error(&err));
                     snap.fingerprint != prev
@@ -359,13 +379,7 @@ impl FprintSettingsActor {
             match delete_res {
                 Ok(()) => {
                     snap.fingerprint.error = None;
-                    if matches!(
-                        snap.fingerprint.enroll,
-                        FingerprintEnrollPhase::Enrolling { .. }
-                            | FingerprintEnrollPhase::Completed { .. }
-                    ) {
-                        snap.fingerprint.enroll = FingerprintEnrollPhase::Idle;
-                    }
+                    snap.fingerprint.enroll = FingerprintEnrollPhase::Idle;
                 }
                 Err(err) => {
                     snap.fingerprint.error = Some(format_dbus_error(&err));
@@ -385,16 +399,24 @@ impl FprintSettingsActor {
         let Some(finger) = self.enrolling_finger.clone() else {
             return;
         };
-        let Ok((result, _done)) = msg.body().deserialize::<(String, bool)>() else {
+        let Ok((result, done)) = msg.body().deserialize::<(String, bool)>() else {
             return;
         };
 
         let signal = parse_enroll_status(&result);
         match signal {
+            EnrollSignal::StagePassed | EnrollSignal::Retry(_) if done => {
+                self.release_if_claimed(Some(conn)).await;
+                update_snapshot(snapshot, wakeup_fd, |snap| {
+                    let prev = snap.fingerprint.clone();
+                    apply_enroll_signal_to_state(&mut snap.fingerprint, &finger, signal, true);
+                    snap.fingerprint != prev
+                });
+            }
             EnrollSignal::StagePassed | EnrollSignal::Retry(_) => {
                 update_snapshot(snapshot, wakeup_fd, |snap| {
                     let prev = snap.fingerprint.clone();
-                    apply_enroll_signal_to_state(&mut snap.fingerprint, &finger, signal);
+                    apply_enroll_signal_to_state(&mut snap.fingerprint, &finger, signal, done);
                     snap.fingerprint != prev
                 });
             }
@@ -416,6 +438,7 @@ impl FprintSettingsActor {
                         &mut snap.fingerprint,
                         &finger,
                         EnrollSignal::Completed,
+                        done,
                     );
                     snap.fingerprint != prev
                 });
@@ -424,7 +447,7 @@ impl FprintSettingsActor {
                 self.release_if_claimed(Some(conn)).await;
                 update_snapshot(snapshot, wakeup_fd, |snap| {
                     let prev = snap.fingerprint.clone();
-                    apply_enroll_signal_to_state(&mut snap.fingerprint, &finger, signal);
+                    apply_enroll_signal_to_state(&mut snap.fingerprint, &finger, signal, done);
                     snap.fingerprint != prev
                 });
             }
@@ -432,31 +455,59 @@ impl FprintSettingsActor {
     }
 }
 
-fn apply_enroll_signal_to_state(state: &mut FingerprintState, finger: &str, signal: EnrollSignal) {
+/// Apply an `EnrollStatus(result, done)` signal to `FingerprintState`.
+/// Returns `true` if enrollment terminated (completed or failed, including
+/// `Retry`/`StagePassed` with `done == true`) and the caller must release the device.
+fn apply_enroll_signal_to_state(
+    state: &mut FingerprintState,
+    finger: &str,
+    signal: EnrollSignal,
+    done: bool,
+) -> bool {
     match signal {
         EnrollSignal::StagePassed => {
-            if let FingerprintEnrollPhase::Enrolling {
-                completed_stages,
-                total_stages,
-                status_message,
-                ..
-            } = &mut state.enroll
-            {
-                *completed_stages = completed_stages
-                    .saturating_add(1)
-                    .min((*total_stages).max(1));
-                *status_message = "Scan accepted — lift and touch again".to_string();
+            if done {
+                state.enroll = FingerprintEnrollPhase::Failed {
+                    finger: finger.to_string(),
+                    message: "Enrollment ended unexpectedly".to_string(),
+                };
+                state.busy = false;
+                true
+            } else {
+                if let FingerprintEnrollPhase::Enrolling {
+                    completed_stages,
+                    total_stages,
+                    status_message,
+                    ..
+                } = &mut state.enroll
+                {
+                    *completed_stages = completed_stages
+                        .saturating_add(1)
+                        .min((*total_stages).max(1));
+                    *status_message = "Scan accepted — lift and touch again".to_string();
+                }
+                false
             }
         }
         EnrollSignal::Retry(msg) => {
-            if let FingerprintEnrollPhase::Enrolling { status_message, .. } = &mut state.enroll {
-                *status_message = msg;
+            if done {
+                state.enroll =
+                    FingerprintEnrollPhase::Failed { finger: finger.to_string(), message: msg };
+                state.busy = false;
+                true
+            } else {
+                if let FingerprintEnrollPhase::Enrolling { status_message, .. } = &mut state.enroll
+                {
+                    *status_message = msg;
+                }
+                false
             }
         }
         EnrollSignal::Completed => {
             state.enroll = FingerprintEnrollPhase::Completed { finger: finger.to_string() };
             state.busy = false;
             state.error = None;
+            true
         }
         EnrollSignal::Failed => {
             state.enroll = FingerprintEnrollPhase::Failed {
@@ -464,6 +515,7 @@ fn apply_enroll_signal_to_state(state: &mut FingerprintState, finger: &str, sign
                 message: "Fingerprint enrollment failed".to_string(),
             };
             state.busy = false;
+            true
         }
         EnrollSignal::Disconnected => {
             state.enroll = FingerprintEnrollPhase::Failed {
@@ -471,6 +523,7 @@ fn apply_enroll_signal_to_state(state: &mut FingerprintState, finger: &str, sign
                 message: "Fingerprint sensor disconnected".to_string(),
             };
             state.busy = false;
+            true
         }
         EnrollSignal::UnknownError(msg) => {
             let message = if msg.trim().is_empty() {
@@ -480,6 +533,7 @@ fn apply_enroll_signal_to_state(state: &mut FingerprintState, finger: &str, sign
             };
             state.enroll = FingerprintEnrollPhase::Failed { finger: finger.to_string(), message };
             state.busy = false;
+            true
         }
     }
 }
@@ -655,7 +709,12 @@ mod tests {
             error: None,
         };
 
-        apply_enroll_signal_to_state(&mut state, "right-index-finger", EnrollSignal::StagePassed);
+        assert!(!apply_enroll_signal_to_state(
+            &mut state,
+            "right-index-finger",
+            EnrollSignal::StagePassed,
+            false,
+        ));
         assert_eq!(
             state.enroll,
             FingerprintEnrollPhase::Enrolling {
@@ -666,11 +725,12 @@ mod tests {
             }
         );
 
-        apply_enroll_signal_to_state(
+        assert!(!apply_enroll_signal_to_state(
             &mut state,
             "right-index-finger",
             EnrollSignal::Retry("Finger not centered — try again".to_string()),
-        );
+            false,
+        ));
         assert_eq!(
             state.enroll,
             FingerprintEnrollPhase::Enrolling {
@@ -681,13 +741,23 @@ mod tests {
             }
         );
 
-        apply_enroll_signal_to_state(&mut state, "right-index-finger", EnrollSignal::StagePassed);
+        assert!(!apply_enroll_signal_to_state(
+            &mut state,
+            "right-index-finger",
+            EnrollSignal::StagePassed,
+            false,
+        ));
         assert!(matches!(
             state.enroll,
             FingerprintEnrollPhase::Enrolling { completed_stages: 2, total_stages: 3, .. }
         ));
 
-        apply_enroll_signal_to_state(&mut state, "right-index-finger", EnrollSignal::Completed);
+        assert!(apply_enroll_signal_to_state(
+            &mut state,
+            "right-index-finger",
+            EnrollSignal::Completed,
+            true,
+        ));
         assert_eq!(
             state.enroll,
             FingerprintEnrollPhase::Completed { finger: "right-index-finger".to_string() }
@@ -696,7 +766,7 @@ mod tests {
 
         // Failure and disconnect paths set Failed and clear busy.
         state.busy = true;
-        apply_enroll_signal_to_state(&mut state, "left-thumb", EnrollSignal::Failed);
+        assert!(apply_enroll_signal_to_state(&mut state, "left-thumb", EnrollSignal::Failed, true));
         assert!(matches!(
             state.enroll,
             FingerprintEnrollPhase::Failed { ref finger, ref message }
@@ -705,7 +775,12 @@ mod tests {
         assert!(!state.busy);
 
         state.busy = true;
-        apply_enroll_signal_to_state(&mut state, "left-thumb", EnrollSignal::Disconnected);
+        assert!(apply_enroll_signal_to_state(
+            &mut state,
+            "left-thumb",
+            EnrollSignal::Disconnected,
+            true,
+        ));
         assert!(matches!(
             state.enroll,
             FingerprintEnrollPhase::Failed { ref finger, ref message }
@@ -714,11 +789,12 @@ mod tests {
         assert!(!state.busy);
 
         state.busy = true;
-        apply_enroll_signal_to_state(
+        assert!(apply_enroll_signal_to_state(
             &mut state,
             "left-thumb",
             EnrollSignal::UnknownError("Sensor busy".to_string()),
-        );
+            true,
+        ));
         assert_eq!(
             state.enroll,
             FingerprintEnrollPhase::Failed {
@@ -727,5 +803,112 @@ mod tests {
             }
         );
         assert!(!state.busy);
+    }
+
+    #[test]
+    fn handle_enroll_stream_closed_transitions_enrolling_to_failed() {
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot {
+            fingerprint: FingerprintState {
+                probed: true,
+                available: true,
+                busy: true,
+                enroll: FingerprintEnrollPhase::Enrolling {
+                    finger: "right-index-finger".to_string(),
+                    completed_stages: 1,
+                    total_stages: 5,
+                    status_message: "Touch the sensor...".to_string(),
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let runtime_stub = DbusRuntime {
+            snapshot: Arc::clone(&snapshot),
+            wakeup_read_fd: Some(read_fd),
+            wakeup_write_fd: None,
+            wakeup_closed: AtomicBool::new(false),
+            cmd_tx: async_channel::unbounded().0,
+            pending_pairing_replies: crate::dbus::bluetooth::PendingPairingReplies::new(),
+            thread: None,
+        };
+        let mut actor = FprintSettingsActor::new();
+        actor.enrolling_finger = Some("right-index-finger".to_string());
+        actor.claimed_device =
+            Some(OwnedObjectPath::try_from("/net/reactivated/Fprint/Device/0").unwrap());
+
+        futures_lite::future::block_on(actor.handle_enroll_stream_closed(
+            None,
+            &snapshot,
+            Some(&write_fd),
+        ));
+
+        assert!(actor.enrolling_finger.is_none());
+        assert!(actor.claimed_device.is_none());
+        assert!(actor.enroll_stream.is_none());
+        let fp = snapshot.lock().unwrap().fingerprint.clone();
+        assert!(!fp.busy);
+        assert_eq!(
+            fp.enroll,
+            FingerprintEnrollPhase::Failed {
+                finger: "right-index-finger".to_string(),
+                message: "Fingerprint enrollment connection interrupted".to_string(),
+            }
+        );
+        assert!(runtime_stub.drain_wakeup());
+    }
+
+    #[test]
+    fn enroll_status_retry_with_done_true_terminates_enrollment() {
+        let mut state = FingerprintState {
+            probed: true,
+            available: true,
+            num_enroll_stages: 5,
+            enroll: FingerprintEnrollPhase::Enrolling {
+                finger: "right-index-finger".to_string(),
+                completed_stages: 1,
+                total_stages: 5,
+                status_message: "Touch the sensor...".to_string(),
+            },
+            busy: true,
+            ..Default::default()
+        };
+
+        assert!(apply_enroll_signal_to_state(
+            &mut state,
+            "right-index-finger",
+            EnrollSignal::Retry("Scan failed — try again".to_string()),
+            true,
+        ));
+        assert!(!state.busy);
+        assert_eq!(
+            state.enroll,
+            FingerprintEnrollPhase::Failed {
+                finger: "right-index-finger".to_string(),
+                message: "Scan failed — try again".to_string(),
+            }
+        );
+
+        state.busy = true;
+        state.enroll = FingerprintEnrollPhase::Enrolling {
+            finger: "right-index-finger".to_string(),
+            completed_stages: 2,
+            total_stages: 5,
+            status_message: "Touch the sensor...".to_string(),
+        };
+        assert!(apply_enroll_signal_to_state(
+            &mut state,
+            "right-index-finger",
+            EnrollSignal::StagePassed,
+            true,
+        ));
+        assert!(!state.busy);
+        assert_eq!(
+            state.enroll,
+            FingerprintEnrollPhase::Failed {
+                finger: "right-index-finger".to_string(),
+                message: "Enrollment ended unexpectedly".to_string(),
+            }
+        );
     }
 }

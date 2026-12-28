@@ -16,7 +16,8 @@ use super::{
     widgets::{
         alloc_hit, card_row, ghost_button, grouped_card, growing_column, icon_badge, icon_leading,
         is_action_hovered, mono_text_node, pill_button, rounded_style, section_group,
-        section_header_row, select_row, status_pill, text_node, uniform_padding, zero_rgba,
+        section_header_row, select_row, setting_header, status_pill, text_node, uniform_padding,
+        zero_rgba,
     },
     DropdownId, DropdownOption, DropdownRegistry, HoverTarget, SettingsAction,
 };
@@ -255,49 +256,75 @@ pub(super) fn build_fingerprint_section(
             }
 
             let current_finger_label = finger_display_name(selected_finger);
-            let mut finger_options: Vec<DropdownOption> = FPRINT_FINGERS
-                .iter()
-                .map(|(id, label)| DropdownOption {
-                    label: (*label).to_string(),
-                    subtitle: fp
-                        .enrolled_fingers
-                        .iter()
-                        .any(|enrolled| enrolled == id)
-                        .then(|| "Enrolled".to_string()),
-                    selected: *id == selected_finger,
-                    action: SettingsAction::SelectFingerprintFinger((*id).to_string()),
-                })
-                .collect();
-            if !FPRINT_FINGERS.iter().any(|(id, _)| *id == selected_finger) {
-                finger_options.push(DropdownOption {
-                    label: current_finger_label.to_string(),
-                    subtitle: None,
-                    selected: true,
-                    action: SettingsAction::SelectFingerprintFinger(selected_finger.to_string()),
-                });
+            if fp.busy {
+                rows.push(card_row(
+                    vec![
+                        setting_header(
+                            theme,
+                            "Finger to Enroll",
+                            Some("Select which finger to register with the sensor"),
+                            s,
+                        ),
+                        status_pill(
+                            theme,
+                            current_finger_label,
+                            theme.secondary_text,
+                            fade_rgba(theme.text, 0.05),
+                            fade_rgba(theme.text, 0.12),
+                            s,
+                            border_w,
+                        ),
+                    ],
+                    s,
+                ));
+            } else {
+                let mut finger_options: Vec<DropdownOption> = FPRINT_FINGERS
+                    .iter()
+                    .map(|(id, label)| DropdownOption {
+                        label: (*label).to_string(),
+                        subtitle: fp
+                            .enrolled_fingers
+                            .iter()
+                            .any(|enrolled| enrolled == id)
+                            .then(|| "Enrolled".to_string()),
+                        selected: *id == selected_finger,
+                        action: SettingsAction::SelectFingerprintFinger((*id).to_string()),
+                    })
+                    .collect();
+                if !FPRINT_FINGERS.iter().any(|(id, _)| *id == selected_finger) {
+                    finger_options.push(DropdownOption {
+                        label: current_finger_label.to_string(),
+                        subtitle: None,
+                        selected: true,
+                        action: SettingsAction::SelectFingerprintFinger(
+                            selected_finger.to_string(),
+                        ),
+                    });
+                }
+
+                rows.push(select_row(
+                    "Finger to Enroll",
+                    Some("Select which finger to register with the sensor"),
+                    current_finger_label,
+                    DropdownId::FingerprintFinger,
+                    finger_options,
+                    open_dropdown,
+                    hovered,
+                    theme,
+                    s,
+                    border_w,
+                    next_hit_id,
+                    hits,
+                    dropdowns,
+                ));
             }
 
-            rows.push(select_row(
-                "Finger to Enroll",
-                Some("Select which finger to register with the sensor"),
-                current_finger_label,
-                DropdownId::FingerprintFinger,
-                finger_options,
-                open_dropdown,
-                hovered,
-                theme,
-                s,
-                border_w,
-                next_hit_id,
-                hits,
-                dropdowns,
-            ));
-
+            let enroll_label = if fp.busy { "Working…" } else { "Enroll Fingerprint" };
             let enroll_action = (!fp.busy)
                 .then(|| SettingsAction::StartFingerprintEnroll(selected_finger.to_string()));
             let mut action_buttons = vec![pill_button(
                 theme,
-                "Enroll Fingerprint",
+                enroll_label,
                 true,
                 enroll_action,
                 hovered,
@@ -431,5 +458,65 @@ fn danger_pill_button(
         background: UiBackground::RoundedRect(rounded_style(fill, 8.0 * s, border_w, theme.danger)),
         hit_id,
         content: UiContent::Container(vec![text_node(label, theme, 11.5 * s, true, theme.danger)]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_texts(node: &UiNode, out: &mut Vec<String>) {
+        if let UiContent::Text(spec) = &node.content {
+            out.push(spec.text.clone());
+        } else if let UiContent::Container(children) = &node.content {
+            for child in children {
+                collect_texts(child, out);
+            }
+        }
+    }
+
+    #[test]
+    fn fingerprint_busy_shows_working_and_disables_controls() {
+        let theme = ThemeConfig::default();
+        let fp = FingerprintState {
+            probed: true,
+            available: true,
+            scan_type: "press".to_string(),
+            num_enroll_stages: 5,
+            enrolled_fingers: vec!["right-index-finger".to_string()],
+            enroll: FingerprintEnrollPhase::Idle,
+            busy: true,
+            error: None,
+        };
+        let mut dropdowns = HashMap::new();
+        let mut hits = HashMap::new();
+        let mut next_hit_id = 1;
+
+        let node = build_fingerprint_section(
+            &fp,
+            "left-thumb",
+            &theme,
+            None,
+            1.0,
+            1.0,
+            None,
+            &mut dropdowns,
+            &mut next_hit_id,
+            &mut hits,
+        )
+        .expect("fingerprint section should render when available");
+
+        let mut texts = Vec::new();
+        collect_texts(&node, &mut texts);
+        assert!(texts.iter().any(|t| t == "Working…"), "expected Working… label: {texts:?}");
+        assert!(!texts.iter().any(|t| t == "Enroll Fingerprint"));
+        assert!(texts.iter().any(|t| t == "Left Thumb"));
+        assert!(dropdowns.is_empty());
+        assert!(!hits.values().any(|a| matches!(
+            a,
+            SettingsAction::StartFingerprintEnroll(_)
+                | SettingsAction::DeleteAllFingerprints
+                | SettingsAction::ToggleDropdown(_)
+        )));
     }
 }
