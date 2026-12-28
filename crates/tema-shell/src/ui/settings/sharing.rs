@@ -14,7 +14,7 @@ use super::{
     widgets::{
         card_row, copyable_text_button, ghost_button, grouped_card, growing_column, icon_badge,
         icon_leading, mono_text_node, rounded_style, section_group, section_header_row,
-        setting_header, status_pill, text_node, toggle_switch, uniform_padding,
+        setting_header, status_pill, text_node, toggle_switch_opt, uniform_padding,
     },
     HoverTarget, SettingsAction,
 };
@@ -33,6 +33,7 @@ fn status_badge_spec(theme: &ThemeConfig, active_state: &str) -> (&'static str, 
 fn build_service_row(
     theme: &ThemeConfig,
     entry: &SharingServiceEntry,
+    busy: bool,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -87,13 +88,17 @@ fn build_service_row(
         border_w,
     );
 
-    let toggle = toggle_switch(
+    let toggle = toggle_switch_opt(
         theme,
         entry.active,
-        SettingsAction::ToggleSharingService {
-            scope: entry.scope,
-            unit_name: entry.unit_name.clone(),
-            active: !entry.active,
+        if busy {
+            None
+        } else {
+            Some(SettingsAction::ToggleSharingService {
+                scope: entry.scope,
+                unit_name: entry.unit_name.clone(),
+                active: !entry.active,
+            })
         },
         hovered,
         s,
@@ -110,6 +115,7 @@ fn build_service_section(
     theme: &ThemeConfig,
     title: &str,
     entries: &[&SharingServiceEntry],
+    busy: bool,
     hovered: Option<&HoverTarget>,
     s: f32,
     border_w: f32,
@@ -118,7 +124,7 @@ fn build_service_section(
 ) -> UiNode {
     let rows = entries
         .iter()
-        .map(|entry| build_service_row(theme, entry, hovered, s, border_w, next_hit_id, hits))
+        .map(|entry| build_service_row(theme, entry, busy, hovered, s, border_w, next_hit_id, hits))
         .collect();
     section_group(
         section_header_row(theme, title, None, s),
@@ -239,6 +245,13 @@ pub(super) fn build_sharing_page(
     }
 
     if sharing.services.is_empty() {
+        if sharing
+            .last_error
+            .as_deref()
+            .is_some_and(|e| !e.trim().is_empty())
+        {
+            return cards;
+        }
         let empty_row = card_row(
             vec![icon_leading(
                 icon_badge("\u{f0497}", theme, false, s, border_w),
@@ -278,6 +291,7 @@ pub(super) fn build_sharing_page(
             theme,
             "Screen Sharing",
             &screen_services,
+            sharing.busy,
             hovered,
             s,
             border_w,
@@ -296,6 +310,7 @@ pub(super) fn build_sharing_page(
             theme,
             "File Sharing",
             &file_services,
+            sharing.busy,
             hovered,
             s,
             border_w,
@@ -521,5 +536,81 @@ mod tests {
         let s_texts = collect_all_texts(&s_nodes);
         assert!(s_texts.iter().any(|t| t == "Screen Sharing"));
         assert!(!s_texts.iter().any(|t| t == "File Sharing"));
+    }
+
+    #[test]
+    fn sharing_busy_disables_service_toggles_and_refresh() {
+        let theme = ThemeConfig::default();
+        let state = SharingState {
+            initialized: true,
+            busy: true,
+            systemd_available: true,
+            services: vec![
+                SharingServiceEntry {
+                    id: "wayvnc".to_string(),
+                    display_name: "WayVNC".to_string(),
+                    description: "VNC server via wlroots screencopy".to_string(),
+                    category: SharingCategory::Screen,
+                    scope: SharingUnitScope::User,
+                    unit_name: "wayvnc.service".to_string(),
+                    active: true,
+                    active_state: "activating".to_string(),
+                    endpoint: Some("vnc://workstation:5900".to_string()),
+                    share_paths: Vec::new(),
+                },
+                SharingServiceEntry {
+                    id: "smb".to_string(),
+                    display_name: "Samba (SMB)".to_string(),
+                    description: "Windows & macOS local network file sharing".to_string(),
+                    category: SharingCategory::File,
+                    scope: SharingUnitScope::System,
+                    unit_name: "smb.service".to_string(),
+                    active: false,
+                    active_state: "inactive".to_string(),
+                    endpoint: Some("smb://workstation:445".to_string()),
+                    share_paths: Vec::new(),
+                },
+            ],
+            last_error: None,
+        };
+
+        let mut hits = HashMap::new();
+        let mut next_hit_id = 1000;
+        let _nodes =
+            build_sharing_page(&theme, &state, None, 1.0, 1.0, &mut next_hit_id, &mut hits);
+
+        assert!(
+            !hits
+                .values()
+                .any(|a| matches!(a, SettingsAction::ToggleSharingService { .. })),
+            "busy sharing page should not emit ToggleSharingService hits: {hits:?}"
+        );
+        assert!(
+            !hits.values().any(|a| *a == SettingsAction::RefreshSharing),
+            "busy sharing page should not emit RefreshSharing hit: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn sharing_error_with_empty_services_hides_not_installed_card() {
+        let theme = ThemeConfig::default();
+        let state = SharingState {
+            initialized: true,
+            busy: false,
+            systemd_available: true,
+            services: Vec::new(),
+            last_error: Some("Failed to query sharing services: timeout".to_string()),
+        };
+
+        let mut hits = HashMap::new();
+        let mut next_hit_id = 1000;
+        let nodes = build_sharing_page(&theme, &state, None, 1.0, 1.0, &mut next_hit_id, &mut hits);
+        let texts = collect_all_texts(&nodes);
+
+        assert!(texts.iter().any(|t| t == "Sharing Error"));
+        assert!(texts
+            .iter()
+            .any(|t| t == "Failed to query sharing services: timeout"));
+        assert!(!texts.iter().any(|t| t == "No Sharing Services Installed"));
     }
 }
