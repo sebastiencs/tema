@@ -15656,6 +15656,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut cc_spinner_frame: u8 = 0;
     let mut cc_spinner_next = Instant::now();
     let mut cc_wifi_refresh_next = Instant::now();
+    let mut cc_wifi_scan_deadline: Option<Instant> = None;
 
     let mut bars = Vec::new();
     let mut backdrop = PopupBackdrop::new();
@@ -16072,6 +16073,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             .is_some_and(|cc| !cc.closing && cc.view.has_active_progress(&dbus_snap))
         {
             timeout_ms = timeout_ms.min(ms_until_deadline(cc_spinner_next, now));
+        }
+        if let Some(deadline) = cc_wifi_scan_deadline {
+            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
         }
         if !pending_startup_events.is_empty() {
             timeout_ms = 0;
@@ -16958,7 +16962,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 && now >= cc_wifi_refresh_next
             {
                 dbus.send_network(NetworkCommand::Refresh);
-                cc_wifi_refresh_next = now + Duration::from_millis(500);
+                cc_wifi_refresh_next = now + Duration::from_secs(2);
+            }
+        }
+        if cc_wifi_scan_deadline.is_some_and(|d| now >= d) {
+            cc_wifi_scan_deadline = None;
+            if dbus_snap.wifi.scanning {
+                dbus.send_network(NetworkCommand::Refresh);
             }
         }
         if let Some(recorder) = active_recorder.as_ref() {
@@ -23638,11 +23648,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             }
                                             ControlCenterAction::ScanWifi => {
                                                 dbus.send_network(NetworkCommand::Scan);
+                                                cc_wifi_scan_deadline =
+                                                    Some(Instant::now() + Duration::from_secs(4));
                                             }
                                             ControlCenterAction::ConnectWifi(ssid) => {
                                                 dbus.send_network(NetworkCommand::ConnectSsid(
                                                     ssid,
                                                 ));
+                                            }
+                                            ControlCenterAction::CancelWifiConnect => {
+                                                dbus.send_network(NetworkCommand::CancelConnect);
                                             }
                                             ControlCenterAction::DisconnectWifi => {
                                                 dbus.send_network(NetworkCommand::Disconnect);
@@ -24000,7 +24015,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     output_id,
                                                 )?;
                                             }
-                                            ControlCenterAction::OpenSettings => {
+                                            act @ (ControlCenterAction::OpenSettings
+                                            | ControlCenterAction::OpenWifiSettings) => {
                                                 close_control_center(
                                                     &mut control_center,
                                                     &mut backdrop,
@@ -24017,7 +24033,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &mut client,
                                                     &dbus,
                                                 );
-                                                spawn_settings(None);
+                                                let page = matches!(
+                                                    act,
+                                                    ControlCenterAction::OpenWifiSettings
+                                                )
+                                                .then_some("wifi");
+                                                spawn_settings(page);
                                             }
                                             ControlCenterAction::Power(PowerAction::Lock) => {
                                                 close_control_center(

@@ -84,7 +84,9 @@ pub enum ControlCenterAction {
     ToggleWifi(bool),
     ScanWifi,
     ConnectWifi(String),
+    CancelWifiConnect,
     DisconnectWifi,
+    OpenWifiSettings,
     ToggleBluetooth(bool),
     ToggleBtDiscovery,
     ConnectBluetooth(String),
@@ -243,7 +245,8 @@ impl ControlCenterView {
         match self.expanded {
             Some(ControlCenterDrawer::Wifi) if dbus.wifi.available => {
                 let count = dbus.wifi.access_points.len().min(MAX_WIFI_APS).max(1) as u32;
-                h += 44 + 28 * count;
+                let err_h = if dbus.wifi.last_error.is_some() { 24 } else { 0 };
+                h += 44 + 28 * count + err_h;
             }
             Some(ControlCenterDrawer::Bluetooth) if dbus.bluetooth.available => {
                 let count = dbus.bluetooth.devices.len().min(MAX_BT_DEVICES).max(1) as u32;
@@ -1481,14 +1484,29 @@ fn build_bento_tiles_grid(
     let wifi = &dbus.wifi;
     let wifi_sub = if !wifi.available {
         "Unavailable".to_string()
+    } else if wifi.hardware_blocked {
+        "HW Off".to_string()
     } else if !wifi.enabled {
         "Off".to_string()
+    } else if let Some(stage) = wifi.connecting_stage {
+        stage.label().to_string()
     } else if let Some(ssid) = wifi.active_ssid.as_deref() {
         sanitize_and_truncate(ssid, 14)
     } else {
         "On".to_string()
     };
-    let (wifi_toggle_hit, wifi_drawer_hit) = if wifi.available {
+    let (wifi_toggle_hit, wifi_drawer_hit) = if !wifi.available {
+        (None, None)
+    } else if wifi.hardware_blocked {
+        (
+            None,
+            Some(alloc_hit_id(
+                next_hit_id,
+                hit_actions,
+                ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Wifi),
+            )),
+        )
+    } else {
         (
             Some(alloc_hit_id(
                 next_hit_id,
@@ -1501,15 +1519,13 @@ fn build_bento_tiles_grid(
                 ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Wifi),
             )),
         )
-    } else {
-        (None, None)
     };
     let wifi_tile = build_split_bento_tile(
         theme,
         "\u{f1eb}",
         "Wi-Fi",
         wifi_sub,
-        wifi.enabled,
+        wifi.enabled && !wifi.hardware_blocked,
         wifi.available,
         expanded == Some(ControlCenterDrawer::Wifi),
         wifi_toggle_hit,
@@ -1640,11 +1656,14 @@ fn build_small_action_button(
     label: &str,
     active: bool,
     danger: bool,
-    hit_id: HitId,
+    hit_id: Option<HitId>,
     s: f32,
     border_w: f32,
 ) -> UiNode {
-    let (fill, border, text_color) = if danger {
+    let enabled = hit_id.is_some();
+    let (fill, border, text_color) = if !enabled {
+        (theme.background, theme.accent, theme.muted)
+    } else if danger {
         (with_alpha(theme.danger, 40), theme.danger, theme.danger)
     } else if active {
         (with_alpha(theme.highlight, 45), theme.highlight, theme.highlight)
@@ -1674,12 +1693,12 @@ fn build_small_action_button(
             ..Default::default()
         },
         background: UiBackground::RoundedRect(rounded_style(fill, 6.0 * s, border_w, border)),
-        hit_id: Some(hit_id),
+        hit_id,
         content: UiContent::Container(vec![text_node(
             label,
             theme,
             9.0 * s,
-            active || danger,
+            enabled && (active || danger),
             text_color,
         )]),
     }
@@ -1768,7 +1787,7 @@ fn build_drawer_header(
     title: &str,
     action_label: &str,
     action_active: bool,
-    action_hit: HitId,
+    action_hit: Option<HitId>,
     s: f32,
     border_w: f32,
 ) -> UiNode {
@@ -1811,20 +1830,71 @@ fn build_wifi_drawer(
     border_w: f32,
 ) -> UiNode {
     let spinner_glyph = SPINNER_FRAMES[spinner_frame as usize % SPINNER_FRAMES.len()];
-    let scan_label =
-        if wifi.scanning { format!("{spinner_glyph} Scan") } else { "Scan".to_string() };
-    let scan_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ScanWifi);
+    let can_scan = wifi.enabled && !wifi.hardware_blocked;
+    let scan_label = if can_scan && wifi.scanning {
+        format!("{spinner_glyph} Scan")
+    } else {
+        "Scan".to_string()
+    };
+    let scan_hit =
+        can_scan.then(|| alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ScanWifi));
     let mut children = vec![build_drawer_header(
         theme,
         "WI-FI NETWORKS",
         &scan_label,
-        wifi.scanning,
+        can_scan && wifi.scanning,
         scan_hit,
         s,
         border_w,
     )];
 
-    if !wifi.enabled {
+    if let Some(err) = wifi.last_error.as_deref() {
+        children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(20.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![text_node(
+                sanitize_and_truncate(err, 42),
+                theme,
+                9.0 * s,
+                false,
+                theme.danger,
+            )]),
+        });
+    }
+
+    if wifi.hardware_blocked {
+        children.push(UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(22.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![text_node(
+                "Wi-Fi disabled by hardware switch",
+                theme,
+                9.5 * s,
+                false,
+                theme.muted,
+            )]),
+        });
+    } else if !wifi.enabled {
         children.push(UiNode {
             style: Style {
                 display: Display::Flex,
@@ -1871,16 +1941,16 @@ fn build_wifi_drawer(
     } else {
         for ap in wifi.access_points.iter().take(MAX_WIFI_APS) {
             let is_connecting_this = wifi.connecting_ssid.as_deref() == Some(ap.ssid.as_str());
-            let hit_id = if is_connecting_this || (!ap.active && wifi.connecting_ssid.is_some()) {
-                None
+            let action = if is_connecting_this {
+                ControlCenterAction::CancelWifiConnect
+            } else if ap.active {
+                ControlCenterAction::DisconnectWifi
+            } else if ap.saved || !ap.secured {
+                ControlCenterAction::ConnectWifi(ap.ssid.clone())
             } else {
-                let action = if ap.active {
-                    ControlCenterAction::DisconnectWifi
-                } else {
-                    ControlCenterAction::ConnectWifi(ap.ssid.clone())
-                };
-                Some(alloc_hit_id(next_hit_id, hit_actions, action))
+                ControlCenterAction::OpenWifiSettings
             };
+            let hit_id = Some(alloc_hit_id(next_hit_id, hit_actions, action));
             let prefix = if is_connecting_this {
                 format!("{spinner_glyph} ")
             } else if ap.active {
@@ -1933,7 +2003,7 @@ fn build_bluetooth_drawer(
         "BLUETOOTH DEVICES",
         &scan_label,
         bt.discovering,
-        scan_hit,
+        Some(scan_hit),
         s,
         border_w,
     )];
@@ -2062,7 +2132,7 @@ fn build_drives_drawer(
         "REMOVABLE DRIVES",
         "Refresh",
         false,
-        refresh_hit,
+        Some(refresh_hit),
         s,
         border_w,
     )];
@@ -2106,7 +2176,7 @@ fn build_drives_drawer(
             ControlCenterAction::EjectDrive(drive.object_path.clone()),
         );
         let eject_btn =
-            build_small_action_button(theme, "Eject", false, false, eject_hit, s, border_w);
+            build_small_action_button(theme, "Eject", false, false, Some(eject_hit), s, border_w);
 
         children.push(UiNode {
             style: Style {
@@ -2158,7 +2228,13 @@ fn build_drives_drawer(
                     ControlCenterAction::UnlockDriveVolume(vol.object_path.clone()),
                 );
                 action_nodes.push(build_small_action_button(
-                    theme, "Unlock", false, false, unlock_hit, s, border_w,
+                    theme,
+                    "Unlock",
+                    false,
+                    false,
+                    Some(unlock_hit),
+                    s,
+                    border_w,
                 ));
             } else if let Some(mp) = vol.mount_points.first() {
                 let open_hit = alloc_hit_id(
@@ -2172,10 +2248,22 @@ fn build_drives_drawer(
                     ControlCenterAction::OpenDriveTerminal(mp.clone()),
                 );
                 action_nodes.push(build_small_action_button(
-                    theme, "Open", false, false, open_hit, s, border_w,
+                    theme,
+                    "Open",
+                    false,
+                    false,
+                    Some(open_hit),
+                    s,
+                    border_w,
                 ));
                 action_nodes.push(build_small_action_button(
-                    theme, "Term", false, false, term_hit, s, border_w,
+                    theme,
+                    "Term",
+                    false,
+                    false,
+                    Some(term_hit),
+                    s,
+                    border_w,
                 ));
             } else if vol.kind == VolumeKind::Filesystem {
                 let mount_hit = alloc_hit_id(
@@ -2184,7 +2272,13 @@ fn build_drives_drawer(
                     ControlCenterAction::MountDriveVolume(vol.object_path.clone()),
                 );
                 action_nodes.push(build_small_action_button(
-                    theme, "Mount", false, false, mount_hit, s, border_w,
+                    theme,
+                    "Mount",
+                    false,
+                    false,
+                    Some(mount_hit),
+                    s,
+                    border_w,
                 ));
             }
 
@@ -2584,7 +2678,7 @@ fn build_sliders_card(
         if muted { "Muted" } else { "Mute" },
         false,
         muted,
-        mute_hit,
+        Some(mute_hit),
         s,
         border_w,
     );
@@ -2593,7 +2687,7 @@ fn build_sliders_card(
         "Devices ›",
         audio_expanded,
         false,
-        devices_hit,
+        Some(devices_hit),
         s,
         border_w,
     );
@@ -2760,7 +2854,8 @@ fn build_notifications_section(
     }
 
     let clear_hit = alloc_hit_id(next_hit_id, hit_actions, ControlCenterAction::ClearNotifications);
-    let clear_btn = build_small_action_button(theme, "Clear", false, false, clear_hit, s, border_w);
+    let clear_btn =
+        build_small_action_button(theme, "Clear", false, false, Some(clear_hit), s, border_w);
 
     let header = UiNode {
         style: Style {
@@ -3399,7 +3494,7 @@ mod tests {
         for action in [
             ControlCenterAction::ScanWifi,
             ControlCenterAction::DisconnectWifi,
-            ControlCenterAction::ConnectWifi("Home5G".to_string()),
+            ControlCenterAction::OpenWifiSettings,
             ControlCenterAction::ConnectWifi("GuestOpen".to_string()),
         ] {
             let (cx, cy) = hit_center_for(&view, &action);
@@ -4473,11 +4568,12 @@ mod tests {
         );
         assert!(texts.iter().any(|t| t == "Authenticating…"), "expected stage label in {texts:?}");
 
-        // Connecting AP and other non-active APs must have no ConnectWifi hit actions.
-        assert!(!view
-            .hit_actions
-            .values()
-            .any(|a| matches!(a, ControlCenterAction::ConnectWifi(_))));
+        // Connecting AP emits CancelWifiConnect while GuestOpen keeps ConnectWifi.
+        let (cancel_x, cancel_y) = hit_center_for(&view, &ControlCenterAction::CancelWifiConnect);
+        assert_eq!(view.hit_test(cancel_x, cancel_y), Some(ControlCenterAction::CancelWifiConnect));
+        let guest_action = ControlCenterAction::ConnectWifi("GuestOpen".to_string());
+        let (guest_x, guest_y) = hit_center_for(&view, &guest_action);
+        assert_eq!(view.hit_test(guest_x, guest_y), Some(guest_action));
         // Active connected AP keeps DisconnectWifi, and Scan remains clickable.
         let (dc_x, dc_y) = hit_center_for(&view, &ControlCenterAction::DisconnectWifi);
         assert_eq!(view.hit_test(dc_x, dc_y), Some(ControlCenterAction::DisconnectWifi));
@@ -4540,5 +4636,198 @@ mod tests {
         )));
         let (scan_x, scan_y) = hit_center_for(&view, &ControlCenterAction::ToggleBtDiscovery);
         assert_eq!(view.hit_test(scan_x, scan_y), Some(ControlCenterAction::ToggleBtDiscovery));
+    }
+
+    #[test]
+    fn wifi_tile_and_drawer_show_live_stage_allow_cancel_and_switch_ap() {
+        let config = ShellConfig::default();
+        let audio = sample_audio();
+        let mut dbus = sample_dbus(true, false);
+        dbus.wifi.connecting_ssid = Some("OfficeNet".to_string());
+        dbus.wifi.connecting_stage = Some(WifiConnectionStage::ObtainingIp);
+        if let Some(office) = dbus
+            .wifi
+            .access_points
+            .iter_mut()
+            .find(|ap| ap.ssid == "OfficeNet")
+        {
+            office.active = false;
+            office.saved = true;
+        }
+        dbus.wifi.active_ssid = None;
+        if let Some(home) = dbus
+            .wifi
+            .access_points
+            .iter_mut()
+            .find(|ap| ap.ssid == "Home5G")
+        {
+            home.saved = false;
+            home.secured = true;
+        }
+
+        let ddc = DdcSnapshot::default();
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+        view.set_expanded(Some(ControlCenterDrawer::Wifi));
+
+        let phys_w = CC_LOGICAL_W as f32;
+        let phys_h = view.preferred_height(&audio, &dbus, &ddc) as f32;
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
+        assert_all_ops_in_bounds(&view, phys_w, phys_h);
+
+        let mut hit_id = FIRST_BUTTON_HIT_ID;
+        let mut hits = HashMap::new();
+        let tiles = build_bento_tiles_grid(
+            &config.theme,
+            &tema,
+            &dbus,
+            Some(ControlCenterDrawer::Wifi),
+            &mut hit_id,
+            &mut hits,
+            1.0,
+            1.0,
+        );
+        let mut tile_texts = Vec::new();
+        collect_node_texts(&tiles, &mut tile_texts);
+        assert!(
+            tile_texts.iter().any(|t| t == "Obtaining IP…"),
+            "expected live stage on Wi-Fi tile in {tile_texts:?}"
+        );
+
+        let (cancel_x, cancel_y) = hit_center_for(&view, &ControlCenterAction::CancelWifiConnect);
+        assert_eq!(view.hit_test(cancel_x, cancel_y), Some(ControlCenterAction::CancelWifiConnect));
+        let guest_action = ControlCenterAction::ConnectWifi("GuestOpen".to_string());
+        let (guest_x, guest_y) = hit_center_for(&view, &guest_action);
+        assert_eq!(view.hit_test(guest_x, guest_y), Some(guest_action));
+        let (settings_x, settings_y) =
+            hit_center_for(&view, &ControlCenterAction::OpenWifiSettings);
+        assert_eq!(
+            view.hit_test(settings_x, settings_y),
+            Some(ControlCenterAction::OpenWifiSettings)
+        );
+
+        // Hardware rfkill disables the Wi-Fi tile toggle while keeping drawer toggle active.
+        dbus.wifi.hardware_blocked = true;
+        dbus.wifi.connecting_ssid = None;
+        dbus.wifi.connecting_stage = None;
+        let phys_h_rfkill = view.preferred_height(&audio, &dbus, &ddc) as f32;
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h_rfkill, 1.0, &mut text);
+        assert_all_ops_in_bounds(&view, phys_w, phys_h_rfkill);
+        assert!(!view
+            .hit_actions
+            .values()
+            .any(|a| matches!(a, ControlCenterAction::ToggleWifi(_))));
+        assert!(view
+            .hit_actions
+            .values()
+            .any(|a| *a == ControlCenterAction::ToggleDrawer(ControlCenterDrawer::Wifi)));
+
+        let mut rfkill_hits = HashMap::new();
+        let rfkill_tiles = build_bento_tiles_grid(
+            &config.theme,
+            &tema,
+            &dbus,
+            Some(ControlCenterDrawer::Wifi),
+            &mut hit_id,
+            &mut rfkill_hits,
+            1.0,
+            1.0,
+        );
+        let mut rfkill_texts = Vec::new();
+        collect_node_texts(&rfkill_tiles, &mut rfkill_texts);
+        assert!(
+            rfkill_texts.iter().any(|t| t == "HW Off"),
+            "expected HW Off subtitle in {rfkill_texts:?}"
+        );
+    }
+
+    #[test]
+    fn wifi_drawer_disables_scan_when_wifi_off() {
+        let config = ShellConfig::default();
+        let audio = sample_audio();
+        let mut dbus = sample_dbus(true, false);
+        dbus.wifi.enabled = false;
+        dbus.wifi.active_ssid = None;
+        dbus.wifi.access_points.clear();
+        let ddc = DdcSnapshot::default();
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+        view.set_expanded(Some(ControlCenterDrawer::Wifi));
+
+        let phys_w = CC_LOGICAL_W as f32;
+        let phys_h = view.preferred_height(&audio, &dbus, &ddc) as f32;
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
+        assert_all_ops_in_bounds(&view, phys_w, phys_h);
+
+        assert!(!view
+            .hit_actions
+            .values()
+            .any(|a| *a == ControlCenterAction::ScanWifi));
+
+        let mut hit_id = FIRST_BUTTON_HIT_ID;
+        let mut hits = HashMap::new();
+        let drawer =
+            build_wifi_drawer(&config.theme, &dbus.wifi, 0, &mut hit_id, &mut hits, 1.0, 1.0);
+        let mut texts = Vec::new();
+        collect_node_texts(&drawer, &mut texts);
+        assert!(
+            texts.iter().any(|t| t == "Wi-Fi is turned off"),
+            "expected off message in {texts:?}"
+        );
+
+        // Hardware rfkill also disables Scan and shows hardware switch notice.
+        dbus.wifi.enabled = true;
+        dbus.wifi.hardware_blocked = true;
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
+        assert!(!view
+            .hit_actions
+            .values()
+            .any(|a| *a == ControlCenterAction::ScanWifi));
+        let rfkill_drawer =
+            build_wifi_drawer(&config.theme, &dbus.wifi, 0, &mut hit_id, &mut hits, 1.0, 1.0);
+        let mut rfkill_texts = Vec::new();
+        collect_node_texts(&rfkill_drawer, &mut rfkill_texts);
+        assert!(
+            rfkill_texts
+                .iter()
+                .any(|t| t == "Wi-Fi disabled by hardware switch"),
+            "expected hardware switch message in {rfkill_texts:?}"
+        );
+    }
+
+    #[test]
+    fn wifi_drawer_shows_error_row_within_preferred_height() {
+        let config = ShellConfig::default();
+        let audio = sample_audio();
+        let mut dbus = sample_dbus(true, false);
+        let ddc = DdcSnapshot::default();
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut view = ControlCenterView::new();
+        view.set_expanded(Some(ControlCenterDrawer::Wifi));
+
+        let no_err_h = view.preferred_height(&audio, &dbus, &ddc);
+        let err_msg = "Authentication failed for \"Home5G\" (wrong password or rejected)";
+        dbus.wifi.last_error = Some(err_msg.to_string());
+        let with_err_h = view.preferred_height(&audio, &dbus, &ddc);
+        assert_eq!(with_err_h, no_err_h + 24);
+
+        let phys_w = CC_LOGICAL_W as f32;
+        view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, with_err_h as f32, 1.0, &mut text);
+        assert_all_ops_in_bounds(&view, phys_w, with_err_h as f32);
+
+        let mut hit_id = FIRST_BUTTON_HIT_ID;
+        let mut hits = HashMap::new();
+        let drawer =
+            build_wifi_drawer(&config.theme, &dbus.wifi, 0, &mut hit_id, &mut hits, 1.0, 1.0);
+        let mut texts = Vec::new();
+        collect_node_texts(&drawer, &mut texts);
+        let expected_err = sanitize_and_truncate(err_msg, 42);
+        assert!(
+            texts.iter().any(|t| t == &expected_err),
+            "expected truncated error row {expected_err:?} in {texts:?}"
+        );
     }
 }
