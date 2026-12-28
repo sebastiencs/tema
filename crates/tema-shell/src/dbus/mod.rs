@@ -447,8 +447,17 @@ impl DbusRuntime {
     /// Queue a BlueZ Bluetooth command for execution on the D-Bus runtime thread.
     pub fn send_bluetooth(&self, cmd: BluetoothCommand) {
         if let BluetoothCommand::RespondPairing { request_id, accepted, pin } = cmd {
-            self.pending_pairing_replies
-                .respond(request_id, accepted, pin, &self.snapshot, None);
+            let wakeup = self
+                .wakeup_write_fd
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade);
+            self.pending_pairing_replies.respond(
+                request_id,
+                accepted,
+                pin,
+                &self.snapshot,
+                wakeup.as_deref(),
+            );
             return;
         }
         let _ = self.cmd_tx.try_send(RuntimeCommand::Bluetooth(cmd));
@@ -2617,20 +2626,23 @@ mod tests {
     fn bluetooth_pending_pairing_respond_and_cancel_update_snapshot() {
         use crate::bluetooth::{BluetoothPairingKind, BluetoothPairingPrompt};
 
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let write_arc = Arc::new(write_fd);
         let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
         let replies = bluetooth::PendingPairingReplies::new();
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let runtime_stub = DbusRuntime {
             snapshot: Arc::clone(&snapshot),
-            wakeup_read_fd: None,
-            wakeup_write_fd: None,
-            wakeup_closed: AtomicBool::new(true),
+            wakeup_read_fd: Some(read_fd),
+            wakeup_write_fd: Some(Arc::downgrade(&write_arc)),
+            wakeup_closed: AtomicBool::new(false),
             cmd_tx,
             pending_pairing_replies: replies.clone(),
             thread: None,
         };
 
-        // Accepting a pending request resolves directly via send_bluetooth without cmd_tx.
+        // Accepting a pending request resolves directly via send_bluetooth without cmd_tx
+        // and wakes the UI pipe.
         let (req1, _tx1, rx1) = replies.insert();
         snapshot.lock().unwrap().bluetooth.pending_pairing = Some(BluetoothPairingPrompt {
             request_id: req1,
@@ -2644,6 +2656,7 @@ mod tests {
             pin: Some("123456".to_string()),
         });
         assert!(cmd_rx.try_recv().is_err());
+        assert!(runtime_stub.drain_wakeup());
         assert_eq!(snapshot.lock().unwrap().bluetooth.pending_pairing, None);
         assert!(matches!(
             rx1.try_recv(),
@@ -2662,7 +2675,7 @@ mod tests {
         assert_eq!(snapshot.lock().unwrap().bluetooth.pending_pairing, None);
         assert!(matches!(rx2.try_recv(), Ok(bluetooth::PairingReply::Rejected)));
 
-        // cancel_all drains remaining pending requests and clears pending_pairing.
+        // cancel_all drains remaining pending requests with Canceled and clears pending_pairing.
         let (req3, _tx3, rx3) = replies.insert();
         snapshot.lock().unwrap().bluetooth.pending_pairing = Some(BluetoothPairingPrompt {
             request_id: req3,
@@ -2672,7 +2685,7 @@ mod tests {
         });
         replies.cancel_all(&snapshot, None);
         assert_eq!(snapshot.lock().unwrap().bluetooth.pending_pairing, None);
-        assert!(matches!(rx3.try_recv(), Ok(bluetooth::PairingReply::Rejected)));
+        assert!(matches!(rx3.try_recv(), Ok(bluetooth::PairingReply::Canceled)));
     }
 
     #[test]

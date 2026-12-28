@@ -3303,6 +3303,7 @@ mod tests {
                         trusted: false,
                         connected: true,
                         battery_pct: None,
+                        ..Default::default()
                     },
                     BluetoothDevice {
                         object_path: "/org/bluez/hci0/dev_AA_BB".to_string(),
@@ -3313,6 +3314,7 @@ mod tests {
                         trusted: false,
                         connected: false,
                         battery_pct: None,
+                        ..Default::default()
                     },
                     BluetoothDevice {
                         object_path: "/org/bluez/hci0/dev_CC_DD".to_string(),
@@ -3323,6 +3325,7 @@ mod tests {
                         trusted: false,
                         connected: false,
                         battery_pct: None,
+                        ..Default::default()
                     },
                     BluetoothDevice {
                         object_path: "/org/bluez/hci0/dev_99_00".to_string(),
@@ -3333,6 +3336,7 @@ mod tests {
                         trusted: false,
                         connected: false,
                         battery_pct: None,
+                        ..Default::default()
                     },
                 ],
                 last_error: None,

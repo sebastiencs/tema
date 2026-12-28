@@ -1,4 +1,5 @@
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     os::fd::OwnedFd,
     sync::{
@@ -17,9 +18,9 @@ use {
     super::{extract_str, update_snapshot, DbusSnapshot},
     crate::bluetooth::{
         sort_bt_devices, BluetoothBusyOp, BluetoothCommand, BluetoothDevice, BluetoothPairingKind,
-        BluetoothPairingPrompt, BluetoothState, BLUEZ_ADAPTER_IFACE, BLUEZ_AGENT_MANAGER_IFACE,
-        BLUEZ_AGENT_MANAGER_PATH, BLUEZ_AGENT_PATH, BLUEZ_BATTERY_IFACE, BLUEZ_DEST,
-        BLUEZ_DEVICE_IFACE, BLUEZ_ROOT_PATH,
+        BluetoothPairingPrompt, BluetoothPowerState, BluetoothState, BLUEZ_ADAPTER_IFACE,
+        BLUEZ_AGENT_MANAGER_IFACE, BLUEZ_AGENT_MANAGER_PATH, BLUEZ_AGENT_PATH, BLUEZ_BATTERY_IFACE,
+        BLUEZ_DEST, BLUEZ_DEVICE_IFACE, BLUEZ_ROOT_PATH,
     },
 };
 
@@ -36,6 +37,7 @@ pub enum BluezAgentError {
 pub(super) enum PairingReply {
     Accepted(Option<String>),
     Rejected,
+    Canceled,
 }
 
 #[derive(Clone)]
@@ -126,7 +128,7 @@ impl PendingPairingReplies {
             guard.drain().map(|(_, tx)| tx).collect()
         };
         for tx in txs {
-            let _ = tx.try_send(PairingReply::Rejected);
+            let _ = tx.try_send(PairingReply::Canceled);
         }
         update_snapshot(snapshot, wakeup_write_fd, |snap| {
             if snap.bluetooth.pending_pairing.is_some() {
@@ -205,7 +207,9 @@ impl BluezAgent {
             Ok(PairingReply::Rejected) => {
                 Err(BluezAgentError::Rejected("Pairing rejected".to_string()))
             }
-            Err(_) => Err(BluezAgentError::Canceled("Pairing canceled".to_string())),
+            Ok(PairingReply::Canceled) | Err(_) => {
+                Err(BluezAgentError::Canceled("Pairing canceled".to_string()))
+            }
         }
     }
 }
@@ -376,6 +380,34 @@ const BLUEZ_ADAPTER_IFACE_NAME: InterfaceName<'static> =
 const BLUEZ_DEVICE_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(BLUEZ_DEVICE_IFACE);
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ParsedAdapter {
+    path: String,
+    powered: bool,
+    power_state: BluetoothPowerState,
+    discovering: bool,
+    discoverable: bool,
+    pairable: bool,
+}
+
+fn select_best_adapter(adapters: &[ParsedAdapter]) -> Option<&ParsedAdapter> {
+    adapters
+        .iter()
+        .max_by_key(|a| (a.powered, !a.power_state.is_blocked(), Reverse(a.path.as_str())))
+}
+
+fn device_belongs_to_adapter(
+    device_path: &str,
+    device_adapter_prop: Option<&str>,
+    adapter_path: &str,
+) -> bool {
+    if let Some(prop) = device_adapter_prop {
+        return prop == adapter_path;
+    }
+    device_path.starts_with(adapter_path)
+        && device_path.as_bytes().get(adapter_path.len()) == Some(&b'/')
+}
+
 async fn fetch_bluetooth_state(conn: &Connection) -> BluetoothState {
     let obj_mgr = match ObjectManagerProxy::builder(conn)
         .destination(BLUEZ_DEST)
@@ -398,8 +430,8 @@ async fn fetch_bluetooth_state(conn: &Connection) -> BluetoothState {
         }
     };
 
-    let mut selected_adapter: Option<(String, bool, bool)> = None;
-    let mut devices = Vec::new();
+    let mut adapters = Vec::new();
+    let mut all_devices = Vec::new();
 
     for (obj_path, ifaces) in &objects {
         let path_str = obj_path.as_str();
@@ -411,22 +443,38 @@ async fn fetch_bluetooth_state(conn: &Connection) -> BluetoothState {
                 .get("Powered")
                 .and_then(|v| bool::try_from(&**v).ok())
                 .unwrap_or(false);
+            let power_state_raw = props.get("PowerState").and_then(|v| extract_str(v));
+            let power_state = BluetoothPowerState::from_bluez(power_state_raw.as_deref(), powered);
             let discovering = props
                 .get("Discovering")
                 .and_then(|v| bool::try_from(&**v).ok())
                 .unwrap_or(false);
-            if selected_adapter
-                .as_ref()
-                .is_none_or(|(best_path, _, _)| path_str < best_path.as_str())
-            {
-                selected_adapter = Some((path_str.to_string(), powered, discovering));
-            }
+            let discoverable = props
+                .get("Discoverable")
+                .and_then(|v| bool::try_from(&**v).ok())
+                .unwrap_or(false);
+            let pairable = props
+                .get("Pairable")
+                .and_then(|v| bool::try_from(&**v).ok())
+                .unwrap_or(false);
+            adapters.push(ParsedAdapter {
+                path: path_str.to_string(),
+                powered,
+                power_state,
+                discovering,
+                discoverable,
+                pairable,
+            });
         }
 
         if let Some((_, props)) = ifaces
             .iter()
             .find(|(iface, _)| iface.as_str() == BLUEZ_DEVICE_IFACE)
         {
+            let adapter_prop = props
+                .get("Adapter")
+                .and_then(|v| extract_str(v))
+                .filter(|s| !s.is_empty());
             let address = props
                 .get("Address")
                 .and_then(|v| extract_str(v))
@@ -439,6 +487,11 @@ async fn fetch_bluetooth_state(conn: &Connection) -> BluetoothState {
                 .get("Name")
                 .and_then(|v| extract_str(v))
                 .filter(|s| !s.is_empty());
+            let has_name = dev_name.is_some()
+                || alias.as_deref().is_some_and(|a| {
+                    !a.eq_ignore_ascii_case(&address)
+                        && !a.replace('-', ":").eq_ignore_ascii_case(&address)
+                });
             let name = alias.or(dev_name).unwrap_or_else(|| address.clone());
             let icon = props
                 .get("Icon")
@@ -448,12 +501,24 @@ async fn fetch_bluetooth_state(conn: &Connection) -> BluetoothState {
                 .get("Paired")
                 .and_then(|v| bool::try_from(&**v).ok())
                 .unwrap_or(false);
+            let bonded = props
+                .get("Bonded")
+                .and_then(|v| bool::try_from(&**v).ok())
+                .unwrap_or(false);
             let trusted = props
                 .get("Trusted")
                 .and_then(|v| bool::try_from(&**v).ok())
                 .unwrap_or(false);
+            let blocked = props
+                .get("Blocked")
+                .and_then(|v| bool::try_from(&**v).ok())
+                .unwrap_or(false);
             let connected = props
                 .get("Connected")
+                .and_then(|v| bool::try_from(&**v).ok())
+                .unwrap_or(false);
+            let services_resolved = props
+                .get("ServicesResolved")
                 .and_then(|v| bool::try_from(&**v).ok())
                 .unwrap_or(false);
             let battery_pct = ifaces
@@ -462,30 +527,50 @@ async fn fetch_bluetooth_state(conn: &Connection) -> BluetoothState {
                 .and_then(|(_, bat_props)| bat_props.get("Percentage"))
                 .and_then(|v| u8::try_from(&**v).ok())
                 .map(|pct| pct.min(100));
-            devices.push(BluetoothDevice {
-                object_path: path_str.to_string(),
-                address,
-                name,
-                icon,
-                paired,
-                trusted,
-                connected,
-                battery_pct,
-            });
+            all_devices.push((
+                adapter_prop,
+                BluetoothDevice {
+                    object_path: path_str.to_string(),
+                    address,
+                    name,
+                    icon,
+                    paired,
+                    bonded,
+                    trusted,
+                    blocked,
+                    connected,
+                    services_resolved,
+                    has_name,
+                    battery_pct,
+                },
+            ));
         }
     }
 
-    let Some((adapter_path, powered, discovering)) = selected_adapter else {
+    let Some(adapter) = select_best_adapter(&adapters) else {
         return BluetoothState::default();
     };
+
+    let mut devices: Vec<BluetoothDevice> = all_devices
+        .into_iter()
+        .filter(|(adapter_prop, dev)| {
+            device_belongs_to_adapter(&dev.object_path, adapter_prop.as_deref(), &adapter.path)
+        })
+        .map(|(_, dev)| dev)
+        .collect();
 
     sort_bt_devices(&mut devices);
 
     BluetoothState {
         available: true,
-        powered,
-        discovering,
-        adapter_path: Some(adapter_path),
+        powered: adapter.powered,
+        power_state: adapter.power_state,
+        power_busy: false,
+        discovering: adapter.discovering,
+        discovery_owned: false,
+        discoverable: adapter.discoverable,
+        pairable: adapter.pairable,
+        adapter_path: Some(adapter.path.clone()),
         devices,
         last_error: None,
         pending_pairing: None,
@@ -529,22 +614,34 @@ pub(super) async fn setup_bluetooth_props_stream(conn: &Connection) -> Option<zb
 }
 
 pub(super) fn should_refresh_bluetooth_for_props_msg(msg: &zbus::Message) -> bool {
-    let Ok((iface, changed, _invalidated)) =
+    let Ok((iface, changed, invalidated)) =
         msg.body()
             .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
     else {
         return false;
     };
+    let has_any = |keys: &[&str]| {
+        keys.iter()
+            .any(|key| changed.contains_key(*key) || invalidated.iter().any(|k| k == *key))
+    };
     if iface == BLUEZ_DEVICE_IFACE {
-        return ["Connected", "Paired", "Trusted", "Alias", "Name", "Icon"]
-            .iter()
-            .any(|key| changed.contains_key(*key));
+        return has_any(&[
+            "Connected",
+            "Paired",
+            "Bonded",
+            "Trusted",
+            "Blocked",
+            "ServicesResolved",
+            "Alias",
+            "Name",
+            "Icon",
+        ]);
     }
     if iface == BLUEZ_BATTERY_IFACE {
-        return changed.contains_key("Percentage");
+        return has_any(&["Percentage"]);
     }
     if iface == BLUEZ_ADAPTER_IFACE {
-        return changed.contains_key("Powered") || changed.contains_key("Discovering");
+        return has_any(&["Powered", "PowerState", "Discovering", "Discoverable", "Pairable"]);
     }
     false
 }
@@ -559,8 +656,26 @@ pub(super) async fn refresh_bluetooth(
         None => BluetoothState::default(),
     };
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
+        next.power_busy = snap.bluetooth.power_busy;
+        next.discovery_owned =
+            snap.bluetooth.discovery_owned && next.available && next.powered && next.discovering;
         next.last_error = if !next.powered { None } else { snap.bluetooth.last_error.clone() };
-        next.pending_pairing = snap.bluetooth.pending_pairing.clone();
+        next.pending_pairing = if !next.available || !next.powered {
+            None
+        } else {
+            match &snap.bluetooth.pending_pairing {
+                Some(p)
+                    if matches!(p.kind, BluetoothPairingKind::DisplayPasskey(_))
+                        && next
+                            .devices
+                            .iter()
+                            .any(|d| d.object_path == p.device_path && d.paired) =>
+                {
+                    None
+                }
+                other => other.clone(),
+            }
+        };
         next.busy_device = if next.available && next.powered {
             snap.bluetooth.busy_device.as_ref().and_then(|(path, op)| {
                 let dev = next.devices.iter().find(|d| &d.object_path == path)?;
@@ -568,6 +683,7 @@ pub(super) async fn refresh_bluetooth(
                     BluetoothBusyOp::Connecting => dev.connected,
                     BluetoothBusyOp::Pairing => dev.paired,
                     BluetoothBusyOp::Disconnecting => !dev.connected,
+                    BluetoothBusyOp::Removing => false,
                 };
                 (!done).then(|| (path.clone(), *op))
             })
@@ -595,6 +711,23 @@ pub(super) async fn handle_bluetooth_command(
     match cmd {
         BluetoothCommand::RespondPairing { request_id, accepted, pin } => {
             replies.respond(request_id, accepted, pin, snapshot, wakeup_write_fd);
+            return;
+        }
+        BluetoothCommand::ClearError => {
+            update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                if snap.bluetooth.last_error.is_some() {
+                    snap.bluetooth.last_error = None;
+                    true
+                } else {
+                    false
+                }
+            });
+            return;
+        }
+        BluetoothCommand::StopDiscovery
+        | BluetoothCommand::SetDiscoverable(_)
+        | BluetoothCommand::CancelOp(_)
+        | BluetoothCommand::SetBlocked { .. } => {
             return;
         }
         BluetoothCommand::Refresh => {}
@@ -862,5 +995,124 @@ mod tests {
             HashMap::from([("Connected", Variant::from(true))]),
         );
         assert!(!should_refresh_bluetooth_for_props_msg(&unrelated));
+    }
+
+    fn props_changed_msg_with_invalidated(
+        iface: &str,
+        changed: HashMap<&str, Variant<'_>>,
+        invalidated: Vec<&str>,
+    ) -> zbus::Message {
+        zbus::Message::signal(
+            "/org/bluez/hci0/dev_11_22_33_44_55_66",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        )
+        .build(&(iface, changed, invalidated))
+        .expect("build signal")
+    }
+
+    #[test]
+    fn select_best_adapter_prefers_powered_then_unblocked_then_path() {
+        let mk = |path: &str, powered: bool, power_state: BluetoothPowerState| ParsedAdapter {
+            path: path.to_string(),
+            powered,
+            power_state,
+            discovering: false,
+            discoverable: false,
+            pairable: false,
+        };
+
+        assert_eq!(select_best_adapter(&[]), None);
+
+        // Unpowered hci0 vs powered hci1 -> hci1 wins.
+        let adapters = [
+            mk("/org/bluez/hci0", false, BluetoothPowerState::Off),
+            mk("/org/bluez/hci1", true, BluetoothPowerState::On),
+        ];
+        assert_eq!(
+            select_best_adapter(&adapters).map(|a| a.path.as_str()),
+            Some("/org/bluez/hci1")
+        );
+
+        // Blocked hci0 vs unpowered (non-blocked) hci1 -> hci1 wins.
+        let adapters = [
+            mk("/org/bluez/hci0", false, BluetoothPowerState::Blocked),
+            mk("/org/bluez/hci1", false, BluetoothPowerState::Off),
+        ];
+        assert_eq!(
+            select_best_adapter(&adapters).map(|a| a.path.as_str()),
+            Some("/org/bluez/hci1")
+        );
+
+        // Tie-break on same power & unblocked status -> smaller path wins.
+        let adapters = [
+            mk("/org/bluez/hci1", true, BluetoothPowerState::On),
+            mk("/org/bluez/hci0", true, BluetoothPowerState::On),
+        ];
+        assert_eq!(
+            select_best_adapter(&adapters).map(|a| a.path.as_str()),
+            Some("/org/bluez/hci0")
+        );
+    }
+
+    #[test]
+    fn device_belongs_to_adapter_filters_by_prop_or_prefix() {
+        assert!(device_belongs_to_adapter(
+            "/org/bluez/hci0/dev_11_22",
+            Some("/org/bluez/hci0"),
+            "/org/bluez/hci0"
+        ));
+        assert!(!device_belongs_to_adapter(
+            "/org/bluez/hci0/dev_11_22",
+            Some("/org/bluez/hci1"),
+            "/org/bluez/hci0"
+        ));
+        assert!(device_belongs_to_adapter("/org/bluez/hci1/dev_11_22", None, "/org/bluez/hci1"));
+        assert!(!device_belongs_to_adapter("/org/bluez/hci10/dev_11_22", None, "/org/bluez/hci1"));
+    }
+
+    #[test]
+    fn should_refresh_bluetooth_accepts_new_props_and_invalidated() {
+        for key in ["Blocked", "Bonded", "ServicesResolved"] {
+            let changed_msg =
+                props_changed_msg(BLUEZ_DEVICE_IFACE, HashMap::from([(key, Variant::from(true))]));
+            assert!(
+                should_refresh_bluetooth_for_props_msg(&changed_msg),
+                "expected Device1.{key} changed to trigger refresh"
+            );
+
+            let invalidated_msg =
+                props_changed_msg_with_invalidated(BLUEZ_DEVICE_IFACE, HashMap::new(), vec![key]);
+            assert!(
+                should_refresh_bluetooth_for_props_msg(&invalidated_msg),
+                "expected Device1.{key} invalidated to trigger refresh"
+            );
+        }
+
+        for (key, val) in [
+            ("PowerState", Variant::from("off-blocked")),
+            ("Discoverable", Variant::from(true)),
+            ("Pairable", Variant::from(true)),
+        ] {
+            let changed_msg = props_changed_msg(BLUEZ_ADAPTER_IFACE, HashMap::from([(key, val)]));
+            assert!(
+                should_refresh_bluetooth_for_props_msg(&changed_msg),
+                "expected Adapter1.{key} changed to trigger refresh"
+            );
+
+            let invalidated_msg =
+                props_changed_msg_with_invalidated(BLUEZ_ADAPTER_IFACE, HashMap::new(), vec![key]);
+            assert!(
+                should_refresh_bluetooth_for_props_msg(&invalidated_msg),
+                "expected Adapter1.{key} invalidated to trigger refresh"
+            );
+        }
+
+        let bat_invalidated = props_changed_msg_with_invalidated(
+            BLUEZ_BATTERY_IFACE,
+            HashMap::new(),
+            vec!["Percentage"],
+        );
+        assert!(should_refresh_bluetooth_for_props_msg(&bat_invalidated));
     }
 }

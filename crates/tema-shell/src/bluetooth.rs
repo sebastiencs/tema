@@ -46,6 +46,45 @@ pub fn format_passkey(passkey: u32) -> String {
     format!("{:06}", passkey % 1_000_000)
 }
 
+/// BlueZ `org.bluez.Adapter1.PowerState` normalized state.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BluetoothPowerState {
+    #[default]
+    Off,
+    On,
+    Enabling,
+    Disabling,
+    Blocked,
+}
+
+impl BluetoothPowerState {
+    /// Parse BlueZ `Adapter1.PowerState` string, falling back to `Powered` boolean.
+    pub fn from_bluez(raw: Option<&str>, powered: bool) -> Self {
+        match raw {
+            Some("on") => Self::On,
+            Some("off") => Self::Off,
+            Some("off-enabling") => Self::Enabling,
+            Some("on-disabling") => Self::Disabling,
+            Some("off-blocked") => Self::Blocked,
+            _ => {
+                if powered {
+                    Self::On
+                } else {
+                    Self::Off
+                }
+            }
+        }
+    }
+
+    pub fn is_blocked(self) -> bool {
+        matches!(self, Self::Blocked)
+    }
+
+    pub fn is_transitioning(self) -> bool {
+        matches!(self, Self::Enabling | Self::Disabling)
+    }
+}
+
 /// Snapshot of a BlueZ Bluetooth device from `org.bluez.Device1`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BluetoothDevice {
@@ -54,8 +93,12 @@ pub struct BluetoothDevice {
     pub name: String,
     pub icon: Option<String>,
     pub paired: bool,
+    pub bonded: bool,
     pub trusted: bool,
+    pub blocked: bool,
     pub connected: bool,
+    pub services_resolved: bool,
+    pub has_name: bool,
     pub battery_pct: Option<u8>,
 }
 
@@ -65,6 +108,7 @@ pub enum BluetoothBusyOp {
     Connecting,
     Pairing,
     Disconnecting,
+    Removing,
 }
 
 impl BluetoothBusyOp {
@@ -73,6 +117,7 @@ impl BluetoothBusyOp {
             Self::Connecting => "Connecting…",
             Self::Pairing => "Pairing…",
             Self::Disconnecting => "Disconnecting…",
+            Self::Removing => "Removing…",
         }
     }
 }
@@ -82,7 +127,12 @@ impl BluetoothBusyOp {
 pub struct BluetoothState {
     pub available: bool,
     pub powered: bool,
+    pub power_state: BluetoothPowerState,
+    pub power_busy: bool,
     pub discovering: bool,
+    pub discovery_owned: bool,
+    pub discoverable: bool,
+    pub pairable: bool,
     pub adapter_path: Option<String>,
     pub devices: Vec<BluetoothDevice>,
     pub last_error: Option<String>,
@@ -96,11 +146,16 @@ pub enum BluetoothCommand {
     Refresh,
     SetPowered(bool),
     ToggleDiscovery,
+    StopDiscovery,
+    SetDiscoverable(bool),
     Connect(String),
     Disconnect(String),
     Pair(String),
+    CancelOp(String),
     SetTrusted { path: String, trusted: bool },
+    SetBlocked { path: String, blocked: bool },
     Remove(String),
+    ClearError,
     RespondPairing { request_id: u64, accepted: bool, pin: Option<String> },
 }
 
@@ -131,6 +186,7 @@ mod tests {
                 trusted: false,
                 connected: false,
                 battery_pct: None,
+                ..Default::default()
             },
             BluetoothDevice {
                 object_path: "/org/bluez/hci0/dev_3".to_string(),
@@ -141,6 +197,7 @@ mod tests {
                 trusted: false,
                 connected: false,
                 battery_pct: None,
+                ..Default::default()
             },
             BluetoothDevice {
                 object_path: "/org/bluez/hci0/dev_2".to_string(),
@@ -151,6 +208,7 @@ mod tests {
                 trusted: false,
                 connected: false,
                 battery_pct: None,
+                ..Default::default()
             },
             BluetoothDevice {
                 object_path: "/org/bluez/hci0/dev_1".to_string(),
@@ -161,6 +219,7 @@ mod tests {
                 trusted: false,
                 connected: true,
                 battery_pct: None,
+                ..Default::default()
             },
             BluetoothDevice {
                 object_path: "/org/bluez/hci0/dev_0".to_string(),
@@ -171,6 +230,7 @@ mod tests {
                 trusted: false,
                 connected: true,
                 battery_pct: None,
+                ..Default::default()
             },
         ];
 
@@ -197,5 +257,39 @@ mod tests {
             kind: BluetoothPairingKind::ConfirmPasskey(42),
         };
         assert_eq!(prompt.kind, BluetoothPairingKind::ConfirmPasskey(42));
+    }
+
+    #[test]
+    fn bluetooth_power_state_parses_all_bluez_values_and_fallback() {
+        assert_eq!(BluetoothPowerState::from_bluez(Some("on"), false), BluetoothPowerState::On);
+        assert_eq!(BluetoothPowerState::from_bluez(Some("off"), true), BluetoothPowerState::Off);
+        assert_eq!(
+            BluetoothPowerState::from_bluez(Some("off-enabling"), false),
+            BluetoothPowerState::Enabling
+        );
+        assert_eq!(
+            BluetoothPowerState::from_bluez(Some("on-disabling"), true),
+            BluetoothPowerState::Disabling
+        );
+        assert_eq!(
+            BluetoothPowerState::from_bluez(Some("off-blocked"), false),
+            BluetoothPowerState::Blocked
+        );
+        assert_eq!(BluetoothPowerState::from_bluez(None, true), BluetoothPowerState::On);
+        assert_eq!(BluetoothPowerState::from_bluez(None, false), BluetoothPowerState::Off);
+        assert_eq!(
+            BluetoothPowerState::from_bluez(Some("unexpected"), true),
+            BluetoothPowerState::On
+        );
+        assert_eq!(
+            BluetoothPowerState::from_bluez(Some("unexpected"), false),
+            BluetoothPowerState::Off
+        );
+
+        assert!(BluetoothPowerState::Blocked.is_blocked());
+        assert!(!BluetoothPowerState::Off.is_blocked());
+        assert!(BluetoothPowerState::Enabling.is_transitioning());
+        assert!(BluetoothPowerState::Disabling.is_transitioning());
+        assert!(!BluetoothPowerState::On.is_transitioning());
     }
 }

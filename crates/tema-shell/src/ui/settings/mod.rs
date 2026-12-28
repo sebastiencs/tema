@@ -5775,6 +5775,7 @@ mod tests {
                     trusted: true,
                     connected: true,
                     battery_pct: Some(85),
+                    ..Default::default()
                 },
                 BluetoothDevice {
                     object_path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".to_string(),
@@ -5785,6 +5786,7 @@ mod tests {
                     trusted: false,
                     connected: false,
                     battery_pct: None,
+                    ..Default::default()
                 },
                 BluetoothDevice {
                     object_path: "/org/bluez/hci0/dev_00_11_22_33_44_55".to_string(),
@@ -5795,6 +5797,7 @@ mod tests {
                     trusted: false,
                     connected: false,
                     battery_pct: None,
+                    ..Default::default()
                 },
             ],
             last_error: Some("Pairing warning".to_string()),
@@ -5868,6 +5871,7 @@ mod tests {
                     trusted: true,
                     connected: true,
                     battery_pct: Some(85),
+                    ..Default::default()
                 },
                 BluetoothDevice {
                     object_path: busy_path.clone(),
@@ -5878,6 +5882,7 @@ mod tests {
                     trusted: false,
                     connected: false,
                     battery_pct: None,
+                    ..Default::default()
                 },
                 BluetoothDevice {
                     object_path: "/org/bluez/hci0/dev_00_11_22_33_44_55".to_string(),
@@ -5888,6 +5893,7 @@ mod tests {
                     trusted: false,
                     connected: false,
                     battery_pct: None,
+                    ..Default::default()
                 },
             ],
             busy_device: Some((busy_path, BluetoothBusyOp::Connecting)),

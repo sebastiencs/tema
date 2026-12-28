@@ -31436,6 +31436,7 @@ mod tests {
             trusted: true,
             connected: true,
             battery_pct: Some(85),
+            ..Default::default()
         };
         assert!(is_bluetooth_gamepad(&dev));
 
