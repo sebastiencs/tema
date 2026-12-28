@@ -9,6 +9,7 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use pipewire::{
@@ -31,9 +32,23 @@ use pipewire::{
             ValueArray,
         },
     },
-    stream::{StreamFlags, StreamListener, StreamRc},
+    stream::{StreamFlags, StreamListener, StreamRc, StreamState},
     types::ObjectType,
 };
+
+const PW_RECONNECT_INITIAL_MS: u64 = 500;
+const PW_RECONNECT_MAX_MS: u64 = 5_000;
+const PW_RECONNECT_POLL_MS: u64 = 100;
+
+fn next_reconnect_backoff_ms(current_ms: u64) -> u64 {
+    (current_ms.saturating_mul(2)).min(PW_RECONNECT_MAX_MS)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionExit {
+    Shutdown,
+    Reconnect { connected: bool },
+}
 
 const NOTIF_SOUND_APP_ID: &str = "tema-shell-notif-sound";
 
@@ -250,11 +265,11 @@ struct ThreadAudioState {
     configured_source: Option<String>,
     device_meta: HashMap<u32, PipeWireDeviceMeta>,
     shared: Arc<Mutex<AudioState>>,
-    wakeup_write: Option<OwnedFd>,
+    wakeup_write: Option<Arc<OwnedFd>>,
 }
 
 impl ThreadAudioState {
-    fn new(shared: Arc<Mutex<AudioState>>, wakeup_write: Option<OwnedFd>) -> Self {
+    fn new(shared: Arc<Mutex<AudioState>>, wakeup_write: Option<Arc<OwnedFd>>) -> Self {
         Self {
             state: AudioState::default(),
             active_sink: None,
@@ -271,7 +286,7 @@ impl ThreadAudioState {
         if let Ok(mut guard) = self.shared.lock() {
             *guard = self.state.clone();
         }
-        notify_wakeup(self.wakeup_write.as_ref());
+        notify_wakeup(self.wakeup_write.as_deref());
     }
 
     fn find_device(&self, node_id: u32) -> Option<&AudioDevice> {
@@ -501,6 +516,7 @@ struct ChimeStream {
     _listener: StreamListener<()>,
     stream: StreamRc,
     state: Rc<RefCell<ChimeBuffer>>,
+    errored: Rc<Cell<bool>>,
 }
 
 fn create_chime_stream(core: &CoreRc, samples: Vec<f32>) -> Result<ChimeStream, String> {
@@ -513,11 +529,18 @@ fn create_chime_stream(core: &CoreRc, samples: Vec<f32>) -> Result<ChimeStream, 
     let stream = StreamRc::new(core.clone(), "tema-shell-notification", props)
         .map_err(|err| format!("StreamRc::new failed: {err}"))?;
     let state = Rc::new(RefCell::new(ChimeBuffer { samples, pos: 0, draining: false }));
+    let errored = Rc::new(Cell::new(false));
     let state_process = Rc::clone(&state);
     let state_drained = Rc::clone(&state);
+    let errored_cb = Rc::clone(&errored);
 
     let listener = stream
         .add_local_listener::<()>()
+        .state_changed(move |_stream, _, _old, new| {
+            if matches!(new, StreamState::Error(_)) {
+                errored_cb.set(true);
+            }
+        })
         .process(move |stream, _| {
             let mut should_flush = false;
             {
@@ -594,7 +617,7 @@ fn create_chime_stream(core: &CoreRc, samples: Vec<f32>) -> Result<ChimeStream, 
         )
         .map_err(|err| format!("stream.connect failed: {err}"))?;
 
-    Ok(ChimeStream { _listener: listener, stream, state })
+    Ok(ChimeStream { _listener: listener, stream, state, errored })
 }
 
 pub struct AudioBackend {
@@ -603,6 +626,7 @@ pub struct AudioBackend {
     wakeup_read: Option<OwnedFd>,
     wakeup_closed: AtomicBool,
     alive: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -612,18 +636,27 @@ impl AudioBackend {
             Some((r, w)) => (Some(r), Some(w)),
             None => (None, None),
         };
+        let wakeup_write = wakeup_write.map(Arc::new);
 
         let state = Arc::new(Mutex::new(AudioState::default()));
         let (tx, rx) = pipewire::channel::channel();
         // Set `alive = true` before spawning so Drop cannot race thread startup and skip Shutdown.
         let alive = Arc::new(AtomicBool::new(true));
+        let shutdown = Arc::new(AtomicBool::new(false));
 
         let thread_state_arc = Arc::clone(&state);
         let thread_alive = Arc::clone(&alive);
+        let thread_shutdown = Arc::clone(&shutdown);
         let thread = thread::Builder::new()
             .name("tema-audio".into())
             .spawn(move || {
-                run_pipewire_thread(thread_state_arc, wakeup_write, rx, thread_alive);
+                run_pipewire_thread(
+                    thread_state_arc,
+                    wakeup_write,
+                    rx,
+                    thread_alive,
+                    thread_shutdown,
+                );
             })
             .ok();
 
@@ -638,6 +671,7 @@ impl AudioBackend {
             wakeup_read,
             wakeup_closed: AtomicBool::new(false),
             alive,
+            shutdown,
             thread,
         }
     }
@@ -701,6 +735,7 @@ impl AudioBackend {
 
 impl Drop for AudioBackend {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
         self.send(AudioCommand::Shutdown);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -708,47 +743,50 @@ impl Drop for AudioBackend {
     }
 }
 
-fn run_pipewire_thread(
-    shared_state: Arc<Mutex<AudioState>>,
-    wakeup_write: Option<OwnedFd>,
+fn run_pipewire_session(
+    shared_state: &Arc<Mutex<AudioState>>,
+    wakeup_write: Option<Arc<OwnedFd>>,
     rx: pipewire::channel::Receiver<AudioCommand>,
-    alive: Arc<AtomicBool>,
-) {
-    let _alive_guard = AliveGuard(Arc::clone(&alive));
+    shutdown: &Arc<AtomicBool>,
+) -> (SessionExit, pipewire::channel::Receiver<AudioCommand>) {
+    if shutdown.load(Ordering::Acquire) {
+        return (SessionExit::Shutdown, rx);
+    }
 
     let mainloop = match MainLoopRc::new(None) {
         Ok(ml) => ml,
         Err(err) => {
-            log::warn!("PipeWire MainLoop init failed: {err}; audio disabled");
-            return;
+            log::warn!("PipeWire MainLoop init failed: {err}; will retry");
+            return (SessionExit::Reconnect { connected: false }, rx);
         }
     };
 
     let context = match ContextRc::new(&mainloop, None) {
         Ok(ctx) => ctx,
         Err(err) => {
-            log::warn!("PipeWire Context init failed: {err}; audio disabled");
-            return;
+            log::warn!("PipeWire Context init failed: {err}; will retry");
+            return (SessionExit::Reconnect { connected: false }, rx);
         }
     };
 
     let core = match context.connect_rc(None) {
         Ok(core) => core,
         Err(err) => {
-            log::warn!("PipeWire daemon unavailable ({err}); audio disabled");
-            return;
+            log::warn!("PipeWire daemon unavailable ({err}); will retry");
+            return (SessionExit::Reconnect { connected: false }, rx);
         }
     };
 
     let registry = match core.get_registry_rc() {
         Ok(reg) => reg,
         Err(err) => {
-            log::warn!("PipeWire get_registry failed: {err}; audio disabled");
-            return;
+            log::warn!("PipeWire get_registry failed: {err}; will retry");
+            return (SessionExit::Reconnect { connected: false }, rx);
         }
     };
 
-    let thread_state = Rc::new(RefCell::new(ThreadAudioState::new(shared_state, wakeup_write)));
+    let thread_state =
+        Rc::new(RefCell::new(ThreadAudioState::new(Arc::clone(shared_state), wakeup_write)));
     thread_state.borrow_mut().state.available = true;
     thread_state.borrow().publish();
 
@@ -757,13 +795,13 @@ fn run_pipewire_thread(
     let default_metadata: Rc<RefCell<Option<BoundMetadata>>> = Rc::new(RefCell::new(None));
     let sync_seq: Rc<Cell<Option<pipewire::spa::utils::result::AsyncSeq>>> =
         Rc::new(Cell::new(None));
+    let shutdown_requested = Rc::new(Cell::new(false));
 
     let _core_listener = {
         let ml = mainloop.clone();
         let ts = Rc::clone(&thread_state);
         let ts_done = Rc::clone(&thread_state);
         let sync_seq_done = Rc::clone(&sync_seq);
-        let alive_err = Arc::clone(&alive);
         core.add_listener_local()
             .done(move |id, seq| {
                 if id == pipewire::core::PW_ID_CORE && sync_seq_done.get() == Some(seq) {
@@ -777,7 +815,6 @@ fn run_pipewire_thread(
             .error(move |id, _seq, res, message| {
                 if id == 0 {
                     log::warn!("PipeWire core fatal error ({res}): {message}");
-                    alive_err.store(false, Ordering::Release);
                     let mut st = ts.borrow_mut();
                     st.state = AudioState::default();
                     st.publish();
@@ -946,6 +983,13 @@ fn run_pipewire_thread(
                         nodes_add
                             .borrow_mut()
                             .insert(global.id, BoundNode { _listener: listener, node });
+                        if !ts_add.borrow().state.initial_sync_done {
+                            if let Some(core) = core_weak.upgrade() {
+                                if let Ok(seq) = core.sync(0) {
+                                    sync_seq_reg.set(Some(seq));
+                                }
+                            }
+                        }
                     }
                     ObjectType::Metadata => {
                         if props.get("metadata.name") != Some("default") {
@@ -1004,13 +1048,14 @@ fn run_pipewire_thread(
         sync_seq.set(Some(seq));
     }
 
-    let _cmd_receiver = {
+    let cmd_receiver = {
         let ml = mainloop.clone();
         let ts = Rc::clone(&thread_state);
         let nodes = Rc::clone(&nodes);
         let meta = Rc::clone(&default_metadata);
         let core_play = core.clone();
         let chime_stream: Rc<RefCell<Option<ChimeStream>>> = Rc::new(RefCell::new(None));
+        let shutdown_req = Rc::clone(&shutdown_requested);
 
         rx.attach(mainloop.loop_(), move |cmd| match cmd {
             AudioCommand::SetVolume { node_id, volume_pct } => {
@@ -1096,6 +1141,9 @@ fn run_pipewire_thread(
                     return;
                 }
                 let mut slot = chime_stream.borrow_mut();
+                if slot.as_ref().is_some_and(|cs| cs.errored.get()) {
+                    *slot = None;
+                }
                 if let Some(cs) = slot.as_ref() {
                     {
                         let mut buf = cs.state.borrow_mut();
@@ -1105,12 +1153,18 @@ fn run_pipewire_thread(
                     }
                     if let Err(err) = cs.stream.set_active(true) {
                         log::debug!("failed to activate notification chime stream: {err}");
+                        *slot = None;
                     }
                 } else {
                     match create_chime_stream(&core_play, samples) {
                         Ok(cs) => {
-                            let _ = cs.stream.set_active(true);
-                            *slot = Some(cs);
+                            if let Err(err) = cs.stream.set_active(true) {
+                                log::debug!(
+                                    "failed to activate new notification chime stream: {err}"
+                                );
+                            } else {
+                                *slot = Some(cs);
+                            }
                         }
                         Err(err) => {
                             log::warn!(
@@ -1121,12 +1175,57 @@ fn run_pipewire_thread(
                 }
             }
             AudioCommand::Shutdown => {
+                shutdown_req.set(true);
                 ml.quit();
             }
         })
     };
 
     mainloop.run();
+    let rx = cmd_receiver.deattach();
+    if shutdown_requested.get() || shutdown.load(Ordering::Acquire) {
+        (SessionExit::Shutdown, rx)
+    } else {
+        (SessionExit::Reconnect { connected: true }, rx)
+    }
+}
+
+fn run_pipewire_thread(
+    shared_state: Arc<Mutex<AudioState>>,
+    wakeup_write: Option<Arc<OwnedFd>>,
+    mut rx: pipewire::channel::Receiver<AudioCommand>,
+    alive: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let _alive_guard = AliveGuard(Arc::clone(&alive));
+    let mut backoff_ms = PW_RECONNECT_INITIAL_MS;
+
+    loop {
+        let (exit, next_rx) =
+            run_pipewire_session(&shared_state, wakeup_write.clone(), rx, &shutdown);
+        rx = next_rx;
+
+        match exit {
+            SessionExit::Shutdown => break,
+            SessionExit::Reconnect { connected } => {
+                if connected {
+                    backoff_ms = PW_RECONNECT_INITIAL_MS;
+                }
+                let mut remaining_ms = backoff_ms;
+                while remaining_ms > 0 {
+                    if shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let step = remaining_ms.min(PW_RECONNECT_POLL_MS);
+                    thread::sleep(Duration::from_millis(step));
+                    remaining_ms -= step;
+                }
+                if !connected {
+                    backoff_ms = next_reconnect_backoff_ms(backoff_ms);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1228,6 +1327,7 @@ mod tests {
             wakeup_read: Some(read_fd),
             wakeup_closed: AtomicBool::new(false),
             alive: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
             thread: None,
         };
 
@@ -1251,6 +1351,7 @@ mod tests {
             wakeup_read: Some(read_fd),
             wakeup_closed: AtomicBool::new(false),
             alive: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
             thread: None,
         };
 
@@ -1531,5 +1632,21 @@ mod tests {
         assert_eq!(normalize_usb_hex_id("0x12345"), None);
         assert_eq!(normalize_usb_hex_id("zzzz"), None);
         assert_eq!(normalize_usb_hex_id("12g4"), None);
+    }
+
+    #[test]
+    fn reconnect_backoff_doubles_and_caps_at_5s() {
+        let mut backoff = PW_RECONNECT_INITIAL_MS;
+        assert_eq!(backoff, 500);
+        backoff = next_reconnect_backoff_ms(backoff);
+        assert_eq!(backoff, 1_000);
+        backoff = next_reconnect_backoff_ms(backoff);
+        assert_eq!(backoff, 2_000);
+        backoff = next_reconnect_backoff_ms(backoff);
+        assert_eq!(backoff, 4_000);
+        backoff = next_reconnect_backoff_ms(backoff);
+        assert_eq!(backoff, 5_000);
+        backoff = next_reconnect_backoff_ms(backoff);
+        assert_eq!(backoff, 5_000);
     }
 }

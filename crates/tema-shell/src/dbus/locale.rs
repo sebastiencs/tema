@@ -2,7 +2,10 @@ use std::{
     ffi::OsStr,
     os::{fd::OwnedFd, unix::fs::PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     thread,
 };
 
@@ -18,6 +21,9 @@ const LOCALE1_IFACE_NAME: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked(LOCALE1_IFACE);
 const FCITX5_DEST: &str = "org.fcitx.Fcitx5";
 const IBUS_DEST: &str = "org.freedesktop.IBus";
+
+static LOCALE_OP_LOCK: Mutex<()> = Mutex::new(());
+static LOCALE_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Detected desktop input method framework.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -121,6 +127,22 @@ pub fn format_locale_entries(
         }
     }
     entries
+}
+
+/// Merge newly formatted tracked locale entries (`LANG`, `LC_TIME`, `LC_NUMERIC`,
+/// `LC_MONETARY`, `LC_MEASUREMENT`) with any untracked `LC_*` entries from `existing`.
+fn merge_locale_entries(existing: &[String], tracked: Vec<String>) -> Vec<String> {
+    let mut merged = tracked;
+    for entry in existing {
+        let key = entry.split_once('=').map(|(k, _)| k.trim());
+        if !matches!(
+            key,
+            Some("LANG" | "LC_TIME" | "LC_NUMERIC" | "LC_MONETARY" | "LC_MEASUREMENT")
+        ) {
+            merged.push(entry.clone());
+        }
+    }
+    merged
 }
 
 fn normalize_utf8_locale(token: &str) -> Option<String> {
@@ -385,9 +407,19 @@ pub(super) fn spawn_locale_command(
     wakeup_write_fd: Option<Arc<OwnedFd>>,
     cmd: LocaleCommand,
 ) {
+    let expected_gen = match &cmd {
+        LocaleCommand::SetLocale { .. } => LOCALE_GEN.fetch_add(1, Ordering::AcqRel) + 1,
+        LocaleCommand::Refresh => LOCALE_GEN.load(Ordering::Acquire),
+    };
+    let snapshot_err = Arc::clone(&snapshot);
+    let wakeup_err = wakeup_write_fd.clone();
     if let Err(err) = thread::Builder::new()
         .name("tema-locale-op".to_string())
         .spawn(move || {
+            let _guard = LOCALE_OP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            if LOCALE_GEN.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
             zbus::block_on(execute_locale_command(
                 system_conn,
                 &snapshot,
@@ -397,6 +429,11 @@ pub(super) fn spawn_locale_command(
         })
     {
         log::warn!("failed to spawn tema-locale-op thread: {err}");
+        update_snapshot(&snapshot_err, wakeup_err.as_deref(), |snap| {
+            snap.locale.initialized = true;
+            snap.locale.last_error = Some(format!("Failed to start locale worker: {err}"));
+            true
+        });
     }
 }
 
@@ -439,6 +476,8 @@ pub(super) async fn execute_locale_command(
                 lc_monetary.as_deref(),
                 lc_measurement.as_deref(),
             );
+            let existing = fetch_locale_entries(conn).await.unwrap_or_default();
+            let entries = merge_locale_entries(&existing, entries);
             match conn
                 .call_method(
                     Some(LOCALE1_DEST),
@@ -684,5 +723,45 @@ fr_FR@euro ISO-8859-15
         assert_eq!(snap.locale.lang, "fr_FR.UTF-8");
         assert_eq!(snap.locale.lc_time.as_deref(), Some("de_DE.UTF-8"));
         assert!(drain_fd(&read_fd) > 0);
+    }
+
+    #[test]
+    fn merge_locale_entries_preserves_untracked_lc_categories() {
+        let existing = vec![
+            "LANG=en_US.UTF-8".to_string(),
+            "LC_TIME=en_GB.UTF-8".to_string(),
+            "LC_NUMERIC=en_US.UTF-8".to_string(),
+            "LC_MONETARY=en_US.UTF-8".to_string(),
+            "LC_MEASUREMENT=en_US.UTF-8".to_string(),
+            "LC_PAPER=de_DE.UTF-8".to_string(),
+            "LC_COLLATE=C".to_string(),
+            "LC_ADDRESS=fr_FR.UTF-8".to_string(),
+            "LC_TELEPHONE=fr_FR.UTF-8".to_string(),
+            "LC_NAME=fr_FR.UTF-8".to_string(),
+            "LC_IDENTIFICATION=fr_FR.UTF-8".to_string(),
+        ];
+        let tracked = format_locale_entries(
+            "de_DE.UTF-8",
+            Some("de_DE.UTF-8"),
+            None,
+            Some("fr_FR.UTF-8"),
+            None,
+        );
+
+        let merged = merge_locale_entries(&existing, tracked);
+        assert_eq!(
+            merged,
+            vec![
+                "LANG=de_DE.UTF-8",
+                "LC_TIME=de_DE.UTF-8",
+                "LC_MONETARY=fr_FR.UTF-8",
+                "LC_PAPER=de_DE.UTF-8",
+                "LC_COLLATE=C",
+                "LC_ADDRESS=fr_FR.UTF-8",
+                "LC_TELEPHONE=fr_FR.UTF-8",
+                "LC_NAME=fr_FR.UTF-8",
+                "LC_IDENTIFICATION=fr_FR.UTF-8",
+            ]
+        );
     }
 }

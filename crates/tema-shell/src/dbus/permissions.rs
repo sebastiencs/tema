@@ -317,28 +317,14 @@ pub(super) async fn refresh_all(
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_fd: Option<&OwnedFd>,
 ) {
-    let (cam_table, cam_id) = PermissionCategory::Camera.table_and_id();
-    let camera_apps = match lookup_table(conn, cam_table, cam_id).await {
-        Ok(apps) => apps,
-        Err(err) => {
-            log::debug!("permission store probe failed: {err}");
-            mark_unavailable(snapshot, wakeup_fd);
-            return;
-        }
-    };
-
     let mut next_state = PermissionsState {
         initialized: true,
         available: true,
         busy: false,
         ..PermissionsState::default()
     };
-    apply_table_lookup(&mut next_state, PermissionCategory::Camera, &camera_apps);
 
     for &category in PermissionCategory::ALL {
-        if category == PermissionCategory::Camera {
-            continue;
-        }
         let (table, id) = category.table_and_id();
         match lookup_table(conn, table, id).await {
             Ok(apps) => apply_table_lookup(&mut next_state, category, &apps),
@@ -509,11 +495,11 @@ async fn revoke_screencast_tokens(
             Err(err) if is_portal_not_found(&err) => {}
             Err(err) => {
                 log::debug!("Delete(screencast, {id}) failed: {err}");
-                let remaining = list_table(conn, "screencast").await.ok();
                 if is_service_unavailable(&err) {
                     mark_unavailable(snapshot, wakeup_fd);
                     return;
                 }
+                let remaining = list_table(conn, "screencast").await.ok();
                 let msg = format!("Failed to revoke screen-share sessions: {err}");
                 update_snapshot(snapshot, wakeup_fd, |snap| {
                     snap.permissions.busy = false;
