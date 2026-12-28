@@ -5310,15 +5310,18 @@ mod tests {
             wired: crate::network::WiredState {
                 available: true,
                 connected: true,
+                state: crate::network::WiredDeviceState::Connected,
                 device_name: Some("enp3s0".to_string()),
                 ipv4: Some("10.0.0.42/24".to_string()),
                 mac: Some("11:22:33:44:55:66".to_string()),
+                ..Default::default()
             },
             vpns: vec![
                 crate::network::VpnConnection {
                     name: "Work VPN".to_string(),
                     uuid: "uuid-work".to_string(),
                     active: true,
+                    state: crate::network::VpnConnectionState::Activated,
                     connection_path: "/org/freedesktop/NetworkManager/Settings/10".to_string(),
                     active_path: Some(
                         "/org/freedesktop/NetworkManager/ActiveConnection/99".to_string(),
@@ -5336,6 +5339,7 @@ mod tests {
                     vpn_type: "WireGuard".to_string(),
                     autoconnect: false,
                     ipv4: None,
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -5518,6 +5522,7 @@ mod tests {
                     name: "Corp WG".to_string(),
                     uuid: "uuid-corp".to_string(),
                     active: true,
+                    state: crate::network::VpnConnectionState::Activated,
                     connection_path: conn_wg.clone(),
                     active_path: Some(
                         "/org/freedesktop/NetworkManager/ActiveConnection/5".to_string(),
@@ -5535,6 +5540,7 @@ mod tests {
                     vpn_type: "OpenVPN".to_string(),
                     autoconnect: false,
                     ipv4: None,
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -11108,7 +11114,7 @@ mod tests {
     #[test]
     fn wifi_page_vpn_and_tunnel_progress_spinners_and_disables_competing_actions() {
         use crate::{
-            network::{VpnBusyOp, VpnConnection},
+            network::{VpnBusyOp, VpnConnection, VpnConnectionState},
             vpn::{
                 MullvadConnectionState, MullvadState, TailscaleBackendState, TailscaleState,
                 VpnServicesState, WarpConnectionState, WarpState,
@@ -11130,11 +11136,13 @@ mod tests {
                     vpn_type: "OpenVPN".to_string(),
                     autoconnect: false,
                     ipv4: None,
+                    ..Default::default()
                 },
                 VpnConnection {
                     name: "Backup VPN".to_string(),
                     uuid: "uuid-backup".to_string(),
                     active: true,
+                    state: VpnConnectionState::Activated,
                     connection_path: "/org/freedesktop/NetworkManager/Settings/11".to_string(),
                     active_path: Some(
                         "/org/freedesktop/NetworkManager/ActiveConnection/55".to_string(),
@@ -11214,6 +11222,7 @@ mod tests {
                 name: "Backup VPN".to_string(),
                 uuid: "uuid-backup".to_string(),
                 active: true,
+                state: VpnConnectionState::Activated,
                 connection_path: "/org/freedesktop/NetworkManager/Settings/11".to_string(),
                 active_path: Some(
                     "/org/freedesktop/NetworkManager/ActiveConnection/55".to_string(),
