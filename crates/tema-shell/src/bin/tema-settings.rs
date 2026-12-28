@@ -61,7 +61,10 @@ use tema_shell::{
         CompositorUiData, SettingsAction, SettingsKeyOutcome, SettingsPage, SettingsSlider,
         SettingsStatus, SettingsView,
     },
-    vpn::{MullvadConnectionState, VpnCommand, WarpConnectionState},
+    vpn::{
+        MullvadConnectionState, TailscaleBackendState, VpnCommand, VpnServicesState,
+        WarpConnectionState,
+    },
     wayland::{
         client::{ShellEvent, WaylandClient, XdgToplevelIds},
         proto::{wl_pointer, wp_cursor_shape_device_v1, DRM_FORMAT_ARGB8888},
@@ -913,6 +916,7 @@ fn apply_shell_action(
         | SettingsAction::TailscaleSetRouteAll(_)
         | SettingsAction::TailscaleSetShieldsUp(_)
         | SettingsAction::TailscaleSwitchProfile(_)
+        | SettingsAction::ClearTailscaleError
         | SettingsAction::ToggleTailscalePeers
         | SettingsAction::CopyToClipboard(_)
         | SettingsAction::MullvadConnect
@@ -920,9 +924,11 @@ fn apply_shell_action(
         | SettingsAction::MullvadSetCountry(_)
         | SettingsAction::MullvadSetLockdown(_)
         | SettingsAction::MullvadSetQuantum(_)
+        | SettingsAction::ClearMullvadError
         | SettingsAction::WarpConnect
         | SettingsAction::WarpDisconnect
         | SettingsAction::WarpSetMode(_)
+        | SettingsAction::ClearWarpError
         | SettingsAction::SubmitWifiPassword
         | SettingsAction::CancelModal
         | SettingsAction::ToggleShowPassword
@@ -1445,6 +1451,7 @@ fn apply_compositor_action(
         | SettingsAction::TailscaleSetRouteAll(_)
         | SettingsAction::TailscaleSetShieldsUp(_)
         | SettingsAction::TailscaleSwitchProfile(_)
+        | SettingsAction::ClearTailscaleError
         | SettingsAction::ToggleTailscalePeers
         | SettingsAction::CopyToClipboard(_)
         | SettingsAction::MullvadConnect
@@ -1452,9 +1459,11 @@ fn apply_compositor_action(
         | SettingsAction::MullvadSetCountry(_)
         | SettingsAction::MullvadSetLockdown(_)
         | SettingsAction::MullvadSetQuantum(_)
+        | SettingsAction::ClearMullvadError
         | SettingsAction::WarpConnect
         | SettingsAction::WarpDisconnect
         | SettingsAction::WarpSetMode(_)
+        | SettingsAction::ClearWarpError
         | SettingsAction::SubmitWifiPassword
         | SettingsAction::CancelModal
         | SettingsAction::ToggleShowPassword
@@ -2196,6 +2205,9 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
         SettingsAction::TailscaleSwitchProfile(profile_id) => {
             dbus.send_vpn(VpnCommand::TailscaleSwitchProfile(profile_id));
         }
+        SettingsAction::ClearTailscaleError => {
+            dbus.send_vpn(VpnCommand::ClearTailscaleError);
+        }
         SettingsAction::ToggleTailscalePeers => {
             window.view.toggle_tailscale_peers_expanded();
         }
@@ -2250,6 +2262,9 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
         SettingsAction::MullvadSetQuantum(mode) => {
             dbus.send_vpn(VpnCommand::MullvadSetQuantum(mode));
         }
+        SettingsAction::ClearMullvadError => {
+            dbus.send_vpn(VpnCommand::ClearMullvadError);
+        }
         SettingsAction::WarpConnect => {
             dbus.send_vpn(VpnCommand::WarpConnect);
         }
@@ -2258,6 +2273,9 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
         }
         SettingsAction::WarpSetMode(mode) => {
             dbus.send_vpn(VpnCommand::WarpSetMode(mode));
+        }
+        SettingsAction::ClearWarpError => {
+            dbus.send_vpn(VpnCommand::ClearWarpError);
         }
         SettingsAction::SubmitWifiPassword => {
             if let Some((ssid, password)) = window.view.wifi_password_credentials() {
@@ -2277,6 +2295,30 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
         }
         _ => {}
     }
+}
+
+fn vpn_backends_needing_poll(vpn: &VpnServicesState) -> (bool, bool, bool) {
+    let poll_tailscale = vpn.tailscale.available
+        && vpn.tailscale.busy_op.is_none()
+        && matches!(
+            vpn.tailscale.backend_state,
+            TailscaleBackendState::Starting
+                | TailscaleBackendState::NeedsLogin
+                | TailscaleBackendState::NeedsMachineAuth
+        );
+    let poll_mullvad = vpn.mullvad.installed
+        && vpn.mullvad.busy_op.is_none()
+        && matches!(
+            vpn.mullvad.state,
+            MullvadConnectionState::Connecting | MullvadConnectionState::Disconnecting
+        );
+    let poll_warp = vpn.warp.installed
+        && vpn.warp.busy_op.is_none()
+        && matches!(
+            vpn.warp.state,
+            WarpConnectionState::Connecting | WarpConnectionState::Disconnecting
+        );
+    (poll_tailscale, poll_mullvad, poll_warp)
 }
 
 fn handle_bluetooth_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut WindowState) {
@@ -3186,6 +3228,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     let mut wifi_scan_deadline: Option<Instant> = None;
     let mut last_wifi_connect_poll = Instant::now();
     let mut last_printer_jobs_poll = Instant::now();
+    let mut last_vpn_poll = Instant::now();
     let (weather_search_tx, weather_search_rx) =
         mpsc::channel::<(u64, Result<Vec<GeoSearchResult>, String>)>();
     let mut weather_search_seq: u64 = 0;
@@ -3251,11 +3294,16 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 || dbus_snap.wifi.connecting_ssid.is_some()
                 || dbus_snap.wifi.busy_vpn.is_some()
                 || dbus_snap.vpn.tailscale.busy_op.is_some()
+                || dbus_snap.vpn.mullvad.busy_op.is_some()
+                || dbus_snap.vpn.warp.busy_op.is_some()
                 || matches!(
                     dbus_snap.vpn.mullvad.state,
                     MullvadConnectionState::Connecting | MullvadConnectionState::Disconnecting
                 )
-                || dbus_snap.vpn.warp.state == WarpConnectionState::Connecting))
+                || matches!(
+                    dbus_snap.vpn.warp.state,
+                    WarpConnectionState::Connecting | WarpConnectionState::Disconnecting
+                )))
             || (window.view.active_page() == SettingsPage::Bluetooth
                 && (dbus_snap.bluetooth.discovering || dbus_snap.bluetooth.busy_device.is_some()))
             || (window.view.active_page() == SettingsPage::Printers
@@ -3298,6 +3346,23 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         {
             dbus.send_network(NetworkCommand::Refresh);
             last_wifi_connect_poll = now;
+        }
+        if window.view.active_page() == SettingsPage::Wifi
+            && now.saturating_duration_since(last_vpn_poll) >= Duration::from_secs(2)
+        {
+            let (ts, mv, wp) = vpn_backends_needing_poll(&dbus_snap.vpn);
+            if ts {
+                dbus.send_vpn(VpnCommand::RefreshTailscale);
+            }
+            if mv {
+                dbus.send_vpn(VpnCommand::RefreshMullvad);
+            }
+            if wp {
+                dbus.send_vpn(VpnCommand::RefreshWarp);
+            }
+            if ts || mv || wp {
+                last_vpn_poll = now;
+            }
         }
         if let Some(deadline) = wifi_scan_deadline {
             if now >= deadline {
@@ -3822,6 +3887,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::TailscaleSetRouteAll(_)
                                 | SettingsAction::TailscaleSetShieldsUp(_)
                                 | SettingsAction::TailscaleSwitchProfile(_)
+                                | SettingsAction::ClearTailscaleError
                                 | SettingsAction::ToggleTailscalePeers
                                 | SettingsAction::CopyToClipboard(_)
                                 | SettingsAction::MullvadConnect
@@ -3829,9 +3895,11 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 | SettingsAction::MullvadSetCountry(_)
                                 | SettingsAction::MullvadSetLockdown(_)
                                 | SettingsAction::MullvadSetQuantum(_)
+                                | SettingsAction::ClearMullvadError
                                 | SettingsAction::WarpConnect
                                 | SettingsAction::WarpDisconnect
                                 | SettingsAction::WarpSetMode(_)
+                                | SettingsAction::ClearWarpError
                                 | SettingsAction::SubmitWifiPassword
                                 | SettingsAction::CancelModal
                                 | SettingsAction::ToggleShowPassword) => {
@@ -5941,5 +6009,69 @@ mod tests {
             settings_cursor_shape(&view, 10.0, 10.0),
             wp_cursor_shape_device_v1::SHAPE_DEFAULT
         );
+    }
+
+    #[test]
+    fn vpn_backends_needing_poll_detects_all_transitional_states() {
+        use tema_shell::{
+            network::VpnBusyOp,
+            vpn::{MullvadState, TailscaleState, WarpState},
+        };
+
+        // Unavailable/uninstalled or idle steady states should not poll.
+        assert_eq!(vpn_backends_needing_poll(&VpnServicesState::default()), (false, false, false));
+
+        let steady = VpnServicesState {
+            tailscale: TailscaleState {
+                available: true,
+                backend_state: TailscaleBackendState::Running,
+                ..Default::default()
+            },
+            mullvad: MullvadState {
+                installed: true,
+                state: MullvadConnectionState::Connected,
+                ..Default::default()
+            },
+            warp: WarpState {
+                installed: true,
+                state: WarpConnectionState::Disconnected,
+                ..Default::default()
+            },
+        };
+        assert_eq!(vpn_backends_needing_poll(&steady), (false, false, false));
+
+        // Transitional Tailscale states trigger Tailscale polling when not busy.
+        for state in [
+            TailscaleBackendState::Starting,
+            TailscaleBackendState::NeedsLogin,
+            TailscaleBackendState::NeedsMachineAuth,
+        ] {
+            let mut vpn = steady.clone();
+            vpn.tailscale.backend_state = state;
+            assert_eq!(vpn_backends_needing_poll(&vpn), (true, false, false));
+
+            vpn.tailscale.busy_op = Some(VpnBusyOp::Connecting);
+            assert_eq!(vpn_backends_needing_poll(&vpn), (false, false, false));
+        }
+
+        // Transitional Mullvad states trigger Mullvad polling when not busy.
+        for state in [MullvadConnectionState::Connecting, MullvadConnectionState::Disconnecting] {
+            let mut vpn = steady.clone();
+            vpn.mullvad.state = state;
+            assert_eq!(vpn_backends_needing_poll(&vpn), (false, true, false));
+
+            vpn.mullvad.busy_op = Some(VpnBusyOp::Connecting);
+            assert_eq!(vpn_backends_needing_poll(&vpn), (false, false, false));
+        }
+
+        // Transitional WARP states trigger WARP polling when not busy.
+        for state in [WarpConnectionState::Connecting, WarpConnectionState::Disconnecting] {
+            let mut vpn = steady.clone();
+            vpn.warp.state = state;
+            assert_eq!(vpn_backends_needing_poll(&vpn), (false, false, true));
+
+            vpn.warp.busy_op = Some(VpnBusyOp::Disconnecting);
+            assert_eq!(vpn_backends_needing_poll(&vpn), (false, false, false));
+        }
     }
 }

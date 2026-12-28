@@ -479,6 +479,7 @@ pub enum SettingsAction {
     TailscaleSetRouteAll(bool),
     TailscaleSetShieldsUp(bool),
     TailscaleSwitchProfile(String),
+    ClearTailscaleError,
     ToggleTailscalePeers,
     CopyToClipboard(String),
     MullvadConnect,
@@ -486,9 +487,11 @@ pub enum SettingsAction {
     MullvadSetCountry(String),
     MullvadSetLockdown(bool),
     MullvadSetQuantum(MullvadQuantumMode),
+    ClearMullvadError,
     WarpConnect,
     WarpDisconnect,
     WarpSetMode(WarpMode),
+    ClearWarpError,
     SubmitWifiPassword,
     CancelModal,
     ToggleShowPassword,
@@ -9791,11 +9794,9 @@ mod tests {
                 "missing NeedsLogin label {expected:?}: {login_labels:?}"
             );
         }
-        let (connect_x, connect_y) = hit_center(&view, &SettingsAction::TailscaleSetRunning(true))
-            .expect("missing TailscaleSetRunning(true) toggle hit rect");
-        assert_eq!(
-            view.hit_test(connect_x, connect_y),
-            Some(SettingsAction::TailscaleSetRunning(true))
+        assert!(
+            hit_center(&view, &SettingsAction::TailscaleSetRunning(true)).is_none(),
+            "TailscaleSetRunning toggle should be locked when operator_required is true"
         );
         let (signin_x, signin_y) =
             hit_center(&view, &SettingsAction::OpenTailscaleAuthUrl(auth_url.clone()))
@@ -10490,6 +10491,231 @@ mod tests {
         assert!(connecting_hits
             .values()
             .any(|a| *a == SettingsAction::WarpDisconnect));
+    }
+
+    #[test]
+    fn third_party_vpn_cards_lock_when_busy_or_operator_required_and_emit_dismiss() {
+        use crate::{
+            network::VpnBusyOp,
+            vpn::{
+                MullvadConnectionState, MullvadCountry, MullvadState, TailscaleBackendState,
+                TailscaleExitNode, TailscaleProfile, TailscaleState, VpnServicesState,
+                WarpConnectionState, WarpMode, WarpState,
+            },
+        };
+
+        let config = ShellConfig::default();
+        let wifi = WifiState::default();
+
+        // 1. Tailscale operator_required locks all mutation controls, while NeedsLogin without auth_url
+        //    also locks TailscaleLogin, NeedsMachineAuth renders guidance, and last_error emits Dismiss.
+        let ts_operator_vpn = VpnServicesState {
+            tailscale: TailscaleState {
+                available: true,
+                backend_state: TailscaleBackendState::NeedsLogin,
+                operator_required: true,
+                exit_node_id: Some("n1".to_string()),
+                exit_nodes: vec![TailscaleExitNode {
+                    id: "n1".to_string(),
+                    host_name: "us-exit".to_string(),
+                    location: None,
+                    online: true,
+                }],
+                profiles: vec![
+                    TailscaleProfile {
+                        id: "p1".to_string(),
+                        name: "Work".to_string(),
+                        login_name: "work@example.com".to_string(),
+                    },
+                    TailscaleProfile {
+                        id: "p2".to_string(),
+                        name: "Home".to_string(),
+                        login_name: "home@example.com".to_string(),
+                    },
+                ],
+                current_profile_id: Some("p1".to_string()),
+                last_error: Some("control plane unreachable".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut op_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let op_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &ts_operator_vpn,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            false,
+            &mut next_hit_id,
+            &mut op_hits,
+        );
+        let mut op_labels = Vec::new();
+        for node in &op_nodes {
+            collect_texts(node, &mut op_labels);
+        }
+        assert!(op_labels.iter().any(|t| t == "control plane unreachable"));
+        assert!(op_labels.iter().any(|t| t == "Dismiss"));
+        assert!(op_hits
+            .values()
+            .any(|a| *a == SettingsAction::ClearTailscaleError));
+        for forbidden in [
+            SettingsAction::TailscaleSetRunning(true),
+            SettingsAction::TailscaleLogin,
+            SettingsAction::TailscaleSetExitNode(None),
+            SettingsAction::TailscaleSetExitNode(Some("n1".to_string())),
+            SettingsAction::TailscaleSetExitNodeAllowLan(true),
+            SettingsAction::TailscaleSetCorpDns(true),
+            SettingsAction::TailscaleSetRouteAll(true),
+            SettingsAction::TailscaleSetShieldsUp(true),
+            SettingsAction::TailscaleSwitchProfile("p1".to_string()),
+            SettingsAction::TailscaleSwitchProfile("p2".to_string()),
+        ] {
+            assert!(
+                !op_hits.values().any(|a| *a == forbidden),
+                "Tailscale control {forbidden:?} should be locked when operator_required=true"
+            );
+        }
+
+        // 2. Tailscale busy_op locks mutations but keeps OpenTailscaleAuthUrl clickable;
+        //    NeedsMachineAuth renders approval guidance; Mullvad & WARP lock while busy and show Dismiss.
+        let auth_url = "https://login.tailscale.com/a/busy".to_string();
+        let busy_vpn = VpnServicesState {
+            tailscale: TailscaleState {
+                available: true,
+                backend_state: TailscaleBackendState::NeedsMachineAuth,
+                busy_op: Some(VpnBusyOp::Connecting),
+                ..Default::default()
+            },
+            mullvad: MullvadState {
+                installed: true,
+                state: MullvadConnectionState::Blocked,
+                blocked_reason: Some("Firewall blocking traffic".to_string()),
+                countries: vec![MullvadCountry {
+                    code: "se".to_string(),
+                    name: "Sweden".to_string(),
+                }],
+                busy_op: Some(VpnBusyOp::Connecting),
+                last_error: Some("mullvad timeout".to_string()),
+                ..Default::default()
+            },
+            warp: WarpState {
+                installed: true,
+                state: WarpConnectionState::Disconnecting,
+                mode: WarpMode::Warp,
+                busy_op: Some(VpnBusyOp::Disconnecting),
+                last_error: Some("warp daemon failed".to_string()),
+                ..Default::default()
+            },
+        };
+        let mut busy_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let busy_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &busy_vpn,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            false,
+            &mut next_hit_id,
+            &mut busy_hits,
+        );
+        let mut busy_labels = Vec::new();
+        for node in &busy_nodes {
+            collect_texts(node, &mut busy_labels);
+        }
+        for expected in [
+            "Machine approval required",
+            "Approve this device in your Tailscale admin console",
+            "Firewall blocking traffic",
+            "Connecting…",
+            "Disconnecting…",
+            "mullvad timeout",
+            "warp daemon failed",
+        ] {
+            assert!(
+                busy_labels.iter().any(|t| t == expected),
+                "missing expected label {expected:?}: {busy_labels:?}"
+            );
+        }
+        assert!(busy_hits
+            .values()
+            .any(|a| *a == SettingsAction::ClearMullvadError));
+        assert!(busy_hits
+            .values()
+            .any(|a| *a == SettingsAction::ClearWarpError));
+        for forbidden in [
+            SettingsAction::TailscaleSetRunning(true),
+            SettingsAction::TailscaleSetCorpDns(true),
+            SettingsAction::MullvadConnect,
+            SettingsAction::MullvadDisconnect,
+            SettingsAction::MullvadSetCountry("se".to_string()),
+            SettingsAction::MullvadSetLockdown(true),
+            SettingsAction::WarpConnect,
+            SettingsAction::WarpDisconnect,
+        ] {
+            assert!(
+                !busy_hits.values().any(|a| *a == forbidden),
+                "control {forbidden:?} should be locked while busy_op is set"
+            );
+        }
+
+        // 3. Tailscale NeedsLogin with auth_url keeps OpenTailscaleAuthUrl clickable even when busy,
+        //    and WARP Disconnecting (not busy) renders Disconnecting spinner pill and WarpConnect toggle.
+        let auth_and_warp_vpn = VpnServicesState {
+            tailscale: TailscaleState {
+                available: true,
+                backend_state: TailscaleBackendState::NeedsLogin,
+                auth_url: Some(auth_url.clone()),
+                busy_op: Some(VpnBusyOp::Connecting),
+                ..Default::default()
+            },
+            warp: WarpState {
+                installed: true,
+                state: WarpConnectionState::Disconnecting,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut auth_hits = HashMap::new();
+        let mut next_hit_id = 1;
+        let auth_nodes = wifi::build_wifi_page(
+            &config.theme,
+            &wifi,
+            &auth_and_warp_vpn,
+            None,
+            1.0,
+            1.0,
+            None,
+            0,
+            None,
+            false,
+            &mut next_hit_id,
+            &mut auth_hits,
+        );
+        let mut auth_labels = Vec::new();
+        for node in &auth_nodes {
+            collect_texts(node, &mut auth_labels);
+        }
+        assert!(auth_labels.iter().any(|t| t == "Disconnecting"));
+        assert!(auth_hits
+            .values()
+            .any(|a| *a == SettingsAction::OpenTailscaleAuthUrl(auth_url.clone())));
+        assert!(auth_hits
+            .values()
+            .any(|a| *a == SettingsAction::WarpConnect));
+        assert!(!auth_hits
+            .values()
+            .any(|a| *a == SettingsAction::TailscaleSetRunning(true)));
     }
 
     #[test]
