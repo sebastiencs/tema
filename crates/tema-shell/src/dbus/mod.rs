@@ -1443,7 +1443,13 @@ async fn run_dbus_loop(
                 .await;
             }
             LoopEvent::FprintEnroll(None) => {
-                fprint_actor.clear_enroll_stream();
+                fprint_actor
+                    .handle_enroll_stream_closed(
+                        system_interactive_conn.as_ref(),
+                        &snapshot,
+                        wakeup_write_fd.as_deref(),
+                    )
+                    .await;
             }
             LoopEvent::FprintEnroll(Some(Err(err))) => {
                 log::debug!("fprintd EnrollStatus stream error: {err}");
