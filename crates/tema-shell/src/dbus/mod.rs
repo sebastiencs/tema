@@ -6,7 +6,7 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use {
@@ -547,6 +547,24 @@ async fn recv_opt<T>(rx: &Option<async_channel::Receiver<T>>) -> Option<T> {
     }
 }
 
+/// Upper bound on any outbound D-Bus method call made on `tema-dbus` connections
+/// so a hung peer (e.g. a frozen MPRIS player or tray app) cannot stall the loop.
+const DBUS_METHOD_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn connect_system_bus() -> zbus::Result<Connection> {
+    zbus::connection::Builder::system()
+        .method_timeout(DBUS_METHOD_TIMEOUT)
+        .build()
+        .await
+}
+
+async fn connect_session_bus() -> zbus::Result<Connection> {
+    zbus::connection::Builder::session()
+        .method_timeout(DBUS_METHOD_TIMEOUT)
+        .build()
+        .await
+}
+
 async fn run_dbus_loop(
     mode: DbusMode,
     snapshot: Arc<Mutex<DbusSnapshot>>,
@@ -556,7 +574,7 @@ async fn run_dbus_loop(
 ) {
     let daemon = mode.owns_daemon_services();
 
-    let system_conn = match Connection::system().await {
+    let system_conn = match connect_system_bus().await {
         Ok(conn) => Some(conn),
         Err(err) => {
             log::debug!("system D-Bus unavailable: {err}");
@@ -564,7 +582,7 @@ async fn run_dbus_loop(
         }
     };
     let mut session_conn = if daemon {
-        match Connection::session().await {
+        match connect_session_bus().await {
             Ok(conn) => Some(conn),
             Err(err) => {
                 log::debug!("session D-Bus unavailable: {err}");
@@ -1850,7 +1868,7 @@ async fn handle_permission_runtime_command(
         return;
     }
     if session_conn.is_none() {
-        match Connection::session().await {
+        match connect_session_bus().await {
             Ok(conn) => *session_conn = Some(conn),
             Err(err) => {
                 log::debug!("session D-Bus unavailable for permission store: {err}");
@@ -2676,5 +2694,13 @@ mod tests {
         drop(write_arc);
         assert!(!runtime_stub.drain_wakeup());
         assert_eq!(runtime_stub.wakeup_fd(), None);
+    }
+
+    #[test]
+    fn dbus_connections_configure_bounded_method_timeout() {
+        assert_eq!(DBUS_METHOD_TIMEOUT, Duration::from_secs(5));
+        if let Ok(conn) = zbus::block_on(connect_session_bus()) {
+            assert_eq!(conn.method_timeout(), Some(DBUS_METHOD_TIMEOUT));
+        }
     }
 }
