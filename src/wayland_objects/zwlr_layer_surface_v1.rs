@@ -94,40 +94,56 @@ impl LayerSurfaceState {
 }
 
 /// Assigns every field the pending state sets onto `target`. Returns whether
-/// anything was set. Does not take the pending state.
+/// any field actually changed value. Does not take the pending state.
 fn merge_pending(target: &mut LayerSurfaceState, pending: &PendingLayerSurfaceState) -> bool {
     let mut changed = false;
     if let Some(width) = pending.desired_width {
-        target.desired_width = width;
-        changed = true;
+        if target.desired_width != width {
+            target.desired_width = width;
+            changed = true;
+        }
     }
     if let Some(height) = pending.desired_height {
-        target.desired_height = height;
-        changed = true;
+        if target.desired_height != height {
+            target.desired_height = height;
+            changed = true;
+        }
     }
     if let Some(anchor) = pending.anchor {
-        target.anchor = anchor;
-        changed = true;
+        if target.anchor != anchor {
+            target.anchor = anchor;
+            changed = true;
+        }
     }
     if let Some(exclusive_zone) = pending.exclusive_zone {
-        target.exclusive_zone = exclusive_zone;
-        changed = true;
+        if target.exclusive_zone != exclusive_zone {
+            target.exclusive_zone = exclusive_zone;
+            changed = true;
+        }
     }
     if let Some(margin) = pending.margin {
-        target.margin = margin;
-        changed = true;
+        if target.margin != margin {
+            target.margin = margin;
+            changed = true;
+        }
     }
     if let Some(keyboard_interactivity) = pending.keyboard_interactivity {
-        target.keyboard_interactivity = keyboard_interactivity;
-        changed = true;
+        if target.keyboard_interactivity != keyboard_interactivity {
+            target.keyboard_interactivity = keyboard_interactivity;
+            changed = true;
+        }
     }
     if let Some(layer) = pending.layer {
-        target.layer = layer;
-        changed = true;
+        if target.layer != layer {
+            target.layer = layer;
+            changed = true;
+        }
     }
     if let Some(exclusive_edge) = pending.exclusive_edge {
-        target.exclusive_edge = exclusive_edge;
-        changed = true;
+        if target.exclusive_edge != exclusive_edge {
+            target.exclusive_edge = exclusive_edge;
+            changed = true;
+        }
     }
     changed
 }
@@ -2695,6 +2711,68 @@ mod tests {
         let (layer_resolved, _) = client.insert_object(&mut state, layer_surface);
         layer_resolved.apply_commit(&mut client, &mut state, &mut client_dispatcher, &capture);
         assert_eq!(layer_resolved.rref(&state).current.desired_height, 42);
+    }
+
+    #[test]
+    fn merge_pending_ignores_noop_field_updates() {
+        let mut target = LayerSurfaceState::new(LayerShellLayer::Top);
+        target.desired_width = 200;
+        target.margin = LayerMargins { top: 0, right: 0, bottom: 44, left: 100 };
+
+        let mut pending = PendingLayerSurfaceState {
+            desired_width: Some(200),
+            margin: Some(LayerMargins { top: 0, right: 0, bottom: 44, left: 100 }),
+            ..Default::default()
+        };
+        assert!(!merge_pending(&mut target, &pending));
+
+        let updated_margin = LayerMargins { top: 0, right: 0, bottom: 44, left: 120 };
+        pending.margin = Some(updated_margin);
+        assert!(merge_pending(&mut target, &pending));
+        assert_eq!(target.margin, updated_margin);
+    }
+
+    #[test]
+    fn noop_margin_commit_after_initial_does_not_mark_layout_refresh() {
+        let mut state = state_for_tests();
+        let mut layer_surface = make_test_layer_surface(
+            ZwlrLayerSurfaceV1Id::from(1u32),
+            5,
+            None,
+            LayerShellLayer::Top,
+            "panel",
+        );
+        layer_surface.initial_commit_complete = true;
+        layer_surface.initial_commit_requested = true;
+        layer_surface.needs_layout_refresh = false;
+        layer_surface.last_acked = Some(LayerConfigure { serial: 1, width: 200, height: 100 });
+        layer_surface.current.desired_width = 200;
+        layer_surface.current.desired_height = 100;
+        layer_surface.current.margin = LayerMargins { top: 0, right: 0, bottom: 44, left: 100 };
+        layer_surface.committed = layer_surface.current;
+        layer_surface.pending.margin = Some(layer_surface.current.margin);
+        let mut client = Client::new_for_tests(ClientId::from_raw(3));
+        let mut dispatcher = Dispatcher::default();
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        let kind = layer_surface
+            .check_commit(&client, &mut client_dispatcher, false, false)
+            .expect("the no-op margin commit is valid");
+        let capture = layer_surface.take_commit_capture(kind);
+        let (layer_resolved, _) = client.insert_object(&mut state, layer_surface);
+        layer_resolved.apply_commit(&mut client, &mut state, &mut client_dispatcher, &capture);
+        assert!(!layer_resolved.rref(&state).needs_layout_refresh);
+
+        let updated_margin = LayerMargins { top: 0, right: 0, bottom: 44, left: 120 };
+        layer_resolved.ref_mut(&mut state).pending.margin = Some(updated_margin);
+        let kind = layer_resolved
+            .rref(&state)
+            .check_commit(&client, &mut client_dispatcher, false, false)
+            .expect("the changed margin commit is valid");
+        let capture = layer_resolved.ref_mut(&mut state).take_commit_capture(kind);
+        layer_resolved.apply_commit(&mut client, &mut state, &mut client_dispatcher, &capture);
+        assert!(layer_resolved.rref(&state).needs_layout_refresh);
+        assert_eq!(layer_resolved.rref(&state).current.margin, updated_margin);
     }
 
     #[test]
