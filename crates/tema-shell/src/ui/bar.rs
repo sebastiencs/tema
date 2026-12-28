@@ -300,7 +300,7 @@ impl BarView {
         let mut audio_hit_steps = std::mem::take(&mut self.audio_hit_steps);
         let mut tray_icon_sentinels = HashMap::new();
 
-        let left = self.build_section(
+        let mut left = self.build_section(
             &bar_cfg.left,
             config,
             bar_cfg,
@@ -314,7 +314,7 @@ impl BarView {
             &mut audio_hit_steps,
             &mut tray_icon_sentinels,
         );
-        let center = self.build_section(
+        let mut center = self.build_section(
             &bar_cfg.center,
             config,
             bar_cfg,
@@ -339,7 +339,7 @@ impl BarView {
                 &mut active_ids,
             )
         });
-        let right = self.build_section(
+        let mut right = self.build_section(
             &bar_cfg.right,
             config,
             bar_cfg,
@@ -355,10 +355,38 @@ impl BarView {
         );
         self.audio_hit_steps = audio_hit_steps;
 
+        let center_has_children =
+            matches!(&center.content, UiContent::Container(children) if !children.is_empty());
+        if center_has_children {
+            left.style.flex_grow = 1.0;
+            left.style.flex_basis = Dimension::length(0.0);
+            left.style.min_size.width = LengthPercentageAuto::length(0.0);
+            left.style.justify_content = JustifyContent::FLEX_START;
+
+            center.style.flex_shrink = 0.0;
+            center.style.justify_content = JustifyContent::CENTER;
+
+            right.style.flex_grow = 1.0;
+            right.style.flex_basis = Dimension::length(0.0);
+            right.style.min_size.width = LengthPercentageAuto::length(0.0);
+            right.style.justify_content = JustifyContent::FLEX_END;
+        }
+
         let pad_x = 12.0 * scale;
         let (pad_top, pad_bottom) = match bar_cfg.position {
             BarPosition::Bottom => (LengthPercentage::ZERO, LengthPercentage::length(8.0 * scale)),
             BarPosition::Top => (LengthPercentage::length(8.0 * scale), LengthPercentage::ZERO),
+        };
+        let root_gap = if center_has_children {
+            Size {
+                width: LengthPercentage::length(8.0 * scale),
+                height: LengthPercentage::ZERO,
+            }
+        } else {
+            Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::ZERO,
+            }
         };
         let root = UiNode {
             style: Style {
@@ -367,6 +395,7 @@ impl BarView {
                 justify_content: JustifyContent::SPACE_BETWEEN,
                 align_items: AlignItems::CENTER,
                 box_sizing: BoxSizing::BorderBox,
+                gap: root_gap,
                 size: Size {
                     width: Dimension::length(phys_w.max(1.0)),
                     height: Dimension::length(phys_h.max(1.0)),
@@ -3060,5 +3089,128 @@ mod tests {
             .expect("empty monocle pill Text");
         assert_eq!(last_text.1, config.theme.highlight);
         assert!((last_text.0.width - expected_m.width).abs() < 1e-3);
+    }
+
+    #[test]
+    fn bar_center_section_is_pinned_to_geometric_screen_center_with_asymmetric_sides() {
+        let config = ShellConfig::default();
+        let mut bar_cfg = config.bar_for_output(Some("eDP-1"));
+        bar_cfg.left = vec![BarModule::Tray, BarModule::Title];
+        bar_cfg.center = vec![BarModule::Workspaces {
+            count: Some(4),
+            preview_enabled: false,
+            preview_live: false,
+            card_width: 248,
+        }];
+        bar_cfg.right = vec![
+            BarModule::Stats {
+                interval_ms: 1000,
+                show_cpu: true,
+                show_memory: true,
+                show_temp: true,
+                show_net: true,
+            },
+            BarModule::Audio { step: 3 },
+            BarModule::Clock { format: "%H:%M".to_string() },
+            BarModule::ControlCenter,
+        ];
+
+        let workspaces = vec![
+            make_workspace(1, &["eDP-1"], true, true, 1),
+            make_workspace(2, &["eDP-1"], false, false, 1),
+            make_workspace(3, &["eDP-1"], false, false, 0),
+            make_workspace(4, &["eDP-1"], false, false, 0),
+        ];
+
+        let mut tema = TemaState {
+            workspaces: workspaces.clone(),
+            focused_window: Some(make_window("Short", "app.test")),
+            ..Default::default()
+        };
+
+        let mut text = TextEngine::new();
+        let mut bar = BarView::new();
+
+        let ws_midpoint = |bar: &BarView| -> f32 {
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            for hr in &bar.last_layout().hit_rects {
+                if matches!(bar.action_for_hit(hr.id), Some(BarAction::SwitchWorkspace(_))) {
+                    min_x = min_x.min(hr.rect.x);
+                    max_x = max_x.max(hr.rect.x + hr.rect.width);
+                }
+            }
+            assert!(min_x.is_finite() && max_x.is_finite(), "expected workspace hit rects");
+            (min_x + max_x) * 0.5
+        };
+
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 2560.0, 38.0, 1.0, &mut text);
+        let mid_short = ws_midpoint(&bar);
+        assert!(
+            (mid_short - 1280.0).abs() <= 1.0,
+            "expected centered workspaces midpoint near 1280.0, got {mid_short}"
+        );
+
+        tema.focused_window = Some(make_window(
+            "A much longer focused window title that widens the left section",
+            "app.test",
+        ));
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 2560.0, 38.0, 1.0, &mut text);
+        let mid_long = ws_midpoint(&bar);
+        assert!(
+            (mid_long - 1280.0).abs() <= 1.0,
+            "expected centered workspaces midpoint near 1280.0 after title change, got {mid_long}"
+        );
+    }
+
+    #[test]
+    fn bar_empty_center_preserves_left_and_right_edge_alignment() {
+        let config = ShellConfig::default();
+        let mut bar_cfg = config.bar_for_output(Some("eDP-1"));
+        bar_cfg.left = vec![BarModule::Workspaces {
+            count: Some(3),
+            preview_enabled: false,
+            preview_live: false,
+            card_width: 248,
+        }];
+        bar_cfg.center.clear();
+        bar_cfg.right = vec![BarModule::Clock { format: "%H:%M".to_string() }];
+
+        let tema = TemaState {
+            workspaces: vec![make_workspace(1, &["eDP-1"], true, true, 1)],
+            ..Default::default()
+        };
+
+        let mut text = TextEngine::new();
+        let mut bar = BarView::new();
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        let out = bar.last_layout();
+
+        let ws_pill_rect = out
+            .draw_ops
+            .iter()
+            .find_map(|op| match op {
+                DrawOp::RoundedRect { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("workspaces pill RoundedRect");
+        assert!(
+            (ws_pill_rect.x - 12.0).abs() <= 1.0,
+            "expected workspaces pill near x=12.0, got {}",
+            ws_pill_rect.x
+        );
+
+        let clock_rect = out
+            .hit_rects
+            .iter()
+            .find_map(|hr| {
+                (bar.action_for_hit(hr.id) == Some(BarAction::ToggleCalendar)).then_some(hr.rect)
+            })
+            .expect("clock pill hit rect");
+        let clock_right = clock_rect.x + clock_rect.width;
+        assert!(
+            (clock_right - 1268.0).abs() <= 1.0,
+            "expected clock pill right edge near 1268.0, got {clock_right}"
+        );
     }
 }
