@@ -26,6 +26,7 @@ use {
         DbusSnapshot,
     },
     crate::{
+        bluetooth::BluetoothCommand,
         mpris::MediaCommand,
         network::NetworkCommand,
         notifications::NotificationCommand,
@@ -60,10 +61,10 @@ pub(super) enum SessionCommand {
     Polkit(PolkitCommand),
     PolkitHelper(String, u64, PolkitHelperEvent),
     System(SystemCommand),
-    RefreshGamingBatteries,
     Storage(StorageCommand),
     Network(NetworkCommand),
     NetworkNmcliFinished { err_msg: Option<String> },
+    Bluetooth(BluetoothCommand),
     Shutdown,
 }
 
@@ -84,7 +85,7 @@ pub(super) enum SessionWorkerAction {
     System(system::SystemAction),
     Storage(storage::StorageAction),
     Network(network::NetworkAction),
-    Bluetooth(#[allow(dead_code)] bluetooth::BluetoothAction),
+    Bluetooth(bluetooth::BluetoothAction),
     Stop,
 }
 
@@ -98,10 +99,6 @@ pub(super) struct SessionWorkerHandle {
 impl SessionWorkerHandle {
     pub(super) fn send(&self, cmd: SessionCommand) {
         let _ = self.cmd_tx.send(cmd);
-    }
-
-    pub(super) fn sender(&self) -> CommandSender<SessionCommand> {
-        self.cmd_tx.clone()
     }
 
     pub(super) fn shutdown_and_join(&mut self) {
@@ -127,6 +124,7 @@ pub(super) struct SessionWorkerModel {
     system: system::SystemManager,
     storage: storage::StorageManager,
     network: network::NetworkManager,
+    bluetooth: bluetooth::BluetoothManager,
     conn_id: DbusConnectionId<SessionState>,
     connected: bool,
     system_connected: bool,
@@ -152,6 +150,7 @@ impl SessionWorkerModel {
             system: system::SystemManager::default(),
             storage: storage::StorageManager::default(),
             network: network::NetworkManager::default(),
+            bluetooth: bluetooth::BluetoothManager::default(),
             conn_id,
             connected,
             system_connected,
@@ -218,10 +217,23 @@ impl Model for SessionWorkerModel {
                     self.system_connected.then_some(SYSTEM_CONN_ID),
                     dispatcher,
                 );
+                self.bluetooth.setup(
+                    state,
+                    self.mode,
+                    self.system_connected.then_some(SYSTEM_CONN_ID),
+                    &mut self.system_server,
+                    dispatcher,
+                );
             }
             SessionWorkerAction::Command(SessionCommand::Shutdown) => {
                 self.stopped = true;
                 self.system.shutdown();
+                self.bluetooth.shutdown(
+                    state,
+                    self.system_connected.then_some(SYSTEM_CONN_ID),
+                    &mut self.system_server,
+                    dispatcher,
+                );
                 if self.mode.owns_daemon_services() {
                     self.polkit
                         .shutdown(state, &mut self.system_server, dispatcher);
@@ -303,10 +315,14 @@ impl Model for SessionWorkerModel {
                     );
                 }
             }
-            SessionWorkerAction::Command(SessionCommand::RefreshGamingBatteries) => {
-                if !self.stopped && self.mode.owns_daemon_services() && self.system_connected {
-                    self.system
-                        .refresh_gaming_batteries(SYSTEM_CONN_ID, dispatcher);
+            SessionWorkerAction::Command(SessionCommand::Bluetooth(cmd)) => {
+                if !self.stopped {
+                    self.bluetooth.handle_command(
+                        state,
+                        self.system_connected.then_some(SYSTEM_CONN_ID),
+                        dispatcher,
+                        cmd,
+                    );
                 }
             }
             SessionWorkerAction::Command(SessionCommand::Storage(cmd)) => {
@@ -434,7 +450,17 @@ impl Model for SessionWorkerModel {
                     );
                 }
             }
-            SessionWorkerAction::Bluetooth(_) => {}
+            SessionWorkerAction::Bluetooth(action) => {
+                if !self.stopped {
+                    self.bluetooth.handle_action(
+                        state,
+                        self.system_connected.then_some(SYSTEM_CONN_ID),
+                        &mut self.system_server,
+                        dispatcher,
+                        action,
+                    );
+                }
+            }
             SessionWorkerAction::Disconnected(err) => {
                 log::warn!("session D-Bus disconnected: {err}");
                 self.connected = false;
@@ -460,12 +486,25 @@ impl Model for SessionWorkerModel {
                     }
                     self.network
                         .handle_signal(state, SYSTEM_CONN_ID, dispatcher, &received.msg);
+                    if self.bluetooth.handle_signal(
+                        state,
+                        self.mode,
+                        SYSTEM_CONN_ID,
+                        &mut self.system_server,
+                        dispatcher,
+                        &received.msg,
+                    ) {
+                        self.system
+                            .refresh_gaming_batteries(SYSTEM_CONN_ID, dispatcher);
+                    }
                 }
             }
             SessionWorkerAction::SystemDisconnected(err) => {
                 log::warn!("system D-Bus disconnected: {err}");
                 self.system_connected = false;
                 self.network.handle_disconnect();
+                self.bluetooth
+                    .handle_disconnect(state, &mut self.system_server, dispatcher);
             }
             SessionWorkerAction::RequestNameReply { name, result } => match result {
                 Ok(reply) => match bus::decode_u32_reply(&reply.msg) {
@@ -488,6 +527,12 @@ impl Model for SessionWorkerModel {
             SessionWorkerAction::Stop => {
                 self.stopped = true;
                 self.system.shutdown();
+                self.bluetooth.shutdown(
+                    state,
+                    self.system_connected.then_some(SYSTEM_CONN_ID),
+                    &mut self.system_server,
+                    dispatcher,
+                );
                 if self.mode.owns_daemon_services() {
                     self.polkit
                         .shutdown(state, &mut self.system_server, dispatcher);
@@ -851,9 +896,14 @@ mod tests {
         });
         let cmd_tx = rx.recv().unwrap();
 
-        let ping = Message::method_call(":1.60", "/", "org.freedesktop.DBus.Peer", "Ping")
-            .with_serial(20)
-            .with_sender(":1.88");
+        let ping = Message::method_call(
+            ":1.60",
+            "/org/tema/NonExistent",
+            "org.freedesktop.DBus.Peer",
+            "Ping",
+        )
+        .with_serial(20)
+        .with_sender(":1.88");
         peer_stream.write_all(&ping.encode().unwrap()).unwrap();
 
         let reply = loop {
@@ -994,6 +1044,212 @@ mod tests {
                 ),
             };
             peer_stream.write_all(&reply.encode().unwrap()).unwrap();
+        }
+
+        let shutdown_start = Instant::now();
+        cmd_tx.send(SessionCommand::Shutdown).unwrap();
+        handle.join().unwrap();
+        assert!(shutdown_start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn session_worker_starts_bluetooth_registers_agent_in_settings_mode_and_dispatches_command() {
+        use std::collections::HashSet;
+
+        if IoUringState::<SessionState>::try_new().is_err() {
+            return;
+        }
+
+        let (client_stream, mut peer_stream) = UnixStream::pair().unwrap();
+        peer_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let hs = HandshakeResult {
+            stream: client_stream,
+            unique_name: ":1.75".to_string(),
+            unix_fds_supported: true,
+            buffered_bytes: Vec::new(),
+            buffered_fds: VecDeque::new(),
+        };
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot_check = Arc::clone(&snapshot);
+
+        let handle = thread::spawn(move || {
+            let sys_conn =
+                DbusConnection::from_handshake(SYSTEM_CONN_ID, hs, system_callbacks()).unwrap();
+            let (cmd_tx, bridge_model) =
+                command_bridge::<SessionState, SessionCommand>(Redispatcher::to::<
+                    SessionWorkerModel,
+                >(
+                    SessionWorkerAction::Command
+                ))
+                .unwrap();
+            tx.send(cmd_tx.clone()).unwrap();
+            run_session_worker_with_conn(
+                DbusMode::SettingsClient,
+                snapshot,
+                None,
+                cmd_tx,
+                bridge_model,
+                None,
+                Some(sys_conn),
+            );
+        });
+        let cmd_tx = rx.recv().unwrap();
+
+        let mut seen_matches = HashSet::new();
+        let mut saw_register_agent = false;
+        let mut saw_request_default_agent = false;
+        let mut saw_get_managed_objects = false;
+
+        let managed_objects_payload = Value::Array {
+            elem_sig: "{oa{sa{sv}}}".to_string(),
+            items: vec![Value::DictEntry(
+                Box::new(Value::ObjectPath("/org/bluez/hci0".to_string())),
+                Box::new(Value::Array {
+                    elem_sig: "{sa{sv}}".to_string(),
+                    items: vec![Value::DictEntry(
+                        Box::new(Value::String(crate::bluetooth::BLUEZ_ADAPTER_IFACE.to_string())),
+                        Box::new(Value::dict_sv(vec![
+                            ("Powered".to_string(), Value::Boolean(true)),
+                            ("PowerState".to_string(), Value::String("on".to_string())),
+                        ])),
+                    )],
+                }),
+            )],
+        };
+
+        while !(seen_matches.len() == 4
+            && saw_register_agent
+            && saw_request_default_agent
+            && saw_get_managed_objects)
+        {
+            let req = read_frame(&mut peer_stream);
+            assert_eq!(req.kind, MessageType::MethodCall);
+            let reply = match (req.interface.as_deref(), req.member.as_deref()) {
+                (Some("org.freedesktop.DBus"), Some("AddMatch")) => {
+                    if let Some(Value::String(rule)) = req.body().first() {
+                        if rule.contains("bluez") || rule.contains("org.bluez") {
+                            seen_matches.insert(rule.clone());
+                        }
+                    }
+                    Message::method_return(req.serial, req.sender)
+                }
+                (Some(crate::bluetooth::BLUEZ_AGENT_MANAGER_IFACE), Some("RegisterAgent")) => {
+                    assert_eq!(
+                        req.body().first(),
+                        Some(&Value::ObjectPath(crate::bluetooth::BLUEZ_AGENT_PATH.to_string()))
+                    );
+                    saw_register_agent = true;
+                    Message::method_return(req.serial, req.sender)
+                }
+                (
+                    Some(crate::bluetooth::BLUEZ_AGENT_MANAGER_IFACE),
+                    Some("RequestDefaultAgent"),
+                ) => {
+                    assert_eq!(
+                        req.body().first(),
+                        Some(&Value::ObjectPath(crate::bluetooth::BLUEZ_AGENT_PATH.to_string()))
+                    );
+                    saw_request_default_agent = true;
+                    Message::method_return(req.serial, req.sender)
+                }
+                (Some("org.freedesktop.DBus.ObjectManager"), Some("GetManagedObjects")) => {
+                    saw_get_managed_objects = true;
+                    Message::method_return(req.serial, req.sender)
+                        .arg(managed_objects_payload.clone())
+                }
+                _ => Message::error(
+                    req.serial,
+                    "org.freedesktop.DBus.Error.ServiceUnknown",
+                    req.sender,
+                ),
+            };
+            peer_stream.write_all(&reply.encode().unwrap()).unwrap();
+        }
+        assert!(seen_matches.contains(super::super::bluetooth_wire::MATCH_BLUEZ_INTERFACES_ADDED));
+        assert!(seen_matches.contains(super::super::bluetooth_wire::MATCH_BLUEZ_INTERFACES_REMOVED));
+        assert!(seen_matches.contains(super::super::bluetooth_wire::MATCH_BLUEZ_PROPS_CHANGED));
+        assert!(seen_matches.contains(super::super::bluetooth_wire::MATCH_BLUEZ_NAME_OWNER));
+
+        // Inbound Agent1.RequestConfirmation is handled by exported BluezAgentHandler and defers reply.
+        let agent_call = Message::method_call(
+            ":1.75",
+            crate::bluetooth::BLUEZ_AGENT_PATH,
+            super::super::bluetooth_wire::BLUEZ_AGENT_IFACE,
+            "RequestConfirmation",
+        )
+        .with_serial(300)
+        .with_sender(":1.10")
+        .arg(Value::ObjectPath("/org/bluez/hci0/dev_AA_BB".to_string()))
+        .arg(Value::Uint32(654321));
+        peer_stream
+            .write_all(&agent_call.encode().unwrap())
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let req_id = loop {
+            let guard = snapshot_check.lock().unwrap();
+            if guard.bluetooth.available {
+                if let Some(prompt) = guard.bluetooth.pending_pairing.as_ref() {
+                    break prompt.request_id;
+                }
+            }
+            drop(guard);
+            assert!(Instant::now() < deadline, "timed out waiting for BlueZ snapshot & prompt");
+            thread::sleep(Duration::from_millis(5));
+        };
+
+        cmd_tx
+            .send(SessionCommand::Bluetooth(BluetoothCommand::RespondPairing {
+                request_id: req_id,
+                accepted: true,
+                pin: None,
+            }))
+            .unwrap();
+        cmd_tx
+            .send(SessionCommand::Bluetooth(BluetoothCommand::SetDiscoverable(true)))
+            .unwrap();
+
+        let mut saw_agent_reply = false;
+        let mut saw_set_discoverable = false;
+        while !(saw_agent_reply && saw_set_discoverable) {
+            let msg = read_frame(&mut peer_stream);
+            match msg.kind {
+                MessageType::MethodReturn if msg.reply_serial == Some(300) => {
+                    assert_eq!(msg.destination.as_deref(), Some(":1.10"));
+                    saw_agent_reply = true;
+                }
+                MessageType::MethodCall
+                    if msg.path.as_deref() == Some("/org/bluez/hci0")
+                        && msg.interface.as_deref() == Some("org.freedesktop.DBus.Properties")
+                        && msg.member.as_deref() == Some("Set") =>
+                {
+                    assert_eq!(
+                        msg.body(),
+                        &[
+                            Value::String(crate::bluetooth::BLUEZ_ADAPTER_IFACE.to_string()),
+                            Value::String("Discoverable".to_string()),
+                            Value::Variant(Box::new(Value::Boolean(true))),
+                        ]
+                    );
+                    saw_set_discoverable = true;
+                    let reply = Message::method_return(msg.serial, msg.sender);
+                    peer_stream.write_all(&reply.encode().unwrap()).unwrap();
+                }
+                MessageType::MethodCall => {
+                    let reply = Message::error(
+                        msg.serial,
+                        "org.freedesktop.DBus.Error.ServiceUnknown",
+                        msg.sender,
+                    );
+                    peer_stream.write_all(&reply.encode().unwrap()).unwrap();
+                }
+                _ => {}
+            }
         }
 
         let shutdown_start = Instant::now();
