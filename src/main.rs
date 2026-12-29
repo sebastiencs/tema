@@ -182,7 +182,7 @@ mod content_type_timer;
 mod cpu_worker;
 mod cursor;
 mod dbus;
-mod dbus_wire;
+pub(crate) use tema_dbus::wire as dbus_wire;
 mod dmabuf;
 mod dmabuf_feedback;
 mod drm;
