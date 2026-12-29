@@ -25,6 +25,7 @@ pub const MAX_LINE: usize = 64 * 1024;
 #[serde(tag = "request", rename_all = "snake_case")]
 pub enum Request {
     Version,
+    Info,
     Outputs,
     Workspaces,
     Windows,
@@ -178,6 +179,7 @@ pub enum Reply {
 #[serde(rename_all = "snake_case")]
 pub enum Response {
     Version(Version),
+    Info(SystemInfo),
     Outputs(Vec<Output>),
     Workspaces(Vec<Workspace>),
     Windows(Vec<Window>),
@@ -1626,5 +1628,61 @@ mod tests {
             outputs: Vec::new(),
         };
         assert_eq!(format_system_info(&empty), "Tema 0.1.0\n  DRM:      none\n  Outputs:  none\n");
+    }
+
+    #[test]
+    fn request_info_and_response_info_json_roundtrip() {
+        assert_json(&Request::Info, r#"{"request":"info"}"#);
+
+        let info = SystemInfo {
+            compositor_version: "0.1.0".to_string(),
+            drm_devices: vec![DrmDeviceInfo {
+                kms_node: "/dev/dri/card1".to_string(),
+                kms_driver: "apple-drm".to_string(),
+                render_node: "/dev/dri/renderD128".to_string(),
+                render_driver: Some("drm_aurora".to_string()),
+                renderer: "opengl".to_string(),
+                allocator_origin: "PrimaryLease".to_string(),
+                atomic: true,
+                async_flip: false,
+                syncobj_timeline: true,
+                syncobj_eventfd: true,
+                color_pipeline: false,
+                cursor_hotspot: true,
+            }],
+            skipped_drm_devices: vec![SkippedDrmDevice {
+                devnode: "/dev/dri/card0".to_string(),
+                driver: "drm_aurora".to_string(),
+                reason: "render-only, no KMS".to_string(),
+            }],
+            outputs: vec![OutputSummary {
+                name: "eDP-1".to_string(),
+                width: 3024,
+                height: 1964,
+                refresh_mhz: 120_000,
+                scale: 2.0,
+                enabled: true,
+                supersample: Some("hw-kms (5760x3240 -> 3840x2160)".to_string()),
+                hw_cursor: false,
+                hw_cursor_disabled_reason: Some("no ARGB8888 cursor plane".to_string()),
+                vrr_enabled: true,
+            }],
+        };
+
+        assert_json(
+            &Reply::Ok(Response::Info(info)),
+            concat!(
+                r#"{"ok":{"info":{"compositor_version":"0.1.0","drm_devices":[{"#,
+                r#""kms_node":"/dev/dri/card1","kms_driver":"apple-drm","#,
+                r#""render_node":"/dev/dri/renderD128","render_driver":"drm_aurora","#,
+                r#""renderer":"opengl","allocator_origin":"PrimaryLease","#,
+                r#""atomic":true,"async_flip":false,"syncobj_timeline":true,"#,
+                r#""syncobj_eventfd":true,"color_pipeline":false,"cursor_hotspot":true}],"#,
+                r#""skipped_drm_devices":[{"devnode":"/dev/dri/card0","driver":"drm_aurora","reason":"render-only, no KMS"}],"#,
+                r#""outputs":[{"name":"eDP-1","width":3024,"height":1964,"refresh_mhz":120000,"#,
+                r#""scale":2.0,"enabled":true,"supersample":"hw-kms (5760x3240 -> 3840x2160)","#,
+                r#""hw_cursor":false,"hw_cursor_disabled_reason":"no ARGB8888 cursor plane","vrr_enabled":true}]}}}"#,
+            ),
+        );
     }
 }

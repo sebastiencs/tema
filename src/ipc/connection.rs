@@ -467,6 +467,7 @@ pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
             compositor: env!("CARGO_PKG_VERSION").to_string(),
             protocol: PROTOCOL_VERSION,
         })),
+        Ok(Request::Info) => Reply::Ok(Response::Info(snapshot::system_info(state))),
         Ok(Request::Outputs) => Reply::Ok(Response::Outputs(snapshot::build(state).outputs)),
         Ok(Request::Workspaces) => {
             Reply::Ok(Response::Workspaces(snapshot::build(state).workspaces))
@@ -574,6 +575,7 @@ fn request_error(line: &str) -> String {
     };
     match name {
         "version"
+        | "info"
         | "outputs"
         | "workspaces"
         | "windows"
@@ -1685,5 +1687,25 @@ mod tests {
         assert!(dispatcher
             .test_take_queued_actions::<IpcServerAction>()
             .is_empty());
+    }
+
+    #[test]
+    fn info_request_returns_system_info() {
+        let mut state = state_for_tests();
+        state.skipped_drm_devices.push(proto::SkippedDrmDevice {
+            devnode: "/dev/dri/card0".to_string(),
+            driver: "drm_aurora".to_string(),
+            reason: "render-only, no KMS".to_string(),
+        });
+        state.insert_output(test_output_drm1(0, 0, 800, 600));
+
+        let expected =
+            proto::encode_line(&Reply::Ok(Response::Info(snapshot::system_info(&state))));
+        assert_eq!(handle_line(&state, r#"{"request":"info"}"#), expected);
+
+        let mut connection = open_connection();
+        let mut dispatcher = Dispatcher::default();
+        assert!(connection.ingest(&mut state, b"{\"request\":\"info\"}\n", &mut dispatcher));
+        assert_eq!(connection.take_queued(), expected);
     }
 }

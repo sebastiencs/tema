@@ -67,6 +67,10 @@ fn anr(state: &State) -> Vec<proto::AnrWindow> {
         .collect()
 }
 
+pub(crate) fn system_info(state: &State) -> proto::SystemInfo {
+    crate::drm::build_system_info(state)
+}
+
 pub(crate) fn config_errors(state: &State) -> Vec<String> {
     state.config_errors.clone()
 }
