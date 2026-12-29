@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::Path,
     sync::{
@@ -7,12 +6,17 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
-use zbus::{
-    fdo::ObjectManagerProxy, proxy::MethodFlags, Connection, OwnedObjectPath, OwnedVariant, Proxy,
-    Variant,
+use tema_dbus::{
+    blocking::{BlockingClient, DbusError},
+    bus,
+    wire::{Message, Value},
 };
+
+const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+const DBUS_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
 
 const UDISKS_DEST: &str = "org.freedesktop.UDisks2";
 const UDISKS_ROOT_PATH: &str = "/org/freedesktop/UDisks2";
@@ -105,59 +109,35 @@ pub fn is_systemd_pid1() -> bool {
     Path::new("/run/systemd/system").is_dir()
 }
 
-fn unwrap_variant<'a, 'b>(mut v: &'a Variant<'b>) -> &'a Variant<'b> {
-    while let Variant::Variant(inner) = v {
+fn unwrap_variant(mut v: &Value) -> &Value {
+    while let Value::Variant(inner) = v {
         v = inner.as_ref();
     }
     v
 }
 
-fn extract_bytes(v: &Variant<'_>) -> Option<Vec<u8>> {
-    let inner = unwrap_variant(v);
-    if let Ok(owned) = inner.try_to_owned() {
-        if let Ok(bytes) = Vec::<u8>::try_from(owned) {
-            return Some(bytes);
-        }
-    }
-    if let Variant::Array(arr) = inner {
-        let mut out = Vec::with_capacity(arr.len());
-        for elem in arr.iter() {
-            if let Ok(b) = u8::try_from(elem) {
-                out.push(b);
-            } else {
-                return None;
-            }
-        }
-        return Some(out);
-    }
-    None
-}
-
-fn extract_byte_array_vec_fallback(inner: &Variant<'_>) -> Vec<Vec<u8>> {
-    if let Variant::Array(outer) = inner {
-        let mut out = Vec::with_capacity(outer.len());
-        for elem in outer.iter() {
-            if let Some(bytes) = extract_bytes(elem) {
-                out.push(bytes);
-            }
-        }
-        return out;
-    }
-    Vec::new()
-}
-
-/// Decode a UDisks2 `MountPoints` (`aay`) `OwnedVariant` into UTF-8 mount point paths.
-pub fn decode_udisks_mount_points(val: &OwnedVariant) -> Vec<String> {
-    let inner = unwrap_variant(val);
-    let arrays = if let Ok(owned) = inner.try_to_owned() {
-        if let Ok(vecs) = Vec::<Vec<u8>>::try_from(owned) {
-            vecs
-        } else {
-            extract_byte_array_vec_fallback(inner)
-        }
-    } else {
-        extract_byte_array_vec_fallback(inner)
+/// Decode a UDisks2 `MountPoints` (`aay`) [`Value`] into UTF-8 mount point paths.
+pub fn decode_udisks_mount_points(val: &Value) -> Vec<String> {
+    let Value::Array { items, .. } = unwrap_variant(val) else {
+        return Vec::new();
     };
+    let arrays: Vec<Vec<u8>> = items
+        .iter()
+        .filter_map(|elem| {
+            let Value::Array { items: bytes, .. } = unwrap_variant(elem) else {
+                return None;
+            };
+            let mut out = Vec::with_capacity(bytes.len());
+            for b in bytes {
+                if let Value::Byte(byte) = unwrap_variant(b) {
+                    out.push(*byte);
+                } else {
+                    return None;
+                }
+            }
+            Some(out)
+        })
+        .collect();
     crate::storage::decode_udisks_mount_points(&arrays)
 }
 
@@ -205,7 +185,7 @@ fn sort_service_units(units: &mut [SystemdUnitEntry]) {
 
 /// Lazy non-blocking D-Bus worker for File Systems unmount and `systemd` service management.
 pub struct MonitorDbusWorker {
-    cmd_tx: async_channel::Sender<MonitorDbusCommand>,
+    cmd_tx: mpsc::Sender<MonitorDbusCommand>,
     event_rx: mpsc::Receiver<MonitorDbusEvent>,
     wakeup_read_fd: Option<OwnedFd>,
     wakeup_closed: AtomicBool,
@@ -222,13 +202,13 @@ impl MonitorDbusWorker {
                 (None, None)
             }
         };
-        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
 
         let worker = match thread::Builder::new()
             .name("tema-mon-dbus".to_string())
             .spawn(move || {
-                futures_lite::future::block_on(run_worker_loop(cmd_rx, event_tx, wakeup_write_fd));
+                run_worker_loop(cmd_rx, event_tx, wakeup_write_fd);
             }) {
             Ok(handle) => Some(handle),
             Err(err) => {
@@ -283,7 +263,7 @@ impl MonitorDbusWorker {
 
     /// Queue a D-Bus command for execution on the worker thread.
     pub fn send(&self, cmd: MonitorDbusCommand) {
-        let _ = self.cmd_tx.try_send(cmd);
+        let _ = self.cmd_tx.send(cmd);
     }
 
     /// Poll for the next completed event without blocking.
@@ -294,7 +274,7 @@ impl MonitorDbusWorker {
 
 impl Drop for MonitorDbusWorker {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.try_send(MonitorDbusCommand::Shutdown);
+        let _ = self.cmd_tx.send(MonitorDbusCommand::Shutdown);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -344,9 +324,9 @@ fn emit_event(
     }
 }
 
-fn format_zbus_error(err: &zbus::Error) -> String {
-    if let zbus::Error::MethodError(_, Some(detail), _) = err {
-        let trimmed = detail.trim();
+fn format_dbus_error(err: &DbusError) -> String {
+    if let DbusError::RemoteError { message, .. } = err {
+        let trimmed = message.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
@@ -354,55 +334,41 @@ fn format_zbus_error(err: &zbus::Error) -> String {
     err.to_string()
 }
 
-async fn ensure_system_conn<'a>(
-    slot: &'a mut Option<Connection>,
-) -> Result<&'a Connection, String> {
+fn ensure_system_conn<'a>(
+    slot: &'a mut Option<BlockingClient>,
+) -> Result<&'a mut BlockingClient, String> {
     if slot.is_none() {
-        let conn = Connection::system()
-            .await
-            .map_err(|err| format!("D-Bus system bus unavailable: {}", format_zbus_error(&err)))?;
+        let conn = BlockingClient::connect_system(DBUS_CALL_TIMEOUT)
+            .map_err(|err| format!("D-Bus system bus unavailable: {}", format_dbus_error(&err)))?;
         *slot = Some(conn);
     }
     // SAFETY invariant: `slot` was just populated if it was `None`.
-    slot.as_ref()
+    slot.as_mut()
         .ok_or_else(|| "D-Bus system bus unavailable".to_string())
 }
 
-async fn ensure_session_conn<'a>(
-    slot: &'a mut Option<Connection>,
-) -> Result<&'a Connection, String> {
+fn ensure_session_conn<'a>(
+    slot: &'a mut Option<BlockingClient>,
+) -> Result<&'a mut BlockingClient, String> {
     if slot.is_none() {
-        let conn = Connection::session()
-            .await
-            .map_err(|err| format!("D-Bus session bus unavailable: {}", format_zbus_error(&err)))?;
+        let conn = BlockingClient::connect_session(DBUS_CALL_TIMEOUT)
+            .map_err(|err| format!("D-Bus session bus unavailable: {}", format_dbus_error(&err)))?;
         *slot = Some(conn);
     }
-    slot.as_ref()
+    slot.as_mut()
         .ok_or_else(|| "D-Bus session bus unavailable".to_string())
 }
 
-async fn unmount_mount_point(conn: &Connection, mount_point: &str) -> Result<(), String> {
-    let obj_mgr = ObjectManagerProxy::builder(conn)
-        .destination(UDISKS_DEST)
-        .path(UDISKS_ROOT_PATH)
-        .build()
-        .await
-        .map_err(|err| format_zbus_error(&err))?;
+fn unmount_mount_point(conn: &mut BlockingClient, mount_point: &str) -> Result<(), String> {
+    let reply = conn
+        .call(bus::get_managed_objects(UDISKS_DEST, UDISKS_ROOT_PATH), &[], DBUS_CALL_TIMEOUT)
+        .map_err(|err| format_dbus_error(&err))?;
 
-    let objects = obj_mgr
-        .get_managed_objects()
-        .await
-        .map_err(|err| match &err {
-            zbus::fdo::Error::ZBus(z) => format_zbus_error(z),
-            _ => err.to_string(),
-        })?;
+    let objects = bus::decode_managed_objects(&reply.msg).map_err(|err| err.to_string())?;
 
-    let mut matched_path: Option<OwnedObjectPath> = None;
+    let mut matched_path: Option<String> = None;
     for (obj_path, ifaces) in objects {
-        let Some((_, fs_props)) = ifaces
-            .iter()
-            .find(|(iface, _)| iface.as_str() == IFACE_UDISKS_FILESYSTEM)
-        else {
+        let Some(fs_props) = ifaces.get(IFACE_UDISKS_FILESYSTEM) else {
             continue;
         };
         let Some(mp_val) = fs_props.get("MountPoints") else {
@@ -421,54 +387,66 @@ async fn unmount_mount_point(conn: &Connection, mount_point: &str) -> Result<(),
         return Err(format!("No UDisks2 filesystem found for mount point {mount_point}"));
     };
 
-    let proxy = Proxy::new(conn, UDISKS_DEST, obj_path, IFACE_UDISKS_FILESYSTEM)
-        .await
-        .map_err(|err| format_zbus_error(&err))?;
+    let msg = Message::method_call(UDISKS_DEST, obj_path, IFACE_UDISKS_FILESYSTEM, "Unmount")
+        .allow_interactive_auth()
+        .arg(Value::dict_sv(Vec::new()));
 
-    let opts: HashMap<&str, Variant<'_>> = HashMap::new();
-    let _: Option<()> = proxy
-        .call_with_flags("Unmount", MethodFlags::ALLOW_INTERACTIVE_AUTH, &(opts,))
-        .await
-        .map_err(|err| format_zbus_error(&err))?;
+    conn.call(msg, &[], DBUS_INTERACTIVE_TIMEOUT)
+        .map_err(|err| format_dbus_error(&err))?;
 
     Ok(())
 }
 
-type SystemdRawUnit =
-    (String, String, String, String, String, String, OwnedObjectPath, u32, String, OwnedObjectPath);
-
-async fn list_systemd_units_for_scope(
-    conn: &Connection,
+fn list_systemd_units_for_scope(
+    conn: &mut BlockingClient,
     scope: ServiceScope,
 ) -> Result<Vec<SystemdUnitEntry>, String> {
-    let proxy = Proxy::new(conn, SYSTEMD_DEST, SYSTEMD_PATH, IFACE_SYSTEMD_MANAGER)
-        .await
-        .map_err(|err| format_zbus_error(&err))?;
+    let msg = Message::method_call(SYSTEMD_DEST, SYSTEMD_PATH, IFACE_SYSTEMD_MANAGER, "ListUnits");
+    let reply = conn
+        .call(msg, &[], DBUS_CALL_TIMEOUT)
+        .map_err(|err| format_dbus_error(&err))?;
 
-    let raw_units: Vec<SystemdRawUnit> = proxy
-        .call("ListUnits", &())
-        .await
-        .map_err(|err| format_zbus_error(&err))?;
+    let [Value::Array { items, .. }] = reply.msg.body.as_slice() else {
+        return Err("unexpected ListUnits reply body".to_string());
+    };
 
-    let units = raw_units
-        .into_iter()
-        .filter(|(name, ..)| name.ends_with(".service"))
-        .map(|(name, description, load_state, active_state, sub_state, ..)| SystemdUnitEntry {
-            name,
-            description,
-            load_state,
-            active_state,
-            sub_state,
+    let mut units = Vec::new();
+    for item in items {
+        let Value::Struct(fields) = item else {
+            return Err("unexpected ListUnits unit entry".to_string());
+        };
+        if fields.len() != 10 {
+            return Err("unexpected ListUnits unit field count".to_string());
+        }
+        let (
+            Value::String(name),
+            Value::String(description),
+            Value::String(load_state),
+            Value::String(active_state),
+            Value::String(sub_state),
+        ) = (&fields[0], &fields[1], &fields[2], &fields[3], &fields[4])
+        else {
+            return Err("unexpected ListUnits unit field types".to_string());
+        };
+        if !name.ends_with(".service") {
+            continue;
+        }
+        units.push(SystemdUnitEntry {
+            name: name.clone(),
+            description: description.clone(),
+            load_state: load_state.clone(),
+            active_state: active_state.clone(),
+            sub_state: sub_state.clone(),
             scope,
-        })
-        .collect();
+        });
+    }
 
     Ok(units)
 }
 
-async fn refresh_services_event(
-    session_conn: &mut Option<Connection>,
-    system_conn: &mut Option<Connection>,
+fn refresh_services_event(
+    session_conn: &mut Option<BlockingClient>,
+    system_conn: &mut Option<BlockingClient>,
 ) -> MonitorDbusEvent {
     if !is_systemd_pid1() {
         return MonitorDbusEvent::ServicesLoaded {
@@ -481,16 +459,16 @@ async fn refresh_services_event(
     let mut units = Vec::new();
     let mut errors = Vec::new();
 
-    match ensure_session_conn(session_conn).await {
-        Ok(conn) => match list_systemd_units_for_scope(conn, ServiceScope::User).await {
+    match ensure_session_conn(session_conn) {
+        Ok(conn) => match list_systemd_units_for_scope(conn, ServiceScope::User) {
             Ok(mut user_units) => units.append(&mut user_units),
             Err(err) => errors.push(format!("user units: {err}")),
         },
         Err(err) => errors.push(err),
     }
 
-    match ensure_system_conn(system_conn).await {
-        Ok(conn) => match list_systemd_units_for_scope(conn, ServiceScope::System).await {
+    match ensure_system_conn(system_conn) {
+        Ok(conn) => match list_systemd_units_for_scope(conn, ServiceScope::System) {
             Ok(mut system_units) => units.append(&mut system_units),
             Err(err) => errors.push(format!("system units: {err}")),
         },
@@ -504,41 +482,41 @@ async fn refresh_services_event(
     MonitorDbusEvent::ServicesLoaded { systemd_available: true, units, error }
 }
 
-async fn control_service(
-    conn: &Connection,
+fn control_service(
+    conn: &mut BlockingClient,
     unit: &str,
     action: ServiceActionKind,
 ) -> Result<(), String> {
-    let proxy = Proxy::new(conn, SYSTEMD_DEST, SYSTEMD_PATH, IFACE_SYSTEMD_MANAGER)
-        .await
-        .map_err(|err| format_zbus_error(&err))?;
+    let msg = Message::method_call(
+        SYSTEMD_DEST,
+        SYSTEMD_PATH,
+        IFACE_SYSTEMD_MANAGER,
+        action.systemd_method(),
+    )
+    .allow_interactive_auth()
+    .arg(unit)
+    .arg("replace");
 
-    let _: Option<OwnedObjectPath> = proxy
-        .call_with_flags(
-            action.systemd_method(),
-            MethodFlags::ALLOW_INTERACTIVE_AUTH,
-            &(unit, "replace"),
-        )
-        .await
-        .map_err(|err| format_zbus_error(&err))?;
+    conn.call(msg, &[], DBUS_INTERACTIVE_TIMEOUT)
+        .map_err(|err| format_dbus_error(&err))?;
 
     Ok(())
 }
 
-async fn run_worker_loop(
-    cmd_rx: async_channel::Receiver<MonitorDbusCommand>,
+fn run_worker_loop(
+    cmd_rx: mpsc::Receiver<MonitorDbusCommand>,
     event_tx: mpsc::Sender<MonitorDbusEvent>,
     wakeup_write_fd: Option<OwnedFd>,
 ) {
-    let mut system_conn: Option<Connection> = None;
-    let mut session_conn: Option<Connection> = None;
+    let mut system_conn: Option<BlockingClient> = None;
+    let mut session_conn: Option<BlockingClient> = None;
 
-    while let Ok(cmd) = cmd_rx.recv().await {
+    while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             MonitorDbusCommand::Shutdown => break,
             MonitorDbusCommand::UnmountMountPoint(mount_point) => {
-                let result = match ensure_system_conn(&mut system_conn).await {
-                    Ok(conn) => unmount_mount_point(conn, &mount_point).await,
+                let result = match ensure_system_conn(&mut system_conn) {
+                    Ok(conn) => unmount_mount_point(conn, &mount_point),
                     Err(err) => Err(err),
                 };
                 emit_event(
@@ -548,16 +526,16 @@ async fn run_worker_loop(
                 );
             }
             MonitorDbusCommand::RefreshServices => {
-                let event = refresh_services_event(&mut session_conn, &mut system_conn).await;
+                let event = refresh_services_event(&mut session_conn, &mut system_conn);
                 emit_event(&event_tx, wakeup_write_fd.as_ref(), event);
             }
             MonitorDbusCommand::ControlService { scope, unit, action } => {
                 let conn_res = match scope {
-                    ServiceScope::User => ensure_session_conn(&mut session_conn).await,
-                    ServiceScope::System => ensure_system_conn(&mut system_conn).await,
+                    ServiceScope::User => ensure_session_conn(&mut session_conn),
+                    ServiceScope::System => ensure_system_conn(&mut system_conn),
                 };
                 let result = match conn_res {
-                    Ok(conn) => control_service(conn, &unit, action).await,
+                    Ok(conn) => control_service(conn, &unit, action),
                     Err(err) => Err(err),
                 };
                 let succeeded = result.is_ok();
@@ -567,7 +545,7 @@ async fn run_worker_loop(
                     MonitorDbusEvent::ServiceActionResult { scope, unit, action, result },
                 );
                 if succeeded {
-                    let event = refresh_services_event(&mut session_conn, &mut system_conn).await;
+                    let event = refresh_services_event(&mut session_conn, &mut system_conn);
                     emit_event(&event_tx, wakeup_write_fd.as_ref(), event);
                 }
             }
@@ -607,14 +585,40 @@ mod tests {
             b"\0".to_vec(),
             Vec::new(),
         ];
-        let val = OwnedVariant::try_from(Variant::from(raw)).expect("valid OwnedVariant");
+        let val = Value::Variant(Box::new(Value::Array {
+            elem_sig: "ay".to_string(),
+            items: raw
+                .into_iter()
+                .map(|bytes| Value::Array {
+                    elem_sig: "y".to_string(),
+                    items: bytes.into_iter().map(Value::Byte).collect(),
+                })
+                .collect(),
+        }));
         assert_eq!(
             decode_udisks_mount_points(&val),
             vec!["/run/media/alice/USB".to_string(), "/mnt/data".to_string()]
         );
 
-        let wrong_type = OwnedVariant::from(zbus::Str::from("not-an-array"));
+        let wrong_type = Value::String("not-an-array".to_string());
         assert!(decode_udisks_mount_points(&wrong_type).is_empty());
+    }
+
+    #[test]
+    fn format_dbus_error_prefers_remote_message() {
+        let remote = DbusError::RemoteError {
+            name: "org.freedesktop.UDisks2.Error.DeviceBusy".to_string(),
+            message: "  Device is busy  ".to_string(),
+        };
+        assert_eq!(format_dbus_error(&remote), "Device is busy");
+
+        let blank_remote = DbusError::RemoteError {
+            name: "org.freedesktop.DBus.Error.Failed".to_string(),
+            message: "   ".to_string(),
+        };
+        assert_eq!(format_dbus_error(&blank_remote), blank_remote.to_string());
+
+        assert_eq!(format_dbus_error(&DbusError::TimedOut), DbusError::TimedOut.to_string());
     }
 
     #[test]
