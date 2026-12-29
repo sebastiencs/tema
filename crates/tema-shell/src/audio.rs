@@ -9,7 +9,7 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use pipewire::{
@@ -39,9 +39,18 @@ use pipewire::{
 const PW_RECONNECT_INITIAL_MS: u64 = 500;
 const PW_RECONNECT_MAX_MS: u64 = 5_000;
 const PW_RECONNECT_POLL_MS: u64 = 100;
+const PW_STABLE_SESSION_SECS: u64 = 5;
 
 fn next_reconnect_backoff_ms(current_ms: u64) -> u64 {
     (current_ms.saturating_mul(2)).min(PW_RECONNECT_MAX_MS)
+}
+
+/// Returns true when a PipeWire `core.error` event indicates the protocol socket
+/// disconnected (`id == PW_ID_CORE && res == -EPIPE`), matching WirePlumber's
+/// `lib/wp/connection.c:core_error`. Other `PW_ID_CORE` errors (e.g. `-ENOENT`
+/// for a race on a removed resource) are non-fatal and must not tear down the session.
+fn is_pipewire_core_disconnected(id: u32, res: i32) -> bool {
+    id == pipewire::core::PW_ID_CORE && res == -libc::EPIPE
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -818,8 +827,8 @@ fn run_pipewire_session(
                 }
             })
             .error(move |id, _seq, res, message| {
-                if id == 0 {
-                    log::warn!("PipeWire core fatal error ({res}): {message}");
+                if is_pipewire_core_disconnected(id, res) {
+                    log::warn!("PipeWire core disconnected ({res}): {message}");
                     let mut st = ts.borrow_mut();
                     st.state = AudioState::default();
                     st.publish();
@@ -1194,12 +1203,18 @@ fn run_pipewire_session(
         })
     };
 
+    let started = Instant::now();
     mainloop.run();
     let rx = cmd_receiver.deattach();
     if shutdown_requested.get() || shutdown.load(Ordering::Acquire) {
         (SessionExit::Shutdown, rx)
     } else {
-        (SessionExit::Reconnect { connected: true }, rx)
+        (
+            SessionExit::Reconnect {
+                connected: started.elapsed() >= Duration::from_secs(PW_STABLE_SESSION_SECS),
+            },
+            rx,
+        )
     }
 }
 
@@ -1662,5 +1677,13 @@ mod tests {
         assert_eq!(backoff, 5_000);
         backoff = next_reconnect_backoff_ms(backoff);
         assert_eq!(backoff, 5_000);
+    }
+
+    #[test]
+    fn is_pipewire_core_disconnected_matches_only_core_epipe() {
+        assert!(is_pipewire_core_disconnected(pipewire::core::PW_ID_CORE, -libc::EPIPE));
+        assert!(!is_pipewire_core_disconnected(pipewire::core::PW_ID_CORE, -libc::ENOENT));
+        assert!(!is_pipewire_core_disconnected(pipewire::core::PW_ID_CORE, -libc::EINVAL));
+        assert!(!is_pipewire_core_disconnected(8, -libc::EPIPE));
     }
 }
