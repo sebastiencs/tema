@@ -1,7 +1,10 @@
 use std::{
     collections::VecDeque,
     os::fd::OwnedFd,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 use {
@@ -11,15 +14,12 @@ use {
         wire::{Message, MessageType, Value},
         ReceivedMessage,
     },
-    tema_runner::{Dispatcher, Redispatcher},
+    tema_runner::{Dispatcher, Model, ModelAction, ModelFailure, Redispatcher},
 };
 
 use {
     super::{
-        session_worker::{
-            SessionState, SessionWorkerAction, SessionWorkerModel, DBUS_CALL_TIMEOUT,
-            DBUS_INTERACTIVE_TIMEOUT,
-        },
+        session_worker::{SessionState, DBUS_CALL_TIMEOUT, DBUS_INTERACTIVE_TIMEOUT},
         update_snapshot, DbusMode, PeripheralBattery,
     },
     crate::{
@@ -89,6 +89,10 @@ pub(super) enum DateTimeOp {
 
 #[derive(Debug)]
 pub(super) enum SystemAction {
+    Start,
+    Command(SystemCommand),
+    Signal(Arc<Message>),
+    RefreshGamingBatteries,
     MatchRuleReply(CallResult),
     UpowerDisplayGetAllReply(CallResult),
     UpowerRootGetAllReply(CallResult),
@@ -144,7 +148,10 @@ pub(super) enum SystemAction {
         idx: usize,
         result: CallResult,
     },
+    Stop,
 }
+
+impl ModelAction for SystemAction {}
 
 fn unwrap_variant(mut v: &Value) -> &Value {
     while let Value::Variant(inner) = v {
@@ -362,9 +369,7 @@ fn dispatch_add_match(
             msg: bus::add_match(rule),
             fds: Vec::new(),
             timeout: DBUS_CALL_TIMEOUT,
-            dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
-                SessionWorkerAction::System(SystemAction::MatchRuleReply(result))
-            }),
+            dispatch_to: Redispatcher::to::<SystemModel>(SystemAction::MatchRuleReply),
         },
     );
 }
@@ -390,7 +395,7 @@ fn refresh_brightness(state: &SessionState) {
 }
 
 #[derive(Default)]
-pub(super) struct SystemManager {
+pub(super) struct SystemModel {
     ppd_endpoint: Option<PpdEndpoint>,
     ppd_match_endpoint: Option<PpdEndpoint>,
     lid_inhibit_wanted: bool,
@@ -403,7 +408,45 @@ pub(super) struct SystemManager {
     gaming_bat_results: Vec<Option<PeripheralBattery>>,
 }
 
-impl SystemManager {
+impl Model for SystemModel {
+    type State = SessionState;
+    type Action = SystemAction;
+    const START: Option<Self::Action> = Some(SystemAction::Start);
+    const STOP: Option<Self::Action> = Some(SystemAction::Stop);
+
+    fn process(
+        &mut self,
+        state: &mut SessionState,
+        action: Self::Action,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) -> Result<(), ModelFailure> {
+        match action {
+            SystemAction::Start => {
+                self.setup(state, state.mode, state.system_conn_id(), dispatcher);
+            }
+            SystemAction::Command(cmd) => {
+                self.handle_command(state, state.mode, state.system_conn_id(), dispatcher, cmd);
+            }
+            SystemAction::Signal(msg) => {
+                self.handle_signal(state, state.mode, state.system_conn_id(), dispatcher, &msg);
+            }
+            SystemAction::RefreshGamingBatteries => {
+                if let Some(conn_id) = state.system_conn_id() {
+                    self.refresh_gaming_batteries(conn_id, dispatcher);
+                }
+            }
+            SystemAction::Stop => {
+                self.shutdown();
+            }
+            other => {
+                self.handle_action(state, state.system_conn_id(), dispatcher, other);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SystemModel {
     pub(super) fn setup(
         &mut self,
         state: &SessionState,
@@ -437,9 +480,9 @@ impl SystemManager {
                 .arg(UPOWER_DEVICE_IFACE),
                 fds: Vec::new(),
                 timeout: DBUS_CALL_TIMEOUT,
-                dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
-                    SessionWorkerAction::System(SystemAction::UpowerDisplayGetAllReply(result))
-                }),
+                dispatch_to: Redispatcher::to::<SystemModel>(
+                    SystemAction::UpowerDisplayGetAllReply,
+                ),
             },
         );
 
@@ -463,9 +506,7 @@ impl SystemManager {
                 .arg(UPOWER_IFACE),
                 fds: Vec::new(),
                 timeout: DBUS_CALL_TIMEOUT,
-                dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
-                    SessionWorkerAction::System(SystemAction::UpowerRootGetAllReply(result))
-                }),
+                dispatch_to: Redispatcher::to::<SystemModel>(SystemAction::UpowerRootGetAllReply),
             },
         );
 
@@ -486,8 +527,8 @@ impl SystemManager {
                     ),
                     fds: Vec::new(),
                     timeout: DBUS_CALL_TIMEOUT,
-                    dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                        SessionWorkerAction::System(SystemAction::CanPowerReply { cap, result })
+                    dispatch_to: Redispatcher::to::<SystemModel>(move |result| {
+                        SystemAction::CanPowerReply { cap, result }
                     }),
                 },
             );
@@ -533,11 +574,8 @@ impl SystemManager {
                 ),
                 fds: Vec::new(),
                 timeout: DBUS_CALL_TIMEOUT,
-                dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                    SessionWorkerAction::System(SystemAction::UpowerEnumerateDevicesReply {
-                        gen,
-                        result,
-                    })
+                dispatch_to: Redispatcher::to::<SystemModel>(move |result| {
+                    SystemAction::UpowerEnumerateDevicesReply { gen, result }
                 }),
             },
         );
@@ -559,12 +597,12 @@ impl SystemManager {
                 msg,
                 fds: Vec::new(),
                 timeout: DBUS_CALL_TIMEOUT,
-                dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                    SessionWorkerAction::System(SystemAction::PpdProbeReply {
+                dispatch_to: Redispatcher::to::<SystemModel>(move |result| {
+                    SystemAction::PpdProbeReply {
                         endpoint,
                         pending_set: pending_set.clone(),
                         result,
-                    })
+                    }
                 }),
             },
         );
@@ -588,8 +626,8 @@ impl SystemManager {
                 msg,
                 fds: Vec::new(),
                 timeout: DBUS_CALL_TIMEOUT,
-                dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                    SessionWorkerAction::System(SystemAction::PpdGetAllReply { endpoint, result })
+                dispatch_to: Redispatcher::to::<SystemModel>(move |result| {
+                    SystemAction::PpdGetAllReply { endpoint, result }
                 }),
             },
         );
@@ -612,11 +650,8 @@ impl SystemManager {
                 msg,
                 fds: Vec::new(),
                 timeout: DBUS_CALL_TIMEOUT,
-                dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                    SessionWorkerAction::System(SystemAction::SetPowerProfileReply {
-                        profile: profile.clone(),
-                        result,
-                    })
+                dispatch_to: Redispatcher::to::<SystemModel>(move |result| {
+                    SystemAction::SetPowerProfileReply { profile: profile.clone(), result }
                 }),
             },
         );
@@ -637,12 +672,12 @@ impl SystemManager {
                 msg,
                 fds: Vec::new(),
                 timeout: DBUS_CALL_TIMEOUT,
-                dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                    SessionWorkerAction::System(SystemAction::DateTimeGetAllReply {
+                dispatch_to: Redispatcher::to::<SystemModel>(move |result| {
+                    SystemAction::DateTimeGetAllReply {
                         cmd_error: cmd_error.clone(),
                         is_op_finish,
                         result,
-                    })
+                    }
                 }),
             },
         );
@@ -678,11 +713,8 @@ impl SystemManager {
                 msg,
                 fds: Vec::new(),
                 timeout: DBUS_INTERACTIVE_TIMEOUT,
-                dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                    SessionWorkerAction::System(SystemAction::DateTimeOpReply {
-                        op: op.clone(),
-                        result,
-                    })
+                dispatch_to: Redispatcher::to::<SystemModel>(move |result| {
+                    SystemAction::DateTimeOpReply { op: op.clone(), result }
                 }),
             },
         );
@@ -704,8 +736,8 @@ impl SystemManager {
                 msg,
                 fds: Vec::new(),
                 timeout: DBUS_CALL_TIMEOUT,
-                dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                    SessionWorkerAction::System(SystemAction::PowerReply { action, method, result })
+                dispatch_to: Redispatcher::to::<SystemModel>(move |result| {
+                    SystemAction::PowerReply { action, method, result }
                 }),
             },
         );
@@ -749,12 +781,12 @@ impl SystemManager {
                             msg,
                             fds: Vec::new(),
                             timeout: DBUS_CALL_TIMEOUT,
-                            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                                SessionWorkerAction::System(SystemAction::SetBrightnessReply {
+                            dispatch_to: Redispatcher::to::<SystemModel>(move |result| {
+                                SystemAction::SetBrightnessReply {
                                     device: device.clone(),
                                     value,
                                     result,
-                                })
+                                }
                             }),
                         },
                     );
@@ -893,18 +925,14 @@ impl SystemManager {
                                 msg,
                                 fds: Vec::new(),
                                 timeout: DBUS_CALL_TIMEOUT,
-                                dispatch_to: Redispatcher::to::<SessionWorkerModel>(
-                                    move |result| {
-                                        SessionWorkerAction::System(
-                                            SystemAction::PowerWithFlagsReply {
-                                                action,
-                                                method,
-                                                wf_method,
-                                                result,
-                                            },
-                                        )
-                                    },
-                                ),
+                                dispatch_to: Redispatcher::to::<SystemModel>(move |result| {
+                                    SystemAction::PowerWithFlagsReply {
+                                        action,
+                                        method,
+                                        wf_method,
+                                        result,
+                                    }
+                                }),
                             },
                         );
                         return;
@@ -938,11 +966,9 @@ impl SystemManager {
                                     msg,
                                     fds: Vec::new(),
                                     timeout: DBUS_CALL_TIMEOUT,
-                                    dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
-                                        SessionWorkerAction::System(SystemAction::LidInhibitReply(
-                                            result,
-                                        ))
-                                    }),
+                                    dispatch_to: Redispatcher::to::<SystemModel>(
+                                        SystemAction::LidInhibitReply,
+                                    ),
                                 },
                             );
                         } else {
@@ -1046,6 +1072,11 @@ impl SystemManager {
         action: SystemAction,
     ) {
         match action {
+            SystemAction::Start
+            | SystemAction::Command(_)
+            | SystemAction::Signal(_)
+            | SystemAction::RefreshGamingBatteries
+            | SystemAction::Stop => {}
             SystemAction::MatchRuleReply(result) => {
                 if let Err(err) = result {
                     log::debug!("system match rule failed: {err}");
@@ -1342,12 +1373,8 @@ impl SystemManager {
                             msg,
                             fds: Vec::new(),
                             timeout: DBUS_CALL_TIMEOUT,
-                            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                                SessionWorkerAction::System(SystemAction::UpowerDevicePropsReply {
-                                    gen,
-                                    idx,
-                                    result,
-                                })
+                            dispatch_to: Redispatcher::to::<SystemModel>(move |result| {
+                                SystemAction::UpowerDevicePropsReply { gen, idx, result }
                             }),
                         },
                     );
@@ -1434,7 +1461,7 @@ mod tests {
             snap.datetime.ntp = true;
             snap.datetime.timezone = "Europe/Paris".to_string();
         }
-        let mut manager = SystemManager::default();
+        let mut manager = SystemModel::default();
         let mut dispatcher = Dispatcher::default();
 
         manager.handle_command(
@@ -1480,7 +1507,7 @@ mod tests {
     fn power_command_records_error_when_system_dbus_unavailable() {
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let state = test_state(Some(Arc::new(write_fd)));
-        let mut manager = SystemManager::default();
+        let mut manager = SystemModel::default();
         let mut dispatcher = Dispatcher::default();
 
         manager.handle_command(
@@ -1547,7 +1574,7 @@ mod tests {
     #[test]
     fn handle_signal_updates_upower_battery_root_and_ppd() {
         let state = test_state(None);
-        let mut manager = SystemManager::default();
+        let mut manager = SystemModel::default();
         let mut dispatcher = Dispatcher::default();
 
         let bat_sig = Message::signal(UPOWER_DISPLAY_PATH, PROPERTIES_IFACE, "PropertiesChanged")
@@ -1614,7 +1641,7 @@ mod tests {
     #[test]
     fn lid_inhibit_drops_fd_if_disabled_while_in_flight() {
         let state = test_state(None);
-        let mut manager = SystemManager::default();
+        let mut manager = SystemModel::default();
         let mut dispatcher = Dispatcher::default();
 
         manager.handle_command(
@@ -1661,7 +1688,7 @@ mod tests {
     #[test]
     fn datetime_queue_serializes_interactive_calls() {
         let state = test_state(None);
-        let mut manager = SystemManager::default();
+        let mut manager = SystemModel::default();
         let mut dispatcher = Dispatcher::default();
 
         manager.handle_command(
@@ -1730,7 +1757,7 @@ mod tests {
         let state = test_state(None);
         state.snapshot.lock().unwrap().gaming_batteries =
             vec![PeripheralBattery { model: "Stale".to_string(), percentage: 50 }];
-        let mut manager = SystemManager::default();
+        let mut manager = SystemModel::default();
         let mut dispatcher = Dispatcher::default();
 
         manager.refresh_gaming_batteries(SYSTEM_CONN_ID, &mut dispatcher);

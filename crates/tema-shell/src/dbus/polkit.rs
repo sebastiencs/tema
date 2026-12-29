@@ -8,22 +8,18 @@ use std::{
 
 use {
     tema_dbus::{
-        bridge::CommandSender,
         connection::{CallResult, DbusAction, DbusConnectionId},
         server::{
             CallContext, CallOutcome, InterfaceHandler, ObjectServer, ReplyHandle, ERR_INVALID_ARGS,
         },
         wire::{Message, Value},
     },
-    tema_runner::{Dispatcher, Redispatcher},
+    tema_runner::{Dispatcher, Model, ModelAction, ModelFailure, Redispatcher},
 };
 
 use {
     super::{
-        session_worker::{
-            SessionCommand, SessionState, SessionWorkerAction, SessionWorkerModel,
-            DBUS_CALL_TIMEOUT,
-        },
+        session_worker::{SessionCommand, SessionState, DBUS_CALL_TIMEOUT},
         update_snapshot, DbusSnapshot,
     },
     crate::{
@@ -82,6 +78,13 @@ impl PolkitError {
 
 #[derive(Debug)]
 pub(super) enum PolkitAction {
+    Start,
+    Command(PolkitCommand),
+    HelperEvent {
+        cookie: String,
+        session_id: u64,
+        event: PolkitHelperEvent,
+    },
     RegisterReply {
         session_id: String,
         result: CallResult,
@@ -96,7 +99,10 @@ pub(super) enum PolkitAction {
     CancelAuth {
         cookie: String,
     },
+    Stop,
 }
+
+impl ModelAction for PolkitAction {}
 
 fn invalid_args(message: impl Into<String>) -> CallOutcome {
     CallOutcome::Error { name: ERR_INVALID_ARGS.to_owned(), message: message.into() }
@@ -215,14 +221,13 @@ impl InterfaceHandler<SessionState> for PolkitAgentHandler {
                     };
                 };
 
-                ctx.dispatcher()
-                    .dispatch(SessionWorkerAction::Polkit(PolkitAction::BeginAuth {
-                        cookie,
-                        action_id,
-                        message,
-                        username,
-                        reply,
-                    }));
+                ctx.dispatcher().dispatch(PolkitAction::BeginAuth {
+                    cookie,
+                    action_id,
+                    message,
+                    username,
+                    reply,
+                });
                 CallOutcome::Deferred
             }
             "CancelAuthentication" => {
@@ -230,7 +235,7 @@ impl InterfaceHandler<SessionState> for PolkitAgentHandler {
                     return invalid_args("CancelAuthentication expects (string cookie)");
                 };
                 ctx.dispatcher()
-                    .dispatch(SessionWorkerAction::Polkit(PolkitAction::CancelAuth { cookie }));
+                    .dispatch(PolkitAction::CancelAuth { cookie });
                 CallOutcome::Reply(Vec::new())
             }
             _ => CallOutcome::UnknownMethod,
@@ -328,12 +333,53 @@ fn set_polkit_error(
 }
 
 #[derive(Default)]
-pub(super) struct PolkitManager {
+pub(super) struct PolkitModel {
     pending: HashMap<String, ReplyHandle<SessionState>>,
     helpers: HashMap<String, PolkitHelperSession>,
 }
 
-impl PolkitManager {
+impl Model for PolkitModel {
+    type State = SessionState;
+    type Action = PolkitAction;
+    const START: Option<Self::Action> = Some(PolkitAction::Start);
+    const STOP: Option<Self::Action> = Some(PolkitAction::Stop);
+
+    fn process(
+        &mut self,
+        state: &mut SessionState,
+        action: Self::Action,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) -> Result<(), ModelFailure> {
+        match action {
+            PolkitAction::Start => {
+                if let Some(conn_id) = state.system_conn_id() {
+                    state.with_system_server_and_state(|_state, srv| {
+                        self.setup(srv, conn_id, dispatcher);
+                    });
+                }
+            }
+            PolkitAction::Command(cmd) => {
+                self.handle_command(state, dispatcher, cmd);
+            }
+            PolkitAction::HelperEvent { cookie, session_id, event } => {
+                self.handle_helper_event(state, dispatcher, cookie, Some(session_id), event);
+            }
+            PolkitAction::Stop => {
+                state.with_system_server_and_state(|state, srv| {
+                    self.shutdown(state, srv, dispatcher);
+                });
+            }
+            other => {
+                state.with_system_server_and_state(|state, srv| {
+                    self.handle_action(state, srv, dispatcher, other);
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PolkitModel {
     pub(super) fn setup(
         &mut self,
         system_server: &mut ObjectServer<SessionState>,
@@ -367,11 +413,8 @@ impl PolkitManager {
                 msg,
                 fds: Vec::new(),
                 timeout: DBUS_CALL_TIMEOUT,
-                dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                    SessionWorkerAction::Polkit(PolkitAction::RegisterReply {
-                        session_id: session_id.clone(),
-                        result,
-                    })
+                dispatch_to: Redispatcher::to::<PolkitModel>(move |result| {
+                    PolkitAction::RegisterReply { session_id: session_id.clone(), result }
                 }),
             },
         );
@@ -380,12 +423,15 @@ impl PolkitManager {
     pub(super) fn handle_action(
         &mut self,
         state: &SessionState,
-        cmd_tx: &CommandSender<SessionCommand>,
         system_server: &mut ObjectServer<SessionState>,
         dispatcher: &mut Dispatcher<SessionState>,
         action: PolkitAction,
     ) {
         match action {
+            PolkitAction::Start
+            | PolkitAction::Command(_)
+            | PolkitAction::HelperEvent { .. }
+            | PolkitAction::Stop => {}
             PolkitAction::RegisterReply { session_id, result } => match result {
                 Ok(_) => {
                     log::info!("registered polkit authentication agent for session {session_id}");
@@ -399,7 +445,7 @@ impl PolkitManager {
             },
             PolkitAction::BeginAuth { cookie, action_id, message, username, reply } => {
                 self.handle_begin_auth(
-                    state, cmd_tx, dispatcher, cookie, action_id, message, username, reply,
+                    state, dispatcher, cookie, action_id, message, username, reply,
                 );
             }
             PolkitAction::CancelAuth { cookie } => {
@@ -413,7 +459,6 @@ impl PolkitManager {
     fn handle_begin_auth(
         &mut self,
         state: &SessionState,
-        cmd_tx: &CommandSender<SessionCommand>,
         dispatcher: &mut Dispatcher<SessionState>,
         cookie: String,
         action_id: String,
@@ -443,17 +488,19 @@ impl PolkitManager {
             true
         });
 
-        self.spawn_and_insert_session(state, cmd_tx, &username, &cookie, None);
+        self.spawn_and_insert_session(state, &username, &cookie, None);
     }
 
     fn spawn_and_insert_session(
         &mut self,
         state: &SessionState,
-        cmd_tx: &CommandSender<SessionCommand>,
         username: &str,
         cookie: &str,
         initial_password: Option<&mut String>,
     ) {
+        let Some(cmd_tx) = state.cmd_tx.as_ref() else {
+            return;
+        };
         let Some(helper) = find_helper_binary() else {
             if let Some(old) = self.helpers.remove(cookie) {
                 old.cancel();
@@ -526,7 +573,6 @@ impl PolkitManager {
     pub(super) fn handle_command(
         &mut self,
         state: &SessionState,
-        cmd_tx: &CommandSender<SessionCommand>,
         dispatcher: &mut Dispatcher<SessionState>,
         mut cmd: PolkitCommand,
     ) {
@@ -554,7 +600,7 @@ impl PolkitManager {
                     return;
                 }
 
-                self.spawn_and_insert_session(state, cmd_tx, &username, cookie, Some(password));
+                self.spawn_and_insert_session(state, &username, cookie, Some(password));
             }
         }
     }
@@ -562,7 +608,6 @@ impl PolkitManager {
     pub(super) fn handle_helper_event(
         &mut self,
         state: &SessionState,
-        cmd_tx: &CommandSender<SessionCommand>,
         dispatcher: &mut Dispatcher<SessionState>,
         cookie: String,
         session_id: Option<u64>,
@@ -648,7 +693,7 @@ impl PolkitManager {
 
                 if saw_progress && removed.is_some() {
                     if let Some(username) = active_username {
-                        self.spawn_and_insert_session(state, cmd_tx, &username, &cookie, None);
+                        self.spawn_and_insert_session(state, &username, &cookie, None);
                     }
                 }
             }
@@ -691,7 +736,7 @@ impl PolkitManager {
 
 #[cfg(test)]
 mod tests {
-    use tema_dbus::{bridge::command_bridge, wire::MessageType, ReceivedMessage};
+    use tema_dbus::{wire::MessageType, ReceivedMessage};
 
     use super::{super::session_worker::SYSTEM_CONN_ID, *};
 
@@ -767,12 +812,7 @@ mod tests {
         let mut state =
             SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None);
         let mut dispatcher = Dispatcher::<SessionState>::default();
-        let (cmd_tx, _bridge) =
-            command_bridge::<SessionState, SessionCommand>(Redispatcher::to::<SessionWorkerModel>(
-                SessionWorkerAction::Command,
-            ))
-            .unwrap();
-        let mut manager = PolkitManager::default();
+        let mut manager = PolkitModel::default();
         let euid = unsafe { libc::geteuid() };
 
         // Dispatch BeginAuthentication and extract deferred ReplyHandle without spawning real helper.
@@ -782,15 +822,10 @@ mod tests {
             &mut dispatcher,
         );
         assert!(take_sends(&mut dispatcher).is_empty());
-        let queued = dispatcher.test_take_queued_actions::<SessionWorkerAction>();
+        let queued = dispatcher.test_take_queued_actions::<PolkitAction>();
         assert_eq!(queued.len(), 1);
-        let SessionWorkerAction::Polkit(PolkitAction::BeginAuth {
-            cookie,
-            action_id,
-            message,
-            username,
-            reply,
-        }) = queued.into_iter().next().unwrap()
+        let PolkitAction::BeginAuth { cookie, action_id, message, username, reply } =
+            queued.into_iter().next().unwrap()
         else {
             panic!("expected PolkitAction::BeginAuth");
         };
@@ -803,7 +838,6 @@ mod tests {
         // Wrong password keeps BeginAuthentication pending and bumps error_seq.
         manager.handle_helper_event(
             &state,
-            &cmd_tx,
             &mut dispatcher,
             "cookie-1".to_string(),
             None,
@@ -820,7 +854,6 @@ mod tests {
         // Second identical error still increments error_seq.
         manager.handle_helper_event(
             &state,
-            &cmd_tx,
             &mut dispatcher,
             "cookie-1".to_string(),
             None,
@@ -831,7 +864,6 @@ mod tests {
         // Success clears active & last_error and resolves BeginAuthentication.
         manager.handle_helper_event(
             &state,
-            &cmd_tx,
             &mut dispatcher,
             "cookie-1".to_string(),
             None,
@@ -856,14 +888,9 @@ mod tests {
             received_call(2, "BeginAuthentication", begin_auth_args("cookie-2", euid)),
             &mut dispatcher,
         );
-        let queued = dispatcher.test_take_queued_actions::<SessionWorkerAction>();
-        let SessionWorkerAction::Polkit(PolkitAction::BeginAuth {
-            cookie,
-            action_id,
-            message,
-            username,
-            reply,
-        }) = queued.into_iter().next().unwrap()
+        let queued = dispatcher.test_take_queued_actions::<PolkitAction>();
+        let PolkitAction::BeginAuth { cookie, action_id, message, username, reply } =
+            queued.into_iter().next().unwrap()
         else {
             panic!("expected PolkitAction::BeginAuth");
         };
@@ -873,7 +900,6 @@ mod tests {
 
         manager.handle_command(
             &state,
-            &cmd_tx,
             &mut dispatcher,
             PolkitCommand::Cancel { cookie: "cookie-2".to_string() },
         );
@@ -898,14 +924,8 @@ mod tests {
             received_call(3, "BeginAuthentication", begin_auth_args("cookie-3", euid)),
             &mut dispatcher,
         );
-        let SessionWorkerAction::Polkit(PolkitAction::BeginAuth {
-            cookie,
-            action_id,
-            message,
-            username,
-            reply,
-        }) = dispatcher
-            .test_take_queued_actions::<SessionWorkerAction>()
+        let PolkitAction::BeginAuth { cookie, action_id, message, username, reply } = dispatcher
+            .test_take_queued_actions::<PolkitAction>()
             .into_iter()
             .next()
             .unwrap()
@@ -926,15 +946,12 @@ mod tests {
         assert_eq!(sent[0].kind, MessageType::MethodReturn);
         assert_eq!(sent[0].reply_serial, Some(4));
 
-        let SessionWorkerAction::Polkit(action) = dispatcher
-            .test_take_queued_actions::<SessionWorkerAction>()
+        let action = dispatcher
+            .test_take_queued_actions::<PolkitAction>()
             .into_iter()
             .next()
-            .unwrap()
-        else {
-            panic!("expected PolkitAction::CancelAuth");
-        };
-        manager.handle_action(&state, &cmd_tx, &mut server, &mut dispatcher, action);
+            .unwrap();
+        manager.handle_action(&state, &mut server, &mut dispatcher, action);
         let sent = take_sends(&mut dispatcher);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].kind, MessageType::Error);
@@ -949,7 +966,6 @@ mod tests {
         assert!(server.has_interface(POLKIT_AGENT_PATH, POLKIT_AGENT_IFACE));
         manager.handle_action(
             &state,
-            &cmd_tx,
             &mut server,
             &mut dispatcher,
             PolkitAction::RegisterReply {
@@ -967,12 +983,7 @@ mod tests {
         let mut state =
             SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None);
         let mut dispatcher = Dispatcher::<SessionState>::default();
-        let (cmd_tx, _bridge) =
-            command_bridge::<SessionState, SessionCommand>(Redispatcher::to::<SessionWorkerModel>(
-                SessionWorkerAction::Command,
-            ))
-            .unwrap();
-        let mut manager = PolkitManager::default();
+        let mut manager = PolkitModel::default();
         let euid = unsafe { libc::geteuid() };
 
         server.dispatch_method_call(
@@ -980,14 +991,8 @@ mod tests {
             received_call(10, "BeginAuthentication", begin_auth_args("cookie-stream", euid)),
             &mut dispatcher,
         );
-        let SessionWorkerAction::Polkit(PolkitAction::BeginAuth {
-            cookie,
-            action_id,
-            message,
-            username,
-            reply,
-        }) = dispatcher
-            .test_take_queued_actions::<SessionWorkerAction>()
+        let PolkitAction::BeginAuth { cookie, action_id, message, username, reply } = dispatcher
+            .test_take_queued_actions::<PolkitAction>()
             .into_iter()
             .next()
             .unwrap()
@@ -1004,7 +1009,6 @@ mod tests {
         // Info sets info_message and clears previous last_error.
         manager.handle_helper_event(
             &state,
-            &cmd_tx,
             &mut dispatcher,
             "cookie-stream".to_string(),
             None,
@@ -1021,7 +1025,6 @@ mod tests {
         // Prompt sets prompt with allow_empty_submit = true and bumps prompt_seq.
         manager.handle_helper_event(
             &state,
-            &cmd_tx,
             &mut dispatcher,
             "cookie-stream".to_string(),
             None,
@@ -1047,7 +1050,6 @@ mod tests {
         // Error sets last_error and increments error_seq.
         manager.handle_helper_event(
             &state,
-            &cmd_tx,
             &mut dispatcher,
             "cookie-stream".to_string(),
             None,
@@ -1062,7 +1064,6 @@ mod tests {
         // Finished(Err(None)) clears prompt and info_message without double-incrementing error_seq.
         manager.handle_helper_event(
             &state,
-            &cmd_tx,
             &mut dispatcher,
             "cookie-stream".to_string(),
             None,
@@ -1080,7 +1081,6 @@ mod tests {
         // Mismatched cookie and stale session_id are ignored.
         manager.handle_helper_event(
             &state,
-            &cmd_tx,
             &mut dispatcher,
             "other-cookie".to_string(),
             None,
@@ -1088,7 +1088,6 @@ mod tests {
         );
         manager.handle_helper_event(
             &state,
-            &cmd_tx,
             &mut dispatcher,
             "cookie-stream".to_string(),
             Some(42),
@@ -1104,7 +1103,6 @@ mod tests {
         // shutdown clears prompt/info/error/active, cancels pending reply, and unexports agent.
         manager.handle_helper_event(
             &state,
-            &cmd_tx,
             &mut dispatcher,
             "cookie-stream".to_string(),
             None,
@@ -1112,7 +1110,6 @@ mod tests {
         );
         manager.handle_helper_event(
             &state,
-            &cmd_tx,
             &mut dispatcher,
             "cookie-stream".to_string(),
             None,

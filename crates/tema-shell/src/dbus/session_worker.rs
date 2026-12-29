@@ -133,8 +133,10 @@ impl ShutdownDriver<SessionState> for SessionShutdown {
                 runner.stop_loaded_singleton::<notifications::NotificationsModel>(dispatcher);
                 runner.stop_loaded_singleton::<mpris::MprisModel>(dispatcher);
                 runner.stop_loaded_singleton::<tray::TrayModel>(dispatcher);
-                // Phases 2–4 add PolkitModel, SystemModel, StorageModel, NetworkModel,
-                // BluetoothModel, PermissionsModel, FprintModel, FwupdModel here.
+                runner.stop_loaded_singleton::<polkit::PolkitModel>(dispatcher);
+                runner.stop_loaded_singleton::<system::SystemModel>(dispatcher);
+                runner.stop_loaded_singleton::<storage::StorageModel>(dispatcher);
+                // Phases 3–4 add NetworkModel, BluetoothModel, PermissionsModel, FprintModel, FwupdModel here.
                 runner.maybe_remove_models(dispatcher);
                 Some(Self::StopTransports)
             }
@@ -205,9 +207,6 @@ pub(super) enum SessionWorkerAction {
     SystemInboundMethodCall(ReceivedMessage),
     SystemInboundSignal(ReceivedMessage),
     SystemDisconnected(DbusError),
-    Polkit(polkit::PolkitAction),
-    System(system::SystemAction),
-    Storage(storage::StorageAction),
     Network(network::NetworkAction),
     Bluetooth(bluetooth::BluetoothAction),
     Permissions(permissions::PermissionsAction),
@@ -242,9 +241,6 @@ impl SessionWorkerHandle {
 }
 
 pub(super) struct SessionWorkerModel {
-    polkit: polkit::PolkitManager,
-    system: system::SystemManager,
-    storage: storage::StorageManager,
     network: network::NetworkManager,
     bluetooth: bluetooth::BluetoothManager,
     permissions: permissions::PermissionsManager,
@@ -256,9 +252,6 @@ pub(super) struct SessionWorkerModel {
 impl SessionWorkerModel {
     fn new() -> Self {
         Self {
-            polkit: polkit::PolkitManager::default(),
-            system: system::SystemManager::default(),
-            storage: storage::StorageManager::default(),
             network: network::NetworkManager::default(),
             bluetooth: bluetooth::BluetoothManager::default(),
             permissions: permissions::PermissionsManager::default(),
@@ -273,18 +266,12 @@ impl SessionWorkerModel {
         state: &mut SessionState,
         dispatcher: &mut Dispatcher<SessionState>,
     ) {
-        self.system.shutdown();
         let system_conn_id = state.system_conn_id();
         state.with_system_server_and_state(|state, srv| {
             self.bluetooth
                 .shutdown(state, system_conn_id, srv, dispatcher);
         });
         self.fprint.shutdown(system_conn_id, dispatcher);
-        if state.mode.owns_daemon_services() {
-            state.with_system_server_and_state(|state, srv| {
-                self.polkit.shutdown(state, srv, dispatcher);
-            });
-        }
     }
 }
 
@@ -318,17 +305,6 @@ impl Model for SessionWorkerModel {
                         },
                     );
                 }
-                if state.mode.owns_daemon_services() {
-                    if state.system_connected {
-                        if let Some(srv) = state.system_server.as_mut() {
-                            self.polkit.setup(srv, SYSTEM_CONN_ID, dispatcher);
-                        }
-                    }
-                    self.storage
-                        .setup(state, state.system_conn_id(), dispatcher);
-                }
-                self.system
-                    .setup(state, state.mode, state.system_conn_id(), dispatcher);
                 self.network
                     .setup(state, state.system_conn_id(), dispatcher);
                 let mode = state.mode;
@@ -372,9 +348,7 @@ impl Model for SessionWorkerModel {
                     return Ok(());
                 }
                 if !self.stopped {
-                    if let Some(ref cmd_tx) = state.cmd_tx {
-                        self.polkit.handle_command(state, cmd_tx, dispatcher, cmd);
-                    }
+                    dispatcher.dispatch(polkit::PolkitAction::Command(cmd));
                 }
             }
             SessionWorkerAction::Command(SessionCommand::PolkitHelper(
@@ -386,27 +360,16 @@ impl Model for SessionWorkerModel {
                     return Ok(());
                 }
                 if !self.stopped {
-                    if let Some(ref cmd_tx) = state.cmd_tx {
-                        self.polkit.handle_helper_event(
-                            state,
-                            cmd_tx,
-                            dispatcher,
-                            cookie,
-                            Some(session_id),
-                            event,
-                        );
-                    }
+                    dispatcher.dispatch(polkit::PolkitAction::HelperEvent {
+                        cookie,
+                        session_id,
+                        event,
+                    });
                 }
             }
             SessionWorkerAction::Command(SessionCommand::System(cmd)) => {
                 if !self.stopped {
-                    self.system.handle_command(
-                        state,
-                        state.mode,
-                        state.system_conn_id(),
-                        dispatcher,
-                        cmd,
-                    );
+                    dispatcher.dispatch(system::SystemAction::Command(cmd));
                 }
             }
             SessionWorkerAction::Command(SessionCommand::Bluetooth(cmd)) => {
@@ -455,8 +418,7 @@ impl Model for SessionWorkerModel {
                     return Ok(());
                 }
                 if !self.stopped {
-                    self.storage
-                        .handle_command(state, state.system_conn_id(), dispatcher, cmd);
+                    dispatcher.dispatch(storage::StorageAction::Command(cmd));
                 }
             }
             SessionWorkerAction::Command(SessionCommand::Network(cmd)) => {
@@ -515,28 +477,6 @@ impl Model for SessionWorkerModel {
                     }
                 }
             }
-            SessionWorkerAction::Polkit(action) => {
-                if !self.stopped && state.mode.owns_daemon_services() {
-                    state.with_system_server_and_state(|state, srv| {
-                        if let Some(ref cmd_tx) = state.cmd_tx {
-                            self.polkit
-                                .handle_action(state, cmd_tx, srv, dispatcher, action);
-                        }
-                    });
-                }
-            }
-            SessionWorkerAction::System(action) => {
-                if !self.stopped {
-                    self.system
-                        .handle_action(state, state.system_conn_id(), dispatcher, action);
-                }
-            }
-            SessionWorkerAction::Storage(action) => {
-                if !self.stopped && state.mode.owns_daemon_services() {
-                    self.storage
-                        .handle_action(state, state.system_conn_id(), dispatcher, action);
-                }
-            }
             SessionWorkerAction::Network(action) => {
                 if !self.stopped {
                     self.network
@@ -592,19 +532,13 @@ impl Model for SessionWorkerModel {
             }
             SessionWorkerAction::SystemInboundSignal(received) => {
                 if !self.stopped && state.system_connected {
-                    self.system.handle_signal(
-                        state,
-                        state.mode,
-                        Some(SYSTEM_CONN_ID),
-                        dispatcher,
-                        &received.msg,
-                    );
+                    let msg = Arc::new(received.msg);
+                    dispatcher.dispatch(system::SystemAction::Signal(Arc::clone(&msg)));
                     if state.mode.owns_daemon_services() {
-                        self.storage
-                            .handle_signal(SYSTEM_CONN_ID, dispatcher, &received.msg);
+                        dispatcher.dispatch(storage::StorageAction::Signal(Arc::clone(&msg)));
                     }
                     self.network
-                        .handle_signal(state, SYSTEM_CONN_ID, dispatcher, &received.msg);
+                        .handle_signal(state, SYSTEM_CONN_ID, dispatcher, &msg);
                     let mode = state.mode;
                     if state.with_system_server_and_state(|state, srv| {
                         self.bluetooth.handle_signal(
@@ -613,23 +547,18 @@ impl Model for SessionWorkerModel {
                             SYSTEM_CONN_ID,
                             srv,
                             dispatcher,
-                            &received.msg,
+                            &msg,
                         )
                     }) == Some(true)
                     {
-                        self.system
-                            .refresh_gaming_batteries(SYSTEM_CONN_ID, dispatcher);
+                        dispatcher.dispatch(system::SystemAction::RefreshGamingBatteries);
                     }
                     if state.mode.supports_fingerprint() {
-                        self.fprint.handle_signal(
-                            state,
-                            Some(SYSTEM_CONN_ID),
-                            dispatcher,
-                            &received.msg,
-                        );
+                        self.fprint
+                            .handle_signal(state, Some(SYSTEM_CONN_ID), dispatcher, &msg);
                     }
                     if state.mode.supports_firmware() {
-                        self.fwupd.handle_signal(state, &received.msg);
+                        self.fwupd.handle_signal(state, &msg);
                     }
                 }
             }
@@ -797,10 +726,13 @@ fn run_session_worker_with_conn(
     });
     runner.add_model(Box::new(ring));
     runner.add_model(Box::new(SessionWorkerModel::new()));
+    runner.add_model(Box::new(system::SystemModel::default()));
     if mode.owns_daemon_services() {
         runner.add_model(Box::new(notifications::NotificationsModel));
         runner.add_model(Box::new(mpris::MprisModel::default()));
         runner.add_model(Box::new(tray::TrayModel::default()));
+        runner.add_model(Box::new(polkit::PolkitModel::default()));
+        runner.add_model(Box::new(storage::StorageModel::default()));
     }
     runner.add_model(Box::new(bridge_model));
     if let Some(c) = conn {
@@ -812,10 +744,13 @@ fn run_session_worker_with_conn(
 
     let mut dispatcher = Dispatcher::default();
     dispatcher.dispatch(SessionWorkerAction::Start);
+    dispatcher.dispatch(system::SystemAction::Start);
     if mode.owns_daemon_services() {
         dispatcher.dispatch(notifications::NotificationsAction::Start);
         dispatcher.dispatch(mpris::MprisAction::Start);
         dispatcher.dispatch(tray::TrayAction::Start);
+        dispatcher.dispatch(polkit::PolkitAction::Start);
+        dispatcher.dispatch(storage::StorageAction::Start);
     }
     dispatcher.dispatch(CommandBridgeAction::<SessionCommand>::Start);
     if session_connected {
