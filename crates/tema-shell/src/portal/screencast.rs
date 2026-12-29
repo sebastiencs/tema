@@ -146,17 +146,17 @@ impl ScreenCastSessionStore {
 
 pub enum ScreenCastWork {
     StartSession {
-        handle: zbus::OwnedObjectPath,
-        session_handle: zbus::OwnedObjectPath,
+        handle: String,
+        session_handle: String,
         app_id: String,
         options: ScreenCastSelectOptions,
         reply_tx: async_channel::Sender<ScreenCastStartReply>,
     },
     CancelRequest {
-        handle: zbus::OwnedObjectPath,
+        handle: String,
     },
     StopSession {
-        session_handle: zbus::OwnedObjectPath,
+        session_handle: String,
     },
 }
 
@@ -384,8 +384,9 @@ impl ScreenCastPortal {
         let close_session = session_handle.clone();
         let on_close: CloseCallback = Box::new(move || {
             close_store.remove_session(&close_session);
-            let _ =
-                close_tx.try_send(ScreenCastWork::StopSession { session_handle: close_session });
+            let _ = close_tx.try_send(ScreenCastWork::StopSession {
+                session_handle: close_session.to_string(),
+            });
             write_wakeup_byte(&close_wakeup);
         });
 
@@ -442,7 +443,7 @@ impl ScreenCastPortal {
 
         let cancel_tx = self.work_tx.clone();
         let cancel_wakeup = Arc::clone(&self.wakeup_fd);
-        let cancel_handle = handle.clone();
+        let cancel_handle = handle.to_string();
         let on_close: CloseCallback = Box::new(move || {
             let _ = cancel_tx.try_send(ScreenCastWork::CancelRequest { handle: cancel_handle });
             write_wakeup_byte(&cancel_wakeup);
@@ -460,8 +461,8 @@ impl ScreenCastPortal {
         if self
             .work_tx
             .send(ScreenCastWork::StartSession {
-                handle: handle.clone(),
-                session_handle,
+                handle: handle.to_string(),
+                session_handle: session_handle.to_string(),
                 app_id,
                 options: session.options,
                 reply_tx,

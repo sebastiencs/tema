@@ -45,14 +45,8 @@ pub enum ScreenshotReply {
 
 #[derive(Debug)]
 pub enum ScreenshotWork {
-    Start {
-        handle: zbus::OwnedObjectPath,
-        kind: ScreenshotKind,
-        reply_tx: async_channel::Sender<ScreenshotReply>,
-    },
-    Cancel {
-        handle: zbus::OwnedObjectPath,
-    },
+    Start { handle: String, kind: ScreenshotKind, reply_tx: async_channel::Sender<ScreenshotReply> },
+    Cancel { handle: String },
 }
 
 #[derive(Clone, Copy)]
@@ -377,7 +371,7 @@ impl ScreenshotPortal {
 
         let cancel_tx = self.work_tx.clone();
         let cancel_wakeup = Arc::clone(&self.wakeup_fd);
-        let cancel_handle = handle.clone();
+        let cancel_handle = handle.to_string();
         let on_close: CloseCallback = Box::new(move || {
             let _ = cancel_tx.try_send(ScreenshotWork::Cancel { handle: cancel_handle });
             write_wakeup_byte(&cancel_wakeup);
@@ -394,7 +388,7 @@ impl ScreenshotPortal {
 
         if self
             .work_tx
-            .send(ScreenshotWork::Start { handle: handle.clone(), kind, reply_tx })
+            .send(ScreenshotWork::Start { handle: handle.to_string(), kind, reply_tx })
             .await
             .is_err()
         {

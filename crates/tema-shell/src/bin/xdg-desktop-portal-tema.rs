@@ -42,7 +42,7 @@ use {
     zbus::{
         fdo::{DBusProxy, NameOwnerChanged, RequestNameFlags, RequestNameReply},
         object_server::SignalEmitter,
-        Connection, ObjectPath,
+        Connection, ObjectPath, OwnedObjectPath,
     },
 };
 
@@ -290,7 +290,7 @@ enum DaemonEvent {
     ConfigReloaded(Box<ShellConfig>),
     BusDisconnected,
     NameOwnerChanged(NameOwnerChanged),
-    SessionClosed(zbus::OwnedObjectPath),
+    SessionClosed(String),
     SessionLockChanged(bool),
     InputCaptureEvent(InputCaptureEvent),
     GlobalShortcutEvent(GlobalShortcutSignalEvent),
@@ -532,10 +532,15 @@ async fn run_dbus_daemon(
                     break;
                 }
             }
-            DaemonEvent::SessionClosed(path) => {
-                log::info!("closing ScreenCast session from backend: {path}");
-                registry.close_session_from_backend(&conn, &path).await;
-            }
+            DaemonEvent::SessionClosed(path) => match OwnedObjectPath::try_from(path) {
+                Ok(path) => {
+                    log::info!("closing ScreenCast session from backend: {path}");
+                    registry.close_session_from_backend(&conn, &path).await;
+                }
+                Err(err) => {
+                    log::warn!("ignoring invalid SessionClosed object path from backend: {err}");
+                }
+            },
             DaemonEvent::SessionLockChanged(locked) => {
                 if let Some(sessions) = monitor_store.set_screensaver_active(locked) {
                     for session in sessions {

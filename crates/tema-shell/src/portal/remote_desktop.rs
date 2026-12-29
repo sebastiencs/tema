@@ -303,8 +303,9 @@ impl RemoteDesktopPortal {
 
     fn stop_paired_screencast(&self, session_handle: &OwnedObjectPath) {
         if let Some((sc_tx, sc_wakeup)) = &self.screencast_target {
-            let _ = sc_tx
-                .try_send(ScreenCastWork::StopSession { session_handle: session_handle.clone() });
+            let _ = sc_tx.try_send(ScreenCastWork::StopSession {
+                session_handle: session_handle.to_string(),
+            });
             write_wakeup_byte(sc_wakeup);
         }
     }
@@ -354,8 +355,9 @@ impl RemoteDesktopPortal {
             }
             close_sc_store.remove_session(&close_session);
             if let Some((sc_tx, sc_wakeup)) = close_sc_target {
-                let _ =
-                    sc_tx.try_send(ScreenCastWork::StopSession { session_handle: close_session });
+                let _ = sc_tx.try_send(ScreenCastWork::StopSession {
+                    session_handle: close_session.to_string(),
+                });
                 write_wakeup_byte(&sc_wakeup);
             }
         });
@@ -425,7 +427,7 @@ impl RemoteDesktopPortal {
         let cancel_flag = Arc::clone(&cancelled);
         let cancel_consent = self.consent_target.clone();
         let cancel_sc = self.screencast_target.clone();
-        let cancel_handle = handle.clone();
+        let cancel_handle = handle.to_string();
         let on_close: CloseCallback = Box::new(move || {
             cancel_flag.store(true, Ordering::Release);
             if let Some((tx, wakeup)) = cancel_consent {
@@ -473,7 +475,7 @@ impl RemoteDesktopPortal {
                 deny_label: "Deny".to_string(),
             };
             if consent_tx
-                .send(ConsentWork::Prompt { handle: handle.clone(), request: req, reply_tx })
+                .send(ConsentWork::Prompt { handle: handle.to_string(), request: req, reply_tx })
                 .await
                 .is_err()
             {
@@ -518,8 +520,8 @@ impl RemoteDesktopPortal {
             let (sc_reply_tx, sc_reply_rx) = async_channel::bounded::<ScreenCastStartReply>(1);
             if sc_tx
                 .send(ScreenCastWork::StartSession {
-                    handle: handle.clone(),
-                    session_handle: session_handle.clone(),
+                    handle: handle.to_string(),
+                    session_handle: session_handle.to_string(),
                     app_id,
                     options: entry.options,
                     reply_tx: sc_reply_tx,

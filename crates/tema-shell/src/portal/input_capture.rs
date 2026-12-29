@@ -670,7 +670,7 @@ impl InputCapturePortal {
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel_flag = Arc::clone(&cancelled);
         let cancel_consent = self.consent_target.clone();
-        let cancel_handle = handle.clone();
+        let cancel_handle = handle.to_string();
         let on_close: CloseCallback = Box::new(move || {
             cancel_flag.store(true, Ordering::Release);
             if let Some((tx, wakeup)) = cancel_consent {
@@ -711,7 +711,7 @@ impl InputCapturePortal {
                 deny_label: "Deny".to_string(),
             };
             if consent_tx
-                .send(ConsentWork::Prompt { handle: handle.clone(), request: req, reply_tx })
+                .send(ConsentWork::Prompt { handle: handle.to_string(), request: req, reply_tx })
                 .await
                 .is_err()
             {

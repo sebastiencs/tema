@@ -558,7 +558,8 @@ impl GlobalShortcutsPortal {
         let close_session = session_handle.clone();
         let on_close: CloseCallback = Box::new(move || {
             if let Some((consent_tx, wakeup_fd)) = close_consent {
-                let _ = consent_tx.try_send(ConsentWork::Cancel { handle: close_session.clone() });
+                let _ =
+                    consent_tx.try_send(ConsentWork::Cancel { handle: close_session.to_string() });
                 write_wakeup_byte(&wakeup_fd);
             }
             close_store.remove_session(&close_session);
@@ -609,7 +610,7 @@ impl GlobalShortcutsPortal {
             let (reply_tx, reply_rx) = async_channel::bounded::<ConsentReply>(1);
             let cancel_tx = consent_tx.clone();
             let cancel_wakeup = Arc::clone(wakeup_fd);
-            let cancel_handle = handle.clone();
+            let cancel_handle = handle.to_string();
             let on_close: CloseCallback = Box::new(move || {
                 let _ = cancel_tx.try_send(ConsentWork::Cancel { handle: cancel_handle });
                 write_wakeup_byte(&cancel_wakeup);
@@ -635,7 +636,7 @@ impl GlobalShortcutsPortal {
             };
 
             if consent_tx
-                .try_send(ConsentWork::Prompt { handle: handle.clone(), request, reply_tx })
+                .try_send(ConsentWork::Prompt { handle: handle.to_string(), request, reply_tx })
                 .is_err()
             {
                 self.registry.remove_request(conn, &handle).await;
@@ -731,7 +732,7 @@ impl GlobalShortcutsPortal {
         };
 
         if consent_tx
-            .try_send(ConsentWork::Prompt { handle: session_handle.clone(), request, reply_tx })
+            .try_send(ConsentWork::Prompt { handle: session_handle.to_string(), request, reply_tx })
             .is_err()
         {
             return Ok(());

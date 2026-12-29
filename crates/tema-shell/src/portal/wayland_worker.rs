@@ -66,12 +66,12 @@ const SCREENCAST_SLOT_COUNT: usize = 3;
 
 pub enum ConsentWork {
     Prompt {
-        handle: zbus::OwnedObjectPath,
+        handle: String,
         request: PortalConsentRequest,
         reply_tx: async_channel::Sender<ConsentReply>,
     },
     Cancel {
-        handle: zbus::OwnedObjectPath,
+        handle: String,
     },
 }
 
@@ -88,7 +88,7 @@ pub struct PortalWaylandHandle {
     pub screencast_tx: async_channel::Sender<ScreenCastWork>,
     pub inhibit_tx: async_channel::Sender<InhibitWork>,
     pub consent_tx: async_channel::Sender<ConsentWork>,
-    pub session_closed_rx: async_channel::Receiver<zbus::OwnedObjectPath>,
+    pub session_closed_rx: async_channel::Receiver<String>,
     pub wakeup_fd: Arc<OwnedFd>,
     config_tx: mpsc::Sender<ShellConfig>,
     shutdown_tx: mpsc::Sender<()>,
@@ -284,7 +284,7 @@ enum RequestPhase {
 }
 
 struct ActiveRequest {
-    handle: zbus::OwnedObjectPath,
+    handle: String,
     kind: ScreenshotKind,
     output: OutputInfo,
     reply_tx: async_channel::Sender<ScreenshotReply>,
@@ -549,7 +549,7 @@ fn start_request(
     client: &mut WaylandClient,
     active: &mut Option<ActiveRequest>,
     active_modal: &Option<ActiveModal>,
-    handle: zbus::OwnedObjectPath,
+    handle: String,
     kind: ScreenshotKind,
     reply_tx: async_channel::Sender<ScreenshotReply>,
 ) {
@@ -1072,7 +1072,7 @@ struct InFlightFrame {
 
 struct ScreenCastStream {
     stream_id: u64,
-    session_handle: zbus::OwnedObjectPath,
+    session_handle: String,
     target: ResolvedTarget,
     source_id: u32,
     capture_session_id: u32,
@@ -1092,8 +1092,8 @@ struct ScreenCastStream {
 }
 
 struct PendingStart {
-    handle: zbus::OwnedObjectPath,
-    session_handle: zbus::OwnedObjectPath,
+    handle: String,
+    session_handle: String,
     stream_ids: Vec<u64>,
     ready_nodes: HashMap<u64, u32>,
     restore_descriptor: Option<RestoreSourceDescriptor>,
@@ -1126,7 +1126,7 @@ fn monotonic_time_ns() -> i64 {
 
 struct ScreenCastManager {
     pw_handle: PipeWireStreamHandle,
-    session_closed_tx: async_channel::Sender<zbus::OwnedObjectPath>,
+    session_closed_tx: async_channel::Sender<String>,
     next_stream_id: u64,
     next_slot_id: u64,
     streams: HashMap<u64, ScreenCastStream>,
@@ -1140,7 +1140,7 @@ impl ScreenCastManager {
     fn new(
         pw_event_tx: mpsc::Sender<PwStreamEvent>,
         wakeup_fd: Arc<OwnedFd>,
-        session_closed_tx: async_channel::Sender<zbus::OwnedObjectPath>,
+        session_closed_tx: async_channel::Sender<String>,
     ) -> Self {
         Self {
             pw_handle: PipeWireStreamHandle::new(pw_event_tx, wakeup_fd),
@@ -1171,8 +1171,8 @@ impl ScreenCastManager {
     fn start_resolved_targets(
         &mut self,
         client: &mut WaylandClient,
-        handle: zbus::OwnedObjectPath,
-        session_handle: zbus::OwnedObjectPath,
+        handle: String,
+        session_handle: String,
         options: ScreenCastSelectOptions,
         targets: Vec<ResolvedTarget>,
         effective_persist_mode: u32,
@@ -1280,12 +1280,8 @@ impl ScreenCastManager {
         });
     }
 
-    fn handle_cancel_request(
-        &mut self,
-        client: &mut WaylandClient,
-        handle: &zbus::OwnedObjectPath,
-    ) {
-        let Some(pos) = self.pending_starts.iter().position(|p| p.handle == *handle) else {
+    fn handle_cancel_request(&mut self, client: &mut WaylandClient, handle: &str) {
+        let Some(pos) = self.pending_starts.iter().position(|p| p.handle == handle) else {
             return;
         };
         let pending = self.pending_starts.remove(pos);
@@ -1295,14 +1291,10 @@ impl ScreenCastManager {
         let _ = pending.reply_tx.try_send(ScreenCastStartReply::Cancelled);
     }
 
-    fn handle_stop_session(
-        &mut self,
-        client: &mut WaylandClient,
-        session_handle: &zbus::OwnedObjectPath,
-    ) {
+    fn handle_stop_session(&mut self, client: &mut WaylandClient, session_handle: &str) {
         let mut idx = 0;
         while idx < self.pending_starts.len() {
-            if self.pending_starts[idx].session_handle == *session_handle {
+            if self.pending_starts[idx].session_handle == session_handle {
                 let pending = self.pending_starts.remove(idx);
                 for id in pending.stream_ids {
                     self.teardown_stream(client, id, false);
@@ -1316,7 +1308,7 @@ impl ScreenCastManager {
         let matching_ids: Vec<u64> = self
             .streams
             .values()
-            .filter(|s| s.session_handle == *session_handle)
+            .filter(|s| s.session_handle == session_handle)
             .map(|s| s.stream_id)
             .collect();
         for id in matching_ids {
@@ -2697,8 +2689,8 @@ impl ModalSurface {
 }
 
 struct ActiveScreenCastPicker {
-    handle: zbus::OwnedObjectPath,
-    session_handle: zbus::OwnedObjectPath,
+    handle: String,
+    session_handle: String,
     options: ScreenCastSelectOptions,
     picker_cfg: ScreenCastPickerConfig,
     items: Vec<ScreenCastPickerItem>,
@@ -2709,7 +2701,7 @@ struct ActiveScreenCastPicker {
 }
 
 struct ActiveConsentModal {
-    handle: zbus::OwnedObjectPath,
+    handle: String,
     request: PortalConsentRequest,
     view: PortalConsentModalView,
     surface: ModalSurface,
@@ -2723,14 +2715,14 @@ enum ActiveModal {
 
 enum QueuedModal {
     ScreenCastPicker {
-        handle: zbus::OwnedObjectPath,
-        session_handle: zbus::OwnedObjectPath,
+        handle: String,
+        session_handle: String,
         app_id: String,
         options: ScreenCastSelectOptions,
         reply_tx: async_channel::Sender<ScreenCastStartReply>,
     },
     Consent {
-        handle: zbus::OwnedObjectPath,
+        handle: String,
         request: PortalConsentRequest,
         reply_tx: async_channel::Sender<ConsentReply>,
     },
@@ -2949,8 +2941,8 @@ fn open_screencast_picker(
     gpu: &mut Option<PortalGpuState>,
     gbm_cache: &mut Option<Rc<GbmAllocator>>,
     config: &ShellConfig,
-    handle: zbus::OwnedObjectPath,
-    session_handle: zbus::OwnedObjectPath,
+    handle: String,
+    session_handle: String,
     app_id: String,
     options: ScreenCastSelectOptions,
     reply_tx: async_channel::Sender<ScreenCastStartReply>,
@@ -3037,7 +3029,7 @@ fn open_consent_modal(
     gpu: &mut Option<PortalGpuState>,
     gbm_cache: &mut Option<Rc<GbmAllocator>>,
     config: &ShellConfig,
-    handle: zbus::OwnedObjectPath,
+    handle: String,
     request: PortalConsentRequest,
     reply_tx: async_channel::Sender<ConsentReply>,
 ) -> Option<ActiveModal> {
@@ -4172,7 +4164,7 @@ fn run_worker_loop(
     screencast_rx: async_channel::Receiver<ScreenCastWork>,
     inhibit_rx: async_channel::Receiver<InhibitWork>,
     consent_rx: async_channel::Receiver<ConsentWork>,
-    session_closed_tx: async_channel::Sender<zbus::OwnedObjectPath>,
+    session_closed_tx: async_channel::Sender<String>,
     config_rx: mpsc::Receiver<ShellConfig>,
     shutdown_rx: mpsc::Receiver<()>,
 ) {
