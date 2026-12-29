@@ -897,10 +897,10 @@ mod tests {
     #[test]
     fn fwupd_manager_subscribes_lazily_handles_signal_and_resets_on_disconnect() {
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
-        let state = SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: Some(Arc::new(write_fd)),
-        };
+        let state = SessionState::new_for_test(
+            Arc::new(Mutex::new(DbusSnapshot::default())),
+            Some(Arc::new(write_fd)),
+        );
         // Mark busy so handle_command tests lazy AddMatch without spawning a background bus probe.
         state.snapshot.lock().unwrap().firmware.busy = true;
         let conn_id = DbusConnectionId::new(2);

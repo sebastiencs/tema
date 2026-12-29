@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Instant};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use {
     tema_dbus::{
@@ -6,14 +6,12 @@ use {
         connection::{CallResult, DbusAction, DbusConnectionId},
         wire::{Message, Value},
     },
-    tema_runner::{Dispatcher, Redispatcher},
+    tema_runner::{Dispatcher, Model, ModelAction, ModelFailure, Redispatcher},
 };
 
 use {
     super::{
-        session_worker::{
-            SessionState, SessionWorkerAction, SessionWorkerModel, DBUS_CALL_TIMEOUT,
-        },
+        session_worker::{SessionState, DBUS_CALL_TIMEOUT},
         update_snapshot,
     },
     crate::mpris::{
@@ -73,6 +71,10 @@ pub(super) fn assemble_selected_mpris_state(
 
 #[derive(Debug)]
 pub(super) enum MprisAction {
+    Start,
+    Command(MediaCommand),
+    NameOwnerChanged(NameOwnerChanged),
+    PropertiesChanged(Arc<Message>),
     ListNamesReply { gen: u64, result: CallResult },
     CandidatePropsReply { gen: u64, bus_name: String, result: CallResult },
     CandidatePosFallbackReply { gen: u64, bus_name: String, result: CallResult },
@@ -80,7 +82,10 @@ pub(super) enum MprisAction {
     ControlMethodReply { bus_name: String, result: CallResult },
     SeekReply { bus_name: String, pos_us: u64, result: CallResult },
     MatchRuleReply(CallResult),
+    Stop,
 }
+
+impl ModelAction for MprisAction {}
 
 enum CandidateSlot {
     WaitingProps,
@@ -89,11 +94,55 @@ enum CandidateSlot {
 }
 
 #[derive(Default)]
-pub(super) struct MprisManager {
+pub(super) struct MprisModel {
     preferred_player: Option<String>,
     active_match_rule: Option<String>,
     discovery_gen: u64,
     pending_candidates: HashMap<String, CandidateSlot>,
+}
+
+impl Model for MprisModel {
+    type State = SessionState;
+    type Action = MprisAction;
+    const START: Option<Self::Action> = Some(MprisAction::Start);
+    const STOP: Option<Self::Action> = Some(MprisAction::Stop);
+
+    fn process(
+        &mut self,
+        state: &mut SessionState,
+        action: Self::Action,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) -> Result<(), ModelFailure> {
+        match action {
+            MprisAction::Start => {
+                if let Some(conn_id) = state.session_conn_id() {
+                    self.start(conn_id, dispatcher);
+                }
+            }
+            MprisAction::Command(cmd) => {
+                if let Some(conn_id) = state.session_conn_id() {
+                    self.handle_command(state, conn_id, dispatcher, cmd);
+                }
+            }
+            MprisAction::NameOwnerChanged(noc) => {
+                if let Some(conn_id) = state.session_conn_id() {
+                    self.handle_name_owner_changed(conn_id, dispatcher, &noc);
+                }
+            }
+            MprisAction::PropertiesChanged(msg) => {
+                if let Some(conn_id) = state.session_conn_id() {
+                    self.handle_properties_changed(state, conn_id, dispatcher, &msg);
+                }
+            }
+            MprisAction::Stop => {}
+            other => {
+                if let Some(conn_id) = state.session_conn_id() {
+                    self.handle_action(state, conn_id, dispatcher, other);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn properties_changed_match_rule(player: &str) -> String {
@@ -149,9 +198,7 @@ fn dispatch_match_call(
             msg,
             fds: Vec::new(),
             timeout: DBUS_CALL_TIMEOUT,
-            dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
-                SessionWorkerAction::Mpris(MprisAction::MatchRuleReply(result))
-            }),
+            dispatch_to: Redispatcher::to::<MprisModel>(MprisAction::MatchRuleReply),
         },
     );
 }
@@ -169,17 +216,14 @@ fn refresh_position(
             msg,
             fds: Vec::new(),
             timeout: DBUS_CALL_TIMEOUT,
-            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                SessionWorkerAction::Mpris(MprisAction::RefreshPositionReply {
-                    bus_name: target.clone(),
-                    result,
-                })
+            dispatch_to: Redispatcher::to::<MprisModel>(move |result| {
+                MprisAction::RefreshPositionReply { bus_name: target.clone(), result }
             }),
         },
     );
 }
 
-impl MprisManager {
+impl MprisModel {
     pub(super) fn start(
         &mut self,
         conn_id: DbusConnectionId<SessionState>,
@@ -202,8 +246,8 @@ impl MprisManager {
                 msg: bus::list_names(),
                 fds: Vec::new(),
                 timeout: DBUS_CALL_TIMEOUT,
-                dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                    SessionWorkerAction::Mpris(MprisAction::ListNamesReply { gen, result })
+                dispatch_to: Redispatcher::to::<MprisModel>(move |result| {
+                    MprisAction::ListNamesReply { gen, result }
                 }),
             },
         );
@@ -305,11 +349,8 @@ impl MprisManager {
                             msg,
                             fds: Vec::new(),
                             timeout: DBUS_CALL_TIMEOUT,
-                            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                                SessionWorkerAction::Mpris(MprisAction::ControlMethodReply {
-                                    bus_name: player.clone(),
-                                    result,
-                                })
+                            dispatch_to: Redispatcher::to::<MprisModel>(move |result| {
+                                MprisAction::ControlMethodReply { bus_name: player.clone(), result }
                             }),
                         },
                     );
@@ -343,12 +384,12 @@ impl MprisManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_CALL_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                            SessionWorkerAction::Mpris(MprisAction::SeekReply {
+                        dispatch_to: Redispatcher::to::<MprisModel>(move |result| {
+                            MprisAction::SeekReply {
                                 bus_name: player.clone(),
                                 pos_us: clamped_pos_us,
                                 result,
-                            })
+                            }
                         }),
                     },
                 );
@@ -418,12 +459,12 @@ impl MprisManager {
                             msg,
                             fds: Vec::new(),
                             timeout: DBUS_CALL_TIMEOUT,
-                            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                                SessionWorkerAction::Mpris(MprisAction::CandidatePropsReply {
+                            dispatch_to: Redispatcher::to::<MprisModel>(move |result| {
+                                MprisAction::CandidatePropsReply {
                                     gen,
                                     bus_name: bus_name.clone(),
                                     result,
-                                })
+                                }
                             }),
                         },
                     );
@@ -484,12 +525,12 @@ impl MprisManager {
                             msg,
                             fds: Vec::new(),
                             timeout: DBUS_CALL_TIMEOUT,
-                            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                                SessionWorkerAction::Mpris(MprisAction::CandidatePosFallbackReply {
+                            dispatch_to: Redispatcher::to::<MprisModel>(move |result| {
+                                MprisAction::CandidatePosFallbackReply {
                                     gen,
                                     bus_name: bus_name.clone(),
                                     result,
-                                })
+                                }
                             }),
                         },
                     );
@@ -563,6 +604,11 @@ impl MprisManager {
                     log::debug!("mpris match rule update failed: {err}");
                 }
             }
+            MprisAction::Start
+            | MprisAction::Command(_)
+            | MprisAction::NameOwnerChanged(_)
+            | MprisAction::PropertiesChanged(_)
+            | MprisAction::Stop => {}
         }
     }
 
@@ -694,16 +740,13 @@ mod tests {
     }
 
     fn drain_mpris_actions(
-        mgr: &mut MprisManager,
+        mgr: &mut MprisModel,
         state: &SessionState,
         conn_id: DbusConnectionId<SessionState>,
         dispatcher: &mut Dispatcher<SessionState>,
     ) {
-        let actions = dispatcher.test_take_queued_actions::<SessionWorkerAction>();
-        for action in actions {
-            if let SessionWorkerAction::Mpris(mpris_action) = action {
-                mgr.handle_action(state, conn_id, dispatcher, mpris_action);
-            }
+        for mpris_action in dispatcher.test_take_queued_actions::<MprisAction>() {
+            mgr.handle_action(state, conn_id, dispatcher, mpris_action);
         }
     }
 
@@ -717,12 +760,12 @@ mod tests {
     fn mpris_discovery_fans_out_concurrently_and_ignores_stale_generation() {
         let conn_id = DbusConnectionId::<SessionState>::new(1);
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
-        let state = SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: Some(Arc::new(write_fd)),
-        };
+        let state = SessionState::new_for_test(
+            Arc::new(Mutex::new(DbusSnapshot::default())),
+            Some(Arc::new(write_fd)),
+        );
         let mut dispatcher = Dispatcher::default();
-        let mut mgr = MprisManager::default();
+        let mut mgr = MprisModel::default();
 
         // Gen 1: start discovery -> ListNames.
         mgr.start(conn_id, &mut dispatcher);
@@ -900,9 +943,9 @@ mod tests {
                 ..MediaState::default()
             };
         }
-        let state = SessionState { snapshot, wakeup_write_fd: Some(Arc::new(write_fd)) };
+        let state = SessionState::new_for_test(snapshot, Some(Arc::new(write_fd)));
         let mut dispatcher = Dispatcher::default();
-        let mut mgr = MprisManager::default();
+        let mut mgr = MprisModel::default();
 
         // Transition Playing -> Paused without Position in signal: interpolates position & refreshes.
         let sig = Message::signal(MPRIS_PATH, PROPERTIES_IFACE, "PropertiesChanged")

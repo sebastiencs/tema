@@ -764,10 +764,8 @@ mod tests {
     fn polkit_command_cancel_and_helper_result_update_state() {
         let mut server = ObjectServer::new(SYSTEM_CONN_ID);
         server.at(POLKIT_AGENT_PATH, POLKIT_AGENT_IFACE, PolkitAgentHandler);
-        let mut state = SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: None,
-        };
+        let mut state =
+            SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None);
         let mut dispatcher = Dispatcher::<SessionState>::default();
         let (cmd_tx, _bridge) =
             command_bridge::<SessionState, SessionCommand>(Redispatcher::to::<SessionWorkerModel>(
@@ -966,10 +964,8 @@ mod tests {
     fn polkit_helper_event_updates_prompt_info_and_error_seq() {
         let mut server = ObjectServer::new(SYSTEM_CONN_ID);
         server.at(POLKIT_AGENT_PATH, POLKIT_AGENT_IFACE, PolkitAgentHandler);
-        let mut state = SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: None,
-        };
+        let mut state =
+            SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None);
         let mut dispatcher = Dispatcher::<SessionState>::default();
         let (cmd_tx, _bridge) =
             command_bridge::<SessionState, SessionCommand>(Redispatcher::to::<SessionWorkerModel>(

@@ -1997,10 +1997,7 @@ mod tests {
     };
 
     fn test_state() -> SessionState {
-        SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: None,
-        }
+        SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None)
     }
 
     fn received_agent_call(serial: u32, member: &str, body: Vec<Value>) -> ReceivedMessage {
@@ -3020,10 +3017,10 @@ mod tests {
         use super::super::create_wakeup_pipe;
 
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
-        let state = SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: Some(Arc::new(write_fd)),
-        };
+        let state = SessionState::new_for_test(
+            Arc::new(Mutex::new(DbusSnapshot::default())),
+            Some(Arc::new(write_fd)),
+        );
         state.snapshot.lock().unwrap().bluetooth.last_error = Some("Old error".to_string());
         state.snapshot.lock().unwrap().bluetooth.discovering = true;
         let mut mgr = BluetoothManager::default();

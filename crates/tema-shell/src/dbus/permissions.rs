@@ -1004,10 +1004,10 @@ mod tests {
 
     fn make_state() -> SessionState {
         let (_read_fd, write_fd) = create_wakeup_pipe().unwrap();
-        SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: Some(Arc::new(write_fd)),
-        }
+        SessionState::new_for_test(
+            Arc::new(Mutex::new(DbusSnapshot::default())),
+            Some(Arc::new(write_fd)),
+        )
     }
 
     fn take_calls(

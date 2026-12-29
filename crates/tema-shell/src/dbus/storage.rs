@@ -1151,10 +1151,7 @@ mod tests {
     };
 
     fn test_state() -> SessionState {
-        SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: None,
-        }
+        SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None)
     }
 
     fn take_calls(dispatcher: &mut Dispatcher<SessionState>) -> Vec<(Message, Duration)> {

@@ -849,8 +849,7 @@ mod tests {
                 ),
             )
             .unwrap();
-        let mut state =
-            session_worker::SessionState { snapshot: Arc::clone(&snapshot), wakeup_write_fd: None };
+        let mut state = session_worker::SessionState::new_for_test(Arc::clone(&snapshot), None);
         let mut dispatcher = Dispatcher::default();
         let runtime_stub = DbusRuntime {
             mode: DbusMode::Daemon,
@@ -1014,8 +1013,7 @@ mod tests {
                 ),
             )
             .unwrap();
-        let mut state =
-            session_worker::SessionState { snapshot: Arc::clone(&snapshot), wakeup_write_fd: None };
+        let mut state = session_worker::SessionState::new_for_test(Arc::clone(&snapshot), None);
         let mut dispatcher = Dispatcher::default();
         let runtime_stub = DbusRuntime {
             mode: DbusMode::Daemon,

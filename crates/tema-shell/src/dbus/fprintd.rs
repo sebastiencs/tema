@@ -1222,10 +1222,10 @@ mod tests {
 
     fn make_state() -> (SessionState, OwnedFd) {
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
-        let state = SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: Some(Arc::new(write_fd)),
-        };
+        let state = SessionState::new_for_test(
+            Arc::new(Mutex::new(DbusSnapshot::default())),
+            Some(Arc::new(write_fd)),
+        );
         (state, read_fd)
     }
 
@@ -1417,10 +1417,7 @@ mod tests {
             },
             ..Default::default()
         }));
-        let state = SessionState {
-            snapshot: Arc::clone(&snapshot),
-            wakeup_write_fd: Some(Arc::new(write_fd)),
-        };
+        let state = SessionState::new_for_test(Arc::clone(&snapshot), Some(Arc::new(write_fd)));
         let mut mgr = FprintManager::new();
         mgr.enrolling_finger = Some("right-index-finger".to_string());
         mgr.claimed_device = Some(TEST_DEVICE_PATH.to_string());

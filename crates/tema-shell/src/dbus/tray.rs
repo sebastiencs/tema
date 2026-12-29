@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
+    sync::Arc,
 };
 
 use {
@@ -13,14 +14,12 @@ use {
         },
         wire::{Message, Value},
     },
-    tema_runner::{Dispatcher, Redispatcher},
+    tema_runner::{Dispatcher, Model, ModelAction, ModelFailure, Redispatcher},
 };
 
 use {
     super::{
-        session_worker::{
-            SessionState, SessionWorkerAction, SessionWorkerModel, DBUS_CALL_TIMEOUT,
-        },
+        session_worker::{log_request_name_reply, SessionState, DBUS_CALL_TIMEOUT},
         update_snapshot,
     },
     crate::{
@@ -57,6 +56,12 @@ const SNW_INTROSPECTION_XML: &str = "\
 
 #[derive(Debug)]
 pub(super) enum TrayAction {
+    Start,
+    Command(TrayCommand),
+    NameOwnerChanged(NameOwnerChanged),
+    SniSignal(Arc<Message>),
+    DbusMenuSignal(Arc<Message>),
+    RequestNameReply(CallResult),
     RegisterItem {
         sender: String,
         service: String,
@@ -92,7 +97,10 @@ pub(super) enum TrayAction {
         op: &'static str,
         result: CallResult,
     },
+    Stop,
 }
+
+impl ModelAction for TrayAction {}
 
 struct StatusNotifierWatcherHandler;
 
@@ -119,10 +127,7 @@ impl InterfaceHandler<SessionState> for StatusNotifierWatcherHandler {
                 };
                 let sender = ctx.sender().unwrap_or_default().to_string();
                 ctx.dispatcher()
-                    .dispatch(SessionWorkerAction::Tray(TrayAction::RegisterItem {
-                        sender,
-                        service,
-                    }));
+                    .dispatch(TrayAction::RegisterItem { sender, service });
                 CallOutcome::Reply(Vec::new())
             }
             "RegisterStatusNotifierHost" => {
@@ -184,14 +189,68 @@ impl InterfaceHandler<SessionState> for StatusNotifierWatcherHandler {
 }
 
 #[derive(Default)]
-pub(super) struct TrayManager {
+pub(super) struct TrayModel {
     owner_senders: HashMap<(String, String), String>,
     in_flight_sni_refresh: HashSet<(String, String)>,
     dirty_sni_refresh: HashSet<(String, String)>,
     menu_gen: u64,
 }
 
-impl TrayManager {
+impl Model for TrayModel {
+    type State = SessionState;
+    type Action = TrayAction;
+    const START: Option<Self::Action> = Some(TrayAction::Start);
+    const STOP: Option<Self::Action> = Some(TrayAction::Stop);
+
+    fn process(
+        &mut self,
+        state: &mut SessionState,
+        action: Self::Action,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) -> Result<(), ModelFailure> {
+        match action {
+            TrayAction::Start => {
+                if let Some(conn_id) = state.session_conn_id() {
+                    state.with_session_server(|srv| {
+                        self.setup(srv, conn_id, dispatcher);
+                    });
+                }
+            }
+            TrayAction::Command(cmd) => {
+                self.handle_command(state, state.session_conn_id(), dispatcher, cmd);
+            }
+            TrayAction::NameOwnerChanged(noc) => {
+                if let Some(emitter) = state.session_signal_emitter() {
+                    self.handle_name_owner_changed(state, emitter, dispatcher, &noc);
+                }
+            }
+            TrayAction::SniSignal(msg) => {
+                if let Some(conn_id) = state.session_conn_id() {
+                    self.handle_sni_signal(state, conn_id, dispatcher, &msg);
+                }
+            }
+            TrayAction::DbusMenuSignal(msg) => {
+                if let Some(conn_id) = state.session_conn_id() {
+                    self.handle_dbusmenu_signal(state, conn_id, dispatcher, &msg);
+                }
+            }
+            TrayAction::RequestNameReply(result) => {
+                log_request_name_reply(SNW_BUS_NAME, result);
+            }
+            TrayAction::Stop => {}
+            other => {
+                if let (Some(conn_id), Some(emitter)) =
+                    (state.session_conn_id(), state.session_signal_emitter())
+                {
+                    self.handle_action(state, conn_id, emitter, dispatcher, other);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl TrayModel {
     pub(super) fn setup(
         &mut self,
         server: &mut ObjectServer<SessionState>,
@@ -208,9 +267,7 @@ impl TrayManager {
                 ),
                 fds: Vec::new(),
                 timeout: DBUS_CALL_TIMEOUT,
-                dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
-                    SessionWorkerAction::RequestNameReply { name: SNW_BUS_NAME, result }
-                }),
+                dispatch_to: Redispatcher::to::<TrayModel>(TrayAction::RequestNameReply),
             },
         );
         for rule in [
@@ -223,11 +280,9 @@ impl TrayManager {
                     msg: bus::add_match(&rule),
                     fds: Vec::new(),
                     timeout: DBUS_CALL_TIMEOUT,
-                    dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
-                        SessionWorkerAction::Tray(TrayAction::ControlReply {
-                            op: "AddMatch",
-                            result,
-                        })
+                    dispatch_to: Redispatcher::to::<TrayModel>(|result| TrayAction::ControlReply {
+                        op: "AddMatch",
+                        result,
                     }),
                 },
             );
@@ -261,11 +316,8 @@ impl TrayManager {
                             msg,
                             fds: Vec::new(),
                             timeout: DBUS_CALL_TIMEOUT,
-                            dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
-                                SessionWorkerAction::Tray(TrayAction::ControlReply {
-                                    op: "Event",
-                                    result,
-                                })
+                            dispatch_to: Redispatcher::to::<TrayModel>(|result| {
+                                TrayAction::ControlReply { op: "Event", result }
                             }),
                         },
                     );
@@ -288,11 +340,8 @@ impl TrayManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_CALL_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
-                            SessionWorkerAction::Tray(TrayAction::ControlReply {
-                                op: "Activate",
-                                result,
-                            })
+                        dispatch_to: Redispatcher::to::<TrayModel>(|result| {
+                            TrayAction::ControlReply { op: "Activate", result }
                         }),
                     },
                 );
@@ -316,13 +365,13 @@ impl TrayManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_CALL_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                            SessionWorkerAction::Tray(TrayAction::OpenMenuAboutToShowReply {
+                        dispatch_to: Redispatcher::to::<TrayModel>(move |result| {
+                            TrayAction::OpenMenuAboutToShowReply {
                                 gen,
                                 bus_name: bus_name.clone(),
                                 menu_path: menu_path.clone(),
                                 result,
-                            })
+                            }
                         }),
                     },
                 );
@@ -345,14 +394,14 @@ impl TrayManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_CALL_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                            SessionWorkerAction::Tray(TrayAction::PrepareSubmenuAboutToShowReply {
+                        dispatch_to: Redispatcher::to::<TrayModel>(move |result| {
+                            TrayAction::PrepareSubmenuAboutToShowReply {
                                 gen,
                                 bus_name: bus_name.clone(),
                                 menu_path: menu_path.clone(),
                                 submenu_id: id,
                                 result,
-                            })
+                            }
                         }),
                     },
                 );
@@ -577,6 +626,13 @@ impl TrayManager {
                     log::debug!("tray {op} failed: {err}");
                 }
             }
+            TrayAction::Start
+            | TrayAction::Command(_)
+            | TrayAction::NameOwnerChanged(_)
+            | TrayAction::SniSignal(_)
+            | TrayAction::DbusMenuSignal(_)
+            | TrayAction::RequestNameReply(_)
+            | TrayAction::Stop => {}
         }
     }
 
@@ -754,14 +810,12 @@ fn dispatch_get_sni_props(
             msg,
             fds: Vec::new(),
             timeout: DBUS_CALL_TIMEOUT,
-            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                SessionWorkerAction::Tray(TrayAction::SniPropsReply {
-                    bus_name: bus_name.clone(),
-                    object_path: object_path.clone(),
-                    owner_sender: owner_sender.clone(),
-                    emit_registered,
-                    result,
-                })
+            dispatch_to: Redispatcher::to::<TrayModel>(move |result| TrayAction::SniPropsReply {
+                bus_name: bus_name.clone(),
+                object_path: object_path.clone(),
+                owner_sender: owner_sender.clone(),
+                emit_registered,
+                result,
             }),
         },
     );
@@ -786,14 +840,14 @@ fn dispatch_get_layout(
             msg,
             fds: Vec::new(),
             timeout: DBUS_CALL_TIMEOUT,
-            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                SessionWorkerAction::Tray(TrayAction::OpenMenuLayoutReply {
+            dispatch_to: Redispatcher::to::<TrayModel>(move |result| {
+                TrayAction::OpenMenuLayoutReply {
                     gen,
                     bus_name: bus_name.clone(),
                     menu_path: menu_path.clone(),
                     require_existing,
                     result,
-                })
+                }
             }),
         },
     );
@@ -1284,12 +1338,10 @@ mod tests {
     fn status_notifier_watcher_registers_reads_props_and_guards_stale_menu_gen() {
         let conn_id = DbusConnectionId::<SessionState>::new(1);
         let mut server = ObjectServer::new(conn_id);
-        let mut state = SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: None,
-        };
+        let mut state =
+            SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None);
         let mut dispatcher = Dispatcher::<SessionState>::default();
-        let mut mgr = TrayManager::default();
+        let mut mgr = TrayModel::default();
         mgr.setup(&mut server, conn_id, &mut dispatcher);
 
         // Setup dispatches RequestName + 2 AddMatch calls.
@@ -1319,10 +1371,8 @@ mod tests {
         assert_eq!(replies[0].kind, MessageType::MethodReturn);
 
         let emitter = server.signal_emitter();
-        for action in dispatcher.test_take_queued_actions::<SessionWorkerAction>() {
-            if let SessionWorkerAction::Tray(tray_action) = action {
-                mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
-            }
+        for tray_action in dispatcher.test_take_queued_actions::<TrayAction>() {
+            mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
         }
 
         // Manager dispatches GetAll for the registering SNI item.
@@ -1341,10 +1391,8 @@ mod tests {
                 ("Menu".to_string(), Value::ObjectPath("/MenuBar".to_string())),
             ])]),
         );
-        for action in dispatcher.test_take_queued_actions::<SessionWorkerAction>() {
-            if let SessionWorkerAction::Tray(tray_action) = action {
-                mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
-            }
+        for tray_action in dispatcher.test_take_queued_actions::<TrayAction>() {
+            mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
         }
 
         let signals = take_sent_messages(&mut dispatcher, conn_id);
@@ -1390,10 +1438,8 @@ mod tests {
         let about_call = take_calls(&mut dispatcher, conn_id).pop().unwrap();
         assert_eq!(about_call.msg.member(), Some("AboutToShow"));
         dispatcher.redispatch_to(about_call.dispatch_to, ok_reply(vec![Value::Boolean(false)]));
-        for action in dispatcher.test_take_queued_actions::<SessionWorkerAction>() {
-            if let SessionWorkerAction::Tray(tray_action) = action {
-                mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
-            }
+        for tray_action in dispatcher.test_take_queued_actions::<TrayAction>() {
+            mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
         }
 
         let layout_call = take_calls(&mut dispatcher, conn_id).pop().unwrap();
@@ -1417,10 +1463,8 @@ mod tests {
         ]);
         dispatcher
             .redispatch_to(layout_call.dispatch_to, ok_reply(vec![Value::Uint32(1), root_node]));
-        for action in dispatcher.test_take_queued_actions::<SessionWorkerAction>() {
-            if let SessionWorkerAction::Tray(tray_action) = action {
-                mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
-            }
+        for tray_action in dispatcher.test_take_queued_actions::<TrayAction>() {
+            mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
         }
         assert_eq!(state.snapshot.lock().unwrap().tray.open_menu, None);
     }
@@ -1430,12 +1474,9 @@ mod tests {
         let conn_id = DbusConnectionId::<SessionState>::new(1);
         let server = ObjectServer::new(conn_id);
         let emitter = server.signal_emitter();
-        let state = SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: None,
-        };
+        let state = SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None);
         let mut dispatcher = Dispatcher::<SessionState>::default();
-        let mut mgr = TrayManager::default();
+        let mut mgr = TrayModel::default();
 
         // Register an item with a well-known name from unique sender :1.42.
         mgr.handle_action(
@@ -1456,10 +1497,8 @@ mod tests {
                 ("Title".to_string(), Value::from("Initial")),
             ])]),
         );
-        for action in dispatcher.test_take_queued_actions::<SessionWorkerAction>() {
-            if let SessionWorkerAction::Tray(tray_action) = action {
-                mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
-            }
+        for tray_action in dispatcher.test_take_queued_actions::<TrayAction>() {
+            mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
         }
         let _ = take_sent_messages(&mut dispatcher, conn_id);
         assert_eq!(state.snapshot.lock().unwrap().tray.items.len(), 1);
@@ -1485,10 +1524,8 @@ mod tests {
                 ("Title".to_string(), Value::from("Updated")),
             ])]),
         );
-        for action in dispatcher.test_take_queued_actions::<SessionWorkerAction>() {
-            if let SessionWorkerAction::Tray(tray_action) = action {
-                mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
-            }
+        for tray_action in dispatcher.test_take_queued_actions::<TrayAction>() {
+            mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
         }
         assert!(!mgr.dirty_sni_refresh.contains(&key));
         assert!(mgr.in_flight_sni_refresh.contains(&key));
@@ -1502,10 +1539,8 @@ mod tests {
 
         // Follow-up GetAll fails -> clears both in_flight and dirty so no stale dirty flag remains.
         dispatcher.redispatch_to(second_refresh.dispatch_to, Err(tema_dbus::DbusError::TimedOut));
-        for action in dispatcher.test_take_queued_actions::<SessionWorkerAction>() {
-            if let SessionWorkerAction::Tray(tray_action) = action {
-                mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
-            }
+        for tray_action in dispatcher.test_take_queued_actions::<TrayAction>() {
+            mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
         }
         assert!(!mgr.in_flight_sni_refresh.contains(&key));
         assert!(!mgr.dirty_sni_refresh.contains(&key));
