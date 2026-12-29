@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     env,
     ffi::OsString,
     fs::{File, OpenOptions},
@@ -19,7 +18,6 @@ use std::{
 };
 
 use {
-    futures_lite::StreamExt,
     image::{ImageReader, RgbaImage},
     nix::{
         errno::Errno,
@@ -27,7 +25,11 @@ use {
         sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal},
     },
     xkbcommon::xkb::keysyms,
-    zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant},
+};
+
+use tema_dbus::{
+    blocking::BlockingClient,
+    wire::{Message, Value},
 };
 
 use tema_shell::{
@@ -1395,77 +1397,109 @@ fn decode_file_uri(uri: &str) -> Option<PathBuf> {
 }
 
 fn portal_save_file_dialog(dir: &Path, suggested_name: &str) -> Result<Option<PathBuf>, String> {
-    zbus::block_on(async {
-        let conn = Connection::session()
-            .await
-            .map_err(|err| format!("session D-Bus unavailable: {err}"))?;
-        let unique = conn
-            .unique_name()
-            .ok_or_else(|| "missing D-Bus unique name".to_string())?;
-        let sender_slug = unique.as_str().trim_start_matches(':').replace('.', "_");
-        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let token = format!("tema_annotate_{}_{seq}", std::process::id());
-        let expected_path =
-            format!("/org/freedesktop/portal/desktop/request/{sender_slug}/{token}");
+    let timeout = Duration::from_secs(5);
+    let mut client = BlockingClient::connect_session(timeout)
+        .map_err(|err| format!("session D-Bus unavailable: {err}"))?;
+    let sender_slug = client
+        .unique_name()
+        .trim_start_matches(':')
+        .replace('.', "_");
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let token = format!("tema_annotate_{}_{seq}", std::process::id());
+    let expected_path = format!("/org/freedesktop/portal/desktop/request/{sender_slug}/{token}");
 
-        let req_proxy = Proxy::new(
-            &conn,
-            "org.freedesktop.portal.Desktop",
-            expected_path.as_str(),
-            "org.freedesktop.portal.Request",
-        )
-        .await
-        .map_err(|err| format!("request proxy: {err}"))?;
-        let mut signals = req_proxy
-            .receive_signal("Response")
-            .await
+    let expected_rule = format!(
+        "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='{expected_path}'"
+    );
+    client
+        .add_match(&expected_rule, timeout)
+        .map_err(|err| format!("subscribe Response: {err}"))?;
+
+    let mut folder_items: Vec<Value> = dir
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .copied()
+        .map(Value::Byte)
+        .collect();
+    folder_items.push(Value::Byte(0));
+
+    let options = Value::dict_sv(vec![
+        ("handle_token".to_string(), Value::String(token)),
+        ("current_name".to_string(), Value::String(suggested_name.to_string())),
+        ("current_folder".to_string(), Value::Array { elem_sig: "y".into(), items: folder_items }),
+    ]);
+
+    let call = Message::method_call(
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.FileChooser",
+        "SaveFile",
+    )
+    .arg("")
+    .arg("Save Annotated Screenshot")
+    .arg(options);
+    let reply = client
+        .call(call, &[], timeout)
+        .map_err(|err| format!("FileChooser.SaveFile call failed: {err}"))?;
+    let actual_path = match reply.msg.body() {
+        [Value::ObjectPath(path)] => path.clone(),
+        _ => return Err("FileChooser.SaveFile returned unexpected reply".to_string()),
+    };
+    if actual_path != expected_path {
+        let actual_rule = format!(
+            "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='{actual_path}'"
+        );
+        client
+            .add_match(&actual_rule, timeout)
             .map_err(|err| format!("subscribe Response: {err}"))?;
+    }
 
-        let mut folder_bytes = dir.as_os_str().as_bytes().to_vec();
-        folder_bytes.push(0);
-
-        let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
-        options.insert("handle_token", Variant::from(token.as_str()));
-        options.insert("current_name", Variant::from(suggested_name));
-        options.insert("current_folder", Variant::from(folder_bytes));
-
-        let chooser = Proxy::new(
-            &conn,
-            "org.freedesktop.portal.Desktop",
-            "/org/freedesktop/portal/desktop",
-            "org.freedesktop.portal.FileChooser",
+    let Some(sig) = client
+        .wait_for_signal(
+            |rm| {
+                rm.msg.interface() == Some("org.freedesktop.portal.Request")
+                    && rm.msg.member() == Some("Response")
+                    && rm.msg.path() == Some(actual_path.as_str())
+            },
+            None,
         )
-        .await
-        .map_err(|err| format!("FileChooser proxy: {err}"))?;
+        .map_err(|err| format!("portal Request.Response wait failed: {err}"))?
+    else {
+        return Err("portal Request.Response stream closed".to_string());
+    };
 
-        let _handle: OwnedObjectPath = chooser
-            .call("SaveFile", &("", "Save Annotated Screenshot", options))
-            .await
-            .map_err(|err| format!("FileChooser.SaveFile call failed: {err}"))?;
+    let [Value::Uint32(response), Value::Array { items: dict_entries, .. }] = sig.msg.body() else {
+        return Err("decode portal Response: unexpected body".to_string());
+    };
+    if *response != 0 {
+        return Ok(None);
+    }
 
-        let Some(msg) = signals.next().await else {
-            return Err("portal Request.Response stream closed".to_string());
+    let first_uri = dict_entries.iter().find_map(|entry| {
+        let Value::DictEntry(key, val) = entry else {
+            return None;
         };
-        let (response, results): (u32, HashMap<String, OwnedVariant>) = msg
-            .body()
-            .deserialize()
-            .map_err(|err| format!("decode portal Response: {err}"))?;
-
-        if response != 0 {
-            return Ok(None);
+        if !matches!(key.as_ref(), Value::String(k) if k == "uris") {
+            return None;
         }
-
-        let uris = results
-            .get("uris")
-            .and_then(|v| <Vec<String>>::try_from(v.clone()).ok())
-            .unwrap_or_default();
-        let Some(first_uri) = uris.first() else {
-            return Ok(None);
+        let Value::Variant(inner) = val.as_ref() else {
+            return None;
         };
-        decode_file_uri(first_uri)
-            .map(Some)
-            .ok_or_else(|| format!("unsupported file URI from portal: {first_uri}"))
-    })
+        let Value::Array { items, .. } = inner.as_ref() else {
+            return None;
+        };
+        items.first().and_then(|v| match v {
+            Value::String(s) => Some(s.as_str()),
+            _ => None,
+        })
+    });
+    let Some(first_uri) = first_uri else {
+        return Ok(None);
+    };
+    decode_file_uri(first_uri)
+        .map(Some)
+        .ok_or_else(|| format!("unsupported file URI from portal: {first_uri}"))
 }
 
 #[allow(clippy::too_many_arguments)]

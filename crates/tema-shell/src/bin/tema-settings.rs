@@ -20,6 +20,11 @@ use nix::{
     sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal},
 };
 
+use tema_dbus::{
+    blocking::BlockingClient,
+    wire::{Message, Value},
+};
+
 use tema_shell::{
     about::SystemAboutInfo,
     audio::{AudioBackend, AudioCommand, AudioState},
@@ -2899,92 +2904,109 @@ fn percent_decode_file_uri(uri: &str) -> Option<PathBuf> {
 }
 
 fn pick_wallpaper_via_portal(directory: bool) -> Result<Option<WallpaperMode>, String> {
-    use {
-        futures_lite::StreamExt,
-        std::collections::HashMap,
-        zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant},
+    let timeout = Duration::from_secs(5);
+    let mut client = BlockingClient::connect_session(timeout)
+        .map_err(|e| format!("D-Bus session connect failed: {e}"))?;
+    let token = format!(
+        "tema_settings_wp_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let sender_slug = client
+        .unique_name()
+        .trim_start_matches(':')
+        .replace('.', "_");
+    let expected_path = format!("/org/freedesktop/portal/desktop/request/{sender_slug}/{token}");
+
+    let expected_rule = format!(
+        "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='{expected_path}'"
+    );
+    client
+        .add_match(&expected_rule, timeout)
+        .map_err(|e| format!("FileChooser Response signal subscribe failed: {e}"))?;
+
+    let mut entries = vec![
+        ("handle_token".to_string(), Value::String(token)),
+        ("modal".to_string(), Value::Boolean(true)),
+    ];
+    if directory {
+        entries.push(("directory".to_string(), Value::Boolean(true)));
+    }
+    let opts = Value::dict_sv(entries);
+
+    let title = if directory { "Choose Wallpaper Folder" } else { "Choose Wallpaper Image" };
+    let call = Message::method_call(
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.FileChooser",
+        "OpenFile",
+    )
+    .arg("")
+    .arg(title)
+    .arg(opts);
+    let reply = client
+        .call(call, &[], timeout)
+        .map_err(|e| format!("FileChooser.OpenFile failed: {e}"))?;
+    let actual_path = match reply.msg.body() {
+        [Value::ObjectPath(path)] => path.clone(),
+        _ => return Err("FileChooser.OpenFile returned unexpected reply".to_string()),
+    };
+    if actual_path != expected_path {
+        let actual_rule = format!(
+            "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='{actual_path}'"
+        );
+        client
+            .add_match(&actual_rule, timeout)
+            .map_err(|e| format!("FileChooser Response signal subscribe failed: {e}"))?;
+    }
+
+    let Some(sig) = client
+        .wait_for_signal(
+            |rm| {
+                rm.msg.interface() == Some("org.freedesktop.portal.Request")
+                    && rm.msg.member() == Some("Response")
+                    && rm.msg.path() == Some(actual_path.as_str())
+            },
+            None,
+        )
+        .map_err(|e| format!("FileChooser Response wait failed: {e}"))?
+    else {
+        return Ok(None);
     };
 
-    zbus::block_on(async {
-        let conn = Connection::session()
-            .await
-            .map_err(|e| format!("D-Bus session connect failed: {e}"))?;
-        let token = format!(
-            "tema_settings_wp_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
-        let sender = conn
-            .unique_name()
-            .ok_or_else(|| "missing D-Bus unique name".to_string())?
-            .as_str()
-            .trim_start_matches(':')
-            .replace('.', "_");
-        let req_path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
-
-        let req_proxy = Proxy::new(
-            &conn,
-            "org.freedesktop.portal.Desktop",
-            req_path.as_str(),
-            "org.freedesktop.portal.Request",
-        )
-        .await
-        .map_err(|e| format!("FileChooser request proxy failed: {e}"))?;
-        let mut responses = req_proxy
-            .receive_signal("Response")
-            .await
-            .map_err(|e| format!("FileChooser Response signal subscribe failed: {e}"))?;
-
-        let chooser = Proxy::new(
-            &conn,
-            "org.freedesktop.portal.Desktop",
-            "/org/freedesktop/portal/desktop",
-            "org.freedesktop.portal.FileChooser",
-        )
-        .await
-        .map_err(|e| format!("FileChooser portal unavailable: {e}"))?;
-
-        let mut opts: HashMap<&str, Variant<'_>> = HashMap::new();
-        opts.insert("handle_token", Variant::from(token.as_str()));
-        opts.insert("modal", Variant::from(true));
-        if directory {
-            opts.insert("directory", Variant::from(true));
-        }
-
-        let title = if directory { "Choose Wallpaper Folder" } else { "Choose Wallpaper Image" };
-        let _handle: OwnedObjectPath = chooser
-            .call("OpenFile", &("", title, opts))
-            .await
-            .map_err(|e| format!("FileChooser.OpenFile failed: {e}"))?;
-
-        let Some(msg) = responses.next().await else {
-            return Ok(None);
+    let [Value::Uint32(code), Value::Array { items: dict_entries, .. }] = sig.msg.body() else {
+        return Err("FileChooser Response parse failed: unexpected body".to_string());
+    };
+    if *code != 0 {
+        return Ok(None);
+    }
+    let first = dict_entries.iter().find_map(|entry| {
+        let Value::DictEntry(key, val) = entry else {
+            return None;
         };
-        let (code, results): (u32, HashMap<String, OwnedVariant>) = msg
-            .body()
-            .deserialize()
-            .map_err(|e| format!("FileChooser Response parse failed: {e}"))?;
-        if code != 0 {
-            return Ok(None);
+        if !matches!(key.as_ref(), Value::String(k) if k == "uris") {
+            return None;
         }
-        let uris: Vec<String> = results
-            .get("uris")
-            .and_then(|v| Vec::<String>::try_from(v.clone()).ok())
-            .unwrap_or_default();
-        let Some(first) = uris.first() else {
-            return Ok(None);
+        let Value::Variant(inner) = val.as_ref() else {
+            return None;
         };
-        let path = percent_decode_file_uri(first)
-            .ok_or_else(|| format!("Unsupported file URI: {first}"))?;
-        Ok(Some(if directory {
-            WallpaperMode::Directory(path)
-        } else {
-            WallpaperMode::Image(path)
-        }))
-    })
+        let Value::Array { items, .. } = inner.as_ref() else {
+            return None;
+        };
+        items.first().and_then(|v| match v {
+            Value::String(s) => Some(s.as_str()),
+            _ => None,
+        })
+    });
+    let Some(first) = first else {
+        return Ok(None);
+    };
+    let path =
+        percent_decode_file_uri(first).ok_or_else(|| format!("Unsupported file URI: {first}"))?;
+    Ok(Some(if directory { WallpaperMode::Directory(path) } else { WallpaperMode::Image(path) }))
 }
 
 fn spawn_wallpaper_picker(
