@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use zbus::{OwnedVariant, Variant};
+use tema_dbus::wire::Value;
 
 pub const MAX_DBUSMENU_DEPTH: usize = 8;
 
@@ -102,17 +102,38 @@ pub fn strip_mnemonic(raw: &str) -> String {
 /// Parse a `com.canonical.dbusmenu` `GetLayout` node `(ia{sv}av)` into a [`MenuItem`] tree (depth-capped at 8).
 pub fn parse_dbusmenu_node(
     id: i32,
-    props: &HashMap<String, OwnedVariant>,
-    children: &[OwnedVariant],
+    props: &HashMap<String, Value>,
+    children: &[Value],
 ) -> MenuItem {
     parse_dbusmenu_node_depth(id, props, children, 0)
 }
 
-fn unwrap_variant<'a, 'b>(mut v: &'a Variant<'b>) -> &'a Variant<'b> {
-    while let Variant::Variant(inner) = v {
+fn unwrap_value(mut v: &Value) -> &Value {
+    while let Value::Variant(inner) = v {
         v = inner.as_ref();
     }
     v
+}
+
+fn value_as_str(v: &Value) -> Option<&str> {
+    match unwrap_value(v) {
+        Value::String(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn value_as_bool(v: &Value) -> Option<bool> {
+    match unwrap_value(v) {
+        Value::Boolean(b) => Some(*b),
+        _ => None,
+    }
+}
+
+fn value_as_i32(v: &Value) -> Option<i32> {
+    match unwrap_value(v) {
+        Value::Int32(i) => Some(*i),
+        _ => None,
+    }
 }
 
 fn format_shortcut_token(raw: &str) -> Option<String> {
@@ -137,17 +158,17 @@ fn format_shortcut_token(raw: &str) -> Option<String> {
     Some(mapped)
 }
 
-fn parse_dbusmenu_shortcut(v: &Variant<'_>) -> Option<String> {
-    let Variant::Array(chords) = unwrap_variant(v) else {
+fn parse_dbusmenu_shortcut(v: &Value) -> Option<String> {
+    let Value::Array { items: chords, .. } = unwrap_value(v) else {
         return None;
     };
-    for chord in chords.iter() {
-        let Variant::Array(keys) = unwrap_variant(chord) else {
+    for chord in chords {
+        let Value::Array { items: keys, .. } = unwrap_value(chord) else {
             continue;
         };
         let parts: Vec<String> = keys
             .iter()
-            .filter_map(|k| <&str>::try_from(unwrap_variant(k)).ok())
+            .filter_map(value_as_str)
             .filter_map(format_shortcut_token)
             .collect();
         if !parts.is_empty() {
@@ -157,76 +178,73 @@ fn parse_dbusmenu_shortcut(v: &Variant<'_>) -> Option<String> {
     None
 }
 
-fn parse_dbusmenu_icon_data(v: &Variant<'_>) -> Option<Arc<[u8]>> {
-    let bytes = unwrap_variant(v)
-        .try_to_owned()
-        .ok()
-        .and_then(|ov| Vec::<u8>::try_from(ov).ok())?;
+fn parse_dbusmenu_icon_data(v: &Value) -> Option<Arc<[u8]>> {
+    let Value::Array { items, .. } = unwrap_value(v) else {
+        return None;
+    };
+    let bytes: Option<Vec<u8>> = items
+        .iter()
+        .map(|item| match unwrap_value(item) {
+            Value::Byte(b) => Some(*b),
+            _ => None,
+        })
+        .collect();
+    let bytes = bytes?;
     (!bytes.is_empty()).then(|| Arc::from(bytes.into_boxed_slice()))
 }
 
 fn parse_dbusmenu_node_depth(
     id: i32,
-    props: &HashMap<String, OwnedVariant>,
-    children: &[OwnedVariant],
+    props: &HashMap<String, Value>,
+    children: &[Value],
     depth: usize,
 ) -> MenuItem {
     let label = props
         .get("label")
-        .and_then(|v| <&str>::try_from(unwrap_variant(v)).ok())
+        .and_then(value_as_str)
         .map(strip_mnemonic)
         .unwrap_or_default();
 
-    let enabled = props
-        .get("enabled")
-        .and_then(|v| bool::try_from(unwrap_variant(v)).ok())
-        .unwrap_or(true);
+    let enabled = props.get("enabled").and_then(value_as_bool).unwrap_or(true);
 
-    let visible = props
-        .get("visible")
-        .and_then(|v| bool::try_from(unwrap_variant(v)).ok())
-        .unwrap_or(true);
+    let visible = props.get("visible").and_then(value_as_bool).unwrap_or(true);
 
     let is_separator = props
         .get("type")
-        .and_then(|v| <&str>::try_from(unwrap_variant(v)).ok())
+        .and_then(value_as_str)
         .is_some_and(|t| t == "separator");
 
     let toggle_type = props
         .get("toggle-type")
-        .and_then(|v| <&str>::try_from(unwrap_variant(v)).ok())
+        .and_then(value_as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
     let toggle_state = props
         .get("toggle-state")
-        .and_then(|v| i32::try_from(unwrap_variant(v)).ok())
+        .and_then(value_as_i32)
         .unwrap_or(-1);
 
     let icon_name = props
         .get("icon-name")
-        .and_then(|v| <&str>::try_from(unwrap_variant(v)).ok())
+        .and_then(value_as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let icon_data = props
-        .get("icon-data")
-        .and_then(|v| parse_dbusmenu_icon_data(v));
+    let icon_data = props.get("icon-data").and_then(parse_dbusmenu_icon_data);
 
-    let shortcut = props
-        .get("shortcut")
-        .and_then(|v| parse_dbusmenu_shortcut(v));
+    let shortcut = props.get("shortcut").and_then(parse_dbusmenu_shortcut);
 
     let children_display = props
         .get("children-display")
-        .and_then(|v| <&str>::try_from(unwrap_variant(v)).ok())
+        .and_then(value_as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
     let parsed_children = if depth < MAX_DBUSMENU_DEPTH {
         children
             .iter()
-            .filter_map(|child| parse_child_variant(child, depth + 1))
+            .filter_map(|child| parse_child_value(child, depth + 1))
             .collect()
     } else {
         Vec::new()
@@ -248,66 +266,66 @@ fn parse_dbusmenu_node_depth(
     }
 }
 
-fn parse_child_variant(child: &OwnedVariant, depth: usize) -> Option<MenuItem> {
-    let Variant::Structure(structure) = unwrap_variant(child) else {
+fn parse_child_value(child: &Value, depth: usize) -> Option<MenuItem> {
+    let Value::Struct(fields) = unwrap_value(child) else {
         return None;
     };
-    let fields = structure.fields();
     if fields.len() < 3 {
         return None;
     }
 
-    let child_id = i32::try_from(unwrap_variant(&fields[0])).ok()?;
+    let child_id = value_as_i32(&fields[0])?;
 
-    let child_props: HashMap<String, OwnedVariant> = unwrap_variant(&fields[1])
-        .try_to_owned()
-        .ok()
-        .and_then(|ov| HashMap::<String, OwnedVariant>::try_from(ov).ok())
-        .unwrap_or_default();
+    let child_props: HashMap<String, Value> = match unwrap_value(&fields[1]) {
+        Value::Array { items, .. } => items
+            .iter()
+            .filter_map(|entry| {
+                let Value::DictEntry(k, v) = entry else {
+                    return None;
+                };
+                let Value::String(key) = unwrap_value(k) else {
+                    return None;
+                };
+                Some((key.clone(), unwrap_value(v).clone()))
+            })
+            .collect(),
+        _ => HashMap::new(),
+    };
 
-    let child_children: Vec<OwnedVariant> = unwrap_variant(&fields[2])
-        .try_to_owned()
-        .ok()
-        .and_then(|ov| Vec::<OwnedVariant>::try_from(ov).ok())
-        .unwrap_or_default();
+    let child_children: Vec<Value> = match unwrap_value(&fields[2]) {
+        Value::Array { items, .. } => items.clone(),
+        _ => Vec::new(),
+    };
 
     Some(parse_dbusmenu_node_depth(child_id, &child_props, &child_children, depth))
 }
 
 #[cfg(test)]
 mod tests {
-    use zbus::wire::{Array, Dict, Signature, Str, Structure};
-
     use super::*;
 
-    fn make_props_dict<'a>(entries: Vec<(&'a str, Variant<'a>)>) -> Dict<'a, 'a> {
-        let mut dict = Dict::new(&Signature::Str, &Signature::Variant);
-        for (k, v) in entries {
-            dict.append(Variant::Str(Str::from(k)), Variant::Variant(Box::new(v)))
-                .unwrap();
-        }
-        dict
+    fn make_props_dict(entries: Vec<(&str, Value)>) -> Value {
+        Value::dict_sv(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        )
     }
 
-    fn make_node_structure<'a>(
-        id: i32,
-        props: Dict<'a, 'a>,
-        children: Vec<Variant<'a>>,
-    ) -> Structure<'a> {
-        let mut arr = Array::new(&Signature::Variant);
-        for child in children {
-            let elem = match child {
-                Variant::Variant(_) => child,
-                other => Variant::Variant(Box::new(other)),
-            };
-            arr.append(elem).unwrap();
-        }
-        Structure::builder()
-            .add_field(id)
-            .append_field(Variant::Dict(props))
-            .append_field(Variant::Array(arr))
-            .build()
-            .unwrap()
+    fn make_node_structure(id: i32, props: Value, children: Vec<Value>) -> Value {
+        let items = children
+            .into_iter()
+            .map(|child| match child {
+                v @ Value::Variant(_) => v,
+                other => Value::Variant(Box::new(other)),
+            })
+            .collect();
+        Value::Struct(vec![
+            Value::Int32(id),
+            props,
+            Value::Array { elem_sig: "v".to_string(), items },
+        ])
     }
 
     #[test]
@@ -330,41 +348,30 @@ mod tests {
         assert_eq!(strip_mnemonic("Save _As"), "Save As");
         assert_eq!(strip_mnemonic("Plain"), "Plain");
 
-        // Build a DBusMenu tree including nested Variant::Variant wrappers and submenus
+        // Build a DBusMenu tree including nested Value::Variant wrappers and submenus
         let grand_props = make_props_dict(vec![
-            ("label", Variant::Variant(Box::new(Variant::from("_Connect")))),
-            ("toggle-type", Variant::from("radio")),
-            ("toggle-state", Variant::I32(1)),
+            ("label", Value::Variant(Box::new(Value::from("_Connect")))),
+            ("toggle-type", Value::from("radio")),
+            ("toggle-state", Value::Int32(1)),
         ]);
-        let grandchild = Variant::Variant(Box::new(Variant::Structure(make_node_structure(
-            11,
-            grand_props,
-            vec![],
-        ))));
+        let grandchild = Value::Variant(Box::new(make_node_structure(11, grand_props, vec![])));
 
-        let submenu_props = make_props_dict(vec![("label", Variant::from("Wi-_Fi"))]);
-        let submenu = Variant::Variant(Box::new(Variant::Structure(make_node_structure(
-            10,
-            submenu_props,
-            vec![grandchild],
-        ))));
+        let submenu_props = make_props_dict(vec![("label", Value::from("Wi-_Fi"))]);
+        let submenu =
+            Value::Variant(Box::new(make_node_structure(10, submenu_props, vec![grandchild])));
 
-        let sep_props = make_props_dict(vec![("type", Variant::from("separator"))]);
-        let separator = Variant::Structure(make_node_structure(20, sep_props, vec![]));
+        let sep_props = make_props_dict(vec![("type", Value::from("separator"))]);
+        let separator = make_node_structure(20, sep_props, vec![]);
 
         let quit_props = make_props_dict(vec![
-            ("label", Variant::from("_Quit")),
-            ("enabled", Variant::Bool(false)),
-            ("visible", Variant::Bool(false)),
+            ("label", Value::from("_Quit")),
+            ("enabled", Value::Boolean(false)),
+            ("visible", Value::Boolean(false)),
         ]);
-        let quit = Variant::Structure(make_node_structure(30, quit_props, vec![]));
+        let quit = make_node_structure(30, quit_props, vec![]);
 
-        let root_children = vec![
-            OwnedVariant::try_from(submenu).unwrap(),
-            OwnedVariant::try_from(separator).unwrap(),
-            OwnedVariant::try_from(quit).unwrap(),
-            OwnedVariant::from(Str::from("ignored-non-struct")),
-        ];
+        let root_children =
+            vec![submenu, separator, quit, Value::String("ignored-non-struct".to_string())];
 
         let root = parse_dbusmenu_node(0, &HashMap::new(), &root_children);
         assert_eq!(root.id, 0);
@@ -387,23 +394,16 @@ mod tests {
         assert!(!root.children[2].visible);
 
         // Verify depth cap at 8 stops cleanly without overflowing
-        let mut deep_node = make_node_structure(
-            99,
-            make_props_dict(vec![("label", Variant::from("leaf"))]),
-            vec![],
-        );
+        let mut deep_node =
+            make_node_structure(99, make_props_dict(vec![("label", Value::from("leaf"))]), vec![]);
         for depth in (1..=12).rev() {
             deep_node = make_node_structure(
                 depth,
-                make_props_dict(vec![("label", Variant::from("lvl"))]),
-                vec![Variant::Structure(deep_node)],
+                make_props_dict(vec![("label", Value::from("lvl"))]),
+                vec![deep_node],
             );
         }
-        let deep_root = parse_dbusmenu_node(
-            0,
-            &HashMap::new(),
-            &[OwnedVariant::try_from(Variant::Structure(deep_node)).unwrap()],
-        );
+        let deep_root = parse_dbusmenu_node(0, &HashMap::new(), &[deep_node]);
         let mut cur = &deep_root;
         let mut reached = 0;
         while let Some(next) = cur.children.first() {
@@ -413,40 +413,30 @@ mod tests {
         assert_eq!(reached, MAX_DBUSMENU_DEPTH);
     }
 
-    fn make_shortcut_variant(chords: Vec<Vec<&str>>) -> Variant<'static> {
-        let elem_sig = Signature::from_bytes(b"as").unwrap();
-        let mut outer = Array::new(&elem_sig);
-        for chord in chords {
-            let mut inner = Array::new(&Signature::Str);
-            for key in chord {
-                inner
-                    .append(Variant::Str(Str::from(key.to_owned())))
-                    .unwrap();
-            }
-            outer.append(Variant::Array(inner)).unwrap();
+    fn make_shortcut_value(chords: Vec<Vec<&str>>) -> Value {
+        Value::Array {
+            elem_sig: "as".to_string(),
+            items: chords
+                .into_iter()
+                .map(|chord| Value::string_array(chord.into_iter().map(str::to_owned).collect()))
+                .collect(),
         }
-        Variant::Array(outer)
+    }
+
+    fn make_bytes_value(bytes: Vec<u8>) -> Value {
+        Value::Array {
+            elem_sig: "y".to_string(),
+            items: bytes.into_iter().map(Value::Byte).collect(),
+        }
     }
 
     #[test]
     fn tray_parses_icon_name_icon_data_shortcut_and_submenu_flag() {
-        let mut props: HashMap<String, OwnedVariant> = HashMap::new();
-        props.insert(
-            "icon-name".to_string(),
-            OwnedVariant::try_from(Variant::from("media-playback-start")).unwrap(),
-        );
-        props.insert(
-            "icon-data".to_string(),
-            OwnedVariant::try_from(Variant::from(vec![0x89u8, b'P', b'N', b'G'])).unwrap(),
-        );
-        props.insert(
-            "shortcut".to_string(),
-            OwnedVariant::try_from(make_shortcut_variant(vec![vec!["Control", "q"]])).unwrap(),
-        );
-        props.insert(
-            "children-display".to_string(),
-            OwnedVariant::try_from(Variant::from("submenu")).unwrap(),
-        );
+        let mut props: HashMap<String, Value> = HashMap::new();
+        props.insert("icon-name".to_string(), Value::from("media-playback-start"));
+        props.insert("icon-data".to_string(), make_bytes_value(vec![0x89u8, b'P', b'N', b'G']));
+        props.insert("shortcut".to_string(), make_shortcut_value(vec![vec!["Control", "q"]]));
+        props.insert("children-display".to_string(), Value::from("submenu"));
 
         let item = parse_dbusmenu_node(1, &props, &[]);
         assert_eq!(item.icon_name.as_deref(), Some("media-playback-start"));
@@ -456,42 +446,28 @@ mod tests {
         assert!(item.is_submenu());
 
         // Empty icon-name, empty icon-data, empty shortcut chord, and multi-modifier shortcut.
-        let mut empty_props: HashMap<String, OwnedVariant> = HashMap::new();
-        empty_props
-            .insert("icon-name".to_string(), OwnedVariant::try_from(Variant::from("")).unwrap());
-        empty_props.insert(
-            "icon-data".to_string(),
-            OwnedVariant::try_from(Variant::from(Vec::<u8>::new())).unwrap(),
-        );
-        empty_props.insert(
-            "shortcut".to_string(),
-            OwnedVariant::try_from(make_shortcut_variant(vec![vec![]])).unwrap(),
-        );
+        let mut empty_props: HashMap<String, Value> = HashMap::new();
+        empty_props.insert("icon-name".to_string(), Value::from(""));
+        empty_props.insert("icon-data".to_string(), make_bytes_value(Vec::new()));
+        empty_props.insert("shortcut".to_string(), make_shortcut_value(vec![vec![]]));
         let empty_item = parse_dbusmenu_node(2, &empty_props, &[]);
         assert_eq!(empty_item.icon_name, None);
         assert_eq!(empty_item.icon_data, None);
         assert_eq!(empty_item.shortcut, None);
         assert!(!empty_item.is_submenu());
 
-        let mut multi_shortcut_props: HashMap<String, OwnedVariant> = HashMap::new();
+        let mut multi_shortcut_props: HashMap<String, Value> = HashMap::new();
         multi_shortcut_props.insert(
             "shortcut".to_string(),
-            OwnedVariant::try_from(make_shortcut_variant(vec![vec!["Control", "Shift", "s"]]))
-                .unwrap(),
+            make_shortcut_value(vec![vec!["Control", "Shift", "s"]]),
         );
         let multi_item = parse_dbusmenu_node(3, &multi_shortcut_props, &[]);
         assert_eq!(multi_item.shortcut.as_deref(), Some("Ctrl+Shift+S"));
 
         // Separator with children-display="submenu" is not a submenu.
-        let mut sep_props: HashMap<String, OwnedVariant> = HashMap::new();
-        sep_props.insert(
-            "type".to_string(),
-            OwnedVariant::try_from(Variant::from("separator")).unwrap(),
-        );
-        sep_props.insert(
-            "children-display".to_string(),
-            OwnedVariant::try_from(Variant::from("submenu")).unwrap(),
-        );
+        let mut sep_props: HashMap<String, Value> = HashMap::new();
+        sep_props.insert("type".to_string(), Value::from("separator"));
+        sep_props.insert("children-display".to_string(), Value::from("submenu"));
         let sep_item = parse_dbusmenu_node(4, &sep_props, &[]);
         assert!(sep_item.is_separator);
         assert!(!sep_item.is_submenu());

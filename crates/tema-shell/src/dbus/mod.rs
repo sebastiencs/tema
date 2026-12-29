@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -126,7 +126,6 @@ pub struct DbusSnapshot {
 }
 
 enum RuntimeCommand {
-    Tray(TrayCommand),
     Polkit(PolkitCommand),
     System(SystemCommand),
     Network(NetworkCommand),
@@ -145,13 +144,9 @@ enum RuntimeCommand {
 
 enum LoopEvent {
     Cmd(Result<RuntimeCommand, async_channel::RecvError>),
-    SniReg(Option<(String, String)>),
-    SniSignal(Option<Result<zbus::Message, zbus::Error>>),
-    DbusMenuSignal(Option<Result<zbus::Message, zbus::Error>>),
     PolkitHelper(Result<(String, u64, PolkitHelperEvent), async_channel::RecvError>),
     Upower(Option<zbus::fdo::PropertiesChanged>),
     UpowerRoot(Option<zbus::fdo::PropertiesChanged>),
-    NameOwner(Option<zbus::fdo::NameOwnerChanged>),
     Network(Option<zbus::fdo::PropertiesChanged>),
     WifiDevice(Option<zbus::fdo::PropertiesChanged>),
     WifiStateChanged(Option<zbus::Message>),
@@ -372,9 +367,11 @@ impl DbusRuntime {
         }
     }
 
-    /// Queue a system tray / DBusMenu command for execution on the D-Bus runtime thread.
+    /// Queue a system tray / DBusMenu command for execution on the session D-Bus worker.
     pub fn send_tray(&self, cmd: TrayCommand) {
-        let _ = self.cmd_tx.try_send(RuntimeCommand::Tray(cmd));
+        if let Some(worker) = self.session_worker.as_ref() {
+            worker.send(session_worker::SessionCommand::Tray(cmd));
+        }
     }
 
     /// Queue a notification action, dismissal, DND, or history command.
@@ -602,61 +599,6 @@ async fn recv_opt<T>(rx: &Option<async_channel::Receiver<T>>) -> Option<T> {
     }
 }
 
-fn extract_signal_target(
-    msg: &zbus::Message,
-    is_relevant: fn(&str) -> bool,
-) -> Option<(String, String)> {
-    let header = msg.header();
-    let member = header.member()?;
-    if !is_relevant(member.as_str()) {
-        return None;
-    }
-    let sender = header.sender()?.as_str().to_string();
-    let path = header.path()?.as_str().to_string();
-    Some((sender, path))
-}
-
-async fn drain_signal_targets(
-    first: Result<zbus::Message, zbus::Error>,
-    stream_opt: &mut Option<zbus::MessageStream>,
-    max_extra: usize,
-    is_relevant: fn(&str) -> bool,
-    label: &str,
-) -> HashSet<(String, String)> {
-    let mut dirty = HashSet::new();
-    match first {
-        Ok(msg) => {
-            if let Some(target) = extract_signal_target(&msg, is_relevant) {
-                dirty.insert(target);
-            }
-        }
-        Err(err) => {
-            log::debug!("{label} signal stream error: {err}");
-        }
-    }
-    for _ in 0..max_extra {
-        let Some(stream) = stream_opt.as_mut() else {
-            break;
-        };
-        match future::poll_once(stream.next()).await {
-            Some(Some(Ok(extra))) => {
-                if let Some(target) = extract_signal_target(&extra, is_relevant) {
-                    dirty.insert(target);
-                }
-            }
-            Some(Some(Err(err))) => {
-                log::debug!("{label} signal stream error: {err}");
-            }
-            Some(None) => {
-                *stream_opt = None;
-                break;
-            }
-            None => break,
-        }
-    }
-    dirty
-}
-
 /// Upper bound on any outbound D-Bus method call made on `tema-dbus` connections
 /// so a hung peer (e.g. a frozen MPRIS player or tray app) cannot stall the loop.
 const DBUS_METHOD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -745,17 +687,7 @@ async fn run_dbus_loop(
             system_conn.clone()
         }
     };
-    let mut session_conn = if daemon {
-        match connect_session_bus().await {
-            Ok(conn) => Some(conn),
-            Err(err) => {
-                log::debug!("session D-Bus unavailable: {err}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let mut session_conn: Option<Connection> = None;
 
     let polkit_pending: polkit::PendingPolkitMap = Arc::new(Mutex::new(HashMap::new()));
     let polkit_helpers: polkit::ActivePolkitHelpers = Arc::new(Mutex::new(HashMap::new()));
@@ -860,49 +792,6 @@ async fn run_dbus_loop(
         None => None,
     };
 
-    let dbus_proxy = if daemon {
-        match session_conn.as_ref() {
-            Some(conn) => DBusProxy::new(conn).await.ok(),
-            None => None,
-        }
-    } else {
-        None
-    };
-    let mut name_owner_stream: Option<NameOwnerChangedStream> = if daemon {
-        match dbus_proxy.as_ref() {
-            Some(proxy) => proxy.receive_name_owner_changed().await.ok(),
-            None => None,
-        }
-    } else {
-        None
-    };
-
-    let mut sni_reg_rx = if daemon {
-        match session_conn.as_ref() {
-            Some(conn) => Some(tray::setup_status_notifier_watcher(conn, &snapshot).await),
-            None => None,
-        }
-    } else {
-        None
-    };
-    let mut tray_owner_senders: HashMap<(String, String), String> = HashMap::new();
-    let mut sni_signal_stream: Option<zbus::MessageStream> = if daemon {
-        match session_conn.as_ref() {
-            Some(conn) => tray::setup_sni_signal_stream(conn).await,
-            None => None,
-        }
-    } else {
-        None
-    };
-    let mut dbusmenu_signal_stream: Option<zbus::MessageStream> = if daemon {
-        match session_conn.as_ref() {
-            Some(conn) => tray::setup_dbusmenu_signal_stream(conn).await,
-            None => None,
-        }
-    } else {
-        None
-    };
-
     system::refresh_brightness(&snapshot, wakeup_write_fd.as_deref());
     system::refresh_datetime(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
     let mut wifi_tracker = network::WifiTracker::default();
@@ -995,19 +884,6 @@ async fn run_dbus_loop(
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 RuntimeCommand::Shutdown => break 'main,
-                RuntimeCommand::Tray(tray_cmd) => {
-                    if !daemon {
-                        log::debug!("ignoring tray command in settings-client mode");
-                    } else {
-                        tray::handle_tray_command(
-                            session_conn.as_ref(),
-                            &snapshot,
-                            wakeup_write_fd.as_deref(),
-                            tray_cmd,
-                        )
-                        .await;
-                    }
-                }
                 RuntimeCommand::Polkit(mut polkit_cmd) => {
                     if !daemon {
                         log::debug!("ignoring polkit command in settings-client mode");
@@ -1162,21 +1038,6 @@ async fn run_dbus_loop(
                 }
             }
         }
-        if let Some(rx) = sni_reg_rx.as_ref() {
-            while let Ok((sender, service)) = rx.try_recv() {
-                if let Some(conn) = session_conn.as_ref() {
-                    tray::handle_sni_registration(
-                        conn,
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                        &mut tray_owner_senders,
-                        sender,
-                        service,
-                    )
-                    .await;
-                }
-            }
-        }
 
         while let Ok((cookie, session_id, event)) = polkit_helper_rx.try_recv() {
             polkit::handle_polkit_helper_event(
@@ -1194,152 +1055,121 @@ async fn run_dbus_loop(
         let event = future::or(
             async { LoopEvent::Cmd(cmd_rx.recv().await) },
             future::or(
+                async { LoopEvent::PolkitHelper(polkit_helper_rx.recv().await) },
                 future::or(
-                    async { LoopEvent::SniReg(recv_opt(&sni_reg_rx).await) },
+                    async { LoopEvent::Upower(next_opt(&mut upower_stream).await) },
                     future::or(
-                        async { LoopEvent::SniSignal(next_opt(&mut sni_signal_stream).await) },
-                        async {
-                            LoopEvent::DbusMenuSignal(next_opt(&mut dbusmenu_signal_stream).await)
-                        },
-                    ),
-                ),
-                future::or(
-                    async { LoopEvent::PolkitHelper(polkit_helper_rx.recv().await) },
-                    future::or(
-                        async { LoopEvent::Upower(next_opt(&mut upower_stream).await) },
+                        async { LoopEvent::UpowerRoot(next_opt(&mut upower_root_stream).await) },
                         future::or(
-                            async {
-                                LoopEvent::UpowerRoot(next_opt(&mut upower_root_stream).await)
-                            },
+                            async { LoopEvent::Network(next_opt(&mut nm_stream).await) },
                             future::or(
-                                async {
-                                    LoopEvent::NameOwner(next_opt(&mut name_owner_stream).await)
-                                },
+                                future::or(
+                                    future::or(
+                                        async {
+                                            LoopEvent::WifiDevice(
+                                                next_opt(&mut wifi_dev_stream).await,
+                                            )
+                                        },
+                                        async {
+                                            LoopEvent::WifiStateChanged(
+                                                next_opt(&mut wifi_state_stream).await,
+                                            )
+                                        },
+                                    ),
+                                    future::or(
+                                        async {
+                                            LoopEvent::NmVpnStateChanged(
+                                                next_opt(&mut nm_vpn_stream).await,
+                                            )
+                                        },
+                                        future::or(
+                                            async {
+                                                LoopEvent::NmActiveConnStateChanged(
+                                                    next_opt(&mut nm_ac_stream).await,
+                                                )
+                                            },
+                                            async {
+                                                LoopEvent::WiredDevice(
+                                                    next_opt(&mut wired_dev_stream).await,
+                                                )
+                                            },
+                                        ),
+                                    ),
+                                ),
                                 future::or(
                                     async {
-                                        LoopEvent::Network(next_opt(&mut nm_stream).await)
+                                        LoopEvent::BtAdded(next_opt(&mut bt_added_stream).await)
                                     },
                                     future::or(
+                                        async {
+                                            LoopEvent::BtRemoved(
+                                                next_opt(&mut bt_removed_stream).await,
+                                            )
+                                        },
                                         future::or(
-                                                future::or(
-                                                    async {
-                                                        LoopEvent::WifiDevice(
-                                                            next_opt(&mut wifi_dev_stream).await,
-                                                        )
-                                                    },
-                                                    async {
-                                                        LoopEvent::WifiStateChanged(
-                                                            next_opt(&mut wifi_state_stream).await,
-                                                        )
-                                                    },
-                                                ),
-                                                future::or(
-                                                    async {
-                                                        LoopEvent::NmVpnStateChanged(
-                                                            next_opt(&mut nm_vpn_stream).await,
-                                                        )
-                                                    },
-                                                    future::or(
-                                                        async {
-                                                            LoopEvent::NmActiveConnStateChanged(
-                                                                next_opt(&mut nm_ac_stream).await,
-                                                            )
-                                                        },
-                                                        async {
-                                                            LoopEvent::WiredDevice(
-                                                                next_opt(&mut wired_dev_stream)
-                                                                    .await,
-                                                            )
-                                                        },
-                                                    ),
-                                                ),
-                                            ),
+                                            async {
+                                                LoopEvent::BtProps(
+                                                    next_opt(&mut bt_props_stream).await,
+                                                )
+                                            },
                                             future::or(
-                                                async {
-                                                    LoopEvent::BtAdded(
-                                                        next_opt(&mut bt_added_stream).await,
-                                                    )
-                                                },
                                                 future::or(
                                                     async {
-                                                        LoopEvent::BtRemoved(
-                                                            next_opt(&mut bt_removed_stream).await,
+                                                        LoopEvent::SystemNameOwner(
+                                                            next_opt(&mut sys_name_owner_stream)
+                                                                .await,
+                                                        )
+                                                    },
+                                                    async {
+                                                        LoopEvent::BtCoalesceTick(
+                                                            bt_coalesce_rx.recv().await,
+                                                        )
+                                                    },
+                                                ),
+                                                future::or(
+                                                    async {
+                                                        LoopEvent::UpowerDevices(
+                                                            next_opt(&mut upower_devices_stream)
+                                                                .await,
                                                         )
                                                     },
                                                     future::or(
                                                         async {
-                                                            LoopEvent::BtProps(
-                                                                next_opt(&mut bt_props_stream)
-                                                                    .await,
+                                                            LoopEvent::PowerProfiles(
+                                                                next_opt(&mut ppd_stream).await,
                                                             )
                                                         },
                                                         future::or(
                                                             future::or(
                                                                 async {
-                                                                    LoopEvent::SystemNameOwner(
-                                                                        next_opt(
-                                                                            &mut sys_name_owner_stream,
-                                                                        )
-                                                                        .await,
-                                                                    )
-                                                                },
-                                                                async {
-                                                                    LoopEvent::BtCoalesceTick(
-                                                                        bt_coalesce_rx.recv().await,
-                                                                    )
-                                                                },
-                                                            ),
-                                                            future::or(
-                                                                async {
-                                                                    LoopEvent::UpowerDevices(
-                                                                        next_opt(
-                                                                            &mut upower_devices_stream,
-                                                                        )
-                                                                        .await,
-                                                                    )
-                                                                },
-                                                            future::or(
-                                                                async {
-                                                                    LoopEvent::PowerProfiles(
-                                                                        next_opt(&mut ppd_stream)
+                                                                    LoopEvent::Fwupd(
+                                                                        next_opt(&mut fwupd_stream)
                                                                             .await,
                                                                     )
                                                                 },
-                                                                future::or(
-                                                                    future::or(
-                                                                        async {
-                                                                            LoopEvent::Fwupd(
-                                                                                next_opt(&mut fwupd_stream)
-                                                                                    .await,
-                                                                            )
-                                                                        },
-                                                                        async {
-                                                                            LoopEvent::Storage(
-                                                                                recv_opt(&storage_rx)
-                                                                                    .await,
-                                                                            )
-                                                                        },
-                                                                    ),
-                                                                    future::or(
-                                                                        async {
-                                                                            LoopEvent::FprintEnroll(
-                                                                                fprint_actor
-                                                                                    .next_enroll_signal()
-                                                                                    .await,
-                                                                            )
-                                                                        },
-                                                                        async {
-                                                                            LoopEvent::PermissionChanged(
-                                                                                next_opt(
-                                                                                    &mut permission_stream,
-                                                                                )
-                                                                                .await,
-                                                                            )
-                                                                        },
-                                                                    ),
-                                                                ),
+                                                                async {
+                                                                    LoopEvent::Storage(
+                                                                        recv_opt(&storage_rx).await,
+                                                                    )
+                                                                },
                                                             ),
-                                                        ),
+                                                            future::or(
+                                                                async {
+                                                                    LoopEvent::FprintEnroll(
+                                                                        fprint_actor
+                                                                            .next_enroll_signal()
+                                                                            .await,
+                                                                    )
+                                                                },
+                                                                async {
+                                                                    LoopEvent::PermissionChanged(
+                                                                        next_opt(
+                                                                            &mut permission_stream,
+                                                                        )
+                                                                        .await,
+                                                                    )
+                                                                },
+                                                            ),
                                                         ),
                                                     ),
                                                 ),
@@ -1351,92 +1181,12 @@ async fn run_dbus_loop(
                         ),
                     ),
                 ),
+            ),
         )
         .await;
 
         match event {
             LoopEvent::Cmd(Ok(RuntimeCommand::Shutdown)) | LoopEvent::Cmd(Err(_)) => break 'main,
-            LoopEvent::Cmd(Ok(RuntimeCommand::Tray(tray_cmd))) => {
-                if !daemon {
-                    log::debug!("ignoring tray command in settings-client mode");
-                } else {
-                    tray::handle_tray_command(
-                        session_conn.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                        tray_cmd,
-                    )
-                    .await;
-                }
-            }
-            LoopEvent::SniReg(Some((sender, service))) => {
-                if let Some(conn) = session_conn.as_ref() {
-                    tray::handle_sni_registration(
-                        conn,
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                        &mut tray_owner_senders,
-                        sender,
-                        service,
-                    )
-                    .await;
-                }
-            }
-            LoopEvent::SniReg(None) => {
-                sni_reg_rx = None;
-            }
-            LoopEvent::SniSignal(None) => {
-                sni_signal_stream = None;
-            }
-            LoopEvent::SniSignal(Some(msg_res)) => {
-                let dirty = drain_signal_targets(
-                    msg_res,
-                    &mut sni_signal_stream,
-                    64,
-                    tray::is_relevant_sni_signal,
-                    "sni",
-                )
-                .await;
-                if let Some(conn) = session_conn.as_ref() {
-                    for (sender, object_path) in dirty {
-                        tray::refresh_sni_item_from_signal(
-                            conn,
-                            &snapshot,
-                            wakeup_write_fd.as_deref(),
-                            &tray_owner_senders,
-                            &sender,
-                            &object_path,
-                        )
-                        .await;
-                    }
-                }
-            }
-            LoopEvent::DbusMenuSignal(None) => {
-                dbusmenu_signal_stream = None;
-            }
-            LoopEvent::DbusMenuSignal(Some(msg_res)) => {
-                let dirty = drain_signal_targets(
-                    msg_res,
-                    &mut dbusmenu_signal_stream,
-                    32,
-                    tray::is_relevant_dbusmenu_signal,
-                    "dbusmenu",
-                )
-                .await;
-                if let Some(conn) = session_conn.as_ref() {
-                    for (sender, object_path) in dirty {
-                        tray::handle_dbusmenu_signal(
-                            conn,
-                            &snapshot,
-                            wakeup_write_fd.as_deref(),
-                            &tray_owner_senders,
-                            &sender,
-                            &object_path,
-                        )
-                        .await;
-                    }
-                }
-            }
             LoopEvent::Cmd(Ok(RuntimeCommand::Polkit(mut polkit_cmd))) => {
                 if !daemon {
                     log::debug!("ignoring polkit command in settings-client mode");
@@ -1653,23 +1403,6 @@ async fn run_dbus_loop(
                                 args.changed_properties.iter().map(|(k, v)| (*k, v)),
                             )
                         });
-                    }
-                }
-            }
-            LoopEvent::NameOwner(None) => {
-                name_owner_stream = None;
-            }
-            LoopEvent::NameOwner(Some(signal)) => {
-                if let (Some(conn), Ok(args)) = (session_conn.as_ref(), signal.args()) {
-                    if args.new_owner().is_none() {
-                        tray::remove_vanished_tray_items(
-                            conn,
-                            &snapshot,
-                            wakeup_write_fd.as_deref(),
-                            &mut tray_owner_senders,
-                            args.name().as_str(),
-                        )
-                        .await;
                     }
                 }
             }

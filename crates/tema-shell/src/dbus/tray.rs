@@ -1,19 +1,28 @@
 use std::{
-    collections::HashMap,
-    os::fd::OwnedFd,
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
-    sync::{Arc, Mutex},
-};
-
-use zbus::{
-    fdo::{PropertiesProxy, RequestNameFlags},
-    names::InterfaceName,
-    object_server::SignalEmitter,
-    Connection, MatchRule, OwnedVariant, Variant,
 };
 
 use {
-    super::{extract_str, unwrap_variant, update_snapshot, DbusSnapshot},
+    tema_dbus::{
+        bus::{self, NameOwnerChanged},
+        connection::{CallResult, DbusAction, DbusConnectionId},
+        server::{
+            CallContext, CallOutcome, InterfaceHandler, ObjectServer, PropertyError, SignalEmitter,
+            ERR_INVALID_ARGS,
+        },
+        wire::{Message, Value},
+    },
+    tema_runner::{Dispatcher, Redispatcher},
+};
+
+use {
+    super::{
+        session_worker::{
+            SessionState, SessionWorkerAction, SessionWorkerModel, DBUS_CALL_TIMEOUT,
+        },
+        update_snapshot,
+    },
     crate::{
         icons,
         tray::{
@@ -22,99 +31,772 @@ use {
     },
 };
 
-const SNW_BUS_NAME: &str = "org.kde.StatusNotifierWatcher";
+pub(super) const SNW_BUS_NAME: &str = "org.kde.StatusNotifierWatcher";
 const SNW_PATH: &str = "/StatusNotifierWatcher";
-const SNI_IFACE: &str = "org.kde.StatusNotifierItem";
-const SNI_IFACE_NAME: InterfaceName<'static> = InterfaceName::from_static_str_unchecked(SNI_IFACE);
-const DBUSMENU_IFACE: &str = "com.canonical.dbusmenu";
+pub(super) const SNI_IFACE: &str = "org.kde.StatusNotifierItem";
+pub(super) const DBUSMENU_IFACE: &str = "com.canonical.dbusmenu";
+const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 
-struct StatusNotifierWatcher {
-    snapshot: Arc<Mutex<DbusSnapshot>>,
-    reg_tx: async_channel::Sender<(String, String)>,
-}
+const SNW_INTROSPECTION_XML: &str = "\
+    <method name=\"RegisterStatusNotifierItem\">\n\
+      <arg type=\"s\" name=\"service\" direction=\"in\"/>\n\
+    </method>\n\
+    <method name=\"RegisterStatusNotifierHost\">\n\
+      <arg type=\"s\" name=\"service\" direction=\"in\"/>\n\
+    </method>\n\
+    <property name=\"RegisteredStatusNotifierItems\" type=\"as\" access=\"read\"/>\n\
+    <property name=\"IsStatusNotifierHostRegistered\" type=\"b\" access=\"read\"/>\n\
+    <property name=\"ProtocolVersion\" type=\"i\" access=\"read\"/>\n\
+    <signal name=\"StatusNotifierItemRegistered\">\n\
+      <arg type=\"s\" name=\"service\"/>\n\
+    </signal>\n\
+    <signal name=\"StatusNotifierItemUnregistered\">\n\
+      <arg type=\"s\" name=\"service\"/>\n\
+    </signal>\n\
+    <signal name=\"StatusNotifierHostRegistered\"/>";
 
-#[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
-impl StatusNotifierWatcher {
-    async fn register_status_notifier_item(
-        &self,
-        #[zbus(header)] header: zbus::message::Header<'_>,
+#[derive(Debug)]
+pub(super) enum TrayAction {
+    RegisterItem {
+        sender: String,
         service: String,
-    ) {
-        let sender = header.sender().map(|s| s.to_string()).unwrap_or_default();
-        let _ = self.reg_tx.try_send((sender, service));
-    }
-
-    async fn register_status_notifier_host(
-        &self,
-        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-        _service: String,
-    ) {
-        let _ = Self::status_notifier_host_registered(&emitter).await;
-    }
-
-    #[zbus(property)]
-    async fn registered_status_notifier_items(&self) -> Vec<String> {
-        self.snapshot
-            .lock()
-            .map(|s| s.tray.items.iter().map(|i| i.service.clone()).collect())
-            .unwrap_or_default()
-    }
-
-    #[zbus(property)]
-    async fn is_status_notifier_host_registered(&self) -> bool {
-        true
-    }
-
-    #[zbus(property)]
-    async fn protocol_version(&self) -> i32 {
-        0
-    }
-
-    #[zbus(signal)]
-    async fn status_notifier_item_registered(
-        emitter: &SignalEmitter<'_>,
-        service: &str,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    async fn status_notifier_item_unregistered(
-        emitter: &SignalEmitter<'_>,
-        service: &str,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    async fn status_notifier_host_registered(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+    },
+    SniPropsReply {
+        bus_name: String,
+        object_path: String,
+        owner_sender: Option<String>,
+        emit_registered: bool,
+        result: CallResult,
+    },
+    OpenMenuAboutToShowReply {
+        gen: u64,
+        bus_name: String,
+        menu_path: String,
+        result: CallResult,
+    },
+    OpenMenuLayoutReply {
+        gen: u64,
+        bus_name: String,
+        menu_path: String,
+        require_existing: bool,
+        result: CallResult,
+    },
+    PrepareSubmenuAboutToShowReply {
+        gen: u64,
+        bus_name: String,
+        menu_path: String,
+        submenu_id: i32,
+        result: CallResult,
+    },
+    ControlReply {
+        op: &'static str,
+        result: CallResult,
+    },
 }
 
-pub(super) async fn setup_status_notifier_watcher(
-    conn: &Connection,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-) -> async_channel::Receiver<(String, String)> {
-    let (reg_tx, reg_rx) = async_channel::unbounded();
-    let watcher = StatusNotifierWatcher { snapshot: Arc::clone(snapshot), reg_tx };
+struct StatusNotifierWatcherHandler;
 
-    match conn.object_server().at(SNW_PATH, watcher).await {
-        Ok(None) => {}
-        Ok(Some(_)) => {
-            log::warn!("object already exported at {SNW_PATH}");
-        }
-        Err(err) => {
-            log::warn!("failed to export {SNW_PATH}: {err}");
-            return reg_rx;
+impl InterfaceHandler<SessionState> for StatusNotifierWatcherHandler {
+    fn introspection_xml(&self) -> Option<&str> {
+        Some(SNW_INTROSPECTION_XML)
+    }
+
+    fn call(
+        &mut self,
+        _state: &mut SessionState,
+        ctx: &mut CallContext<'_, SessionState>,
+        member: &str,
+        args: Vec<Value>,
+        _fds: Vec<std::os::fd::OwnedFd>,
+    ) -> CallOutcome {
+        match member {
+            "RegisterStatusNotifierItem" => {
+                let Ok([Value::String(service)]) = <[Value; 1]>::try_from(args) else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_owned(),
+                        message: "RegisterStatusNotifierItem expects (string service)".to_owned(),
+                    };
+                };
+                let sender = ctx.sender().unwrap_or_default().to_string();
+                ctx.dispatcher()
+                    .dispatch(SessionWorkerAction::Tray(TrayAction::RegisterItem {
+                        sender,
+                        service,
+                    }));
+                CallOutcome::Reply(Vec::new())
+            }
+            "RegisterStatusNotifierHost" => {
+                let Ok([Value::String(_)]) = <[Value; 1]>::try_from(args) else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.to_owned(),
+                        message: "RegisterStatusNotifierHost expects (string service)".to_owned(),
+                    };
+                };
+                ctx.signal_emitter().emit(
+                    ctx.dispatcher(),
+                    SNW_PATH,
+                    SNW_BUS_NAME,
+                    "StatusNotifierHostRegistered",
+                    Vec::new(),
+                );
+                CallOutcome::Reply(Vec::new())
+            }
+            _ => CallOutcome::UnknownMethod,
         }
     }
 
-    if let Err(err) = conn
-        .request_name_with_flags(
-            SNW_BUS_NAME,
-            RequestNameFlags::ALLOW_REPLACEMENT | RequestNameFlags::DO_NOT_QUEUE,
-        )
-        .await
-    {
-        log::warn!("failed to acquire {SNW_BUS_NAME}: {err}");
+    fn get_property(&self, state: &SessionState, name: &str) -> Result<Value, PropertyError> {
+        match name {
+            "RegisteredStatusNotifierItems" => {
+                let items = state
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .tray
+                    .items
+                    .iter()
+                    .map(|i| i.service.clone())
+                    .collect();
+                Ok(Value::string_array(items))
+            }
+            "IsStatusNotifierHostRegistered" => Ok(Value::Boolean(true)),
+            "ProtocolVersion" => Ok(Value::Int32(0)),
+            _ => Err(PropertyError::UnknownProperty),
+        }
     }
 
-    reg_rx
+    fn get_all_properties(&self, state: &SessionState) -> BTreeMap<String, Value> {
+        let items = state
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .tray
+            .items
+            .iter()
+            .map(|i| i.service.clone())
+            .collect();
+        BTreeMap::from([
+            ("RegisteredStatusNotifierItems".to_owned(), Value::string_array(items)),
+            ("IsStatusNotifierHostRegistered".to_owned(), Value::Boolean(true)),
+            ("ProtocolVersion".to_owned(), Value::Int32(0)),
+        ])
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TrayManager {
+    owner_senders: HashMap<(String, String), String>,
+    in_flight_sni_refresh: HashSet<(String, String)>,
+    dirty_sni_refresh: HashSet<(String, String)>,
+    menu_gen: u64,
+}
+
+impl TrayManager {
+    pub(super) fn setup(
+        &mut self,
+        server: &mut ObjectServer<SessionState>,
+        conn_id: DbusConnectionId<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) {
+        server.at(SNW_PATH, SNW_BUS_NAME, StatusNotifierWatcherHandler);
+        dispatcher.dispatch_to(
+            conn_id,
+            DbusAction::Call {
+                msg: bus::request_name(
+                    SNW_BUS_NAME,
+                    bus::NAME_FLAG_ALLOW_REPLACEMENT | bus::NAME_FLAG_DO_NOT_QUEUE,
+                ),
+                fds: Vec::new(),
+                timeout: DBUS_CALL_TIMEOUT,
+                dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
+                    SessionWorkerAction::RequestNameReply { name: SNW_BUS_NAME, result }
+                }),
+            },
+        );
+        for rule in [
+            format!("type='signal',interface='{SNI_IFACE}'"),
+            format!("type='signal',interface='{DBUSMENU_IFACE}'"),
+        ] {
+            dispatcher.dispatch_to(
+                conn_id,
+                DbusAction::Call {
+                    msg: bus::add_match(&rule),
+                    fds: Vec::new(),
+                    timeout: DBUS_CALL_TIMEOUT,
+                    dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
+                        SessionWorkerAction::Tray(TrayAction::ControlReply {
+                            op: "AddMatch",
+                            result,
+                        })
+                    }),
+                },
+            );
+        }
+    }
+
+    pub(super) fn handle_command(
+        &mut self,
+        state: &SessionState,
+        conn_id: Option<DbusConnectionId<SessionState>>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        cmd: TrayCommand,
+    ) {
+        match cmd {
+            TrayCommand::CloseMenu => {
+                self.menu_gen = self.menu_gen.wrapping_add(1);
+                update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                    snap.tray.open_menu.take().is_some()
+                });
+            }
+            TrayCommand::ClickMenuItem { bus_name, menu_path, id } => {
+                if let Some(cid) = conn_id {
+                    let msg = Message::method_call(bus_name, menu_path, DBUSMENU_IFACE, "Event")
+                        .arg(Value::Int32(id))
+                        .arg(Value::String("clicked".to_string()))
+                        .arg(Value::Variant(Box::new(Value::String(String::new()))))
+                        .arg(Value::Uint32(0));
+                    dispatcher.dispatch_to(
+                        cid,
+                        DbusAction::Call {
+                            msg,
+                            fds: Vec::new(),
+                            timeout: DBUS_CALL_TIMEOUT,
+                            dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
+                                SessionWorkerAction::Tray(TrayAction::ControlReply {
+                                    op: "Event",
+                                    result,
+                                })
+                            }),
+                        },
+                    );
+                }
+                self.menu_gen = self.menu_gen.wrapping_add(1);
+                update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                    snap.tray.open_menu.take().is_some()
+                });
+            }
+            TrayCommand::Activate { bus_name, object_path, x, y } => {
+                let Some(cid) = conn_id else {
+                    return;
+                };
+                let msg = Message::method_call(bus_name, object_path, SNI_IFACE, "Activate")
+                    .arg(Value::Int32(x))
+                    .arg(Value::Int32(y));
+                dispatcher.dispatch_to(
+                    cid,
+                    DbusAction::Call {
+                        msg,
+                        fds: Vec::new(),
+                        timeout: DBUS_CALL_TIMEOUT,
+                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
+                            SessionWorkerAction::Tray(TrayAction::ControlReply {
+                                op: "Activate",
+                                result,
+                            })
+                        }),
+                    },
+                );
+            }
+            TrayCommand::OpenMenu { bus_name, menu_path } => {
+                let Some(cid) = conn_id else {
+                    return;
+                };
+                self.menu_gen = self.menu_gen.wrapping_add(1);
+                let gen = self.menu_gen;
+                let msg = Message::method_call(
+                    bus_name.clone(),
+                    menu_path.clone(),
+                    DBUSMENU_IFACE,
+                    "AboutToShow",
+                )
+                .arg(Value::Int32(0));
+                dispatcher.dispatch_to(
+                    cid,
+                    DbusAction::Call {
+                        msg,
+                        fds: Vec::new(),
+                        timeout: DBUS_CALL_TIMEOUT,
+                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
+                            SessionWorkerAction::Tray(TrayAction::OpenMenuAboutToShowReply {
+                                gen,
+                                bus_name: bus_name.clone(),
+                                menu_path: menu_path.clone(),
+                                result,
+                            })
+                        }),
+                    },
+                );
+            }
+            TrayCommand::PrepareSubmenu { bus_name, menu_path, id } => {
+                let Some(cid) = conn_id else {
+                    return;
+                };
+                let gen = self.menu_gen;
+                let msg = Message::method_call(
+                    bus_name.clone(),
+                    menu_path.clone(),
+                    DBUSMENU_IFACE,
+                    "AboutToShow",
+                )
+                .arg(Value::Int32(id));
+                dispatcher.dispatch_to(
+                    cid,
+                    DbusAction::Call {
+                        msg,
+                        fds: Vec::new(),
+                        timeout: DBUS_CALL_TIMEOUT,
+                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
+                            SessionWorkerAction::Tray(TrayAction::PrepareSubmenuAboutToShowReply {
+                                gen,
+                                bus_name: bus_name.clone(),
+                                menu_path: menu_path.clone(),
+                                submenu_id: id,
+                                result,
+                            })
+                        }),
+                    },
+                );
+            }
+        }
+    }
+
+    pub(super) fn handle_action(
+        &mut self,
+        state: &SessionState,
+        conn_id: DbusConnectionId<SessionState>,
+        emitter: SignalEmitter<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        action: TrayAction,
+    ) {
+        match action {
+            TrayAction::RegisterItem { sender, service } => {
+                let (bus_name, object_path) = parse_sni_service(&service, &sender);
+                if bus_name.is_empty() {
+                    return;
+                }
+                let owner_sender = (!sender.is_empty()).then_some(sender);
+                self.in_flight_sni_refresh
+                    .insert((bus_name.clone(), object_path.clone()));
+                dispatch_get_sni_props(
+                    conn_id,
+                    dispatcher,
+                    bus_name,
+                    object_path,
+                    owner_sender,
+                    true,
+                );
+            }
+            TrayAction::SniPropsReply {
+                bus_name,
+                object_path,
+                owner_sender,
+                emit_registered,
+                result,
+            } => {
+                let key = (bus_name.clone(), object_path.clone());
+                self.in_flight_sni_refresh.remove(&key);
+
+                let reply = match result {
+                    Ok(r) => r,
+                    Err(err) => {
+                        log::debug!("sni GetAll failed for {bus_name}{object_path}: {err}");
+                        self.dirty_sni_refresh.remove(&key);
+                        return;
+                    }
+                };
+                let Some(props) = (match reply.msg.body.as_slice() {
+                    [val] => decode_props_map(val),
+                    _ => None,
+                }) else {
+                    log::debug!("sni GetAll decode failed for {bus_name}{object_path}");
+                    self.dirty_sni_refresh.remove(&key);
+                    return;
+                };
+
+                let item = parse_sni_item_from_props(&bus_name, &object_path, &props);
+                let service_id = item.service.clone();
+                let mut still_registered = false;
+
+                if emit_registered {
+                    if let Some(sender) = owner_sender.filter(|s| !s.is_empty()) {
+                        self.owner_senders.insert(key.clone(), sender);
+                    }
+                    update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                        if let Some(existing) = snap
+                            .tray
+                            .items
+                            .iter_mut()
+                            .find(|i| i.bus_name == bus_name && i.object_path == object_path)
+                        {
+                            if *existing != item {
+                                *existing = item;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            snap.tray.items.push(item);
+                            true
+                        }
+                    });
+                    still_registered = true;
+                    emitter.emit(
+                        dispatcher,
+                        SNW_PATH,
+                        SNW_BUS_NAME,
+                        "StatusNotifierItemRegistered",
+                        vec![Value::String(service_id)],
+                    );
+                } else {
+                    update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                        if let Some(existing) = snap
+                            .tray
+                            .items
+                            .iter_mut()
+                            .find(|i| i.bus_name == bus_name && i.object_path == object_path)
+                        {
+                            still_registered = true;
+                            if *existing != item {
+                                *existing = item;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    });
+                }
+
+                if self.dirty_sni_refresh.remove(&key) && still_registered {
+                    self.in_flight_sni_refresh.insert(key);
+                    dispatch_get_sni_props(conn_id, dispatcher, bus_name, object_path, None, false);
+                }
+            }
+            TrayAction::OpenMenuAboutToShowReply { gen, bus_name, menu_path, result } => {
+                if let Err(err) = result {
+                    log::debug!("dbusmenu AboutToShow on {bus_name}{menu_path} failed: {err}");
+                }
+                if gen != self.menu_gen {
+                    return;
+                }
+                dispatch_get_layout(conn_id, dispatcher, gen, bus_name, menu_path, false);
+            }
+            TrayAction::OpenMenuLayoutReply {
+                gen,
+                bus_name,
+                menu_path,
+                require_existing,
+                result,
+            } => {
+                if gen != self.menu_gen {
+                    return;
+                }
+                let reply = match result {
+                    Ok(r) => r,
+                    Err(err) => {
+                        log::debug!("dbusmenu GetLayout on {bus_name}{menu_path} failed: {err}");
+                        return;
+                    }
+                };
+                let Some((revision, root_id, root_props, root_children)) =
+                    decode_dbusmenu_layout(&reply.msg.body)
+                else {
+                    log::debug!("dbusmenu GetLayout deserialize failed for {bus_name}{menu_path}");
+                    return;
+                };
+                let root = parse_dbusmenu_node(root_id, &root_props, &root_children);
+                let menu = OpenTrayMenu {
+                    bus_name: bus_name.clone(),
+                    menu_path: menu_path.clone(),
+                    revision,
+                    items: root.children,
+                };
+                update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                    if require_existing {
+                        if let Some(current) = snap.tray.open_menu.as_ref() {
+                            if current.bus_name == bus_name
+                                && current.menu_path == menu_path
+                                && *current != menu
+                            {
+                                snap.tray.open_menu = Some(menu);
+                                return true;
+                            }
+                        }
+                        false
+                    } else if snap.tray.open_menu.as_ref() != Some(&menu) {
+                        snap.tray.open_menu = Some(menu);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            TrayAction::PrepareSubmenuAboutToShowReply {
+                gen,
+                bus_name,
+                menu_path,
+                submenu_id,
+                result,
+            } => {
+                if gen != self.menu_gen {
+                    return;
+                }
+                let need_update = match result {
+                    Ok(reply) => match reply.msg.body.as_slice() {
+                        [Value::Boolean(b)] => *b,
+                        _ => true,
+                    },
+                    Err(err) => {
+                        log::debug!(
+                            "dbusmenu AboutToShow on {bus_name}{menu_path} id={submenu_id} failed: {err}"
+                        );
+                        false
+                    }
+                };
+                let needs_children =
+                    {
+                        let guard = state
+                            .snapshot
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let Some(open) = guard.tray.open_menu.as_ref().filter(|open| {
+                            open.bus_name == bus_name && open.menu_path == menu_path
+                        }) else {
+                            return;
+                        };
+                        menu_item_needs_children(&open.items, submenu_id)
+                    };
+                if !need_update && !needs_children {
+                    return;
+                }
+                dispatch_get_layout(conn_id, dispatcher, gen, bus_name, menu_path, true);
+            }
+            TrayAction::ControlReply { op, result } => {
+                if let Err(err) = result {
+                    log::debug!("tray {op} failed: {err}");
+                }
+            }
+        }
+    }
+
+    pub(super) fn handle_name_owner_changed(
+        &mut self,
+        state: &SessionState,
+        emitter: SignalEmitter<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        noc: &NameOwnerChanged,
+    ) {
+        if !noc.new_owner.is_empty() {
+            return;
+        }
+        let vanished_name = noc.name.as_str();
+        let mut removed_services = Vec::new();
+        let mut menu_closed = false;
+
+        update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+            let mut changed = false;
+            snap.tray.items.retain(|item| {
+                let matches_bus = item.bus_name == vanished_name;
+                let matches_sender = self
+                    .owner_senders
+                    .get(&(item.bus_name.clone(), item.object_path.clone()))
+                    .is_some_and(|s| s == vanished_name);
+                if matches_bus || matches_sender {
+                    removed_services.push(item.service.clone());
+                    changed = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if snap
+                .tray
+                .open_menu
+                .as_ref()
+                .is_some_and(|m| m.bus_name == vanished_name)
+            {
+                snap.tray.open_menu = None;
+                menu_closed = true;
+                changed = true;
+            }
+            changed
+        });
+
+        if menu_closed {
+            self.menu_gen = self.menu_gen.wrapping_add(1);
+        }
+
+        self.dirty_sni_refresh.retain(|(bus, path)| {
+            bus != vanished_name
+                && !self
+                    .owner_senders
+                    .get(&(bus.clone(), path.clone()))
+                    .is_some_and(|s| s == vanished_name)
+        });
+        self.owner_senders
+            .retain(|(bus, _), sender| bus != vanished_name && sender != vanished_name);
+
+        for service_id in removed_services {
+            emitter.emit(
+                dispatcher,
+                SNW_PATH,
+                SNW_BUS_NAME,
+                "StatusNotifierItemUnregistered",
+                vec![Value::String(service_id)],
+            );
+        }
+    }
+
+    pub(super) fn handle_sni_signal(
+        &mut self,
+        state: &SessionState,
+        conn_id: DbusConnectionId<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        msg: &Message,
+    ) {
+        if msg.interface.as_deref() != Some(SNI_IFACE) {
+            return;
+        }
+        let (Some(member), Some(sender), Some(object_path)) =
+            (msg.member.as_deref(), msg.sender.as_deref(), msg.path.as_deref())
+        else {
+            return;
+        };
+        if !is_relevant_sni_signal(member) {
+            return;
+        }
+        let target = {
+            let guard = state
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            resolve_registered_sni_target(
+                &guard.tray.items,
+                &self.owner_senders,
+                sender,
+                object_path,
+            )
+        };
+        let Some((bus_name, obj_path)) = target else {
+            return;
+        };
+        let key = (bus_name.clone(), obj_path.clone());
+        if self.in_flight_sni_refresh.contains(&key) {
+            self.dirty_sni_refresh.insert(key);
+            return;
+        }
+        self.in_flight_sni_refresh.insert(key);
+        dispatch_get_sni_props(conn_id, dispatcher, bus_name, obj_path, None, false);
+    }
+
+    pub(super) fn handle_dbusmenu_signal(
+        &mut self,
+        state: &SessionState,
+        conn_id: DbusConnectionId<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        msg: &Message,
+    ) {
+        if msg.interface.as_deref() != Some(DBUSMENU_IFACE) {
+            return;
+        }
+        let (Some(member), Some(sender), Some(object_path)) =
+            (msg.member.as_deref(), msg.sender.as_deref(), msg.path.as_deref())
+        else {
+            return;
+        };
+        if !is_relevant_dbusmenu_signal(member) {
+            return;
+        }
+        let target = {
+            let guard = state
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.tray.open_menu.as_ref().and_then(|menu| {
+                let matches_path = menu.menu_path == object_path;
+                let matches_sender = menu.bus_name == sender
+                    || guard.tray.items.iter().any(|item| {
+                        item.bus_name == menu.bus_name
+                            && self
+                                .owner_senders
+                                .get(&(item.bus_name.clone(), item.object_path.clone()))
+                                .is_some_and(|s| s == sender)
+                    });
+                if matches_path && matches_sender {
+                    Some((menu.bus_name.clone(), menu.menu_path.clone()))
+                } else {
+                    None
+                }
+            })
+        };
+        let Some((menu_bus_name, menu_path)) = target else {
+            return;
+        };
+        dispatch_get_layout(conn_id, dispatcher, self.menu_gen, menu_bus_name, menu_path, true);
+    }
+}
+
+fn dispatch_get_sni_props(
+    conn_id: DbusConnectionId<SessionState>,
+    dispatcher: &mut Dispatcher<SessionState>,
+    bus_name: String,
+    object_path: String,
+    owner_sender: Option<String>,
+    emit_registered: bool,
+) {
+    let msg =
+        Message::method_call(bus_name.clone(), object_path.clone(), PROPERTIES_IFACE, "GetAll")
+            .arg(SNI_IFACE);
+    dispatcher.dispatch_to(
+        conn_id,
+        DbusAction::Call {
+            msg,
+            fds: Vec::new(),
+            timeout: DBUS_CALL_TIMEOUT,
+            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
+                SessionWorkerAction::Tray(TrayAction::SniPropsReply {
+                    bus_name: bus_name.clone(),
+                    object_path: object_path.clone(),
+                    owner_sender: owner_sender.clone(),
+                    emit_registered,
+                    result,
+                })
+            }),
+        },
+    );
+}
+
+fn dispatch_get_layout(
+    conn_id: DbusConnectionId<SessionState>,
+    dispatcher: &mut Dispatcher<SessionState>,
+    gen: u64,
+    bus_name: String,
+    menu_path: String,
+    require_existing: bool,
+) {
+    let msg =
+        Message::method_call(bus_name.clone(), menu_path.clone(), DBUSMENU_IFACE, "GetLayout")
+            .arg(Value::Int32(0))
+            .arg(Value::Int32(-1))
+            .arg(Value::string_array(Vec::new()));
+    dispatcher.dispatch_to(
+        conn_id,
+        DbusAction::Call {
+            msg,
+            fds: Vec::new(),
+            timeout: DBUS_CALL_TIMEOUT,
+            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
+                SessionWorkerAction::Tray(TrayAction::OpenMenuLayoutReply {
+                    gen,
+                    bus_name: bus_name.clone(),
+                    menu_path: menu_path.clone(),
+                    require_existing,
+                    result,
+                })
+            }),
+        },
+    );
 }
 
 pub(super) fn pick_best_icon_pixmap(
@@ -136,55 +818,133 @@ pub(super) fn pick_best_icon_pixmap(
     None
 }
 
-fn extract_tooltip_title(props: &HashMap<String, OwnedVariant>) -> Option<String> {
-    let Variant::Structure(structure) = unwrap_variant(props.get("ToolTip")?) else {
+fn unwrap_value(mut v: &Value) -> &Value {
+    while let Value::Variant(inner) = v {
+        v = inner.as_ref();
+    }
+    v
+}
+
+fn extract_str(v: &Value) -> Option<String> {
+    match unwrap_value(v) {
+        Value::String(s) => Some(s.clone()),
+        Value::ObjectPath(p) => Some(p.clone()),
+        _ => None,
+    }
+}
+
+fn decode_props_map(val: &Value) -> Option<HashMap<String, Value>> {
+    let Value::Array { elem_sig, items } = unwrap_value(val) else {
         return None;
     };
-    structure
-        .fields()
+    if elem_sig != "{sv}" {
+        return None;
+    }
+    let mut out = HashMap::with_capacity(items.len());
+    for item in items {
+        let Value::DictEntry(key, val) = item else {
+            return None;
+        };
+        let Value::String(k) = unwrap_value(key) else {
+            return None;
+        };
+        out.insert(k.clone(), unwrap_value(val).clone());
+    }
+    Some(out)
+}
+
+fn decode_dbusmenu_layout(
+    body: &[Value],
+) -> Option<(u32, i32, HashMap<String, Value>, Vec<Value>)> {
+    let [rev_val, layout_val] = body else {
+        return None;
+    };
+    let Value::Uint32(revision) = *unwrap_value(rev_val) else {
+        return None;
+    };
+    let Value::Struct(fields) = unwrap_value(layout_val) else {
+        return None;
+    };
+    let [id_val, props_val, children_val] = fields.as_slice() else {
+        return None;
+    };
+    let Value::Int32(root_id) = *unwrap_value(id_val) else {
+        return None;
+    };
+    let root_props = decode_props_map(props_val)?;
+    let Value::Array { items: root_children, .. } = unwrap_value(children_val) else {
+        return None;
+    };
+    Some((revision, root_id, root_props, root_children.clone()))
+}
+
+fn extract_tooltip_title(props: &HashMap<String, Value>) -> Option<String> {
+    let Value::Struct(fields) = unwrap_value(props.get("ToolTip")?) else {
+        return None;
+    };
+    fields
         .get(2)
-        .and_then(|f| extract_str(f))
+        .and_then(extract_str)
         .filter(|s| !s.is_empty())
 }
 
 fn extract_icon_pixmap_entries(
-    props: &HashMap<String, OwnedVariant>,
+    props: &HashMap<String, Value>,
     key: &str,
 ) -> Vec<(i32, i32, Vec<u8>)> {
-    props
-        .get(key)
-        .and_then(|v| unwrap_variant(v).try_to_owned().ok())
-        .and_then(|ov| Vec::<(i32, i32, Vec<u8>)>::try_from(ov).ok())
-        .unwrap_or_default()
+    let Some(val) = props.get(key) else {
+        return Vec::new();
+    };
+    let Value::Array { items, .. } = unwrap_value(val) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|entry| {
+            let Value::Struct(fields) = unwrap_value(entry) else {
+                return None;
+            };
+            let [w_val, h_val, bytes_val] = fields.as_slice() else {
+                return None;
+            };
+            let (Value::Int32(w), Value::Int32(h), Value::Array { items: byte_items, .. }) =
+                (unwrap_value(w_val), unwrap_value(h_val), unwrap_value(bytes_val))
+            else {
+                return None;
+            };
+            let bytes: Option<Vec<u8>> = byte_items
+                .iter()
+                .map(|b| match unwrap_value(b) {
+                    Value::Byte(byte) => Some(*byte),
+                    _ => None,
+                })
+                .collect();
+            Some((*w, *h, bytes?))
+        })
+        .collect()
 }
 
 fn parse_sni_item_from_props(
     bus_name: &str,
     object_path: &str,
-    props: &HashMap<String, OwnedVariant>,
+    props: &HashMap<String, Value>,
 ) -> TrayItem {
-    let id = props
-        .get("Id")
-        .and_then(|v| extract_str(v))
-        .unwrap_or_default();
-    let title_prop = props
-        .get("Title")
-        .and_then(|v| extract_str(v))
-        .unwrap_or_default();
+    let id = props.get("Id").and_then(extract_str).unwrap_or_default();
+    let title_prop = props.get("Title").and_then(extract_str).unwrap_or_default();
     let title = extract_tooltip_title(props).unwrap_or(title_prop);
     let icon_name = props
         .get("IconName")
-        .and_then(|v| extract_str(v))
+        .and_then(extract_str)
         .unwrap_or_default();
     let icon_theme_path = props
         .get("IconThemePath")
-        .and_then(|v| extract_str(v))
+        .and_then(extract_str)
         .filter(|s| !s.is_empty());
     let menu_path = props
         .get("Menu")
-        .and_then(|v| extract_str(v))
+        .and_then(extract_str)
         .filter(|s| !s.is_empty());
-    let status = props.get("Status").and_then(|v| extract_str(v));
+    let status = props.get("Status").and_then(extract_str);
     let passive = status
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case("passive"));
@@ -196,7 +956,7 @@ fn parse_sni_item_from_props(
         pick_best_icon_pixmap(&extract_icon_pixmap_entries(props, pixmap_key)).or_else(|| {
             let name = props
                 .get(name_key)
-                .and_then(|v| extract_str(v))
+                .and_then(extract_str)
                 .unwrap_or_default();
             if name.is_empty() {
                 None
@@ -226,161 +986,6 @@ fn parse_sni_item_from_props(
         menu_path,
         passive,
     }
-}
-
-async fn fetch_sni_item(conn: &Connection, bus_name: &str, object_path: &str) -> Option<TrayItem> {
-    let proxy = match PropertiesProxy::builder(conn)
-        .destination(bus_name)
-        .path(object_path)
-        .build()
-        .await
-    {
-        Ok(p) => p,
-        Err(err) => {
-            log::debug!("sni properties proxy failed for {bus_name}{object_path}: {err}");
-            return None;
-        }
-    };
-
-    let props = match proxy.get_all(SNI_IFACE_NAME).await {
-        Ok(p) => p,
-        Err(err) => {
-            log::debug!("sni get_all failed for {bus_name}{object_path}: {err}");
-            return None;
-        }
-    };
-
-    Some(parse_sni_item_from_props(bus_name, object_path, &props))
-}
-
-pub(super) async fn handle_sni_registration(
-    conn: &Connection,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    owner_senders: &mut HashMap<(String, String), String>,
-    sender: String,
-    service: String,
-) {
-    let (bus_name, object_path) = parse_sni_service(&service, &sender);
-    if bus_name.is_empty() {
-        return;
-    }
-
-    let Some(item) = fetch_sni_item(conn, &bus_name, &object_path).await else {
-        return;
-    };
-
-    if !sender.is_empty() {
-        owner_senders.insert((bus_name.clone(), object_path.clone()), sender);
-    }
-
-    let service_id = item.service.clone();
-    update_snapshot(snapshot, wakeup_write_fd, |snap| {
-        if let Some(existing) = snap
-            .tray
-            .items
-            .iter_mut()
-            .find(|i| i.bus_name == bus_name && i.object_path == object_path)
-        {
-            if *existing != item {
-                *existing = item;
-                true
-            } else {
-                false
-            }
-        } else {
-            snap.tray.items.push(item);
-            true
-        }
-    });
-
-    if let Ok(iface) = conn
-        .object_server()
-        .interface::<_, StatusNotifierWatcher>(SNW_PATH)
-        .await
-    {
-        let _ = StatusNotifierWatcher::status_notifier_item_registered(
-            iface.signal_emitter(),
-            &service_id,
-        )
-        .await;
-    }
-}
-
-pub(super) async fn remove_vanished_tray_items(
-    conn: &Connection,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    owner_senders: &mut HashMap<(String, String), String>,
-    vanished_name: &str,
-) {
-    let mut removed_services = Vec::new();
-    update_snapshot(snapshot, wakeup_write_fd, |snap| {
-        let mut changed = false;
-        snap.tray.items.retain(|item| {
-            let matches_bus = item.bus_name == vanished_name;
-            let matches_sender = owner_senders
-                .get(&(item.bus_name.clone(), item.object_path.clone()))
-                .is_some_and(|s| s == vanished_name);
-            if matches_bus || matches_sender {
-                removed_services.push(item.service.clone());
-                changed = true;
-                false
-            } else {
-                true
-            }
-        });
-        if snap
-            .tray
-            .open_menu
-            .as_ref()
-            .is_some_and(|m| m.bus_name == vanished_name)
-        {
-            snap.tray.open_menu = None;
-            changed = true;
-        }
-        changed
-    });
-
-    owner_senders.retain(|(bus, _), sender| bus != vanished_name && sender != vanished_name);
-
-    if !removed_services.is_empty() {
-        if let Ok(iface) = conn
-            .object_server()
-            .interface::<_, StatusNotifierWatcher>(SNW_PATH)
-            .await
-        {
-            for service_id in &removed_services {
-                let _ = StatusNotifierWatcher::status_notifier_item_unregistered(
-                    iface.signal_emitter(),
-                    service_id,
-                )
-                .await;
-            }
-        }
-    }
-}
-
-pub(super) async fn setup_sni_signal_stream(conn: &Connection) -> Option<zbus::MessageStream> {
-    let rule = MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .interface(SNI_IFACE)
-        .build()
-        .ok()?;
-    zbus::MessageStream::for_match_rule(rule, conn, None)
-        .await
-        .ok()
-}
-
-pub(super) async fn setup_dbusmenu_signal_stream(conn: &Connection) -> Option<zbus::MessageStream> {
-    let rule = MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .interface(DBUSMENU_IFACE)
-        .build()
-        .ok()?;
-    zbus::MessageStream::for_match_rule(rule, conn, None)
-        .await
-        .ok()
 }
 
 pub(super) fn is_relevant_sni_signal(member: &str) -> bool {
@@ -418,148 +1023,6 @@ fn resolve_registered_sni_target(
         .map(|item| (item.bus_name.clone(), item.object_path.clone()))
 }
 
-pub(super) async fn refresh_sni_item_from_signal(
-    conn: &Connection,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    owner_senders: &HashMap<(String, String), String>,
-    sender: &str,
-    object_path: &str,
-) {
-    let target = {
-        let guard = snapshot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        resolve_registered_sni_target(&guard.tray.items, owner_senders, sender, object_path)
-    };
-    let Some((bus_name, obj_path)) = target else {
-        return;
-    };
-
-    let Some(item) = fetch_sni_item(conn, &bus_name, &obj_path).await else {
-        return;
-    };
-
-    update_snapshot(snapshot, wakeup_write_fd, |snap| {
-        if let Some(existing) = snap
-            .tray
-            .items
-            .iter_mut()
-            .find(|i| i.bus_name == bus_name && i.object_path == obj_path)
-        {
-            if *existing != item {
-                *existing = item;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-    });
-}
-
-pub(super) async fn handle_dbusmenu_signal(
-    conn: &Connection,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    owner_senders: &HashMap<(String, String), String>,
-    sender: &str,
-    object_path: &str,
-) {
-    let target = {
-        let guard = snapshot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.tray.open_menu.as_ref().and_then(|menu| {
-            let matches_path = menu.menu_path == object_path;
-            let matches_sender = menu.bus_name == sender
-                || guard.tray.items.iter().any(|item| {
-                    item.bus_name == menu.bus_name
-                        && owner_senders
-                            .get(&(item.bus_name.clone(), item.object_path.clone()))
-                            .is_some_and(|s| s == sender)
-                });
-            if matches_path && matches_sender {
-                Some((menu.bus_name.clone(), menu.menu_path.clone()))
-            } else {
-                None
-            }
-        })
-    };
-    let Some((menu_bus_name, menu_path)) = target else {
-        return;
-    };
-
-    let Some(menu) = fetch_open_tray_menu(conn, &menu_bus_name, &menu_path, false).await else {
-        return;
-    };
-
-    update_snapshot(snapshot, wakeup_write_fd, |snap| {
-        if let Some(current) = snap.tray.open_menu.as_ref() {
-            if current.bus_name == menu_bus_name
-                && current.menu_path == menu_path
-                && *current != menu
-            {
-                snap.tray.open_menu = Some(menu);
-                return true;
-            }
-        }
-        false
-    });
-}
-
-async fn fetch_open_tray_menu(
-    conn: &Connection,
-    bus_name: &str,
-    menu_path: &str,
-    send_about_to_show: bool,
-) -> Option<OpenTrayMenu> {
-    if send_about_to_show {
-        if let Err(err) = conn
-            .call_method(Some(bus_name), menu_path, Some(DBUSMENU_IFACE), "AboutToShow", &(0i32,))
-            .await
-        {
-            log::debug!("dbusmenu AboutToShow on {bus_name}{menu_path} failed: {err}");
-        }
-    }
-
-    let reply = match conn
-        .call_method(
-            Some(bus_name),
-            menu_path,
-            Some(DBUSMENU_IFACE),
-            "GetLayout",
-            &(0i32, -1i32, Vec::<&str>::new()),
-        )
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            log::debug!("dbusmenu GetLayout on {bus_name}{menu_path} failed: {err}");
-            return None;
-        }
-    };
-
-    type DbusMenuLayout = (u32, (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>));
-    let (revision, (root_id, root_props, root_children)): DbusMenuLayout =
-        match reply.body().deserialize() {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                log::debug!("dbusmenu GetLayout deserialize failed: {err}");
-                return None;
-            }
-        };
-
-    let root = parse_dbusmenu_node(root_id, &root_props, &root_children);
-    Some(OpenTrayMenu {
-        bus_name: bus_name.to_string(),
-        menu_path: menu_path.to_string(),
-        revision,
-        items: root.children,
-    })
-}
-
 fn menu_item_needs_children(items: &[MenuItem], target_id: i32) -> bool {
     fn search(items: &[MenuItem], target_id: i32) -> Option<bool> {
         for item in items {
@@ -575,157 +1038,80 @@ fn menu_item_needs_children(items: &[MenuItem], target_id: i32) -> bool {
     search(items, target_id).unwrap_or(false)
 }
 
-pub(super) async fn handle_tray_command(
-    session_conn: Option<&Connection>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    cmd: TrayCommand,
-) {
-    match cmd {
-        TrayCommand::CloseMenu => {
-            update_snapshot(snapshot, wakeup_write_fd, |snap| snap.tray.open_menu.take().is_some());
-        }
-        TrayCommand::Activate { bus_name, object_path, x, y } => {
-            let Some(conn) = session_conn else {
-                return;
-            };
-            if let Err(err) = conn
-                .call_method(
-                    Some(bus_name.as_str()),
-                    object_path.as_str(),
-                    Some(SNI_IFACE),
-                    "Activate",
-                    &(x, y),
-                )
-                .await
-            {
-                log::debug!("sni Activate on {bus_name}{object_path} failed: {err}");
-            }
-        }
-        TrayCommand::OpenMenu { bus_name, menu_path } => {
-            let Some(conn) = session_conn else {
-                return;
-            };
-            let Some(menu) = fetch_open_tray_menu(conn, &bus_name, &menu_path, true).await else {
-                return;
-            };
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                if snap.tray.open_menu.as_ref() != Some(&menu) {
-                    snap.tray.open_menu = Some(menu);
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-        TrayCommand::PrepareSubmenu { bus_name, menu_path, id } => {
-            let Some(conn) = session_conn else {
-                return;
-            };
-            let need_update = match conn
-                .call_method(
-                    Some(bus_name.as_str()),
-                    menu_path.as_str(),
-                    Some(DBUSMENU_IFACE),
-                    "AboutToShow",
-                    &(id,),
-                )
-                .await
-            {
-                Ok(reply) => reply.body().deserialize::<bool>().unwrap_or(true),
-                Err(err) => {
-                    log::debug!(
-                        "dbusmenu AboutToShow on {bus_name}{menu_path} id={id} failed: {err}"
-                    );
-                    false
-                }
-            };
-            let needs_children = {
-                let guard = snapshot
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let Some(open) = guard
-                    .tray
-                    .open_menu
-                    .as_ref()
-                    .filter(|open| open.bus_name == bus_name && open.menu_path == menu_path)
-                else {
-                    return;
-                };
-                menu_item_needs_children(&open.items, id)
-            };
-            if !need_update && !needs_children {
-                return;
-            }
-            let Some(menu) = fetch_open_tray_menu(conn, &bus_name, &menu_path, false).await else {
-                return;
-            };
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                if let Some(cur) = snap.tray.open_menu.as_ref() {
-                    if cur.bus_name == bus_name && cur.menu_path == menu_path && *cur != menu {
-                        snap.tray.open_menu = Some(menu);
-                        return true;
-                    }
-                }
-                false
-            });
-        }
-        TrayCommand::ClickMenuItem { bus_name, menu_path, id } => {
-            if let Some(conn) = session_conn {
-                if let Err(err) = conn
-                    .call_method(
-                        Some(bus_name.as_str()),
-                        menu_path.as_str(),
-                        Some(DBUSMENU_IFACE),
-                        "Event",
-                        &(id, "clicked", Variant::from(""), 0u32),
-                    )
-                    .await
-                {
-                    log::debug!("dbusmenu Event on {bus_name}{menu_path} id={id} failed: {err}");
-                }
-            }
-            update_snapshot(snapshot, wakeup_write_fd, |snap| snap.tray.open_menu.take().is_some());
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use zbus::wire::{Array, Signature, Str, Structure};
+    use std::sync::{Arc, Mutex};
 
-    use super::*;
+    use tema_dbus::{
+        wire::{Message, MessageType},
+        ReceivedMessage,
+    };
 
-    fn pixmap_variant(entries: Vec<(i32, i32, Vec<u8>)>) -> OwnedVariant {
-        let sig = <(i32, i32, Vec<u8>) as zbus::zvariant::Type>::SIGNATURE;
-        let mut arr = Array::new(sig);
-        for (w, h, bytes) in entries {
-            let mut byte_arr = Array::new(&Signature::U8);
-            for b in bytes {
-                byte_arr.append(Variant::U8(b)).unwrap();
-            }
-            let st = Structure::builder()
-                .add_field(w)
-                .add_field(h)
-                .append_field(Variant::Array(byte_arr))
-                .build()
-                .unwrap();
-            arr.append(Variant::Structure(st)).unwrap();
+    use {super::*, crate::dbus::DbusSnapshot};
+
+    fn pixmap_value(entries: Vec<(i32, i32, Vec<u8>)>) -> Value {
+        Value::Array {
+            elem_sig: "(iiay)".to_string(),
+            items: entries
+                .into_iter()
+                .map(|(w, h, bytes)| {
+                    Value::Struct(vec![
+                        Value::Int32(w),
+                        Value::Int32(h),
+                        Value::Array {
+                            elem_sig: "y".to_string(),
+                            items: bytes.into_iter().map(Value::Byte).collect(),
+                        },
+                    ])
+                })
+                .collect(),
         }
-        OwnedVariant::try_from(Variant::Array(arr)).unwrap()
     }
 
-    fn tooltip_variant(title: &str) -> OwnedVariant {
-        let sig = <(i32, i32, Vec<u8>) as zbus::zvariant::Type>::SIGNATURE;
-        let empty_pixmaps = Array::new(sig);
-        let st = Structure::builder()
-            .add_field("")
-            .append_field(Variant::Array(empty_pixmaps))
-            .add_field(title)
-            .add_field("desc")
-            .build()
-            .unwrap();
-        OwnedVariant::try_from(Variant::Structure(st)).unwrap()
+    fn tooltip_value(title: &str) -> Value {
+        Value::Struct(vec![
+            Value::from(""),
+            pixmap_value(Vec::new()),
+            Value::from(title),
+            Value::from("desc"),
+        ])
+    }
+
+    fn ok_reply(body: Vec<Value>) -> CallResult {
+        let mut msg = Message::method_return(1, Some(":1.50".to_string()));
+        msg.body = body;
+        Ok(ReceivedMessage { msg, fds: Vec::new() })
+    }
+
+    struct DispatchedCall {
+        msg: Message,
+        dispatch_to: Redispatcher<CallResult>,
+    }
+
+    fn take_calls(
+        dispatcher: &mut Dispatcher<SessionState>,
+        conn_id: DbusConnectionId<SessionState>,
+    ) -> Vec<DispatchedCall> {
+        let mut out = Vec::new();
+        for action in dispatcher.test_take_actions_for::<DbusAction, _>(conn_id) {
+            if let DbusAction::Call { msg, dispatch_to, .. } = action {
+                out.push(DispatchedCall { msg, dispatch_to });
+            }
+        }
+        out
+    }
+
+    fn take_sent_messages(
+        dispatcher: &mut Dispatcher<SessionState>,
+        conn_id: DbusConnectionId<SessionState>,
+    ) -> Vec<Message> {
+        let mut out = Vec::new();
+        for action in dispatcher.test_take_actions_for::<DbusAction, _>(conn_id) {
+            if let DbusAction::Send { msg, .. } = action {
+                out.push(msg);
+            }
+        }
+        out
     }
 
     #[test]
@@ -734,13 +1120,15 @@ mod tests {
         let attn_argb = vec![255, 200, 10, 20]; // ARGB red -> RGBA (200, 10, 20, 255)
 
         let mut props = HashMap::new();
-        props.insert("Id".to_string(), OwnedVariant::from(Str::from("app")));
-        props.insert("Status".to_string(), OwnedVariant::from(Str::from("NeedsAttention")));
-        props.insert("IconPixmap".to_string(), pixmap_variant(vec![(1, 1, normal_argb.clone())]));
-        props.insert("AttentionIconPixmap".to_string(), pixmap_variant(vec![(1, 1, attn_argb)]));
+        props.insert("Id".to_string(), Value::from("app"));
+        props.insert("Status".to_string(), Value::from("NeedsAttention"));
+        props.insert("Menu".to_string(), Value::ObjectPath("/MenuBar".to_string()));
+        props.insert("IconPixmap".to_string(), pixmap_value(vec![(1, 1, normal_argb)]));
+        props.insert("AttentionIconPixmap".to_string(), pixmap_value(vec![(1, 1, attn_argb)]));
 
         let item = parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props);
         assert_eq!(item.icon_pixmap, Some((1, 1, vec![200, 10, 20, 255])));
+        assert_eq!(item.menu_path.as_deref(), Some("/MenuBar"));
 
         // When AttentionIconPixmap is absent, falls back to IconPixmap.
         props.remove("AttentionIconPixmap");
@@ -748,10 +1136,10 @@ mod tests {
         assert_eq!(item_fallback.icon_pixmap, Some((1, 1, vec![0, 128, 0, 255])));
 
         // When Status is Active, uses IconPixmap even if AttentionIconPixmap is present.
-        props.insert("Status".to_string(), OwnedVariant::from(Str::from("Active")));
+        props.insert("Status".to_string(), Value::from("Active"));
         props.insert(
             "AttentionIconPixmap".to_string(),
-            pixmap_variant(vec![(1, 1, vec![255, 200, 10, 20])]),
+            pixmap_value(vec![(1, 1, vec![255, 200, 10, 20])]),
         );
         let item_active = parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props);
         assert_eq!(item_active.icon_pixmap, Some((1, 1, vec![0, 128, 0, 255])));
@@ -760,26 +1148,21 @@ mod tests {
     #[test]
     fn parse_sni_item_uses_tooltip_title_and_falls_back_to_title() {
         let mut props = HashMap::new();
-        props.insert("Title".to_string(), OwnedVariant::from(Str::from("Base Title")));
-        props.insert("ToolTip".to_string(), tooltip_variant("Tooltip Title"));
+        props.insert("Title".to_string(), Value::from("Base Title"));
+        props.insert("ToolTip".to_string(), tooltip_value("Tooltip Title"));
 
         let item = parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props);
         assert_eq!(item.title, "Tooltip Title");
 
         // Empty ToolTip title falls back to Title.
-        props.insert("ToolTip".to_string(), tooltip_variant(""));
+        props.insert("ToolTip".to_string(), tooltip_value(""));
         let item_empty_tt = parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props);
         assert_eq!(item_empty_tt.title, "Base Title");
 
         // Malformed/short ToolTip structure (< 3 fields) does not panic and falls back to Title.
-        let short_st = Structure::builder()
-            .add_field("only-one")
-            .add_field("two")
-            .build()
-            .unwrap();
         props.insert(
             "ToolTip".to_string(),
-            OwnedVariant::try_from(Variant::Structure(short_st)).unwrap(),
+            Value::Struct(vec![Value::from("only-one"), Value::from("two")]),
         );
         let item_short_tt = parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props);
         assert_eq!(item_short_tt.title, "Base Title");
@@ -788,13 +1171,13 @@ mod tests {
     #[test]
     fn parse_sni_item_sets_passive_flag_case_insensitively() {
         let mut props = HashMap::new();
-        props.insert("Status".to_string(), OwnedVariant::from(Str::from("Passive")));
+        props.insert("Status".to_string(), Value::from("Passive"));
         assert!(parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props).passive);
 
-        props.insert("Status".to_string(), OwnedVariant::from(Str::from("passive")));
+        props.insert("Status".to_string(), Value::from("passive"));
         assert!(parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props).passive);
 
-        props.insert("Status".to_string(), OwnedVariant::from(Str::from("Active")));
+        props.insert("Status".to_string(), Value::from("Active"));
         assert!(!parse_sni_item_from_props(":1.10", "/StatusNotifierItem", &props).passive);
     }
 
@@ -895,5 +1278,259 @@ mod tests {
         assert!(!menu_item_needs_children(&items, 22));
         assert!(menu_item_needs_children(&items, 221));
         assert!(!menu_item_needs_children(&items, 999));
+    }
+
+    #[test]
+    fn status_notifier_watcher_registers_reads_props_and_guards_stale_menu_gen() {
+        let conn_id = DbusConnectionId::<SessionState>::new(1);
+        let mut server = ObjectServer::new(conn_id);
+        let mut state = SessionState {
+            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
+            wakeup_write_fd: None,
+        };
+        let mut dispatcher = Dispatcher::<SessionState>::default();
+        let mut mgr = TrayManager::default();
+        mgr.setup(&mut server, conn_id, &mut dispatcher);
+
+        // Setup dispatches RequestName + 2 AddMatch calls.
+        let setup_calls = take_calls(&mut dispatcher, conn_id);
+        assert_eq!(setup_calls.len(), 3);
+        assert_eq!(setup_calls[0].msg.member(), Some("RequestName"));
+        assert_eq!(setup_calls[1].msg.member(), Some("AddMatch"));
+        assert_eq!(setup_calls[2].msg.member(), Some("AddMatch"));
+
+        // RegisterStatusNotifierItem dispatches TrayAction::RegisterItem.
+        let mut reg_msg = Message::method_call(
+            SNW_BUS_NAME,
+            SNW_PATH,
+            SNW_BUS_NAME,
+            "RegisterStatusNotifierItem",
+        )
+        .arg("/org/ayatana/NotificationItem/vlc");
+        reg_msg.serial = 1;
+        reg_msg.sender = Some(":1.42".to_string());
+        server.dispatch_method_call(
+            &mut state,
+            ReceivedMessage { msg: reg_msg, fds: Vec::new() },
+            &mut dispatcher,
+        );
+        let replies = take_sent_messages(&mut dispatcher, conn_id);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].kind, MessageType::MethodReturn);
+
+        let emitter = server.signal_emitter();
+        for action in dispatcher.test_take_queued_actions::<SessionWorkerAction>() {
+            if let SessionWorkerAction::Tray(tray_action) = action {
+                mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
+            }
+        }
+
+        // Manager dispatches GetAll for the registering SNI item.
+        let mut props_calls = take_calls(&mut dispatcher, conn_id);
+        assert_eq!(props_calls.len(), 1);
+        let get_all = props_calls.pop().unwrap();
+        assert_eq!(get_all.msg.destination.as_deref(), Some(":1.42"));
+        assert_eq!(get_all.msg.path(), Some("/org/ayatana/NotificationItem/vlc"));
+        assert_eq!(get_all.msg.member(), Some("GetAll"));
+
+        dispatcher.redispatch_to(
+            get_all.dispatch_to,
+            ok_reply(vec![Value::dict_sv(vec![
+                ("Id".to_string(), Value::from("vlc")),
+                ("Title".to_string(), Value::from("VLC media player")),
+                ("Menu".to_string(), Value::ObjectPath("/MenuBar".to_string())),
+            ])]),
+        );
+        for action in dispatcher.test_take_queued_actions::<SessionWorkerAction>() {
+            if let SessionWorkerAction::Tray(tray_action) = action {
+                mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
+            }
+        }
+
+        let signals = take_sent_messages(&mut dispatcher, conn_id);
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].kind, MessageType::Signal);
+        assert_eq!(signals[0].member(), Some("StatusNotifierItemRegistered"));
+        assert_eq!(
+            signals[0].body,
+            vec![Value::String(":1.42/org/ayatana/NotificationItem/vlc".to_string())]
+        );
+
+        // Properties.GetAll on StatusNotifierWatcher reflects the registered item.
+        let mut get_all_snw =
+            Message::method_call(SNW_BUS_NAME, SNW_PATH, PROPERTIES_IFACE, "GetAll")
+                .arg(SNW_BUS_NAME);
+        get_all_snw.serial = 2;
+        get_all_snw.sender = Some(":1.88".to_string());
+        server.dispatch_method_call(
+            &mut state,
+            ReceivedMessage { msg: get_all_snw, fds: Vec::new() },
+            &mut dispatcher,
+        );
+        let prop_replies = take_sent_messages(&mut dispatcher, conn_id);
+        assert_eq!(prop_replies.len(), 1);
+        let props_map = decode_props_map(&prop_replies[0].body[0]).unwrap();
+        assert_eq!(
+            props_map.get("RegisteredStatusNotifierItems"),
+            Some(&Value::string_array(vec![":1.42/org/ayatana/NotificationItem/vlc".to_string()]))
+        );
+        assert_eq!(props_map.get("IsStatusNotifierHostRegistered"), Some(&Value::Boolean(true)));
+        assert_eq!(props_map.get("ProtocolVersion"), Some(&Value::Int32(0)));
+
+        // OpenMenu + CloseMenu before GetLayout arrives ignores the stale GetLayout reply.
+        mgr.handle_command(
+            &state,
+            Some(conn_id),
+            &mut dispatcher,
+            TrayCommand::OpenMenu {
+                bus_name: ":1.42".to_string(),
+                menu_path: "/MenuBar".to_string(),
+            },
+        );
+        let about_call = take_calls(&mut dispatcher, conn_id).pop().unwrap();
+        assert_eq!(about_call.msg.member(), Some("AboutToShow"));
+        dispatcher.redispatch_to(about_call.dispatch_to, ok_reply(vec![Value::Boolean(false)]));
+        for action in dispatcher.test_take_queued_actions::<SessionWorkerAction>() {
+            if let SessionWorkerAction::Tray(tray_action) = action {
+                mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
+            }
+        }
+
+        let layout_call = take_calls(&mut dispatcher, conn_id).pop().unwrap();
+        assert_eq!(layout_call.msg.member(), Some("GetLayout"));
+
+        // User closes menu while GetLayout is in flight.
+        mgr.handle_command(&state, Some(conn_id), &mut dispatcher, TrayCommand::CloseMenu);
+
+        let quit_node = Value::Struct(vec![
+            Value::Int32(1),
+            Value::dict_sv(vec![("label".to_string(), Value::from("_Quit"))]),
+            Value::Array { elem_sig: "v".to_string(), items: Vec::new() },
+        ]);
+        let root_node = Value::Struct(vec![
+            Value::Int32(0),
+            Value::dict_sv(Vec::new()),
+            Value::Array {
+                elem_sig: "v".to_string(),
+                items: vec![Value::Variant(Box::new(quit_node))],
+            },
+        ]);
+        dispatcher
+            .redispatch_to(layout_call.dispatch_to, ok_reply(vec![Value::Uint32(1), root_node]));
+        for action in dispatcher.test_take_queued_actions::<SessionWorkerAction>() {
+            if let SessionWorkerAction::Tray(tray_action) = action {
+                mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
+            }
+        }
+        assert_eq!(state.snapshot.lock().unwrap().tray.open_menu, None);
+    }
+
+    #[test]
+    fn sni_signal_coalescing_retracks_in_flight_clears_dirty_on_err_and_cleans_up_on_vanish() {
+        let conn_id = DbusConnectionId::<SessionState>::new(1);
+        let server = ObjectServer::new(conn_id);
+        let emitter = server.signal_emitter();
+        let state = SessionState {
+            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
+            wakeup_write_fd: None,
+        };
+        let mut dispatcher = Dispatcher::<SessionState>::default();
+        let mut mgr = TrayManager::default();
+
+        // Register an item with a well-known name from unique sender :1.42.
+        mgr.handle_action(
+            &state,
+            conn_id,
+            emitter,
+            &mut dispatcher,
+            TrayAction::RegisterItem {
+                sender: ":1.42".to_string(),
+                service: "org.example.App".to_string(),
+            },
+        );
+        let reg_call = take_calls(&mut dispatcher, conn_id).pop().unwrap();
+        dispatcher.redispatch_to(
+            reg_call.dispatch_to,
+            ok_reply(vec![Value::dict_sv(vec![
+                ("Id".to_string(), Value::from("example")),
+                ("Title".to_string(), Value::from("Initial")),
+            ])]),
+        );
+        for action in dispatcher.test_take_queued_actions::<SessionWorkerAction>() {
+            if let SessionWorkerAction::Tray(tray_action) = action {
+                mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
+            }
+        }
+        let _ = take_sent_messages(&mut dispatcher, conn_id);
+        assert_eq!(state.snapshot.lock().unwrap().tray.items.len(), 1);
+
+        // Two NewTitle signals arrive while GetAll is in flight -> only 1 GetAll, second sets dirty.
+        let mut sig = Message::signal("/StatusNotifierItem", SNI_IFACE, "NewTitle");
+        sig.sender = Some(":1.42".to_string());
+        mgr.handle_sni_signal(&state, conn_id, &mut dispatcher, &sig);
+        mgr.handle_sni_signal(&state, conn_id, &mut dispatcher, &sig);
+
+        let mut calls = take_calls(&mut dispatcher, conn_id);
+        assert_eq!(calls.len(), 1);
+        let first_refresh = calls.pop().unwrap();
+        let key = ("org.example.App".to_string(), "/StatusNotifierItem".to_string());
+        assert!(mgr.in_flight_sni_refresh.contains(&key));
+        assert!(mgr.dirty_sni_refresh.contains(&key));
+
+        // First GetAll succeeds -> consumes dirty and dispatches follow-up GetAll, re-inserting key into in_flight.
+        dispatcher.redispatch_to(
+            first_refresh.dispatch_to,
+            ok_reply(vec![Value::dict_sv(vec![
+                ("Id".to_string(), Value::from("example")),
+                ("Title".to_string(), Value::from("Updated")),
+            ])]),
+        );
+        for action in dispatcher.test_take_queued_actions::<SessionWorkerAction>() {
+            if let SessionWorkerAction::Tray(tray_action) = action {
+                mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
+            }
+        }
+        assert!(!mgr.dirty_sni_refresh.contains(&key));
+        assert!(mgr.in_flight_sni_refresh.contains(&key));
+        let mut followup_calls = take_calls(&mut dispatcher, conn_id);
+        assert_eq!(followup_calls.len(), 1);
+        let second_refresh = followup_calls.pop().unwrap();
+
+        // Another signal arrives while follow-up is in flight -> sets dirty again.
+        mgr.handle_sni_signal(&state, conn_id, &mut dispatcher, &sig);
+        assert!(mgr.dirty_sni_refresh.contains(&key));
+
+        // Follow-up GetAll fails -> clears both in_flight and dirty so no stale dirty flag remains.
+        dispatcher.redispatch_to(second_refresh.dispatch_to, Err(tema_dbus::DbusError::TimedOut));
+        for action in dispatcher.test_take_queued_actions::<SessionWorkerAction>() {
+            if let SessionWorkerAction::Tray(tray_action) = action {
+                mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
+            }
+        }
+        assert!(!mgr.in_flight_sni_refresh.contains(&key));
+        assert!(!mgr.dirty_sni_refresh.contains(&key));
+        assert!(take_calls(&mut dispatcher, conn_id).is_empty());
+
+        // Vanish via unique sender removes item, clears dirty, emits StatusNotifierItemUnregistered.
+        mgr.dirty_sni_refresh.insert(key.clone());
+        mgr.handle_name_owner_changed(
+            &state,
+            emitter,
+            &mut dispatcher,
+            &NameOwnerChanged {
+                name: ":1.42".to_string(),
+                old_owner: ":1.42".to_string(),
+                new_owner: String::new(),
+            },
+        );
+        assert!(state.snapshot.lock().unwrap().tray.items.is_empty());
+        assert!(!mgr.dirty_sni_refresh.contains(&key));
+        let unreg_signals = take_sent_messages(&mut dispatcher, conn_id);
+        assert_eq!(unreg_signals.len(), 1);
+        assert_eq!(unreg_signals[0].member(), Some("StatusNotifierItemUnregistered"));
+        assert_eq!(
+            unreg_signals[0].body,
+            vec![Value::String("org.example.App/StatusNotifierItem".to_string())]
+        );
     }
 }

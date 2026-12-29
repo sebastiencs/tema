@@ -21,8 +21,8 @@ use {
 };
 
 use {
-    super::{mpris, notifications, DbusSnapshot},
-    crate::{mpris::MediaCommand, notifications::NotificationCommand},
+    super::{mpris, notifications, tray, DbusSnapshot},
+    crate::{mpris::MediaCommand, notifications::NotificationCommand, tray::TrayCommand},
 };
 
 pub(super) const SESSION_CONN_ID: DbusConnectionId<SessionState> = DbusConnectionId::new(1);
@@ -43,6 +43,7 @@ impl RunnerState for SessionState {
 pub(super) enum SessionCommand {
     Notifications(NotificationCommand),
     Media(MediaCommand),
+    Tray(TrayCommand),
     Shutdown,
 }
 
@@ -55,6 +56,7 @@ pub(super) enum SessionWorkerAction {
     Disconnected(DbusError),
     RequestNameReply { name: &'static str, result: CallResult },
     Mpris(mpris::MprisAction),
+    Tray(tray::TrayAction),
     Stop,
 }
 
@@ -86,6 +88,7 @@ impl SessionWorkerHandle {
 pub(super) struct SessionWorkerModel {
     server: ObjectServer<SessionState>,
     mpris: mpris::MprisManager,
+    tray: tray::TrayManager,
     conn_id: DbusConnectionId<SessionState>,
     connected: bool,
     stopped: bool,
@@ -96,6 +99,7 @@ impl SessionWorkerModel {
         Self {
             server: ObjectServer::new(conn_id),
             mpris: mpris::MprisManager::default(),
+            tray: tray::TrayManager::default(),
             conn_id,
             connected,
             stopped: false,
@@ -136,6 +140,7 @@ impl Model for SessionWorkerModel {
                         },
                     );
                     self.mpris.start(self.conn_id, dispatcher);
+                    self.tray.setup(&mut self.server, self.conn_id, dispatcher);
                 }
             }
             SessionWorkerAction::Command(SessionCommand::Shutdown) => {
@@ -156,6 +161,16 @@ impl Model for SessionWorkerModel {
                         .handle_command(state, self.conn_id, dispatcher, cmd);
                 }
             }
+            SessionWorkerAction::Command(SessionCommand::Tray(cmd)) => {
+                if !self.stopped {
+                    self.tray.handle_command(
+                        state,
+                        self.connected.then_some(self.conn_id),
+                        dispatcher,
+                        cmd,
+                    );
+                }
+            }
             SessionWorkerAction::InboundMethodCall(received) => {
                 if !self.stopped && self.connected {
                     self.server
@@ -167,10 +182,23 @@ impl Model for SessionWorkerModel {
                     if let Some(noc) = bus::decode_name_owner_changed(&received.msg) {
                         self.mpris
                             .handle_name_owner_changed(self.conn_id, dispatcher, &noc);
+                        let emitter = self.server.signal_emitter();
+                        self.tray
+                            .handle_name_owner_changed(state, emitter, dispatcher, &noc);
                     } else if received.msg.interface() == Some("org.freedesktop.DBus.Properties")
                         && received.msg.member() == Some("PropertiesChanged")
                     {
                         self.mpris.handle_properties_changed(
+                            state,
+                            self.conn_id,
+                            dispatcher,
+                            &received.msg,
+                        );
+                    } else if received.msg.interface() == Some(tray::SNI_IFACE) {
+                        self.tray
+                            .handle_sni_signal(state, self.conn_id, dispatcher, &received.msg);
+                    } else if received.msg.interface() == Some(tray::DBUSMENU_IFACE) {
+                        self.tray.handle_dbusmenu_signal(
                             state,
                             self.conn_id,
                             dispatcher,
@@ -183,6 +211,13 @@ impl Model for SessionWorkerModel {
                 if !self.stopped && self.connected {
                     self.mpris
                         .handle_action(state, self.conn_id, dispatcher, action);
+                }
+            }
+            SessionWorkerAction::Tray(action) => {
+                if !self.stopped && self.connected {
+                    let emitter = self.server.signal_emitter();
+                    self.tray
+                        .handle_action(state, self.conn_id, emitter, dispatcher, action);
                 }
             }
             SessionWorkerAction::Disconnected(err) => {
@@ -382,24 +417,24 @@ mod tests {
         });
         let cmd_tx = rx.recv().unwrap();
 
-        let mut seen_req = false;
-        let mut seen_match = false;
-        let mut seen_list = false;
-        while !(seen_req && seen_match && seen_list) {
+        let mut req_names = 0usize;
+        let mut add_matches = 0usize;
+        let mut list_names = 0usize;
+        while !(req_names == 2 && add_matches == 3 && list_names == 1) {
             let req = read_frame(&mut peer_stream);
             assert_eq!(req.kind, MessageType::MethodCall);
             let reply = match req.member.as_deref() {
                 Some("RequestName") => {
-                    seen_req = true;
+                    req_names += 1;
                     Message::method_return(req.serial, req.sender)
                         .arg(bus::REQUEST_NAME_REPLY_PRIMARY_OWNER)
                 }
                 Some("AddMatch") => {
-                    seen_match = true;
+                    add_matches += 1;
                     Message::method_return(req.serial, req.sender)
                 }
                 Some("ListNames") => {
-                    seen_list = true;
+                    list_names += 1;
                     Message::method_return(req.serial, req.sender)
                         .arg(Value::string_array(Vec::new()))
                 }
