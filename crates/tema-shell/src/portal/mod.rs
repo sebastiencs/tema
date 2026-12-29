@@ -7,6 +7,7 @@ pub mod remote_desktop;
 pub mod request;
 pub mod screencast;
 pub mod screenshot;
+pub mod server;
 pub mod settings;
 pub mod wayland_worker;
 
