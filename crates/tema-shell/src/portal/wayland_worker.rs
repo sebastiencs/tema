@@ -4479,6 +4479,8 @@ mod tests {
                 width: 2560,
                 height: 1440,
                 scale: 1,
+                logical_width: None,
+                logical_height: None,
             },
             OutputInfo {
                 global_name: 2,
@@ -4487,6 +4489,8 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 scale: 1,
+                logical_width: None,
+                logical_height: None,
             },
         ];
         let toplevels = vec![
@@ -4589,6 +4593,8 @@ mod tests {
                 width: 2560,
                 height: 1440,
                 scale: 1,
+                logical_width: None,
+                logical_height: None,
             },
             OutputInfo {
                 global_name: 2,
@@ -4597,6 +4603,8 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 scale: 2,
+                logical_width: None,
+                logical_height: None,
             },
         ];
         let toplevels = vec![

@@ -2173,6 +2173,71 @@ pub mod xdg_activation_token_v1 {
     }
 }
 
+pub mod zxdg_output_manager_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "zxdg_output_manager_v1";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+        pub const GET_XDG_OUTPUT: u16 = 1;
+    }
+
+    pub fn destroy(mgr_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(mgr_id, req::DESTROY)
+    }
+
+    pub fn get_xdg_output(mgr_id: u32, xdg_output_id: u32, output_id: u32) -> EncodedMessage {
+        let mut b = MsgBuilder::new();
+        b.u32(xdg_output_id);
+        b.u32(output_id);
+        b.finish(mgr_id, req::GET_XDG_OUTPUT)
+    }
+}
+
+pub mod zxdg_output_v1 {
+    use super::*;
+
+    pub const INTERFACE: &str = "zxdg_output_v1";
+
+    pub mod req {
+        pub const DESTROY: u16 = 0;
+    }
+
+    pub mod evt {
+        pub const LOGICAL_POSITION: u16 = 0;
+        pub const LOGICAL_SIZE: u16 = 1;
+        pub const DONE: u16 = 2;
+        pub const NAME: u16 = 3;
+        pub const DESCRIPTION: u16 = 4;
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Event {
+        LogicalPosition { x: i32, y: i32 },
+        LogicalSize { width: i32, height: i32 },
+        Done,
+        Name { name: String },
+        Description { description: String },
+    }
+
+    pub fn destroy(xdg_output_id: u32) -> EncodedMessage {
+        MsgBuilder::new().finish(xdg_output_id, req::DESTROY)
+    }
+
+    pub fn decode(opcode: u16, payload: &[u8]) -> Result<Option<Event>, WireError> {
+        let mut r = MsgReader::new(payload);
+        match opcode {
+            evt::LOGICAL_POSITION => Ok(Some(Event::LogicalPosition { x: r.i32()?, y: r.i32()? })),
+            evt::LOGICAL_SIZE => Ok(Some(Event::LogicalSize { width: r.i32()?, height: r.i32()? })),
+            evt::DONE => Ok(Some(Event::Done)),
+            evt::NAME => Ok(Some(Event::Name { name: r.str()?.to_string() })),
+            evt::DESCRIPTION => Ok(Some(Event::Description { description: r.str()?.to_string() })),
+            _ => Ok(None),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3326,5 +3391,77 @@ mod tests {
         );
         assert_eq!(xdg_activation_token_v1::decode(99, &[]).unwrap(), None);
         assert!(xdg_activation_token_v1::decode(xdg_activation_token_v1::evt::DONE, &[]).is_err());
+    }
+
+    #[test]
+    fn zxdg_output_v1_encodes_requests_and_decodes_events() {
+        assert_eq!(zxdg_output_manager_v1::INTERFACE, "zxdg_output_manager_v1");
+        assert_eq!(zxdg_output_v1::INTERFACE, "zxdg_output_v1");
+
+        let get_out = zxdg_output_manager_v1::get_xdg_output(40, 41, 12);
+        assert_eq!(u32::from_ne_bytes(get_out.bytes[0..4].try_into().unwrap()), 40);
+        let word1 = u32::from_ne_bytes(get_out.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, zxdg_output_manager_v1::req::GET_XDG_OUTPUT);
+        assert_eq!((word1 & 0xFFFF) as u16, 1);
+        let mut r = MsgReader::new(&get_out.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 41);
+        assert_eq!(r.u32().unwrap(), 12);
+        assert_eq!(r.remaining(), 0);
+
+        let mgr_destroy = zxdg_output_manager_v1::destroy(40);
+        assert_eq!(u32::from_ne_bytes(mgr_destroy.bytes[0..4].try_into().unwrap()), 40);
+        let word1 = u32::from_ne_bytes(mgr_destroy.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, zxdg_output_manager_v1::req::DESTROY);
+        assert_eq!((word1 & 0xFFFF) as u16, 0);
+        assert_eq!(mgr_destroy.bytes.len(), 8);
+
+        let out_destroy = zxdg_output_v1::destroy(41);
+        assert_eq!(u32::from_ne_bytes(out_destroy.bytes[0..4].try_into().unwrap()), 41);
+        let word1 = u32::from_ne_bytes(out_destroy.bytes[4..8].try_into().unwrap());
+        assert_eq!((word1 & 0xFFFF) as u16, zxdg_output_v1::req::DESTROY);
+        assert_eq!((word1 & 0xFFFF) as u16, 0);
+        assert_eq!(out_destroy.bytes.len(), 8);
+
+        let mut b = MsgBuilder::new();
+        b.i32(-1920).i32(1080);
+        let pos_evt = b.finish(41, zxdg_output_v1::evt::LOGICAL_POSITION);
+        assert_eq!(
+            zxdg_output_v1::decode(zxdg_output_v1::evt::LOGICAL_POSITION, &pos_evt.bytes[8..])
+                .unwrap(),
+            Some(zxdg_output_v1::Event::LogicalPosition { x: -1920, y: 1080 })
+        );
+
+        let mut b = MsgBuilder::new();
+        b.i32(2560).i32(1440);
+        let size_evt = b.finish(41, zxdg_output_v1::evt::LOGICAL_SIZE);
+        assert_eq!(
+            zxdg_output_v1::decode(zxdg_output_v1::evt::LOGICAL_SIZE, &size_evt.bytes[8..])
+                .unwrap(),
+            Some(zxdg_output_v1::Event::LogicalSize { width: 2560, height: 1440 })
+        );
+
+        assert_eq!(
+            zxdg_output_v1::decode(zxdg_output_v1::evt::DONE, &[]).unwrap(),
+            Some(zxdg_output_v1::Event::Done)
+        );
+
+        let mut b = MsgBuilder::new();
+        b.str("DP-1");
+        let name_evt = b.finish(41, zxdg_output_v1::evt::NAME);
+        assert_eq!(
+            zxdg_output_v1::decode(zxdg_output_v1::evt::NAME, &name_evt.bytes[8..]).unwrap(),
+            Some(zxdg_output_v1::Event::Name { name: "DP-1".to_string() })
+        );
+
+        let mut b = MsgBuilder::new();
+        b.str("Dell U2723QE");
+        let desc_evt = b.finish(41, zxdg_output_v1::evt::DESCRIPTION);
+        assert_eq!(
+            zxdg_output_v1::decode(zxdg_output_v1::evt::DESCRIPTION, &desc_evt.bytes[8..]).unwrap(),
+            Some(zxdg_output_v1::Event::Description { description: "Dell U2723QE".to_string() })
+        );
+
+        assert_eq!(zxdg_output_v1::decode(99, &[]).unwrap(), None);
+        assert!(zxdg_output_v1::decode(zxdg_output_v1::evt::LOGICAL_SIZE, &[]).is_err());
     }
 }

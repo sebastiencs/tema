@@ -123,8 +123,8 @@ use tema_shell::{
     },
     wayland::{
         client::{
-            CaptureConstraints, DataControlEvent, KeyModifiers, LayerSurfaceIds, ShellEvent,
-            WaylandClient,
+            CaptureConstraints, DataControlEvent, KeyModifiers, LayerSurfaceIds, OutputInfo,
+            ShellEvent, WaylandClient,
         },
         proto::{
             ext_image_copy_capture_frame_v1, wl_pointer, wl_shm, wp_cursor_shape_device_v1,
@@ -12515,13 +12515,25 @@ fn toggle_calendar_popup(
     )
 }
 
+fn logical_output_height_from_info(info: Option<&OutputInfo>, scale_120: u32) -> u32 {
+    info.and_then(|o| {
+        if let Some(lh) = o.logical_height.filter(|&h| h > 0) {
+            Some((lh as u32).max(320))
+        } else if o.height > 0 {
+            Some(((o.height as u64 * 120) / (scale_120.max(60) as u64)).max(320) as u32)
+        } else {
+            None
+        }
+    })
+    .unwrap_or(900)
+}
+
 fn logical_output_height(client: &WaylandClient, output_id: u32, scale_120: u32) -> u32 {
-    client
+    let info = client
         .outputs()
         .iter()
-        .find(|o| o.wl_output_id == output_id && o.height > 0)
-        .map(|o| ((o.height as u64 * 120) / (scale_120.max(60) as u64)).max(320) as u32)
-        .unwrap_or(900)
+        .find(|o| o.wl_output_id == output_id);
+    logical_output_height_from_info(info, scale_120)
 }
 
 fn max_tray_menu_card_height(output_h: u32, bar_height: u32) -> u32 {
@@ -33569,5 +33581,52 @@ mod tests {
         assert_eq!(find_menu_item_children(&items, 12), Some(level2));
         assert_eq!(find_menu_item_children(&items, 21), Some(vec![]));
         assert_eq!(find_menu_item_children(&items, 999), None);
+    }
+
+    #[test]
+    fn logical_output_height_prefers_xdg_logical_size_over_supersampled_scale() {
+        let output_4k_supersampled = OutputInfo {
+            global_name: 1,
+            wl_output_id: 10,
+            name: Some("DP-1".to_string()),
+            width: 3840,
+            height: 2160,
+            scale: 2,
+            logical_width: Some(2560),
+            logical_height: Some(1440),
+        };
+        assert_eq!(logical_output_height_from_info(Some(&output_4k_supersampled), 240), 1440);
+
+        let output_rotated_1080p = OutputInfo {
+            global_name: 2,
+            wl_output_id: 11,
+            name: Some("DP-2".to_string()),
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            logical_width: Some(1080),
+            logical_height: Some(1920),
+        };
+        assert_eq!(logical_output_height_from_info(Some(&output_rotated_1080p), 120), 1920);
+
+        let output_no_xdg = OutputInfo {
+            global_name: 3,
+            wl_output_id: 12,
+            name: Some("HDMI-A-1".to_string()),
+            width: 3840,
+            height: 2160,
+            scale: 2,
+            logical_width: None,
+            logical_height: None,
+        };
+        assert_eq!(logical_output_height_from_info(Some(&output_no_xdg), 180), 1440);
+
+        let output_zero_logical = OutputInfo { logical_height: Some(0), ..output_no_xdg.clone() };
+        assert_eq!(logical_output_height_from_info(Some(&output_zero_logical), 180), 1440);
+
+        let output_negative_logical = OutputInfo { logical_height: Some(-10), ..output_no_xdg };
+        assert_eq!(logical_output_height_from_info(Some(&output_negative_logical), 180), 1440);
+
+        assert_eq!(logical_output_height_from_info(None, 120), 900);
     }
 }
