@@ -40,6 +40,7 @@ mod session_worker;
 pub mod sharing;
 mod storage;
 mod system;
+mod systemd_health;
 mod tray;
 mod vpn;
 
@@ -110,6 +111,7 @@ pub struct DbusSnapshot {
     pub firmware: FirmwareState,
     pub firewall: FirewallState,
     pub sharing: SharingState,
+    pub systemd_health: crate::systemd_health::SystemdHealthState,
     pub network_online: bool,
     pub network_reconnect_seq: u64,
 }
@@ -500,6 +502,33 @@ impl DbusRuntime {
             log::debug!("ignoring sharing command in daemon mode");
         } else {
             sharing::spawn_sharing_command(Arc::clone(&self.snapshot), self.wakeup_write_fd(), cmd);
+        }
+    }
+
+    /// Queue a systemd health action or refresh command (handled in `Daemon` mode).
+    pub fn send_systemd_health(&self, cmd: crate::systemd_health::SystemdHealthCommand) {
+        if !self.mode.owns_daemon_services() {
+            log::debug!("ignoring systemd health command in settings-client mode");
+            return;
+        }
+        if let Some(worker) = self.session_worker.as_ref() {
+            worker.send(session_worker::SessionCommand::SystemdHealth(cmd));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_wakeup_stub_for_test(
+        snapshot: Arc<Mutex<DbusSnapshot>>,
+        wakeup_read_fd: OwnedFd,
+        wakeup_write_fd: std::sync::Weak<OwnedFd>,
+    ) -> Self {
+        Self {
+            mode: DbusMode::Daemon,
+            snapshot,
+            wakeup_read_fd: Some(wakeup_read_fd),
+            wakeup_write_fd: Some(wakeup_write_fd),
+            wakeup_closed: AtomicBool::new(false),
+            session_worker: None,
         }
     }
 }
