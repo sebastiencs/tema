@@ -21,12 +21,15 @@ use {
 };
 
 use {
-    super::{mpris, notifications, tray, DbusSnapshot},
+    super::{mpris, notifications, tray, DbusMode, DbusSnapshot},
     crate::{mpris::MediaCommand, notifications::NotificationCommand, tray::TrayCommand},
 };
 
 pub(super) const SESSION_CONN_ID: DbusConnectionId<SessionState> = DbusConnectionId::new(1);
+pub(super) const SYSTEM_CONN_ID: DbusConnectionId<SessionState> = DbusConnectionId::new(2);
 pub(super) const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+#[allow(dead_code)] // used starting in Phase 3
+pub(super) const DBUS_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
 const NAME_OWNER_CHANGED_MATCH: &str =
     "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
 
@@ -54,6 +57,9 @@ pub(super) enum SessionWorkerAction {
     InboundMethodCall(ReceivedMessage),
     InboundSignal(ReceivedMessage),
     Disconnected(DbusError),
+    SystemInboundMethodCall(ReceivedMessage),
+    SystemInboundSignal(ReceivedMessage),
+    SystemDisconnected(DbusError),
     RequestNameReply { name: &'static str, result: CallResult },
     Mpris(mpris::MprisAction),
     Tray(tray::TrayAction),
@@ -72,6 +78,11 @@ impl SessionWorkerHandle {
         let _ = self.cmd_tx.send(cmd);
     }
 
+    #[allow(dead_code)] // used starting in Phase 3
+    pub(super) fn sender(&self) -> CommandSender<SessionCommand> {
+        self.cmd_tx.clone()
+    }
+
     pub(super) fn shutdown_and_join(&mut self) {
         let _ = self.cmd_tx.send(SessionCommand::Shutdown);
         if let Some(handle) = self.thread.take() {
@@ -86,22 +97,37 @@ impl SessionWorkerHandle {
 }
 
 pub(super) struct SessionWorkerModel {
+    mode: DbusMode,
     server: ObjectServer<SessionState>,
+    system_server: ObjectServer<SessionState>,
     mpris: mpris::MprisManager,
     tray: tray::TrayManager,
     conn_id: DbusConnectionId<SessionState>,
     connected: bool,
+    system_connected: bool,
+    #[allow(dead_code)] // used by PolkitManager in Phase 2
+    cmd_tx: CommandSender<SessionCommand>,
     stopped: bool,
 }
 
 impl SessionWorkerModel {
-    fn new(conn_id: DbusConnectionId<SessionState>, connected: bool) -> Self {
+    fn new(
+        mode: DbusMode,
+        conn_id: DbusConnectionId<SessionState>,
+        connected: bool,
+        system_connected: bool,
+        cmd_tx: CommandSender<SessionCommand>,
+    ) -> Self {
         Self {
+            mode,
             server: ObjectServer::new(conn_id),
+            system_server: ObjectServer::new(SYSTEM_CONN_ID),
             mpris: mpris::MprisManager::default(),
             tray: tray::TrayManager::default(),
             conn_id,
             connected,
+            system_connected,
+            cmd_tx,
             stopped: false,
         }
     }
@@ -148,20 +174,32 @@ impl Model for SessionWorkerModel {
                 if self.connected {
                     dispatcher.dispatch_to(self.conn_id, DbusAction::Stop);
                 }
+                if self.system_connected {
+                    dispatcher.dispatch_to(SYSTEM_CONN_ID, DbusAction::Stop);
+                }
                 dispatcher.dispatch(CommandBridgeAction::<SessionCommand>::Stop);
                 dispatcher.request_shutdown(ShutdownReason::Quit);
             }
             SessionWorkerAction::Command(SessionCommand::Notifications(cmd)) => {
+                if !self.mode.owns_daemon_services() {
+                    return Ok(());
+                }
                 let emitter = self.connected.then(|| self.server.signal_emitter());
                 notifications::handle_notification_command(state, emitter, dispatcher, cmd);
             }
             SessionWorkerAction::Command(SessionCommand::Media(cmd)) => {
+                if !self.mode.owns_daemon_services() {
+                    return Ok(());
+                }
                 if !self.stopped && self.connected {
                     self.mpris
                         .handle_command(state, self.conn_id, dispatcher, cmd);
                 }
             }
             SessionWorkerAction::Command(SessionCommand::Tray(cmd)) => {
+                if !self.mode.owns_daemon_services() {
+                    return Ok(());
+                }
                 if !self.stopped {
                     self.tray.handle_command(
                         state,
@@ -224,6 +262,17 @@ impl Model for SessionWorkerModel {
                 log::warn!("session D-Bus disconnected: {err}");
                 self.connected = false;
             }
+            SessionWorkerAction::SystemInboundMethodCall(received) => {
+                if !self.stopped && self.system_connected {
+                    self.system_server
+                        .dispatch_method_call(state, received, dispatcher);
+                }
+            }
+            SessionWorkerAction::SystemInboundSignal(_received) => {}
+            SessionWorkerAction::SystemDisconnected(err) => {
+                log::warn!("system D-Bus disconnected: {err}");
+                self.system_connected = false;
+            }
             SessionWorkerAction::RequestNameReply { name, result } => match result {
                 Ok(reply) => match bus::decode_u32_reply(&reply.msg) {
                     Ok(code)
@@ -260,7 +309,20 @@ fn session_callbacks() -> DbusCallbacks {
     }
 }
 
+fn system_callbacks() -> DbusCallbacks {
+    DbusCallbacks {
+        on_signal: Redispatcher::to::<SessionWorkerModel>(SessionWorkerAction::SystemInboundSignal),
+        on_method_call: Redispatcher::to::<SessionWorkerModel>(
+            SessionWorkerAction::SystemInboundMethodCall,
+        ),
+        on_disconnect: Redispatcher::to::<SessionWorkerModel>(
+            SessionWorkerAction::SystemDisconnected,
+        ),
+    }
+}
+
 pub(super) fn start_session_worker(
+    mode: DbusMode,
     snapshot: Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
 ) -> Option<SessionWorkerHandle> {
@@ -281,10 +343,10 @@ pub(super) fn start_session_worker(
                 let _ = ready_tx.send(None);
                 return;
             };
-            if ready_tx.send(Some(cmd_tx)).is_err() {
+            if ready_tx.send(Some(cmd_tx.clone())).is_err() {
                 return;
             }
-            run_session_worker(snapshot, wakeup_write_fd, bridge_model);
+            run_session_worker(mode, snapshot, wakeup_write_fd, cmd_tx, bridge_model);
         })
         .ok()?;
 
@@ -297,30 +359,59 @@ pub(super) fn start_session_worker(
 }
 
 fn run_session_worker(
+    mode: DbusMode,
     snapshot: Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
+    cmd_tx: CommandSender<SessionCommand>,
     bridge_model: CommandBridgeModel<SessionState, SessionCommand>,
 ) {
-    let conn = match DbusConnection::connect(
-        SESSION_CONN_ID,
-        BusKind::Session,
+    let conn = if mode.owns_daemon_services() {
+        match DbusConnection::connect(
+            SESSION_CONN_ID,
+            BusKind::Session,
+            DBUS_CALL_TIMEOUT,
+            session_callbacks(),
+        ) {
+            Ok(conn) => Some(conn),
+            Err(err) => {
+                log::debug!("session D-Bus unavailable for tema-session-dbus worker: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let sys_conn = match DbusConnection::connect(
+        SYSTEM_CONN_ID,
+        BusKind::System,
         DBUS_CALL_TIMEOUT,
-        session_callbacks(),
+        system_callbacks(),
     ) {
         Ok(conn) => Some(conn),
         Err(err) => {
-            log::debug!("session D-Bus unavailable for tema-session-dbus worker: {err}");
+            log::debug!("system D-Bus unavailable for tema-session-dbus worker: {err}");
             None
         }
     };
-    run_session_worker_with_conn(snapshot, wakeup_write_fd, bridge_model, conn);
+    run_session_worker_with_conn(
+        mode,
+        snapshot,
+        wakeup_write_fd,
+        cmd_tx,
+        bridge_model,
+        conn,
+        sys_conn,
+    );
 }
 
 fn run_session_worker_with_conn(
+    mode: DbusMode,
     snapshot: Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
+    cmd_tx: CommandSender<SessionCommand>,
     bridge_model: CommandBridgeModel<SessionState, SessionCommand>,
     conn: Option<DbusConnection<SessionState>>,
+    sys_conn: Option<DbusConnection<SessionState>>,
 ) {
     let ring = match IoUringState::<SessionState>::try_new() {
         Ok(ring) => ring,
@@ -331,12 +422,22 @@ fn run_session_worker_with_conn(
     };
 
     let connected = conn.is_some();
+    let system_connected = sys_conn.is_some();
     let mut runner = Runner::with_state(SessionState { snapshot, wakeup_write_fd });
     runner.add_model(Box::new(ring));
-    runner.add_model(Box::new(SessionWorkerModel::new(SESSION_CONN_ID, connected)));
+    runner.add_model(Box::new(SessionWorkerModel::new(
+        mode,
+        SESSION_CONN_ID,
+        connected,
+        system_connected,
+        cmd_tx,
+    )));
     runner.add_model(Box::new(bridge_model));
     if let Some(c) = conn {
         runner.add_instance(SESSION_CONN_ID, c);
+    }
+    if let Some(c) = sys_conn {
+        runner.add_instance(SYSTEM_CONN_ID, c);
     }
 
     let mut dispatcher = Dispatcher::default();
@@ -344,6 +445,9 @@ fn run_session_worker_with_conn(
     dispatcher.dispatch(CommandBridgeAction::<SessionCommand>::Start);
     if connected {
         dispatcher.dispatch_to(SESSION_CONN_ID, DbusAction::Start);
+    }
+    if system_connected {
+        dispatcher.dispatch_to(SYSTEM_CONN_ID, DbusAction::Start);
     }
 
     let outcome = runner.run(dispatcher);
@@ -412,8 +516,16 @@ mod tests {
                     SessionWorkerAction::Command
                 ))
                 .unwrap();
-            tx.send(cmd_tx).unwrap();
-            run_session_worker_with_conn(snapshot, None, bridge_model, Some(conn));
+            tx.send(cmd_tx.clone()).unwrap();
+            run_session_worker_with_conn(
+                DbusMode::Daemon,
+                snapshot,
+                None,
+                cmd_tx,
+                bridge_model,
+                Some(conn),
+                None,
+            );
         });
         let cmd_tx = rx.recv().unwrap();
 
@@ -476,10 +588,80 @@ mod tests {
                     SessionWorkerAction::Command
                 ))
                 .unwrap();
-            tx.send(cmd_tx).unwrap();
-            run_session_worker_with_conn(snapshot, None, bridge_model, None);
+            tx.send(cmd_tx.clone()).unwrap();
+            run_session_worker_with_conn(
+                DbusMode::Daemon,
+                snapshot,
+                None,
+                cmd_tx,
+                bridge_model,
+                None,
+                None,
+            );
         });
         let cmd_tx = rx.recv().unwrap();
+
+        let shutdown_start = Instant::now();
+        cmd_tx.send(SessionCommand::Shutdown).unwrap();
+        handle.join().unwrap();
+        assert!(shutdown_start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn settings_client_worker_dispatches_system_method_call_and_shuts_down_cleanly() {
+        if IoUringState::<SessionState>::try_new().is_err() {
+            return;
+        }
+
+        let (client_stream, mut peer_stream) = UnixStream::pair().unwrap();
+        peer_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let hs = HandshakeResult {
+            stream: client_stream,
+            unique_name: ":1.60".to_string(),
+            unix_fds_supported: true,
+            buffered_bytes: Vec::new(),
+            buffered_fds: VecDeque::new(),
+        };
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+
+        let handle = thread::spawn(move || {
+            let sys_conn =
+                DbusConnection::from_handshake(SYSTEM_CONN_ID, hs, system_callbacks()).unwrap();
+            let (cmd_tx, bridge_model) =
+                command_bridge::<SessionState, SessionCommand>(Redispatcher::to::<
+                    SessionWorkerModel,
+                >(
+                    SessionWorkerAction::Command
+                ))
+                .unwrap();
+            tx.send(cmd_tx.clone()).unwrap();
+            run_session_worker_with_conn(
+                DbusMode::SettingsClient,
+                snapshot,
+                None,
+                cmd_tx,
+                bridge_model,
+                None,
+                Some(sys_conn),
+            );
+        });
+        let cmd_tx = rx.recv().unwrap();
+
+        let ping = Message::method_call(":1.60", "/", "org.freedesktop.DBus.Peer", "Ping")
+            .with_serial(20)
+            .with_sender(":1.88");
+        peer_stream.write_all(&ping.encode().unwrap()).unwrap();
+
+        let reply = read_frame(&mut peer_stream);
+        assert_eq!(reply.kind, MessageType::Error);
+        assert_eq!(reply.error_name.as_deref(), Some(tema_dbus::server::ERR_UNKNOWN_OBJECT));
+        assert_eq!(reply.reply_serial, Some(20));
+        assert_eq!(reply.destination.as_deref(), Some(":1.88"));
 
         let shutdown_start = Instant::now();
         cmd_tx.send(SessionCommand::Shutdown).unwrap();

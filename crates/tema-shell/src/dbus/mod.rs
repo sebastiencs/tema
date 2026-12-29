@@ -272,11 +272,11 @@ impl DbusRuntime {
         let pending_pairing_replies = bluetooth::PendingPairingReplies::new();
         let replies_bg = pending_pairing_replies.clone();
 
-        let session_worker = if mode == DbusMode::Daemon {
-            session_worker::start_session_worker(Arc::clone(&snapshot), wakeup_write_fd.clone())
-        } else {
-            None
-        };
+        let session_worker = session_worker::start_session_worker(
+            mode,
+            Arc::clone(&snapshot),
+            wakeup_write_fd.clone(),
+        );
 
         let thread_name = match mode {
             DbusMode::Daemon => "tema-dbus",
