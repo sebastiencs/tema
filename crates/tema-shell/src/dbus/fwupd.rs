@@ -16,12 +16,12 @@ use {
         wire::{Message, MessageType, Value, WireError},
         DbusError,
     },
-    tema_runner::{Dispatcher, Redispatcher},
+    tema_runner::{Dispatcher, Model, ModelAction, ModelFailure, Redispatcher},
 };
 
 use super::{
     notify_wakeup,
-    session_worker::{SessionState, SessionWorkerAction, SessionWorkerModel, DBUS_CALL_TIMEOUT},
+    session_worker::{SessionState, DBUS_CALL_TIMEOUT},
     update_snapshot, DbusSnapshot,
 };
 
@@ -313,13 +313,55 @@ fn decode_aa_sv_reply(msg: &Message) -> Result<Vec<HashMap<String, Value>>, Dbus
     items.iter().map(decode_dict_sv).collect()
 }
 
-/// Lazy `org.freedesktop.fwupd` signal subscription manager owned by `SessionWorkerModel`.
+#[derive(Debug)]
+pub(super) enum FwupdAction {
+    Command(FirmwareCommand),
+    MatchRuleReply(CallResult),
+    Signal(Arc<Message>),
+    Disconnected,
+    Stop,
+}
+
+impl ModelAction for FwupdAction {}
+
+/// Lazy `org.freedesktop.fwupd` signal subscription model.
 #[derive(Default)]
-pub(super) struct FwupdManager {
+pub(super) struct FwupdModel {
     subscribed: bool,
 }
 
-impl FwupdManager {
+impl Model for FwupdModel {
+    type State = SessionState;
+    type Action = FwupdAction;
+    const START: Option<Self::Action> = None;
+    const STOP: Option<Self::Action> = Some(FwupdAction::Stop);
+
+    fn process(
+        &mut self,
+        state: &mut SessionState,
+        action: Self::Action,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) -> Result<(), ModelFailure> {
+        match action {
+            FwupdAction::Command(cmd) => {
+                self.handle_command(state, state.system_conn_id(), dispatcher, cmd);
+            }
+            FwupdAction::MatchRuleReply(result) => {
+                self.handle_match_reply(result);
+            }
+            FwupdAction::Signal(msg) => {
+                self.handle_signal(state, &msg);
+            }
+            FwupdAction::Disconnected => {
+                self.handle_disconnect();
+            }
+            FwupdAction::Stop => {}
+        }
+        Ok(())
+    }
+}
+
+impl FwupdModel {
     pub(super) fn handle_command(
         &mut self,
         state: &SessionState,
@@ -336,9 +378,7 @@ impl FwupdManager {
                         msg: bus::add_match(MATCH_FWUPD_PROPS),
                         fds: Vec::new(),
                         timeout: DBUS_CALL_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(
-                            SessionWorkerAction::FwupdMatchReply,
-                        ),
+                        dispatch_to: Redispatcher::to::<FwupdModel>(FwupdAction::MatchRuleReply),
                     },
                 );
             }
@@ -905,7 +945,7 @@ mod tests {
         state.snapshot.lock().unwrap().firmware.busy = true;
         let conn_id = DbusConnectionId::new(2);
         let mut dispatcher = Dispatcher::default();
-        let mut mgr = FwupdManager::default();
+        let mut mgr = FwupdModel::default();
 
         mgr.handle_command(&state, Some(conn_id), &mut dispatcher, FirmwareCommand::Refresh);
         let actions = dispatcher.test_take_actions_for::<DbusAction, _>(conn_id);

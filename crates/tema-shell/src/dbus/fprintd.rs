@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use {
     tema_dbus::{
         bus,
@@ -5,15 +7,12 @@ use {
         wire::{Message, MessageType, Value, WireError},
         DbusError,
     },
-    tema_runner::{Dispatcher, Redispatcher},
+    tema_runner::{Dispatcher, Model, ModelAction, ModelFailure, Redispatcher},
 };
 
 use {
     super::{
-        session_worker::{
-            SessionState, SessionWorkerAction, SessionWorkerModel, DBUS_CALL_TIMEOUT,
-            DBUS_INTERACTIVE_TIMEOUT,
-        },
+        session_worker::{SessionState, DBUS_CALL_TIMEOUT, DBUS_INTERACTIVE_TIMEOUT},
         update_snapshot,
     },
     crate::fprintd::{
@@ -58,7 +57,7 @@ pub struct FingerprintState {
     pub error: Option<String>,
 }
 
-/// Commands dispatched to [`FprintManager`] in `SettingsClient` mode.
+/// Commands dispatched to [`FprintModel`] in `SettingsClient` mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FingerprintCommand {
     Refresh,
@@ -69,6 +68,10 @@ pub enum FingerprintCommand {
 
 #[derive(Debug)]
 pub(super) enum FprintAction {
+    Command(FingerprintCommand),
+    Signal(Arc<Message>),
+    Disconnected,
+    Stop,
     RefreshGetDeviceReply {
         gen: u64,
         result: CallResult,
@@ -153,6 +156,8 @@ pub(super) enum FprintAction {
     },
 }
 
+impl ModelAction for FprintAction {}
+
 struct RefreshInFlight {
     gen: u64,
     pending_calls: usize,
@@ -169,8 +174,8 @@ struct EnrollPropsInFlight {
     scan_type: Option<String>,
 }
 
-/// Stateful lazy `net.reactivated.Fprint` enrollment manager owned by `SessionWorkerModel`.
-pub(super) struct FprintManager {
+/// Stateful lazy `net.reactivated.Fprint` enrollment model.
+pub(super) struct FprintModel {
     claimed_device: Option<String>,
     enrolling_finger: Option<String>,
     enroll_match_rule: Option<String>,
@@ -180,7 +185,40 @@ pub(super) struct FprintManager {
     enroll_props: Option<EnrollPropsInFlight>,
 }
 
-impl FprintManager {
+impl Model for FprintModel {
+    type State = SessionState;
+    type Action = FprintAction;
+    const START: Option<Self::Action> = None;
+    const STOP: Option<Self::Action> = Some(FprintAction::Stop);
+
+    fn process(
+        &mut self,
+        state: &mut SessionState,
+        action: Self::Action,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) -> Result<(), ModelFailure> {
+        match action {
+            FprintAction::Command(cmd) => {
+                self.handle_command(state, state.system_conn_id(), dispatcher, cmd);
+            }
+            FprintAction::Signal(msg) => {
+                self.handle_signal(state, state.system_conn_id(), dispatcher, &msg);
+            }
+            FprintAction::Disconnected => {
+                self.handle_disconnect(state);
+            }
+            FprintAction::Stop => {
+                self.shutdown(state.system_conn_id(), dispatcher);
+            }
+            other => {
+                self.handle_action(state, state.system_conn_id(), dispatcher, other);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FprintModel {
     pub(super) fn new() -> Self {
         Self {
             claimed_device: None,
@@ -779,6 +817,10 @@ impl FprintManager {
                     log::debug!("fprintd cleanup {op} failed: {err}");
                 }
             }
+            FprintAction::Command(_)
+            | FprintAction::Signal(_)
+            | FprintAction::Disconnected
+            | FprintAction::Stop => {}
         }
     }
 
@@ -1148,9 +1190,7 @@ fn dispatch_fprint_call(
             msg,
             fds: Vec::new(),
             timeout: DBUS_INTERACTIVE_TIMEOUT,
-            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                SessionWorkerAction::Fprint(map_fn(result))
-            }),
+            dispatch_to: Redispatcher::to::<FprintModel>(map_fn),
         },
     );
 }
@@ -1167,9 +1207,7 @@ fn dispatch_bus_call(
             msg,
             fds: Vec::new(),
             timeout: DBUS_CALL_TIMEOUT,
-            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                SessionWorkerAction::Fprint(map_fn(result))
-            }),
+            dispatch_to: Redispatcher::to::<FprintModel>(map_fn),
         },
     );
 }
@@ -1245,15 +1283,13 @@ mod tests {
     }
 
     fn drain_actions(
-        mgr: &mut FprintManager,
+        mgr: &mut FprintModel,
         state: &SessionState,
         conn_id: Option<DbusConnectionId<SessionState>>,
         dispatcher: &mut Dispatcher<SessionState>,
     ) {
-        for action in dispatcher.test_take_queued_actions::<SessionWorkerAction>() {
-            if let SessionWorkerAction::Fprint(fprint_action) = action {
-                mgr.handle_action(state, conn_id, dispatcher, fprint_action);
-            }
+        for fprint_action in dispatcher.test_take_queued_actions::<FprintAction>() {
+            mgr.handle_action(state, conn_id, dispatcher, fprint_action);
         }
     }
 
@@ -1272,7 +1308,7 @@ mod tests {
     #[test]
     fn refresh_without_system_conn_marks_unavailable() {
         let (state, read_fd) = make_state();
-        let mut mgr = FprintManager::new();
+        let mut mgr = FprintModel::new();
         let mut dispatcher = Dispatcher::default();
 
         mgr.handle_command(&state, None, &mut dispatcher, FingerprintCommand::Refresh);
@@ -1418,7 +1454,7 @@ mod tests {
             ..Default::default()
         }));
         let state = SessionState::new_for_test(Arc::clone(&snapshot), Some(Arc::new(write_fd)));
-        let mut mgr = FprintManager::new();
+        let mut mgr = FprintModel::new();
         mgr.enrolling_finger = Some("right-index-finger".to_string());
         mgr.claimed_device = Some(TEST_DEVICE_PATH.to_string());
         mgr.enroll_match_rule = Some(enroll_match_rule(TEST_DEVICE_PATH));
@@ -1528,7 +1564,7 @@ mod tests {
     fn start_enroll_claim_failure_removes_match_and_sets_failed() {
         let (state, _read_fd) = make_state();
         let mut dispatcher = Dispatcher::default();
-        let mut mgr = FprintManager::new();
+        let mut mgr = FprintModel::new();
 
         mgr.handle_command(
             &state,
@@ -1588,7 +1624,7 @@ mod tests {
     fn start_enroll_enroll_start_failure_releases_and_removes_match() {
         let (state, _read_fd) = make_state();
         let mut dispatcher = Dispatcher::default();
-        let mut mgr = FprintManager::new();
+        let mut mgr = FprintModel::new();
 
         mgr.handle_command(
             &state,
@@ -1658,7 +1694,7 @@ mod tests {
     fn enroll_signal_completed_releases_and_refreshes_fingers_while_failed_does_not() {
         let (state, _read_fd) = make_state();
         let mut dispatcher = Dispatcher::default();
-        let mut mgr = FprintManager::new();
+        let mut mgr = FprintModel::new();
 
         // Simulate active enrollment.
         mgr.claimed_device = Some(TEST_DEVICE_PATH.to_string());
@@ -1754,7 +1790,7 @@ mod tests {
                 FingerprintEnrollPhase::Completed { finger: "right-index-finger".to_string() };
         }
         let mut dispatcher = Dispatcher::default();
-        let mut mgr = FprintManager::new();
+        let mut mgr = FprintModel::new();
 
         mgr.handle_command(
             &state,
@@ -1810,7 +1846,7 @@ mod tests {
     #[test]
     fn shutdown_dispatches_enroll_stop_release_and_remove_match() {
         let mut dispatcher = Dispatcher::default();
-        let mut mgr = FprintManager::new();
+        let mut mgr = FprintModel::new();
         mgr.claimed_device = Some(TEST_DEVICE_PATH.to_string());
         mgr.enrolling_finger = Some("right-index-finger".to_string());
         mgr.enroll_match_rule = Some(enroll_match_rule(TEST_DEVICE_PATH));
@@ -1831,7 +1867,7 @@ mod tests {
     fn refresh_queries_properties_and_treats_no_enrolled_prints_as_empty() {
         let (state, _read_fd) = make_state();
         let mut dispatcher = Dispatcher::default();
-        let mut mgr = FprintManager::new();
+        let mut mgr = FprintModel::new();
 
         mgr.handle_command(
             &state,
@@ -1882,7 +1918,7 @@ mod tests {
     fn delete_all_treats_no_enrolled_prints_on_v2_as_ok() {
         let (state, _read_fd) = make_state();
         let mut dispatcher = Dispatcher::default();
-        let mut mgr = FprintManager::new();
+        let mut mgr = FprintModel::new();
 
         mgr.handle_command(
             &state,
