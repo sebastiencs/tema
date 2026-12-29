@@ -130,7 +130,6 @@ enum RuntimeCommand {
     Fingerprint(FingerprintCommand),
     Permissions(PermissionCommand),
     Firmware(FirmwareCommand),
-    Sharing(SharingCommand),
     Shutdown,
 }
 
@@ -539,7 +538,11 @@ impl DbusRuntime {
 
     /// Queue a lazy systemd screen or file sharing command (handled in `SettingsClient` mode).
     pub fn send_sharing(&self, cmd: SharingCommand) {
-        let _ = self.cmd_tx.try_send(RuntimeCommand::Sharing(cmd));
+        if !self.mode.supports_sharing() {
+            log::debug!("ignoring sharing command in daemon mode");
+        } else {
+            sharing::spawn_sharing_command(Arc::clone(&self.snapshot), self.wakeup_write_fd(), cmd);
+        }
     }
 }
 
@@ -819,15 +822,6 @@ async fn run_dbus_loop(
                     )
                     .await;
                 }
-                RuntimeCommand::Sharing(sharing_cmd) => {
-                    dispatch_sharing_command(
-                        mode,
-                        system_interactive_conn.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_ref(),
-                        sharing_cmd,
-                    );
-                }
             }
         }
 
@@ -963,15 +957,6 @@ async fn run_dbus_loop(
                     fw_cmd,
                 )
                 .await;
-            }
-            LoopEvent::Cmd(Ok(RuntimeCommand::Sharing(sharing_cmd))) => {
-                dispatch_sharing_command(
-                    mode,
-                    system_interactive_conn.as_ref(),
-                    &snapshot,
-                    wakeup_write_fd.as_ref(),
-                    sharing_cmd,
-                );
             }
             LoopEvent::BtAdded(None) => {
                 bt_added_stream = None;
@@ -1273,25 +1258,6 @@ async fn dispatch_firmware_command(
         wakeup_write_fd.cloned(),
         cmd,
     );
-}
-
-fn dispatch_sharing_command(
-    mode: DbusMode,
-    system_conn: Option<&Connection>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&Arc<OwnedFd>>,
-    cmd: SharingCommand,
-) {
-    if !mode.supports_sharing() {
-        log::debug!("ignoring sharing command in daemon mode");
-    } else {
-        sharing::spawn_sharing_command(
-            system_conn.cloned(),
-            Arc::clone(snapshot),
-            wakeup_write_fd.cloned(),
-            cmd,
-        );
-    }
 }
 
 fn unwrap_variant<'a, 'b>(mut v: &'a Variant<'b>) -> &'a Variant<'b> {
