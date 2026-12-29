@@ -22,8 +22,8 @@ use {
 
 use {
     super::{
-        bluetooth, mpris, network, notifications, permissions, polkit, storage, system, tray,
-        DbusMode, DbusSnapshot,
+        bluetooth, fprintd, mpris, network, notifications, permissions, polkit, storage, system,
+        tray, DbusMode, DbusSnapshot,
     },
     crate::{
         bluetooth::BluetoothCommand,
@@ -66,6 +66,7 @@ pub(super) enum SessionCommand {
     NetworkNmcliFinished { err_msg: Option<String> },
     Bluetooth(BluetoothCommand),
     Permission(permissions::PermissionCommand),
+    Fingerprint(fprintd::FingerprintCommand),
     Shutdown,
 }
 
@@ -88,6 +89,7 @@ pub(super) enum SessionWorkerAction {
     Network(network::NetworkAction),
     Bluetooth(bluetooth::BluetoothAction),
     Permissions(permissions::PermissionsAction),
+    Fprint(fprintd::FprintAction),
     Stop,
 }
 
@@ -128,6 +130,7 @@ pub(super) struct SessionWorkerModel {
     network: network::NetworkManager,
     bluetooth: bluetooth::BluetoothManager,
     permissions: permissions::PermissionsManager,
+    fprint: fprintd::FprintManager,
     conn_id: DbusConnectionId<SessionState>,
     connected: bool,
     system_connected: bool,
@@ -155,6 +158,7 @@ impl SessionWorkerModel {
             network: network::NetworkManager::default(),
             bluetooth: bluetooth::BluetoothManager::default(),
             permissions: permissions::PermissionsManager::default(),
+            fprint: fprintd::FprintManager::new(),
             conn_id,
             connected,
             system_connected,
@@ -238,6 +242,8 @@ impl Model for SessionWorkerModel {
                     &mut self.system_server,
                     dispatcher,
                 );
+                self.fprint
+                    .shutdown(self.system_connected.then_some(SYSTEM_CONN_ID), dispatcher);
                 if self.mode.owns_daemon_services() {
                     self.polkit
                         .shutdown(state, &mut self.system_server, dispatcher);
@@ -338,6 +344,20 @@ impl Model for SessionWorkerModel {
                     self.permissions.handle_command(
                         state,
                         self.connected.then_some(self.conn_id),
+                        dispatcher,
+                        cmd,
+                    );
+                }
+            }
+            SessionWorkerAction::Command(SessionCommand::Fingerprint(cmd)) => {
+                if !self.mode.supports_fingerprint() {
+                    log::debug!("ignoring fingerprint command in daemon mode");
+                    return Ok(());
+                }
+                if !self.stopped {
+                    self.fprint.handle_command(
+                        state,
+                        self.system_connected.then_some(SYSTEM_CONN_ID),
                         dispatcher,
                         cmd,
                     );
@@ -499,6 +519,16 @@ impl Model for SessionWorkerModel {
                     );
                 }
             }
+            SessionWorkerAction::Fprint(action) => {
+                if !self.stopped && self.mode.supports_fingerprint() {
+                    self.fprint.handle_action(
+                        state,
+                        self.system_connected.then_some(SYSTEM_CONN_ID),
+                        dispatcher,
+                        action,
+                    );
+                }
+            }
             SessionWorkerAction::Disconnected(err) => {
                 log::warn!("session D-Bus disconnected: {err}");
                 self.connected = false;
@@ -536,6 +566,14 @@ impl Model for SessionWorkerModel {
                         self.system
                             .refresh_gaming_batteries(SYSTEM_CONN_ID, dispatcher);
                     }
+                    if self.mode.supports_fingerprint() {
+                        self.fprint.handle_signal(
+                            state,
+                            Some(SYSTEM_CONN_ID),
+                            dispatcher,
+                            &received.msg,
+                        );
+                    }
                 }
             }
             SessionWorkerAction::SystemDisconnected(err) => {
@@ -544,6 +582,9 @@ impl Model for SessionWorkerModel {
                 self.network.handle_disconnect();
                 self.bluetooth
                     .handle_disconnect(state, &mut self.system_server, dispatcher);
+                if self.mode.supports_fingerprint() {
+                    self.fprint.handle_disconnect(state);
+                }
             }
             SessionWorkerAction::RequestNameReply { name, result } => match result {
                 Ok(reply) => match bus::decode_u32_reply(&reply.msg) {
@@ -572,6 +613,8 @@ impl Model for SessionWorkerModel {
                     &mut self.system_server,
                     dispatcher,
                 );
+                self.fprint
+                    .shutdown(self.system_connected.then_some(SYSTEM_CONN_ID), dispatcher);
                 if self.mode.owns_daemon_services() {
                     self.polkit
                         .shutdown(state, &mut self.system_server, dispatcher);
@@ -1416,6 +1459,176 @@ mod tests {
             }
             drop(guard);
             assert!(Instant::now() < deadline, "timed out waiting for Changed signal");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let shutdown_start = Instant::now();
+        cmd_tx.send(SessionCommand::Shutdown).unwrap();
+        handle.join().unwrap();
+        assert!(shutdown_start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn settings_client_session_worker_runs_fingerprint_and_shuts_down_cleanly() {
+        if IoUringState::<SessionState>::try_new().is_err() {
+            return;
+        }
+
+        let (client_stream, mut peer_stream) = UnixStream::pair().unwrap();
+        peer_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let hs = HandshakeResult {
+            stream: client_stream,
+            unique_name: ":1.85".to_string(),
+            unix_fds_supported: true,
+            buffered_bytes: Vec::new(),
+            buffered_fds: VecDeque::new(),
+        };
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot_check = Arc::clone(&snapshot);
+
+        let handle = thread::spawn(move || {
+            let sys_conn =
+                DbusConnection::from_handshake(SYSTEM_CONN_ID, hs, system_callbacks()).unwrap();
+            let (cmd_tx, bridge_model) =
+                command_bridge::<SessionState, SessionCommand>(Redispatcher::to::<
+                    SessionWorkerModel,
+                >(
+                    SessionWorkerAction::Command
+                ))
+                .unwrap();
+            tx.send(cmd_tx.clone()).unwrap();
+            run_session_worker_with_conn(
+                DbusMode::SettingsClient,
+                snapshot,
+                None,
+                cmd_tx,
+                bridge_model,
+                None,
+                Some(sys_conn),
+            );
+        });
+        let cmd_tx = rx.recv().unwrap();
+
+        cmd_tx
+            .send(SessionCommand::Fingerprint(fprintd::FingerprintCommand::StartEnroll(
+                "right-index-finger".to_string(),
+            )))
+            .unwrap();
+
+        let dev_path = "/net/reactivated/Fprint/Device/0";
+        let mut saw_enroll_start = false;
+        while !saw_enroll_start {
+            let req = read_frame(&mut peer_stream);
+            assert_eq!(req.kind, MessageType::MethodCall);
+            let reply = match (req.interface.as_deref(), req.member.as_deref()) {
+                (Some("org.freedesktop.DBus"), Some("AddMatch")) => {
+                    Message::method_return(req.serial, req.sender)
+                }
+                (Some(crate::fprintd::FPRINT_MANAGER_IFACE), Some("GetDefaultDevice")) => {
+                    Message::method_return(req.serial, req.sender)
+                        .arg(Value::ObjectPath(dev_path.to_string()))
+                }
+                (Some(crate::fprintd::FPRINT_DEVICE_IFACE), Some("Claim")) => {
+                    Message::method_return(req.serial, req.sender)
+                }
+                (Some("org.freedesktop.DBus.Properties"), Some("Get"))
+                    if req.path.as_deref() == Some(dev_path) =>
+                {
+                    match req.body().get(1) {
+                        Some(Value::String(prop)) if prop == "num-enroll-stages" => {
+                            Message::method_return(req.serial, req.sender)
+                                .arg(Value::Variant(Box::new(Value::Int32(3))))
+                        }
+                        _ => Message::method_return(req.serial, req.sender)
+                            .arg(Value::Variant(Box::new(Value::String("press".to_string())))),
+                    }
+                }
+                (Some(crate::fprintd::FPRINT_DEVICE_IFACE), Some("EnrollStart")) => {
+                    saw_enroll_start = true;
+                    Message::method_return(req.serial, req.sender)
+                }
+                _ => Message::error(
+                    req.serial,
+                    "org.freedesktop.DBus.Error.ServiceUnknown",
+                    req.sender,
+                ),
+            };
+            peer_stream.write_all(&reply.encode().unwrap()).unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let guard = snapshot_check.lock().unwrap();
+            if matches!(guard.fingerprint.enroll, fprintd::FingerprintEnrollPhase::Enrolling { .. })
+            {
+                break;
+            }
+            drop(guard);
+            assert!(Instant::now() < deadline, "timed out waiting for Enrolling phase");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Emit EnrollStatus(enroll-completed, true) from a unique sender name.
+        let sig = Message::signal(dev_path, crate::fprintd::FPRINT_DEVICE_IFACE, "EnrollStatus")
+            .with_sender(":1.91")
+            .arg("enroll-completed")
+            .arg(true);
+        peer_stream.write_all(&sig.encode().unwrap()).unwrap();
+
+        let mut saw_enroll_stop = false;
+        let mut saw_release = false;
+        let mut saw_remove_match = false;
+        let mut saw_list_fingers = false;
+        while !(saw_enroll_stop && saw_release && saw_remove_match && saw_list_fingers) {
+            let req = read_frame(&mut peer_stream);
+            if req.kind != MessageType::MethodCall {
+                continue;
+            }
+            let reply = match (req.interface.as_deref(), req.member.as_deref()) {
+                (Some(crate::fprintd::FPRINT_DEVICE_IFACE), Some("EnrollStop")) => {
+                    saw_enroll_stop = true;
+                    Message::method_return(req.serial, req.sender)
+                }
+                (Some(crate::fprintd::FPRINT_DEVICE_IFACE), Some("Release")) => {
+                    saw_release = true;
+                    Message::method_return(req.serial, req.sender)
+                }
+                (Some("org.freedesktop.DBus"), Some("RemoveMatch")) => {
+                    saw_remove_match = true;
+                    Message::method_return(req.serial, req.sender)
+                }
+                (Some(crate::fprintd::FPRINT_DEVICE_IFACE), Some("ListEnrolledFingers")) => {
+                    saw_list_fingers = true;
+                    Message::method_return(req.serial, req.sender)
+                        .arg(Value::string_array(vec!["right-index-finger".to_string()]))
+                }
+                _ => Message::error(
+                    req.serial,
+                    "org.freedesktop.DBus.Error.ServiceUnknown",
+                    req.sender,
+                ),
+            };
+            peer_stream.write_all(&reply.encode().unwrap()).unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let guard = snapshot_check.lock().unwrap();
+            if matches!(
+                guard.fingerprint.enroll,
+                fprintd::FingerprintEnrollPhase::Completed { ref finger }
+                    if finger == "right-index-finger"
+            ) && guard.fingerprint.enrolled_fingers == ["right-index-finger"]
+            {
+                break;
+            }
+            drop(guard);
+            assert!(Instant::now() < deadline, "timed out waiting for Completed phase");
             thread::sleep(Duration::from_millis(5));
         }
 

@@ -121,7 +121,6 @@ pub struct DbusSnapshot {
 }
 
 enum RuntimeCommand {
-    Fingerprint(FingerprintCommand),
     Firmware(FirmwareCommand),
     Shutdown,
 }
@@ -129,7 +128,6 @@ enum RuntimeCommand {
 enum LoopEvent {
     Cmd(Result<RuntimeCommand, async_channel::RecvError>),
     Fwupd(Option<zbus::fdo::PropertiesChanged>),
-    FprintEnroll(Option<Result<zbus::Message, zbus::Error>>),
 }
 
 /// Operating mode for [`DbusRuntime`].
@@ -505,7 +503,9 @@ impl DbusRuntime {
 
     /// Queue a `fprintd` fingerprint enrollment or management command (handled in `SettingsClient` mode).
     pub fn send_fingerprint(&self, cmd: FingerprintCommand) {
-        let _ = self.cmd_tx.try_send(RuntimeCommand::Fingerprint(cmd));
+        if let Some(worker) = self.session_worker.as_ref() {
+            worker.send(session_worker::SessionCommand::Fingerprint(cmd));
+        }
     }
 
     /// Queue a lazy portal permission store command (handled in `SettingsClient` mode).
@@ -661,24 +661,12 @@ async fn run_dbus_loop(
         }
     };
 
-    let mut fprint_actor = fprintd::FprintSettingsActor::new();
     let mut fwupd_stream: Option<PropertiesChangedStream> = None;
 
     'main: loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 RuntimeCommand::Shutdown => break 'main,
-                RuntimeCommand::Fingerprint(fprint_cmd) => {
-                    dispatch_fingerprint_command(
-                        mode,
-                        &mut fprint_actor,
-                        system_interactive_conn.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                        fprint_cmd,
-                    )
-                    .await;
-                }
                 RuntimeCommand::Firmware(fw_cmd) => {
                     dispatch_firmware_command(
                         mode,
@@ -694,46 +682,13 @@ async fn run_dbus_loop(
             }
         }
 
-        let event = future::or(
-            async { LoopEvent::Cmd(cmd_rx.recv().await) },
-            future::or(async { LoopEvent::Fwupd(next_opt(&mut fwupd_stream).await) }, async {
-                LoopEvent::FprintEnroll(fprint_actor.next_enroll_signal().await)
-            }),
-        )
+        let event = future::or(async { LoopEvent::Cmd(cmd_rx.recv().await) }, async {
+            LoopEvent::Fwupd(next_opt(&mut fwupd_stream).await)
+        })
         .await;
 
         match event {
             LoopEvent::Cmd(Ok(RuntimeCommand::Shutdown)) | LoopEvent::Cmd(Err(_)) => break 'main,
-            LoopEvent::Cmd(Ok(RuntimeCommand::Fingerprint(fprint_cmd))) => {
-                dispatch_fingerprint_command(
-                    mode,
-                    &mut fprint_actor,
-                    system_interactive_conn.as_ref(),
-                    &snapshot,
-                    wakeup_write_fd.as_deref(),
-                    fprint_cmd,
-                )
-                .await;
-            }
-            LoopEvent::FprintEnroll(None) => {
-                fprint_actor
-                    .handle_enroll_stream_closed(
-                        system_interactive_conn.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                    )
-                    .await;
-            }
-            LoopEvent::FprintEnroll(Some(Err(err))) => {
-                log::debug!("fprintd EnrollStatus stream error: {err}");
-            }
-            LoopEvent::FprintEnroll(Some(Ok(msg))) => {
-                if let Some(conn) = system_interactive_conn.as_ref() {
-                    fprint_actor
-                        .handle_enroll_signal(msg, conn, &snapshot, wakeup_write_fd.as_deref())
-                        .await;
-                }
-            }
             LoopEvent::Cmd(Ok(RuntimeCommand::Firmware(fw_cmd))) => {
                 dispatch_firmware_command(
                     mode,
@@ -763,27 +718,6 @@ async fn run_dbus_loop(
             }
         }
     }
-
-    fprint_actor
-        .shutdown(system_interactive_conn.as_ref())
-        .await;
-}
-
-async fn dispatch_fingerprint_command(
-    mode: DbusMode,
-    actor: &mut fprintd::FprintSettingsActor,
-    system_conn: Option<&Connection>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    cmd: FingerprintCommand,
-) {
-    if !mode.supports_fingerprint() {
-        log::debug!("ignoring fingerprint command in daemon mode");
-        return;
-    }
-    actor
-        .handle_command(system_conn, snapshot, wakeup_write_fd, cmd)
-        .await;
 }
 
 async fn dispatch_firmware_command(
