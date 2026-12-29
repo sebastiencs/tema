@@ -5046,9 +5046,7 @@ impl State {
         current
     }
 
-    /// Deterministic top-level mapped window ring on `workspace_id`:
-    /// tiled windows in tree order followed by non-transient floating windows in
-    /// ascending `WindowId` order (independent of `floating.stack` z-order).
+    /// Deterministic top-level mapped tiled window ring on `workspace_id` in tree order.
     pub(crate) fn workspace_monocle_ring(&self, workspace_id: WorkspaceId) -> Vec<WindowId> {
         let Some(workspace) = self.workspaces.try_get(workspace_id) else {
             return Vec::new();
@@ -5059,21 +5057,12 @@ impl State {
                 .is_some_and(|root| self.root_surface_is_mapped(root));
             mapped && self.monocle_root_for_window(workspace_id, window) == window
         };
-        let mut ring: Vec<WindowId> = workspace
+        workspace
             .layout
             .tiled_windows()
             .into_iter()
             .filter(|&w| is_top_level_mapped(w))
-            .collect();
-        let mut floating: Vec<WindowId> = workspace
-            .layout
-            .floating_windows()
-            .into_iter()
-            .filter(|&w| is_top_level_mapped(w))
-            .collect();
-        floating.sort_unstable();
-        ring.extend(floating);
-        ring
+            .collect()
     }
 
     /// Active top-level monocle window on `workspace_id` (falling back to the
@@ -5116,10 +5105,14 @@ impl State {
         if !workspace.layout.monocle {
             return true;
         }
+        let root = self.monocle_root_for_window(workspace_id, window);
+        if !workspace.layout.is_tiled_window(root) {
+            return true;
+        }
         let Some(active) = self.active_monocle_root(workspace_id) else {
             return true;
         };
-        self.monocle_root_for_window(workspace_id, window) == active
+        root == active
     }
 
     /// True when `window` is a tiled window on a workspace currently in monocle mode.
@@ -5324,6 +5317,10 @@ impl State {
                 {
                     changed = true;
                     workspace.layout.set_maximized(None);
+                }
+                if workspace.layout.monocle_window == Some(window) {
+                    changed = true;
+                    workspace.layout.set_monocle_window(None);
                 }
             }
         }

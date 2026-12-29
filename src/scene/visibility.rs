@@ -1151,8 +1151,7 @@ mod tests {
     }
 
     #[test]
-    fn monocle_hides_unfocused_tiled_and_unrelated_floating_but_keeps_transient_child_and_top_layer(
-    ) {
+    fn monocle_hides_inactive_tiled_but_keeps_floating_transient_child_and_top_layer() {
         use crate::{
             protocol_generated::ZxdgImportedV1Id,
             state::ObjectId,
@@ -1177,7 +1176,7 @@ mod tests {
             workspace_id,
             210,
         );
-        let (root_b, _win_b, _toplevel_b) = insert_mapped_toplevel_on_workspace(
+        let (root_b, win_b, _toplevel_b) = insert_mapped_toplevel_on_workspace(
             &mut state,
             &mut client,
             &mut client_dispatcher,
@@ -1257,8 +1256,8 @@ mod tests {
 
         assert!(super::fullscreen_allows_root(&state, workspace_id, root_a));
         assert!(super::fullscreen_allows_root(&state, workspace_id, root_d));
+        assert!(super::fullscreen_allows_root(&state, workspace_id, root_f));
         assert!(!super::fullscreen_allows_root(&state, workspace_id, root_b));
-        assert!(!super::fullscreen_allows_root(&state, workspace_id, root_f));
 
         let scene = crate::scene::build_scene_model(&state);
         let workspace_roots = scene
@@ -1267,7 +1266,7 @@ mod tests {
             .filter(|entry| entry.role == crate::scene::SceneRole::WorkspaceRoot)
             .map(|entry| entry.root_surface)
             .collect::<Vec<_>>();
-        assert_eq!(workspace_roots, vec![root_a, root_d]);
+        assert_eq!(workspace_roots, vec![root_a, root_f, root_d]);
 
         let composed = super::compose_output(&state, &scene, output_id, None);
         let top_entry = composed
@@ -1284,11 +1283,11 @@ mod tests {
             .try_get_mut(workspace_id)
             .unwrap()
             .layout
-            .set_monocle_window(Some(win_f)));
+            .set_monocle_window(Some(win_b)));
 
+        assert!(super::fullscreen_allows_root(&state, workspace_id, root_b));
         assert!(super::fullscreen_allows_root(&state, workspace_id, root_f));
         assert!(!super::fullscreen_allows_root(&state, workspace_id, root_a));
-        assert!(!super::fullscreen_allows_root(&state, workspace_id, root_b));
         assert!(!super::fullscreen_allows_root(&state, workspace_id, root_d));
 
         let scene = crate::scene::build_scene_model(&state);
@@ -1298,7 +1297,7 @@ mod tests {
             .filter(|entry| entry.role == crate::scene::SceneRole::WorkspaceRoot)
             .map(|entry| entry.root_surface)
             .collect::<Vec<_>>();
-        assert_eq!(workspace_roots, vec![root_f]);
+        assert_eq!(workspace_roots, vec![root_b, root_f]);
     }
 
     #[test]
@@ -1358,7 +1357,7 @@ mod tests {
         );
 
         assert!(win_f1 < win_f2);
-        assert_eq!(state.workspace_monocle_ring(workspace_id), vec![win_t1, win_f1, win_f2]);
+        assert_eq!(state.workspace_monocle_ring(workspace_id), vec![win_t1]);
 
         assert!(state
             .workspaces
@@ -1366,6 +1365,6 @@ mod tests {
             .unwrap()
             .layout
             .raise_floating_window(win_f1));
-        assert_eq!(state.workspace_monocle_ring(workspace_id), vec![win_t1, win_f1, win_f2]);
+        assert_eq!(state.workspace_monocle_ring(workspace_id), vec![win_t1]);
     }
 }

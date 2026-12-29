@@ -3804,6 +3804,25 @@ pub fn execute_action_with_mods(
                 .managed_window_state(window)
                 .is_some_and(|managed| managed.mode == ManagedWindowMode::Floating);
             if state.set_window_floating(window, !floating) {
+                if let Some(workspace_id) =
+                    state.managed_window_state(window).map(|m| m.workspace_id)
+                {
+                    if state
+                        .workspaces
+                        .try_get(workspace_id)
+                        .is_some_and(|ws| ws.layout.monocle)
+                    {
+                        if floating {
+                            let monocle_root = state.monocle_root_for_window(workspace_id, window);
+                            if let Some(ws) = state.workspaces.try_get_mut(workspace_id) {
+                                if ws.layout.is_tiled_window(monocle_root) {
+                                    ws.layout.set_monocle_window(Some(monocle_root));
+                                }
+                            }
+                        }
+                        crate::ipc::mark_dirty(state, dispatcher);
+                    }
+                }
                 if let Some(root) = state.window_root_surface(window) {
                     finish_root_mode_change(state, dispatcher, seat, root);
                 }
@@ -4392,6 +4411,12 @@ pub(crate) fn toggle_monocle_workspace(
                     .is_some_and(|managed| managed.workspace_id == workspace_id && managed.mapped)
             })
             .map(|window| state.monocle_root_for_window(workspace_id, window))
+            .filter(|&root| {
+                state
+                    .workspaces
+                    .try_get(workspace_id)
+                    .is_some_and(|ws| ws.layout.is_tiled_window(root))
+            })
             .or_else(|| state.active_monocle_root(workspace_id))
     } else {
         None
@@ -8396,7 +8421,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_cycle_in_monocle_walks_tiled_and_floating_without_permuting_splits() {
+    fn focus_cycle_in_monocle_walks_tiled_only_without_permuting_splits() {
         let mut state = state_for_tests();
         let t1 = focus_managed_root(&mut state);
         let t2 = add_root(&mut state, 42);
@@ -8433,7 +8458,7 @@ mod tests {
             state.window_for_root(t1)
         );
 
-        for expected in [t2, f1, f2, t1] {
+        for expected in [t2, t1] {
             execute_action(
                 &mut state,
                 &mut dispatcher,
@@ -8454,7 +8479,7 @@ mod tests {
             assert_eq!(scene_orders(&state, t1).1, initial_floating);
         }
 
-        for expected in [f2, f1, t2, t1] {
+        for expected in [t2, t1] {
             execute_action(
                 &mut state,
                 &mut dispatcher,
@@ -8474,6 +8499,217 @@ mod tests {
             assert_eq!(scene_orders(&state, t1).0, initial_tiled);
             assert_eq!(scene_orders(&state, t1).1, initial_floating);
         }
+    }
+
+    #[test]
+    fn toggle_monocle_while_floating_focused_seeds_tiled_monocle_window() {
+        use crate::{
+            protocol_generated::{XdgSurfaceId, XdgToplevelId, XdgWmBaseId},
+            state::ObjectId,
+            wayland_objects::{
+                wl_surface::Role,
+                xdg_surface::{xdg_toplevel::XdgToplevel, XdgSurface},
+            },
+        };
+
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 800, 600));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+        let (mut client, mut dispatcher) = crate::test_support::test_client_and_dispatcher(34);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        let mut insert_mapped = |base_id: u32| {
+            let (surface, _) = client.insert_object(
+                &mut state,
+                WlSurface::new(WlSurfaceId::from(base_id), client.client_id(), 6),
+            );
+            let object_id = surface.object_id();
+            {
+                let wl = state
+                    .objects
+                    .try_ref_object_mut::<WlSurface>(object_id)
+                    .unwrap();
+                assert!(wl
+                    .set_role(Role::XdgSurface, &mut client_dispatcher)
+                    .is_ok());
+                wl.test_map(ObjectId::from(1usize), 0, 0, 200, 150);
+            }
+            state.register_root_surface(surface);
+            let (xdg, _) = client.insert_object(
+                &mut state,
+                XdgSurface::new(
+                    XdgSurfaceId::from(base_id + 1),
+                    Resolved::new(
+                        client.client_id(),
+                        XdgWmBaseId::from(1u32),
+                        ObjectId::from(1usize),
+                    ),
+                    surface,
+                    7,
+                ),
+            );
+            state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap()
+                .set_xdg_surface_impl(xdg);
+            let window = state.allocate_window_id();
+            let (toplevel, _) = client.insert_object(
+                &mut state,
+                XdgToplevel::new(XdgToplevelId::from(base_id + 2), xdg, 7, window),
+            );
+            state.insert_window(window, surface, toplevel.object_id());
+            state.assign_root_surface_to_workspace(surface, workspace_id);
+            state.confirm_window_mapped(window);
+            state.relayout_dirty_workspaces();
+            (surface, window)
+        };
+
+        let (_t1, _win_t1) = insert_mapped(410);
+        let (_t2, win_t2) = insert_mapped(420);
+        let (f1, win_f1) = insert_mapped(430);
+        assert!(state.set_window_floating(win_f1, true));
+        state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(f1));
+
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleMonocle,
+        );
+
+        let layout = &state.workspaces.try_get(workspace_id).unwrap().layout;
+        assert!(layout.monocle);
+        assert_eq!(layout.monocle_window, Some(win_t2));
+        assert_ne!(layout.monocle_window, Some(win_f1));
+    }
+
+    #[test]
+    fn toggle_floating_in_monocle_updates_active_tiled_window() {
+        use crate::{
+            protocol_generated::{XdgSurfaceId, XdgToplevelId, XdgWmBaseId},
+            state::ObjectId,
+            wayland_objects::{
+                wl_surface::Role,
+                xdg_surface::{xdg_toplevel::XdgToplevel, XdgSurface},
+            },
+        };
+
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 800, 600));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+        let (mut client, mut dispatcher) = crate::test_support::test_client_and_dispatcher(35);
+        let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+
+        let mut insert_mapped = |base_id: u32| {
+            let (surface, _) = client.insert_object(
+                &mut state,
+                WlSurface::new(WlSurfaceId::from(base_id), client.client_id(), 6),
+            );
+            let object_id = surface.object_id();
+            {
+                let wl = state
+                    .objects
+                    .try_ref_object_mut::<WlSurface>(object_id)
+                    .unwrap();
+                assert!(wl
+                    .set_role(Role::XdgSurface, &mut client_dispatcher)
+                    .is_ok());
+                wl.test_map(ObjectId::from(1usize), 0, 0, 200, 150);
+            }
+            state.register_root_surface(surface);
+            let (xdg, _) = client.insert_object(
+                &mut state,
+                XdgSurface::new(
+                    XdgSurfaceId::from(base_id + 1),
+                    Resolved::new(
+                        client.client_id(),
+                        XdgWmBaseId::from(1u32),
+                        ObjectId::from(1usize),
+                    ),
+                    surface,
+                    7,
+                ),
+            );
+            state
+                .objects
+                .try_ref_object_mut::<WlSurface>(object_id)
+                .unwrap()
+                .set_xdg_surface_impl(xdg);
+            let window = state.allocate_window_id();
+            let (toplevel, _) = client.insert_object(
+                &mut state,
+                XdgToplevel::new(XdgToplevelId::from(base_id + 2), xdg, 7, window),
+            );
+            state.insert_window(window, surface, toplevel.object_id());
+            state.assign_root_surface_to_workspace(surface, workspace_id);
+            state.confirm_window_mapped(window);
+            state.relayout_dirty_workspaces();
+            (surface, window)
+        };
+
+        let (t1, win_t1) = insert_mapped(510);
+        let (_t2, win_t2) = insert_mapped(520);
+        state.seats.seat0.keyboard_focus = Some(SurfaceFocus::new(t1));
+
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleMonocle,
+        );
+        assert_eq!(
+            state
+                .workspaces
+                .try_get(workspace_id)
+                .unwrap()
+                .layout
+                .monocle_window,
+            Some(win_t1)
+        );
+
+        // Tiled -> floating clears monocle_window so the remaining tiled window becomes active underneath.
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleFloating,
+        );
+        assert_eq!(state.managed_window_state(win_t1).unwrap().mode, ManagedWindowMode::Floating);
+        assert_eq!(
+            state
+                .workspaces
+                .try_get(workspace_id)
+                .unwrap()
+                .layout
+                .monocle_window,
+            None
+        );
+        assert_eq!(state.active_monocle_root(workspace_id), Some(win_t2));
+        assert!(state.workspace_monocle_allows_window(workspace_id, win_t1));
+        assert!(state.workspace_monocle_allows_window(workspace_id, win_t2));
+
+        // Floating -> tiled promotes the newly tiled window to monocle_window so it stays visible.
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleFloating,
+        );
+        assert_eq!(state.managed_window_state(win_t1).unwrap().mode, ManagedWindowMode::Tiled);
+        assert_eq!(
+            state
+                .workspaces
+                .try_get(workspace_id)
+                .unwrap()
+                .layout
+                .monocle_window,
+            Some(win_t1)
+        );
+        assert!(state.workspace_monocle_allows_window(workspace_id, win_t1));
+        assert!(!state.workspace_monocle_allows_window(workspace_id, win_t2));
     }
 
     fn group_workspaces(state: &State, output: OutputId) -> Vec<crate::state::WorkspaceId> {

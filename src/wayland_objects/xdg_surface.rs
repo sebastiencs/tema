@@ -948,11 +948,6 @@ impl Resolved<XdgSurfaceId> {
                                     );
                                 }
                             }
-                            if let Some(layout) = rule.workspace_layout {
-                                crate::window_rules::apply_workspace_layout_rule(
-                                    state, dispatcher, window, layout,
-                                );
-                            }
                             match rule.mode {
                                 Some(crate::window_rules::WindowRuleMode::Fullscreen) => {
                                     state.set_window_fullscreen(window, true);
@@ -1006,6 +1001,11 @@ impl Resolved<XdgSurfaceId> {
                                         }
                                     }
                                 }
+                            }
+                            if let Some(layout) = rule.workspace_layout {
+                                crate::window_rules::apply_workspace_layout_rule(
+                                    state, dispatcher, window, layout,
+                                );
                             }
                             rule_floating_size = rule.size.filter(|_| {
                                 state.managed_window_state(window).is_some_and(|m| {

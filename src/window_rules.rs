@@ -180,13 +180,20 @@ pub(crate) fn apply_workspace_layout_rule(
     };
     let enabled = matches!(layout, WorkspaceRuleLayout::Monocle);
     let monocle_root = enabled.then(|| state.monocle_root_for_window(workspace_id, window));
+    let is_tiled = monocle_root.is_some_and(|root| {
+        state
+            .managed_window_state(root)
+            .is_some_and(|m| m.mode == crate::state::ManagedWindowMode::Tiled)
+    });
     let changed = state
         .workspaces
         .try_get_mut(workspace_id)
         .is_some_and(|ws| {
             let mut changed = ws.layout.set_monocle(enabled);
-            if let Some(root) = monocle_root {
-                changed |= ws.layout.set_monocle_window(Some(root));
+            if is_tiled {
+                if let Some(root) = monocle_root {
+                    changed |= ws.layout.set_monocle_window(Some(root));
+                }
             }
             changed
         });

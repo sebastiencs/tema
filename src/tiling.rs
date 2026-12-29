@@ -603,13 +603,9 @@ impl WorkspaceLayout {
             if self.is_floating_window(window) {
                 return false;
             }
-            let was_monocle = self.monocle_window == Some(window);
             self.remove_window(window);
             self.floating.stack.push(window);
             self.raise_floating_window(window);
-            if was_monocle {
-                self.monocle_window = Some(window);
-            }
             self.mark_dirty();
             return true;
         }
@@ -6076,7 +6072,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_window_clears_monocle_window_while_set_floating_preserves_it() {
+    fn remove_window_and_set_floating_clear_monocle_window() {
         let mut layout = WorkspaceLayout::default();
         let first = WindowId::for_tests(58);
         let second = WindowId::for_tests(59);
@@ -6087,11 +6083,12 @@ mod tests {
         assert!(!layout.set_monocle_window(Some(first)));
 
         assert!(layout.set_floating(first, true));
-        assert_eq!(layout.monocle_window, Some(first));
+        assert_eq!(layout.monocle_window, None);
         assert!(layout.is_floating_window(first));
         assert!(layout.monocle);
 
-        assert!(layout.remove_window(first));
+        assert!(layout.set_monocle_window(Some(second)));
+        assert!(layout.remove_window(second));
         assert_eq!(layout.monocle_window, None);
         assert!(layout.monocle);
     }
