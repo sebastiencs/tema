@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     os::fd::OwnedFd,
     sync::{Arc, Mutex},
 };
@@ -7,12 +7,12 @@ use std::{
 use {
     tema_dbus::{
         server::{
-            CallContext, CallOutcome, InterfaceHandler, PropertyError, ERR_FAILED, ERR_INVALID_ARGS,
+            CallContext, CallOutcome, InterfaceHandler, PropertyError, SignalEmitter, ERR_FAILED,
+            ERR_INVALID_ARGS,
         },
         wire::Value,
     },
     tema_runner::Dispatcher,
-    zbus::{object_server::SignalEmitter, OwnedVariant, Structure, Variant},
 };
 
 use {
@@ -51,45 +51,6 @@ impl AppearanceSettings {
         let accent_color = (f64::from(h.r) / 255.0, f64::from(h.g) / 255.0, f64::from(h.b) / 255.0);
 
         Self { color_scheme, accent_color, contrast: 0 }
-    }
-
-    fn accent_variant(&self) -> OwnedVariant {
-        OwnedVariant::try_from(Structure::from(self.accent_color))
-            .expect("valid accent-color tuple")
-    }
-
-    /// Returns `(key, OwnedVariant)` pairs for every key that differs from `previous`.
-    pub fn diff_changed(&self, previous: &Self) -> Vec<(&'static str, OwnedVariant)> {
-        let mut changed = Vec::new();
-        if self.color_scheme != previous.color_scheme {
-            changed.push((KEY_COLOR_SCHEME, OwnedVariant::from(self.color_scheme)));
-        }
-        if self.accent_color != previous.accent_color {
-            changed.push((KEY_ACCENT_COLOR, self.accent_variant()));
-        }
-        if self.contrast != previous.contrast {
-            changed.push((KEY_CONTRAST, OwnedVariant::from(self.contrast)));
-        }
-        changed
-    }
-
-    /// Serializes all `org.freedesktop.appearance` keys into a D-Bus variant map.
-    pub fn to_variant_map(&self) -> HashMap<String, OwnedVariant> {
-        HashMap::from([
-            (KEY_COLOR_SCHEME.to_string(), OwnedVariant::from(self.color_scheme)),
-            (KEY_ACCENT_COLOR.to_string(), self.accent_variant()),
-            (KEY_CONTRAST.to_string(), OwnedVariant::from(self.contrast)),
-        ])
-    }
-
-    /// Reads a single key within `org.freedesktop.appearance`.
-    pub fn read_key(&self, key: &str) -> Option<OwnedVariant> {
-        match key {
-            KEY_COLOR_SCHEME => Some(OwnedVariant::from(self.color_scheme)),
-            KEY_ACCENT_COLOR => Some(self.accent_variant()),
-            KEY_CONTRAST => Some(OwnedVariant::from(self.contrast)),
-            _ => None,
-        }
     }
 
     /// Encodes `accent-color` as a D-Bus `(ddd)` `Value::Struct`.
@@ -157,61 +118,6 @@ pub fn namespace_matches(namespace: &str, patterns: &[String]) -> bool {
     })
 }
 
-/// D-Bus implementation of `org.freedesktop.impl.portal.Settings` (backend v1, serving frontend v2).
-#[derive(Clone)]
-pub struct SettingsPortal {
-    inner: Arc<Mutex<AppearanceSettings>>,
-}
-
-impl SettingsPortal {
-    /// Creates a new `SettingsPortal` initialized with `initial` appearance settings.
-    pub fn new(initial: AppearanceSettings) -> Self {
-        Self { inner: Arc::new(Mutex::new(initial)) }
-    }
-
-    /// Updates the stored settings and returns `(key, OwnedVariant)` pairs for modified keys.
-    pub fn update_and_diff(&self, next: AppearanceSettings) -> Vec<(&'static str, OwnedVariant)> {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let diff = next.diff_changed(&guard);
-        *guard = next;
-        diff
-    }
-}
-
-#[zbus::interface(name = "org.freedesktop.impl.portal.Settings")]
-impl SettingsPortal {
-    #[zbus(property, name = "version")]
-    fn version(&self) -> u32 {
-        1
-    }
-
-    fn read_all(&self, namespaces: Vec<String>) -> HashMap<String, HashMap<String, OwnedVariant>> {
-        if !namespace_matches(APPEARANCE_NAMESPACE, &namespaces) {
-            return HashMap::new();
-        }
-        let settings = self.inner.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        HashMap::from([(APPEARANCE_NAMESPACE.to_string(), settings.to_variant_map())])
-    }
-
-    fn read(&self, namespace: String, key: String) -> zbus::fdo::Result<OwnedVariant> {
-        if namespace != APPEARANCE_NAMESPACE {
-            return Err(zbus::fdo::Error::Failed(format!("unknown setting {namespace}.{key}")));
-        }
-        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        guard
-            .read_key(&key)
-            .ok_or_else(|| zbus::fdo::Error::Failed(format!("unknown setting {namespace}.{key}")))
-    }
-
-    #[zbus(signal)]
-    pub async fn setting_changed(
-        ctxt: &SignalEmitter<'_>,
-        namespace: &str,
-        key: &str,
-        value: Variant<'_>,
-    ) -> zbus::Result<()>;
-}
-
 const SETTINGS_INTROSPECTION_XML: &str = "\
     <method name=\"ReadAll\">\n\
       <arg type=\"as\" name=\"namespaces\" direction=\"in\"/>\n\
@@ -245,7 +151,7 @@ impl SettingsPortalHandler {
     pub fn update_and_emit(
         &self,
         next: AppearanceSettings,
-        emitter: tema_dbus::server::SignalEmitter<PortalServerState>,
+        emitter: SignalEmitter<PortalServerState>,
         dispatcher: &mut Dispatcher<PortalServerState>,
     ) {
         let changed = {
@@ -375,22 +281,22 @@ mod tests {
     fn appearance_diff_changed_emits_only_modified_keys() {
         let base =
             AppearanceSettings { color_scheme: 1, accent_color: (0.2, 0.4, 0.6), contrast: 0 };
-        assert!(base.diff_changed(&base).is_empty());
+        assert!(base.diff_changed_values(&base).is_empty());
 
         let only_scheme = AppearanceSettings { color_scheme: 2, ..base.clone() };
-        let diff = only_scheme.diff_changed(&base);
-        assert_eq!(diff.len(), 1);
-        assert_eq!(diff[0].0, KEY_COLOR_SCHEME);
-        assert_eq!(u32::try_from(&diff[0].1).unwrap(), 2);
+        let diff = only_scheme.diff_changed_values(&base);
+        assert_eq!(diff, vec![(KEY_COLOR_SCHEME, Value::Uint32(2))]);
 
         let accent_and_contrast =
             AppearanceSettings { accent_color: (0.9, 0.1, 0.2), contrast: 1, ..base.clone() };
-        let diff2 = accent_and_contrast.diff_changed(&base);
-        assert_eq!(diff2.len(), 2);
-        assert_eq!(diff2[0].0, KEY_ACCENT_COLOR);
-        assert_eq!(diff2[0].1.value_signature().to_string(), "(ddd)");
-        assert_eq!(diff2[1].0, KEY_CONTRAST);
-        assert_eq!(u32::try_from(&diff2[1].1).unwrap(), 1);
+        let diff2 = accent_and_contrast.diff_changed_values(&base);
+        assert_eq!(
+            diff2,
+            vec![
+                (KEY_ACCENT_COLOR, accent_and_contrast.accent_value()),
+                (KEY_CONTRAST, Value::Uint32(1)),
+            ]
+        );
     }
 
     #[test]
@@ -412,44 +318,6 @@ mod tests {
             APPEARANCE_NAMESPACE,
             &["org.gnome.desktop.interface".to_string()],
         ));
-    }
-
-    #[test]
-    fn settings_read_returns_error_on_unknown_namespace_or_key() {
-        let initial = AppearanceSettings::from_shell_config(&ShellConfig::default());
-        let portal = SettingsPortal::new(initial.clone());
-
-        assert_eq!(portal.version(), 1);
-
-        let scheme = portal
-            .read(APPEARANCE_NAMESPACE.to_string(), KEY_COLOR_SCHEME.to_string())
-            .unwrap();
-        assert_eq!(u32::try_from(&scheme).unwrap(), initial.color_scheme);
-
-        let accent = portal
-            .read(APPEARANCE_NAMESPACE.to_string(), KEY_ACCENT_COLOR.to_string())
-            .unwrap();
-        assert_eq!(accent.value_signature().to_string(), "(ddd)");
-
-        let contrast = portal
-            .read(APPEARANCE_NAMESPACE.to_string(), KEY_CONTRAST.to_string())
-            .unwrap();
-        assert_eq!(u32::try_from(&contrast).unwrap(), 0);
-
-        let err_ns = portal
-            .read("org.example.unknown".to_string(), KEY_COLOR_SCHEME.to_string())
-            .unwrap_err();
-        assert!(matches!(err_ns, zbus::fdo::Error::Failed(_)));
-
-        let err_key = portal
-            .read(APPEARANCE_NAMESPACE.to_string(), "unknown-key".to_string())
-            .unwrap_err();
-        assert!(matches!(err_key, zbus::fdo::Error::Failed(_)));
-
-        let all = portal.read_all(vec!["org.freedesktop.*".to_string()]);
-        assert!(all.contains_key(APPEARANCE_NAMESPACE));
-        let none = portal.read_all(vec!["*".to_string()]);
-        assert!(none.is_empty());
     }
 
     fn received_settings_call(

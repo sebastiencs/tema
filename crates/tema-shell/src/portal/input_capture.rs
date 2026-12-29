@@ -18,32 +18,26 @@ use {
     serde::{Deserialize, Serialize},
     tema_dbus::{
         server::{
-            CallContext, CallOutcome, InterfaceHandler, ObjectServer, PropertyError, ERR_FAILED,
-            ERR_INVALID_ARGS,
+            CallContext, CallOutcome, InterfaceHandler, ObjectServer, PropertyError, SignalEmitter,
+            ERR_FAILED, ERR_INVALID_ARGS,
         },
         wire::Value,
     },
     tema_ipc::{encode_line, socket_path, Event, LineBuffer, Reply, Request, Response, Topic},
     tema_runner::Dispatcher,
-    zbus::{
-        object_server::SignalEmitter,
-        wire::{Array, Str, Structure},
-        ObjectPath, OwnedObjectPath, OwnedVariant, Variant,
-    },
 };
 
 use {
     super::{
-        eis_client::{EisBarrierSpec, EisCaptureEvent, EisControlClient, EisSessionMode},
-        request::{CloseCallback, PortalRegistry},
+        eis_client::{EisBarrierSpec, EisCaptureEvent, EisControlClient},
         screencast::{RESTORE_VENDOR, RESTORE_VERSION},
         server::{
             arg_object_path, arg_str, arg_u32, arg_vardict, arg_vardict_array,
-            portal_response_body, CloseCallback as ServerCloseCallback, ConsentCancelFn,
-            ConsentDispatchFn, PortalServerState, INPUT_CAPTURE_IFACE,
+            portal_response_body, CloseCallback, ConsentCancelFn, ConsentDispatchFn,
+            PortalServerState, INPUT_CAPTURE_IFACE,
         },
-        wayland_worker::{ConsentReply, ConsentReplyFn, ConsentWork},
-        PortalResponse, PORTAL_OBJECT_PATH, RESPONSE_CANCELLED, RESPONSE_OTHER, RESPONSE_SUCCESS,
+        wayland_worker::ConsentReply,
+        PORTAL_OBJECT_PATH, RESPONSE_CANCELLED, RESPONSE_OTHER, RESPONSE_SUCCESS,
     },
     crate::ui::PortalConsentRequest,
 };
@@ -73,73 +67,6 @@ impl InputCaptureRestoreData {
     }
 }
 
-fn unwrap_variant<'a, 'b>(mut v: &'a Variant<'b>) -> &'a Variant<'b> {
-    while let Variant::Variant(inner) = v {
-        v = inner.as_ref();
-    }
-    v
-}
-
-/// Encodes an [`InputCaptureRestoreData`] into the `(suv)` `restore_data` D-Bus variant.
-pub fn encode_ic_restore_data(desc: &InputCaptureRestoreData) -> OwnedVariant {
-    let json = serde_json::to_string(desc).expect("InputCaptureRestoreData serializes to JSON");
-    let data_variant = Variant::Variant(Box::new(Variant::Str(Str::from(json))));
-    let structure = Structure::builder()
-        .add_field(RESTORE_VENDOR)
-        .add_field(RESTORE_VERSION)
-        .append_field(data_variant)
-        .build()
-        .expect("valid input_capture restore_data structure");
-    OwnedVariant::try_from(structure).expect("valid input_capture restore_data OwnedVariant")
-}
-
-/// Decodes a `(suv)` `restore_data` D-Bus variant, returning `None` on foreign vendor,
-/// unsupported version, wrong D-Bus shape, or invalid JSON.
-pub fn decode_ic_restore_data(val: &OwnedVariant) -> Option<InputCaptureRestoreData> {
-    let Variant::Structure(structure) = unwrap_variant(val) else {
-        return None;
-    };
-    let fields = structure.fields();
-    if fields.len() != 3 {
-        return None;
-    }
-
-    let vendor = <&str>::try_from(unwrap_variant(&fields[0])).ok()?;
-    if vendor != RESTORE_VENDOR {
-        return None;
-    }
-
-    let version = u32::try_from(unwrap_variant(&fields[1])).ok()?;
-    if version != RESTORE_VERSION {
-        return None;
-    }
-
-    let json = <&str>::try_from(unwrap_variant(&fields[2])).ok()?;
-    serde_json::from_str(json).ok()
-}
-
-/// Events forwarded from per-session EIS capture bridges and zone updates to the D-Bus daemon loop.
-#[derive(Clone, Debug)]
-pub enum InputCaptureEvent {
-    Activated {
-        session_handle: OwnedObjectPath,
-        activation_id: u32,
-        barrier_id: u32,
-        cursor_pos: (f64, f64),
-    },
-    Deactivated {
-        session_handle: OwnedObjectPath,
-        activation_id: u32,
-        cursor_pos: Option<(f64, f64)>,
-    },
-    Disabled {
-        session_handle: OwnedObjectPath,
-    },
-    ZonesChanged {
-        session_handle: OwnedObjectPath,
-    },
-}
-
 /// Logical output zone `(width, height, x, y)` matching `org.freedesktop.impl.portal.InputCapture` `a(uuii)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputCaptureZone {
@@ -165,251 +92,11 @@ pub fn zones_from_ipc_outputs(outputs: &[tema_ipc::Output]) -> Vec<InputCaptureZ
         .collect()
 }
 
-/// Encodes [`InputCaptureZone`]s into an `a(uuii)` D-Bus variant in `(width, height, x, y)` order.
-pub fn encode_zones_variant(zones: &[InputCaptureZone]) -> OwnedVariant {
-    let entries: Vec<(u32, u32, i32, i32)> = zones
-        .iter()
-        .map(|z| (z.width, z.height, z.x, z.y))
-        .collect();
-    OwnedVariant::try_from(Array::from(entries)).expect("valid zones array")
-}
-
-/// Builds the `Activated` signal options vardict.
-pub fn build_activated_options(
-    activation_id: u32,
-    barrier_id: u32,
-    cursor_pos: (f64, f64),
-) -> HashMap<String, OwnedVariant> {
-    HashMap::from([
-        ("activation_id".to_string(), OwnedVariant::from(activation_id)),
-        ("barrier_id".to_string(), OwnedVariant::from(barrier_id)),
-        (
-            "cursor_position".to_string(),
-            OwnedVariant::try_from(Structure::from(cursor_pos))
-                .expect("valid cursor_position tuple"),
-        ),
-    ])
-}
-
-/// Builds the `Deactivated` signal options vardict, omitting `"cursor_position"` when `None`.
-pub fn build_deactivated_options(
-    activation_id: u32,
-    cursor_pos: Option<(f64, f64)>,
-) -> HashMap<String, OwnedVariant> {
-    let mut map = HashMap::from([("activation_id".to_string(), OwnedVariant::from(activation_id))]);
-    if let Some(pos) = cursor_pos {
-        map.insert(
-            "cursor_position".to_string(),
-            OwnedVariant::try_from(Structure::from(pos)).expect("valid cursor_position tuple"),
-        );
-    }
-    map
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionStartState {
     Idle,
     Starting,
     Started,
-}
-
-type DisabledTx = async_channel::Sender<async_channel::Sender<()>>;
-
-struct RemovedInputCaptureSession {
-    eis_client: Option<Arc<Mutex<EisControlClient>>>,
-    eis_fd: Option<OwnedFd>,
-    disabled_tx: Option<DisabledTx>,
-}
-
-struct InputCaptureSessionEntry {
-    session_handle: OwnedObjectPath,
-    start_state: SessionStartState,
-    eis_client: Option<Arc<Mutex<EisControlClient>>>,
-    eis_fd: Option<OwnedFd>,
-    disabled_tx: Option<DisabledTx>,
-}
-
-#[derive(Default)]
-struct InputCaptureStoreState {
-    zones: Vec<InputCaptureZone>,
-    zone_set: u32,
-    sessions: HashMap<String, InputCaptureSessionEntry>,
-}
-
-/// Shared zone-set and session registry for `InputCapturePortal`.
-#[derive(Clone, Default)]
-pub struct InputCaptureStore {
-    inner: Arc<Mutex<InputCaptureStoreState>>,
-}
-
-impl InputCaptureStore {
-    /// Creates an empty `InputCaptureStore`.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Updates cached zones from `outputs`; increments `zone_set` if zones changed and returns
-    /// active (started) session handles to notify with `ZonesChanged`.
-    pub fn update_zones(&self, outputs: &[tema_ipc::Output]) -> Vec<OwnedObjectPath> {
-        let next_zones = zones_from_ipc_outputs(outputs);
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.zones == next_zones {
-            return Vec::new();
-        }
-        guard.zones = next_zones;
-        guard.zone_set = guard.zone_set.wrapping_add(1).max(1);
-        guard
-            .sessions
-            .values()
-            .filter(|s| s.start_state == SessionStartState::Started)
-            .map(|s| s.session_handle.clone())
-            .collect()
-    }
-
-    /// Returns a snapshot of `(zones, zone_set)`.
-    pub fn current_zones(&self) -> (Vec<InputCaptureZone>, u32) {
-        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        (guard.zones.clone(), guard.zone_set)
-    }
-
-    fn insert_session(&self, session_handle: OwnedObjectPath) -> bool {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let key = session_handle.as_str().to_string();
-        if guard.sessions.contains_key(&key) {
-            return false;
-        }
-        guard.sessions.insert(
-            key,
-            InputCaptureSessionEntry {
-                session_handle,
-                start_state: SessionStartState::Idle,
-                eis_client: None,
-                eis_fd: None,
-                disabled_tx: None,
-            },
-        );
-        true
-    }
-
-    fn has_session(&self, session_handle: &OwnedObjectPath) -> bool {
-        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        guard.sessions.contains_key(session_handle.as_str())
-    }
-
-    fn begin_start(&self, session_handle: &OwnedObjectPath) -> bool {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = guard.sessions.get_mut(session_handle.as_str()) else {
-            return false;
-        };
-        if entry.start_state != SessionStartState::Idle {
-            return false;
-        }
-        entry.start_state = SessionStartState::Starting;
-        true
-    }
-
-    fn abort_start(&self, session_handle: &OwnedObjectPath) {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = guard.sessions.get_mut(session_handle.as_str()) {
-            if entry.start_state == SessionStartState::Starting {
-                entry.start_state = SessionStartState::Idle;
-            }
-        }
-    }
-
-    fn finish_start(
-        &self,
-        session_handle: &OwnedObjectPath,
-        eis_client: Arc<Mutex<EisControlClient>>,
-        eis_fd: OwnedFd,
-        disabled_tx: DisabledTx,
-    ) -> Result<(), (Arc<Mutex<EisControlClient>>, OwnedFd)> {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = guard.sessions.get_mut(session_handle.as_str()) else {
-            return Err((eis_client, eis_fd));
-        };
-        entry.start_state = SessionStartState::Started;
-        entry.eis_client = Some(eis_client);
-        entry.eis_fd = Some(eis_fd);
-        entry.disabled_tx = Some(disabled_tx);
-        Ok(())
-    }
-
-    fn started_client(
-        &self,
-        session_handle: &OwnedObjectPath,
-    ) -> Option<(Arc<Mutex<EisControlClient>>, Option<DisabledTx>)> {
-        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = guard.sessions.get(session_handle.as_str())?;
-        if entry.start_state != SessionStartState::Started {
-            return None;
-        }
-        Some((Arc::clone(entry.eis_client.as_ref()?), entry.disabled_tx.clone()))
-    }
-
-    fn take_eis_fd(&self, session_handle: &OwnedObjectPath) -> Result<OwnedFd, String> {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = guard.sessions.get_mut(session_handle.as_str()) else {
-            return Err(format!("unknown InputCapture session {session_handle}"));
-        };
-        if entry.start_state != SessionStartState::Started {
-            return Err(format!("InputCapture session {session_handle} is not started"));
-        }
-        entry
-            .eis_fd
-            .take()
-            .ok_or_else(|| format!("EIS fd already claimed or unavailable for {session_handle}"))
-    }
-
-    fn remove_session(
-        &self,
-        session_handle: &OwnedObjectPath,
-    ) -> Option<RemovedInputCaptureSession> {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        guard
-            .sessions
-            .remove(session_handle.as_str())
-            .map(|entry| RemovedInputCaptureSession {
-                eis_client: entry.eis_client,
-                eis_fd: entry.eis_fd,
-                disabled_tx: entry.disabled_tx,
-            })
-    }
-}
-
-struct ParsedBarriers {
-    all_ids: Vec<u32>,
-    valid_specs: Vec<EisBarrierSpec>,
-    failed_ids: Vec<u32>,
-}
-
-fn parse_pointer_barriers(barriers: &[HashMap<String, OwnedVariant>]) -> ParsedBarriers {
-    let mut all_ids = Vec::with_capacity(barriers.len());
-    let mut valid_specs = Vec::with_capacity(barriers.len());
-    let mut failed_ids = Vec::new();
-
-    for entry in barriers {
-        let Some(id) = entry
-            .get("barrier_id")
-            .and_then(|v| u32::try_from(unwrap_variant(v)).ok())
-        else {
-            continue;
-        };
-        all_ids.push(id);
-        let position = entry
-            .get("position")
-            .and_then(|v| <(i32, i32, i32, i32)>::try_from(unwrap_variant(v)).ok());
-        match position {
-            Some((x1, y1, x2, y2)) if id != 0 => {
-                valid_specs.push(EisBarrierSpec { id, x1, y1, x2, y2 });
-            }
-            _ => {
-                failed_ids.push(id);
-            }
-        }
-    }
-
-    ParsedBarriers { all_ids, valid_specs, failed_ids }
 }
 
 fn query_ipc_outputs_with_timeout(sock_path: &Path) -> Result<Vec<tema_ipc::Output>, String> {
@@ -464,528 +151,6 @@ fn query_ipc_outputs_with_timeout(sock_path: &Path) -> Result<Vec<tema_ipc::Outp
 /// Queries the active compositor output layout over `tema-ipc`.
 pub fn query_ipc_outputs() -> Result<Vec<tema_ipc::Output>, String> {
     query_ipc_outputs_with_timeout(&socket_path())
-}
-
-fn forward_eis_event(
-    session_handle: &OwnedObjectPath,
-    ev: EisCaptureEvent,
-    event_tx: &async_channel::Sender<InputCaptureEvent>,
-) -> bool {
-    match ev {
-        EisCaptureEvent::Activated { barrier_id, activation_id, cursor_pos, .. } => {
-            let _ = event_tx.send_blocking(InputCaptureEvent::Activated {
-                session_handle: session_handle.clone(),
-                activation_id,
-                barrier_id,
-                cursor_pos,
-            });
-            true
-        }
-        EisCaptureEvent::Deactivated { activation_id, .. } => {
-            let _ = event_tx.send_blocking(InputCaptureEvent::Deactivated {
-                session_handle: session_handle.clone(),
-                activation_id,
-                cursor_pos: None,
-            });
-            true
-        }
-        EisCaptureEvent::Disconnected { .. } => {
-            let _ = event_tx.send_blocking(InputCaptureEvent::Disabled {
-                session_handle: session_handle.clone(),
-            });
-            false
-        }
-    }
-}
-
-/// Bridges a session's `EisCaptureEvent` stream and explicit `Disable` calls into `event_tx`
-/// in strict FIFO order so `Deactivated` always precedes `Disabled`.
-fn run_session_event_bridge(
-    session_handle: OwnedObjectPath,
-    eis_rx: std::sync::mpsc::Receiver<EisCaptureEvent>,
-    disabled_rx: async_channel::Receiver<async_channel::Sender<()>>,
-    event_tx: async_channel::Sender<InputCaptureEvent>,
-) {
-    loop {
-        while let Ok(ev) = eis_rx.try_recv() {
-            if !forward_eis_event(&session_handle, ev, &event_tx) {
-                return;
-            }
-        }
-        while let Ok(ack_tx) = disabled_rx.try_recv() {
-            let _ = event_tx.send_blocking(InputCaptureEvent::Disabled {
-                session_handle: session_handle.clone(),
-            });
-            let _ = ack_tx.try_send(());
-        }
-
-        match eis_rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(ev) => {
-                if !forward_eis_event(&session_handle, ev, &event_tx) {
-                    return;
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-        }
-    }
-}
-
-/// D-Bus implementation of `org.freedesktop.impl.portal.InputCapture` (v2).
-#[derive(Clone)]
-pub struct InputCapturePortal {
-    registry: PortalRegistry,
-    store: InputCaptureStore,
-    consent_sender: Option<Arc<dyn Fn(ConsentWork) -> bool + Send + Sync>>,
-    event_tx: async_channel::Sender<InputCaptureEvent>,
-}
-
-impl InputCapturePortal {
-    /// Creates a new `org.freedesktop.impl.portal.InputCapture` v2 backend interface.
-    pub fn new(
-        registry: PortalRegistry,
-        store: InputCaptureStore,
-        consent_sender: Option<Arc<dyn Fn(ConsentWork) -> bool + Send + Sync>>,
-        event_tx: async_channel::Sender<InputCaptureEvent>,
-    ) -> Self {
-        Self { registry, store, consent_sender, event_tx }
-    }
-
-    /// Returns a handle to the shared [`InputCaptureStore`].
-    pub fn store(&self) -> &InputCaptureStore {
-        &self.store
-    }
-}
-
-#[zbus::interface(name = "org.freedesktop.impl.portal.InputCapture")]
-impl InputCapturePortal {
-    #[zbus(property, name = "SupportedCapabilities")]
-    fn supported_capabilities(&self) -> u32 {
-        SUPPORTED_CAPABILITIES
-    }
-
-    #[zbus(property, name = "version")]
-    fn version(&self) -> u32 {
-        INPUT_CAPTURE_VERSION
-    }
-
-    #[zbus(name = "CreateSession2")]
-    async fn create_session2(
-        &self,
-        #[zbus(connection)] conn: &zbus::Connection,
-        session_handle: OwnedObjectPath,
-        _app_id: String,
-        _options: HashMap<String, OwnedVariant>,
-    ) -> zbus::fdo::Result<HashMap<String, OwnedVariant>> {
-        if !self.store.insert_session(session_handle.clone()) {
-            return Err(zbus::fdo::Error::Failed(format!(
-                "InputCapture session already exists: {session_handle}"
-            )));
-        }
-
-        let close_store = self.store.clone();
-        let close_session = session_handle.clone();
-        let on_close: CloseCallback = Box::new(move || {
-            if let Some(removed) = close_store.remove_session(&close_session) {
-                drop(removed.disabled_tx);
-                drop(removed.eis_fd);
-                if let Some(client) = removed.eis_client {
-                    client.lock().unwrap_or_else(|p| p.into_inner()).close();
-                }
-            }
-        });
-
-        if let Err(err) = self
-            .registry
-            .export_session(conn, session_handle.clone(), on_close)
-            .await
-        {
-            self.store.remove_session(&session_handle);
-            return Err(zbus::fdo::Error::Failed(format!(
-                "failed to export InputCapture session {session_handle}: {err}"
-            )));
-        }
-
-        Ok(HashMap::new())
-    }
-
-    async fn start(
-        &self,
-        #[zbus(connection)] conn: &zbus::Connection,
-        handle: OwnedObjectPath,
-        session_handle: OwnedObjectPath,
-        app_id: String,
-        _parent_window: String,
-        options: HashMap<String, OwnedVariant>,
-    ) -> PortalResponse {
-        let Some(raw_caps) = options
-            .get("capabilities")
-            .and_then(|v| u32::try_from(unwrap_variant(v)).ok())
-        else {
-            return (RESPONSE_OTHER, HashMap::new());
-        };
-        let caps = raw_caps & SUPPORTED_CAPABILITIES;
-        if caps == 0 {
-            return (RESPONSE_OTHER, HashMap::new());
-        }
-
-        if !self.store.begin_start(&session_handle) {
-            return (RESPONSE_OTHER, HashMap::new());
-        }
-
-        let persist_mode = options
-            .get("persist_mode")
-            .and_then(|v| u32::try_from(unwrap_variant(v)).ok())
-            .unwrap_or(0)
-            .min(2);
-        let restore_data = options.get("restore_data").and_then(decode_ic_restore_data);
-
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancel_flag = Arc::clone(&cancelled);
-        let cancel_consent = self.consent_sender.clone();
-        let cancel_handle = handle.to_string();
-        let on_close: CloseCallback = Box::new(move || {
-            cancel_flag.store(true, Ordering::Release);
-            if let Some(send_consent) = cancel_consent {
-                let _ = send_consent(ConsentWork::Cancel { handle: cancel_handle });
-            }
-        });
-
-        if self
-            .registry
-            .export_request(conn, handle.clone(), on_close)
-            .await
-            .is_err()
-        {
-            self.store.abort_start(&session_handle);
-            return (RESPONSE_OTHER, HashMap::new());
-        }
-
-        let restore_matches = restore_data.as_ref().is_some_and(|r| r.matches(caps));
-        let effective_persist_mode = if restore_matches {
-            persist_mode
-        } else {
-            let Some(send_consent) = &self.consent_sender else {
-                self.registry.remove_request(conn, &handle).await;
-                self.store.abort_start(&session_handle);
-                return (RESPONSE_OTHER, HashMap::new());
-            };
-
-            let (reply_tx, reply_rx) = async_channel::bounded::<ConsentReply>(1);
-            let on_reply: ConsentReplyFn = Arc::new(move |reply| {
-                let _ = reply_tx.try_send(reply);
-            });
-            let req = PortalConsentRequest {
-                app_id,
-                title: "Allow Input Capture".to_string(),
-                body: "Allow this application to capture keyboard and mouse input at screen edges."
-                    .to_string(),
-                icon_glyph: None,
-                allow_persist: persist_mode > 0,
-                confirm_label: "Allow".to_string(),
-                deny_label: "Deny".to_string(),
-            };
-            if !send_consent(ConsentWork::Prompt {
-                handle: handle.to_string(),
-                request: req,
-                on_reply,
-            }) {
-                self.registry.remove_request(conn, &handle).await;
-                self.store.abort_start(&session_handle);
-                return (RESPONSE_OTHER, HashMap::new());
-            }
-
-            match reply_rx.recv().await {
-                Ok(ConsentReply::Allowed { remember }) => {
-                    if cancelled.load(Ordering::Acquire) {
-                        self.registry.remove_request(conn, &handle).await;
-                        self.store.abort_start(&session_handle);
-                        return (RESPONSE_CANCELLED, HashMap::new());
-                    }
-                    if remember {
-                        persist_mode
-                    } else {
-                        0
-                    }
-                }
-                Ok(ConsentReply::Denied) => {
-                    self.registry.remove_request(conn, &handle).await;
-                    self.store.abort_start(&session_handle);
-                    return (RESPONSE_CANCELLED, HashMap::new());
-                }
-                Ok(ConsentReply::Error) | Err(_) => {
-                    self.registry.remove_request(conn, &handle).await;
-                    self.store.abort_start(&session_handle);
-                    return (RESPONSE_OTHER, HashMap::new());
-                }
-            }
-        };
-
-        let (eis_tx, eis_rx) = std::sync::mpsc::channel();
-        let pointer = (caps & CAPABILITY_POINTER) != 0;
-        let keyboard = (caps & CAPABILITY_KEYBOARD) != 0;
-        let (client, eis_fd) = match EisControlClient::connect_default(
-            EisSessionMode::Receiver,
-            pointer,
-            keyboard,
-            false,
-            Some(eis_tx),
-        ) {
-            Ok(pair) => pair,
-            Err(err) => {
-                log::warn!("InputCapture EIS connect failed for {session_handle}: {err}");
-                self.registry.remove_request(conn, &handle).await;
-                self.store.abort_start(&session_handle);
-                return (RESPONSE_OTHER, HashMap::new());
-            }
-        };
-
-        let eis_session_id = client.session_id();
-        let client_arc = Arc::new(Mutex::new(client));
-        let (disabled_tx, disabled_rx) = async_channel::unbounded();
-
-        let bridge_session = session_handle.clone();
-        let bridge_event_tx = self.event_tx.clone();
-        if let Err(err) = std::thread::Builder::new()
-            .name(format!("ic-eis-bridge-{eis_session_id}"))
-            .spawn(move || {
-                run_session_event_bridge(bridge_session, eis_rx, disabled_rx, bridge_event_tx);
-            })
-        {
-            log::warn!("failed to spawn InputCapture event bridge: {err}");
-            drop(eis_fd);
-            client_arc.lock().unwrap_or_else(|p| p.into_inner()).close();
-            self.registry.remove_request(conn, &handle).await;
-            self.store.abort_start(&session_handle);
-            return (RESPONSE_OTHER, HashMap::new());
-        }
-
-        if let Err((orphan_client, orphan_fd)) =
-            self.store
-                .finish_start(&session_handle, client_arc, eis_fd, disabled_tx)
-        {
-            drop(orphan_fd);
-            orphan_client
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .close();
-            self.registry.remove_request(conn, &handle).await;
-            return (RESPONSE_OTHER, HashMap::new());
-        }
-
-        let mut results = HashMap::from([
-            ("capabilities".to_string(), OwnedVariant::from(caps)),
-            ("clipboard_enabled".to_string(), OwnedVariant::from(false)),
-        ]);
-        if effective_persist_mode > 0 {
-            results.insert(
-                "restore_data".to_string(),
-                encode_ic_restore_data(&InputCaptureRestoreData { capabilities: caps }),
-            );
-        }
-
-        self.registry.remove_request(conn, &handle).await;
-        (RESPONSE_SUCCESS, results)
-    }
-
-    async fn get_zones(
-        &self,
-        _handle: OwnedObjectPath,
-        session_handle: OwnedObjectPath,
-        _app_id: String,
-        _options: HashMap<String, OwnedVariant>,
-    ) -> PortalResponse {
-        if !self.store.has_session(&session_handle) {
-            return (RESPONSE_OTHER, HashMap::new());
-        }
-
-        let (mut zones, mut zone_set) = self.store.current_zones();
-        if zones.is_empty() {
-            match query_ipc_outputs_with_timeout(&socket_path()) {
-                Ok(outputs) => {
-                    let _ = self.store.update_zones(&outputs);
-                    (zones, zone_set) = self.store.current_zones();
-                }
-                Err(err) => {
-                    log::warn!("InputCapture.GetZones IPC query failed: {err}");
-                    return (RESPONSE_OTHER, HashMap::new());
-                }
-            }
-        }
-
-        (
-            RESPONSE_SUCCESS,
-            HashMap::from([
-                ("zones".to_string(), encode_zones_variant(&zones)),
-                ("zone_set".to_string(), OwnedVariant::from(zone_set)),
-            ]),
-        )
-    }
-
-    async fn set_pointer_barriers(
-        &self,
-        _handle: OwnedObjectPath,
-        session_handle: OwnedObjectPath,
-        _app_id: String,
-        _options: HashMap<String, OwnedVariant>,
-        barriers: Vec<HashMap<String, OwnedVariant>>,
-        zone_set: u32,
-    ) -> PortalResponse {
-        let Some((client, _)) = self.store.started_client(&session_handle) else {
-            return (RESPONSE_OTHER, HashMap::new());
-        };
-
-        let parsed = parse_pointer_barriers(&barriers);
-        let (_, current_zone_set) = self.store.current_zones();
-        if zone_set != current_zone_set {
-            return (
-                RESPONSE_SUCCESS,
-                HashMap::from([(
-                    "failed_barriers".to_string(),
-                    OwnedVariant::try_from(Array::from(parsed.all_ids))
-                        .expect("valid failed_barriers array"),
-                )]),
-            );
-        }
-
-        let mut failed_barriers = parsed.failed_ids;
-        let eis_failed = {
-            let guard = client.lock().unwrap_or_else(|p| p.into_inner());
-            guard.set_barriers(parsed.valid_specs)
-        };
-        match eis_failed {
-            Ok(ids) => failed_barriers.extend(ids),
-            Err(err) => {
-                log::warn!("InputCapture.SetPointerBarriers failed for {session_handle}: {err}");
-                return (RESPONSE_OTHER, HashMap::new());
-            }
-        }
-
-        (
-            RESPONSE_SUCCESS,
-            HashMap::from([(
-                "failed_barriers".to_string(),
-                OwnedVariant::try_from(Array::from(failed_barriers))
-                    .expect("valid failed_barriers array"),
-            )]),
-        )
-    }
-
-    async fn enable(
-        &self,
-        session_handle: OwnedObjectPath,
-        _app_id: String,
-        _options: HashMap<String, OwnedVariant>,
-    ) -> PortalResponse {
-        let Some((client, _)) = self.store.started_client(&session_handle) else {
-            return (RESPONSE_OTHER, HashMap::new());
-        };
-        let res = client
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .enable_capture();
-        match res {
-            Ok(()) => (RESPONSE_SUCCESS, HashMap::new()),
-            Err(err) => {
-                log::warn!("InputCapture.Enable failed for {session_handle}: {err}");
-                (RESPONSE_OTHER, HashMap::new())
-            }
-        }
-    }
-
-    async fn disable(
-        &self,
-        session_handle: OwnedObjectPath,
-        _app_id: String,
-        _options: HashMap<String, OwnedVariant>,
-    ) -> PortalResponse {
-        let Some((client, disabled_tx)) = self.store.started_client(&session_handle) else {
-            return (RESPONSE_OTHER, HashMap::new());
-        };
-        let res = client
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .disable_capture();
-        if let Err(err) = res {
-            log::warn!("InputCapture.Disable failed for {session_handle}: {err}");
-            return (RESPONSE_OTHER, HashMap::new());
-        }
-
-        if let Some(tx) = disabled_tx {
-            let (ack_tx, ack_rx) = async_channel::bounded(1);
-            if tx.send(ack_tx).await.is_ok() {
-                let _ = ack_rx.recv().await;
-            }
-        }
-        (RESPONSE_SUCCESS, HashMap::new())
-    }
-
-    async fn release(
-        &self,
-        session_handle: OwnedObjectPath,
-        _app_id: String,
-        options: HashMap<String, OwnedVariant>,
-    ) -> PortalResponse {
-        let Some((client, _)) = self.store.started_client(&session_handle) else {
-            return (RESPONSE_OTHER, HashMap::new());
-        };
-        let cursor_pos = options
-            .get("cursor_position")
-            .and_then(|v| <(f64, f64)>::try_from(unwrap_variant(v)).ok());
-        let res = client
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .release_capture(cursor_pos);
-        match res {
-            Ok(()) => (RESPONSE_SUCCESS, HashMap::new()),
-            Err(err) => {
-                log::warn!("InputCapture.Release failed for {session_handle}: {err}");
-                (RESPONSE_OTHER, HashMap::new())
-            }
-        }
-    }
-
-    #[zbus(name = "ConnectToEIS")]
-    async fn connect_to_eis(
-        &self,
-        session_handle: OwnedObjectPath,
-        _app_id: String,
-        _options: HashMap<String, OwnedVariant>,
-    ) -> zbus::fdo::Result<zbus::OwnedFd> {
-        let fd = self
-            .store
-            .take_eis_fd(&session_handle)
-            .map_err(zbus::fdo::Error::Failed)?;
-        Ok(zbus::OwnedFd::from(fd))
-    }
-
-    #[zbus(signal)]
-    pub async fn disabled(
-        emitter: &SignalEmitter<'_>,
-        session_handle: ObjectPath<'_>,
-        options: HashMap<String, OwnedVariant>,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    pub async fn activated(
-        emitter: &SignalEmitter<'_>,
-        session_handle: ObjectPath<'_>,
-        options: HashMap<String, OwnedVariant>,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    pub async fn deactivated(
-        emitter: &SignalEmitter<'_>,
-        session_handle: ObjectPath<'_>,
-        options: HashMap<String, OwnedVariant>,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    pub async fn zones_changed(
-        emitter: &SignalEmitter<'_>,
-        session_handle: ObjectPath<'_>,
-        options: HashMap<String, OwnedVariant>,
-    ) -> zbus::Result<()>;
 }
 
 enum WatchConnectionOutcome {
@@ -1225,7 +390,7 @@ pub enum InputCapturePathEvent {
 
 /// Emits an `org.freedesktop.impl.portal.InputCapture` D-Bus signal at `PORTAL_OBJECT_PATH`.
 pub fn emit_input_capture_event(
-    emitter: tema_dbus::server::SignalEmitter<PortalServerState>,
+    emitter: SignalEmitter<PortalServerState>,
     dispatcher: &mut Dispatcher<PortalServerState>,
     ev: &InputCapturePathEvent,
 ) {
@@ -1848,7 +1013,7 @@ impl InterfaceHandler<PortalServerState> for InputCapturePortalHandler {
 
                 let close_store = self.store.clone();
                 let close_session = session_handle.to_string();
-                let on_close: ServerCloseCallback = Box::new(move || {
+                let on_close: CloseCallback = Box::new(move || {
                     if let Some((client, eis_fd, disabled_tx)) =
                         close_store.remove_session(&close_session)
                     {
@@ -1951,7 +1116,7 @@ impl InterfaceHandler<PortalServerState> for InputCapturePortalHandler {
                 let cancel_flag = Arc::clone(&cancelled);
                 let cancel_fn = self.consent_cancel.clone();
                 let cancel_handle = handle.to_string();
-                let on_close: ServerCloseCallback = Box::new(move || {
+                let on_close: CloseCallback = Box::new(move || {
                     cancel_flag.store(true, Ordering::SeqCst);
                     if let Some(cancel) = cancel_fn {
                         cancel(cancel_handle);
@@ -2363,85 +1528,85 @@ mod tests {
             ]
         );
 
-        let encoded = encode_zones_variant(&zones);
-        assert_eq!(encoded.value_signature().to_string(), "a(uuii)");
-        let decoded = Vec::<(u32, u32, i32, i32)>::try_from(encoded).unwrap();
-        assert_eq!(decoded, vec![(1440, 900, 0, 0), (2560, 1440, 1440, 0)]);
+        assert_eq!(
+            encode_zones_value(&zones),
+            Value::Array {
+                elem_sig: "(uuii)".into(),
+                items: vec![
+                    Value::Struct(vec![
+                        Value::Uint32(1440),
+                        Value::Uint32(900),
+                        Value::Int32(0),
+                        Value::Int32(0),
+                    ]),
+                    Value::Struct(vec![
+                        Value::Uint32(2560),
+                        Value::Uint32(1440),
+                        Value::Int32(1440),
+                        Value::Int32(0),
+                    ]),
+                ],
+            }
+        );
 
         // Zone store increments zone_set only on changes and returns started sessions.
-        let store = InputCaptureStore::new();
+        let store = InputCapturePathStore::new();
         assert_eq!(store.current_zones(), (Vec::new(), 0));
-        assert!(store.update_zones(&outputs).is_empty());
+        assert!(store.update_zones(zones.clone()).is_empty());
         assert_eq!(store.current_zones(), (zones.clone(), 1));
-        assert!(store.update_zones(&outputs).is_empty());
+        assert!(store.update_zones(zones).is_empty());
         assert_eq!(store.current_zones().1, 1);
 
         // Barrier parsing: valid, zero-id, missing-position, and missing-id entries.
+        let b0 = Value::Uint32(10);
+        let b0_pos = Value::Struct(vec![
+            Value::Int32(0),
+            Value::Int32(0),
+            Value::Int32(0),
+            Value::Int32(900),
+        ]);
+        let b1 = Value::Uint32(0);
+        let b1_pos = Value::Struct(vec![
+            Value::Int32(0),
+            Value::Int32(0),
+            Value::Int32(100),
+            Value::Int32(0),
+        ]);
+        let b2 = Value::Uint32(20);
+        let b3_pos =
+            Value::Struct(vec![Value::Int32(1), Value::Int32(2), Value::Int32(3), Value::Int32(4)]);
         let raw_barriers = vec![
-            HashMap::from([
-                ("barrier_id".to_string(), OwnedVariant::from(10u32)),
-                (
-                    "position".to_string(),
-                    OwnedVariant::try_from(Structure::from((0i32, 0i32, 0i32, 900i32))).unwrap(),
-                ),
-            ]),
-            HashMap::from([
-                ("barrier_id".to_string(), OwnedVariant::from(0u32)),
-                (
-                    "position".to_string(),
-                    OwnedVariant::try_from(Structure::from((0i32, 0i32, 100i32, 0i32))).unwrap(),
-                ),
-            ]),
-            HashMap::from([("barrier_id".to_string(), OwnedVariant::from(20u32))]),
-            HashMap::from([(
-                "position".to_string(),
-                OwnedVariant::try_from(Structure::from((1i32, 2i32, 3i32, 4i32))).unwrap(),
-            )]),
+            HashMap::from([("barrier_id", &b0), ("position", &b0_pos)]),
+            HashMap::from([("barrier_id", &b1), ("position", &b1_pos)]),
+            HashMap::from([("barrier_id", &b2)]),
+            HashMap::from([("position", &b3_pos)]),
         ];
-        let parsed = parse_pointer_barriers(&raw_barriers);
-        assert_eq!(parsed.all_ids, vec![10, 0, 20]);
-        assert_eq!(
-            parsed.valid_specs,
-            vec![EisBarrierSpec { id: 10, x1: 0, y1: 0, x2: 0, y2: 900 }]
-        );
-        assert_eq!(parsed.failed_ids, vec![0, 20]);
+        let (valid_specs, failed_ids, all_ids) = parse_pointer_barriers_value(&raw_barriers);
+        assert_eq!(all_ids, vec![10, 0, 20]);
+        assert_eq!(valid_specs, vec![EisBarrierSpec { id: 10, x1: 0, y1: 0, x2: 0, y2: 900 }]);
+        assert_eq!(failed_ids, vec![0, 20]);
 
-        // Stale zone_set check via InputCapturePortal::set_pointer_barriers.
-        let (event_tx, _event_rx) = async_channel::unbounded();
-        let portal = InputCapturePortal::new(PortalRegistry::new(), store.clone(), None, event_tx);
-        assert_eq!(portal.supported_capabilities(), SUPPORTED_CAPABILITIES);
-        assert_eq!(portal.version(), INPUT_CAPTURE_VERSION);
-
-        let sess =
-            OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/1/ic1").unwrap();
-        assert!(store.insert_session(sess.clone()));
-        assert!(store.begin_start(&sess));
-        assert!(!store.begin_start(&sess));
+        // InputCapturePathStore start guards & one-shot EIS fd transfer.
+        let sess = "/org/freedesktop/portal/desktop/session/1/ic1";
+        assert!(store.create_session(sess.to_string(), "org.example.InputLeap".to_string()));
+        assert_eq!(store.begin_start(sess), Some("org.example.InputLeap".to_string()));
+        assert!(store.begin_start(sess).is_none());
 
         let (eis_client, eis_fd, _req_handle, _server_thread) = spawn_mock_eis_client();
-        let (disabled_tx, _disabled_rx) = async_channel::unbounded();
         assert!(store
-            .finish_start(&sess, Arc::new(Mutex::new(eis_client)), eis_fd, disabled_tx)
+            .finish_start(
+                sess,
+                SUPPORTED_CAPABILITIES,
+                Arc::new(Mutex::new(Box::new(eis_client))),
+                eis_fd,
+                None,
+            )
             .is_ok());
-        assert!(!store.begin_start(&sess));
-
-        let stale_handle =
-            OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/1/b1").unwrap();
-        let (code, mut res) = futures_lite::future::block_on(portal.set_pointer_barriers(
-            stale_handle,
-            sess.clone(),
-            "org.example.InputLeap".to_string(),
-            HashMap::new(),
-            raw_barriers,
-            999, // stale zone_set != 1
-        ));
-        assert_eq!(code, RESPONSE_SUCCESS);
-        let failed = Vec::<u32>::try_from(res.remove("failed_barriers").unwrap()).unwrap();
-        assert_eq!(failed, vec![10, 0, 20]);
+        assert!(store.begin_start(sess).is_none());
 
         // ConnectToEIS moves fd once.
-        assert!(store.take_eis_fd(&sess).is_ok());
-        assert!(store.take_eis_fd(&sess).is_err());
+        assert!(store.take_eis_fd(sess).is_ok());
+        assert!(store.take_eis_fd(sess).is_err());
     }
 
     fn spawn_mock_eis_client() -> (EisControlClient, OwnedFd, PathBuf, std::thread::JoinHandle<()>)
@@ -2497,7 +1662,7 @@ mod tests {
         let (eis_tx, _eis_rx) = std::sync::mpsc::channel();
         let (client, fd) = EisControlClient::connect_path(
             &sock_path,
-            EisSessionMode::Receiver,
+            crate::portal::eis_client::EisSessionMode::Receiver,
             true,
             true,
             false,
@@ -2508,35 +1673,24 @@ mod tests {
     }
 
     #[test]
-    fn input_capture_restore_data_and_signal_options() {
+    fn input_capture_restore_data_round_trips_and_matches_capabilities() {
         let data = InputCaptureRestoreData { capabilities: SUPPORTED_CAPABILITIES };
-        let encoded = encode_ic_restore_data(&data);
-        assert_eq!(encoded.value_signature().to_string(), "(suv)");
-        assert_eq!(decode_ic_restore_data(&encoded), Some(data.clone()));
+        let encoded = encode_ic_restore_data_value(&data);
+        assert_eq!(decode_ic_restore_data_value(&encoded), Some(data.clone()));
         assert!(data.matches(CAPABILITY_KEYBOARD));
         assert!(data.matches(CAPABILITY_POINTER));
         assert!(!data.matches(0));
-
-        let act = build_activated_options(42, 7, (100.5, 200.25));
-        assert_eq!(u32::try_from(&act["activation_id"]).unwrap(), 42);
-        assert_eq!(u32::try_from(&act["barrier_id"]).unwrap(), 7);
-        assert_eq!(<(f64, f64)>::try_from(&*act["cursor_position"]).unwrap(), (100.5, 200.25));
-
-        let deact_none = build_deactivated_options(42, None);
-        assert_eq!(u32::try_from(&deact_none["activation_id"]).unwrap(), 42);
-        assert!(!deact_none.contains_key("cursor_position"));
-
-        let deact_pos = build_deactivated_options(42, Some((10.0, 20.0)));
-        assert_eq!(<(f64, f64)>::try_from(&*deact_pos["cursor_position"]).unwrap(), (10.0, 20.0));
     }
 
     #[test]
     fn input_capture_bridge_preserves_deactivated_before_disabled_fifo_order() {
-        let sess =
-            OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/1/ic_fifo").unwrap();
+        let sess = "/org/freedesktop/portal/desktop/session/1/ic_fifo".to_string();
         let (eis_tx, eis_rx) = std::sync::mpsc::channel();
-        let (disabled_tx, disabled_rx) = async_channel::unbounded();
-        let (event_tx, event_rx) = async_channel::unbounded();
+        let (disabled_tx, disabled_rx) = std::sync::mpsc::channel();
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let event_sink: InputCaptureEventSink = Arc::new(move |ev| {
+            let _ = event_tx.send(ev);
+        });
 
         eis_tx
             .send(EisCaptureEvent::Activated {
@@ -2549,26 +1703,24 @@ mod tests {
         eis_tx
             .send(EisCaptureEvent::Deactivated { session_id: 1, activation_id: 9 })
             .unwrap();
-        let (ack_tx, ack_rx) = async_channel::bounded(1);
-        disabled_tx.try_send(ack_tx).unwrap();
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        disabled_tx.send(ack_tx).unwrap();
         drop(disabled_tx);
         drop(eis_tx);
 
-        futures_lite::future::block_on(async move {
-            run_session_event_bridge(sess, eis_rx, disabled_rx, event_tx);
-            ack_rx.recv().await.unwrap();
+        run_path_event_bridge(sess, eis_rx, disabled_rx, event_sink);
+        ack_rx.recv().unwrap();
 
-            assert!(matches!(
-                event_rx.recv().await.unwrap(),
-                InputCaptureEvent::Activated { activation_id: 9, barrier_id: 3, .. }
-            ));
-            assert!(matches!(
-                event_rx.recv().await.unwrap(),
-                InputCaptureEvent::Deactivated { activation_id: 9, cursor_pos: None, .. }
-            ));
-            assert!(matches!(event_rx.recv().await.unwrap(), InputCaptureEvent::Disabled { .. }));
-            assert!(event_rx.try_recv().is_err());
-        });
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            InputCapturePathEvent::Activated { activation_id: 9, barrier_id: 3, .. }
+        ));
+        assert!(matches!(
+            event_rx.recv().unwrap(),
+            InputCapturePathEvent::Deactivated { activation_id: 9, cursor_pos: None, .. }
+        ));
+        assert!(matches!(event_rx.recv().unwrap(), InputCapturePathEvent::Disabled { .. }));
+        assert!(event_rx.try_recv().is_err());
     }
 
     #[test]
