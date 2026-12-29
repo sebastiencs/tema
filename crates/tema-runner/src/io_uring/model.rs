@@ -698,8 +698,11 @@ fn read_fds(mut data: &[u8]) -> std::io::Result<Vec<OwnedFd>> {
         }
 
         for raw in msg_data
-            .chunks_exact(4)
-            .map(|b| i32::from_ne_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(i32::from_ne_bytes)
         {
             if fds.capacity() == 0 {
                 fds.reserve(8); // avoid reallocations
@@ -740,7 +743,9 @@ fn read_cmsg(data: &[u8]) -> std::io::Result<(cmsghdr, &[u8])> {
 struct DummyState;
 
 #[cfg(test)]
-impl RunnerState for DummyState {}
+impl RunnerState for DummyState {
+    type Shutdown = crate::runner::DefaultShutdown;
+}
 
 #[cfg(test)]
 mod drain_tests {

@@ -1,6 +1,6 @@
 pub use tema_runner::runner::{
-    exit_code, AnyAction, ExitOutcome, Model, ModelAction, ModelFailure, ModelInstanceId,
-    Redispatcher, RunnerState, ShutdownPhase, ShutdownReason,
+    exit_code, AnyAction, DefaultShutdown, ExitOutcome, Model, ModelAction, ModelFailure,
+    ModelInstanceId, Redispatcher, RunnerState, ShutdownDriver, ShutdownPhase, ShutdownReason,
 };
 #[cfg(test)]
 pub(crate) type SentClientEvent = tema_runner::SentEvent;
@@ -27,17 +27,19 @@ impl Phase {
     pub const COUNT: usize = 4;
 }
 
-impl RunnerState for State {
-    const PHASE_COUNT: usize = Phase::COUNT;
+#[derive(Default)]
+pub enum CompositorShutdown {
+    #[default]
+    StopIngress,
+    ReleaseDevices,
+    ReleaseSession,
+    DrainRing,
+}
 
-    fn post_process(&mut self, dispatcher: &mut Dispatcher) {
-        self.drain_pending_buffer_releases(dispatcher);
-        self.drain_pending_texture_invalidations();
-    }
-
-    fn on_shutdown_idle(stage: usize, runner: &mut Runner, dispatcher: &mut Dispatcher) -> bool {
-        match stage {
-            0 => {
+impl ShutdownDriver<State> for CompositorShutdown {
+    fn step(self, runner: &mut Runner, dispatcher: &mut Dispatcher) -> Option<Self> {
+        match self {
+            Self::StopIngress => {
                 // Stop listeners before disconnecting clients. Output and
                 // device teardown comes after the clients are gone.
                 runner.stop_loaded_singleton::<crate::session_store::model::SessionStoreModel>(
@@ -59,9 +61,9 @@ impl RunnerState for State {
                 runner.stop_loaded_singleton::<crate::eis::control::EisControlServer>(dispatcher);
                 runner.stop_loaded_singleton::<crate::anr_timer::AnrTimer>(dispatcher);
                 runner.maybe_remove_models(dispatcher);
-                true
+                Some(Self::ReleaseDevices)
             }
-            1 => {
+            Self::ReleaseDevices => {
                 // Keep these models loaded: their follow-up actions release
                 // devices before the backends and session fds are dropped.
                 runner.dispatch_loaded::<crate::udev::Udev>(
@@ -72,16 +74,16 @@ impl RunnerState for State {
                     dispatcher,
                     crate::libinput::LibinputAction::Stop,
                 );
-                true
+                Some(Self::ReleaseSession)
             }
-            2 => {
+            Self::ReleaseSession => {
                 runner.dispatch_loaded::<crate::dbus::Dbus>(
                     dispatcher,
                     crate::dbus::DbusAction::ReleaseControl,
                 );
-                true
+                Some(Self::DrainRing)
             }
-            3 => {
+            Self::DrainRing => {
                 // Cancel outstanding io_uring work and consume the
                 // completions before returning. Drop then unmaps the rings
                 // and closes the descriptor.
@@ -89,10 +91,19 @@ impl RunnerState for State {
                     dispatcher,
                     IoUringAction::Drain,
                 );
-                true
+                None
             }
-            _ => false,
         }
+    }
+}
+
+impl RunnerState for State {
+    const PHASE_COUNT: usize = Phase::COUNT;
+    type Shutdown = CompositorShutdown;
+
+    fn post_process(&mut self, dispatcher: &mut Dispatcher) {
+        self.drain_pending_buffer_releases(dispatcher);
+        self.drain_pending_texture_invalidations();
     }
 }
 

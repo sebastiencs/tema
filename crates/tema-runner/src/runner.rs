@@ -109,23 +109,32 @@ pub struct SentEvent {
     pub fd_count: usize,
 }
 
+/// Iterative shutdown driver invoked by [`Runner::run`] each time the action
+/// queue empties after shutdown has been requested.
+///
+/// Each [`step`](Self::step) consumes the current stage and returns
+/// `Some(next_stage)` to drain any follow-up actions before advancing, or `None`
+/// once shutdown is complete.
+pub trait ShutdownDriver<S: RunnerState>: Sized + Default {
+    fn step(self, runner: &mut Runner<S>, dispatcher: &mut Dispatcher<S>) -> Option<Self>;
+}
+
+/// Default single-stage shutdown driver that drains `IoUringState` and exits.
+#[derive(Default)]
+pub struct DefaultShutdown;
+
+impl<S: RunnerState> ShutdownDriver<S> for DefaultShutdown {
+    fn step(self, runner: &mut Runner<S>, dispatcher: &mut Dispatcher<S>) -> Option<Self> {
+        runner.dispatch_loaded::<IoUringState<S>>(dispatcher, IoUringAction::Drain);
+        None
+    }
+}
+
 pub trait RunnerState: Sized + 'static {
     const PHASE_COUNT: usize = 1;
+    type Shutdown: ShutdownDriver<Self>;
 
     fn post_process(&mut self, _dispatcher: &mut Dispatcher<Self>) {}
-
-    fn on_shutdown_idle(
-        stage: usize,
-        runner: &mut Runner<Self>,
-        dispatcher: &mut Dispatcher<Self>,
-    ) -> bool {
-        if stage == 0 {
-            runner.dispatch_loaded::<IoUringState<Self>>(dispatcher, IoUringAction::Drain);
-            true
-        } else {
-            false
-        }
-    }
 }
 
 /// Scheduling metadata implemented by every [`Model::Action`].
@@ -756,14 +765,14 @@ impl<S: RunnerState> Runner<S> {
     }
 
     pub fn run(&mut self, mut dispatcher: Dispatcher<S>) -> ExitOutcome {
-        let mut shutdown_stage = 0usize;
+        let mut shutdown = Some(S::Shutdown::default());
         loop {
             while let Some(action) = dispatcher.pop_next() {
                 self.process_action(action, &mut dispatcher);
             }
             if dispatcher.shutdown_requested() {
-                if S::on_shutdown_idle(shutdown_stage, self, &mut dispatcher) {
-                    shutdown_stage += 1;
+                if let Some(stage) = shutdown.take() {
+                    shutdown = stage.step(self, &mut dispatcher);
                     continue;
                 }
                 return dispatcher.take_exit().expect("shutdown was requested");
@@ -1029,7 +1038,9 @@ mod shutdown_tests {
 
     struct DummyState;
 
-    impl RunnerState for DummyState {}
+    impl RunnerState for DummyState {
+        type Shutdown = DefaultShutdown;
+    }
 
     struct Probe {
         steps: Rc<RefCell<Vec<&'static str>>>,
@@ -1205,6 +1216,7 @@ mod phase_tests {
 
     impl RunnerState for MultiPhaseState {
         const PHASE_COUNT: usize = 4;
+        type Shutdown = DefaultShutdown;
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
