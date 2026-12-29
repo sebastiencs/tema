@@ -3,11 +3,13 @@ use std::{
     fmt::Write as _,
     io,
     os::{
-        fd::{AsRawFd, OwnedFd, RawFd},
+        fd::{AsFd, BorrowedFd, OwnedFd},
         unix::net::UnixStream,
     },
     time::{Duration, Instant},
 };
+
+use rustix::event::PollFlags;
 
 use crate::wire::{Message, MessageType, Value, WireError};
 
@@ -44,11 +46,11 @@ pub fn perform_handshake(
 ) -> Result<HandshakeResult, HandshakeError> {
     stream.set_nonblocking(true)?;
     let deadline = Instant::now() + timeout;
-    let fd = stream.as_raw_fd();
+    let fd = stream.as_fd();
     let mut buffered_bytes = Vec::new();
     let mut buffered_fds = VecDeque::new();
 
-    let uid = unsafe { libc::geteuid() };
+    let uid = rustix::process::geteuid().as_raw();
     let uid_dec = uid.to_string();
     let mut uid_hex = String::with_capacity(uid_dec.len() * 2);
     for b in uid_dec.as_bytes() {
@@ -125,7 +127,7 @@ pub fn perform_handshake(
 }
 
 fn read_line_crlf_deadline(
-    fd: RawFd,
+    fd: BorrowedFd<'_>,
     buffered_bytes: &mut Vec<u8>,
     buffered_fds: &mut VecDeque<OwnedFd>,
     deadline: Instant,
@@ -147,7 +149,7 @@ fn read_line_crlf_deadline(
 }
 
 fn read_more_into_buffer(
-    fd: RawFd,
+    fd: BorrowedFd<'_>,
     buffered_bytes: &mut Vec<u8>,
     buffered_fds: &mut VecDeque<OwnedFd>,
     deadline: Instant,
@@ -161,7 +163,7 @@ fn read_more_into_buffer(
                 return Ok(());
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                crate::io::poll_fd(fd, libc::POLLIN, Some(deadline)).map_err(map_io_err)?;
+                crate::io::poll_fd(fd, PollFlags::IN, Some(deadline)).map_err(map_io_err)?;
             }
             Err(e) => return Err(map_io_err(e)),
         }

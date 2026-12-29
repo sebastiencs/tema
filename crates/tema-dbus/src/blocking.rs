@@ -2,11 +2,13 @@ use std::{
     collections::VecDeque,
     io,
     os::{
-        fd::{AsRawFd, OwnedFd, RawFd},
+        fd::{AsFd, BorrowedFd, OwnedFd},
         unix::net::UnixStream,
     },
     time::{Duration, Instant},
 };
+
+use rustix::event::PollFlags;
 
 use crate::{
     address::{
@@ -231,11 +233,14 @@ impl BlockingClient {
         }
 
         msg.set_serial(serial);
-        msg.unix_fds = (!fds.is_empty()).then_some(fds.len() as u32);
+        let fd_count = u32::try_from(fds.len()).map_err(|_| {
+            DbusError::Io(io::Error::new(io::ErrorKind::InvalidInput, "too many file descriptors"))
+        })?;
+        msg.unix_fds = (fd_count > 0).then_some(fd_count);
         let bytes = msg.encode()?;
-        let raw_fds: Vec<RawFd> = fds.iter().map(AsRawFd::as_raw_fd).collect();
+        let borrowed_fds: Vec<BorrowedFd<'_>> = fds.iter().map(AsFd::as_fd).collect();
 
-        crate::io::write_all_with_fds(self.stream.as_raw_fd(), &bytes, &raw_fds, deadline)
+        crate::io::write_all_with_fds(self.stream.as_fd(), &bytes, &borrowed_fds, deadline)
             .map_err(map_io_err)?;
 
         Ok(serial)
@@ -249,7 +254,7 @@ impl BlockingClient {
     }
 
     fn recv_message(&mut self, deadline: Option<Instant>) -> Result<ReceivedMessage, DbusError> {
-        let fd = self.stream.as_raw_fd();
+        let fd = self.stream.as_fd();
         let mut tmp = [0u8; 4096];
 
         loop {
@@ -273,7 +278,7 @@ impl BlockingClient {
                         break;
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        crate::io::poll_fd(fd, libc::POLLIN, deadline).map_err(map_io_err)?;
+                        crate::io::poll_fd(fd, PollFlags::IN, deadline).map_err(map_io_err)?;
                     }
                     Err(e) => return Err(map_io_err(e)),
                 }
@@ -296,7 +301,7 @@ mod tests {
         collections::VecDeque,
         io::{Read, Write},
         os::{
-            fd::{AsRawFd, OwnedFd},
+            fd::{AsFd, OwnedFd},
             unix::net::UnixStream,
         },
         time::{Duration, Instant},
@@ -452,9 +457,9 @@ mod tests {
             let bytes = reply.encode().unwrap();
             let fd: OwnedFd = pipe_r.into();
             crate::io::write_all_with_fds(
-                server.as_raw_fd(),
+                server.as_fd(),
                 &bytes,
-                &[fd.as_raw_fd()],
+                &[fd.as_fd()],
                 Some(Instant::now() + Duration::from_secs(2)),
             )
             .unwrap();
@@ -500,7 +505,7 @@ mod tests {
                         break len;
                     }
                 }
-                let n = crate::io::recvmsg_once(server.as_raw_fd(), &mut tmp, &mut fds).unwrap();
+                let n = crate::io::recvmsg_once(server.as_fd(), &mut tmp, &mut fds).unwrap();
                 assert!(n > 0);
                 buf.extend_from_slice(&tmp[..n]);
             };
@@ -517,7 +522,7 @@ mod tests {
 
             let reply = Message::method_return(req.serial(), Some(":1.99".into()));
             crate::io::write_all_with_fds(
-                server.as_raw_fd(),
+                server.as_fd(),
                 &reply.encode().unwrap(),
                 &[],
                 Some(Instant::now() + Duration::from_secs(2)),

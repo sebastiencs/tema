@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod address;
 pub mod blocking;
 pub mod handshake;

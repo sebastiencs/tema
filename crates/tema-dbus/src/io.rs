@@ -1,105 +1,113 @@
+//! Low-level `poll(2)` + `sendmsg(2)`/`recvmsg(2)` helpers for synchronous D-Bus I/O.
+//!
+//! This module is used only by [`crate::handshake`] (one-time connection setup) and
+//! [`crate::blocking::BlockingClient`] (synchronous/CLI callers that don't run a
+//! `tema_runner::Runner`). Persistent daemon connections (`DbusConnection<S>`) drive
+//! all steady-state I/O through `Runner` + `io_uring` instead.
+//!
+//! `poll(2)` on a non-blocking `UnixStream` is used rather than blocking syscalls or
+//! `SO_RCVTIMEO`/`SO_SNDTIMEO` because:
+//! - It enforces a single total deadline across partial reads/writes, `EINTR`, and
+//!   unrelated signals arriving before a method reply (socket timeouts reset on every
+//!   syscall).
+//! - It needs no extra kernel fd (unlike `epoll` or spinning up a temporary `io_uring`
+//!   ring) and has no `FD_SETSIZE` (1024) limit (unlike `select`).
+//! - The socket stays `O_NONBLOCK` with no `setsockopt` toggling when handed off from
+//!   `perform_handshake` to either `BlockingClient` or `DbusConnection<S>`.
+
 use std::{
     collections::VecDeque,
-    io,
-    os::fd::{FromRawFd, OwnedFd, RawFd},
-    time::{Duration, Instant},
+    io::{self, IoSlice, IoSliceMut},
+    mem::MaybeUninit,
+    os::fd::{BorrowedFd, OwnedFd},
+    time::Instant,
+};
+
+use rustix::{
+    event::{poll, PollFd, PollFlags, Timespec},
+    net::{
+        recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
+        SendAncillaryBuffer, SendAncillaryMessage, SendFlags,
+    },
 };
 
 use crate::wire::WireError;
 
-#[repr(C, align(8))]
-struct ControlBuf([u8; 4096]);
+/// Maximum number of file descriptors received in a single `recvmsg(2)` call
+/// (Linux `SCM_MAX_FD` is 253).
+const RECV_MAX_FDS: usize = 253;
 
 /// Polls `fd` for `events` until ready or `deadline` expires.
-pub(crate) fn poll_fd(fd: RawFd, events: i16, deadline: Option<Instant>) -> io::Result<()> {
-    let mut pfd = libc::pollfd { fd, events, revents: 0 };
+pub(crate) fn poll_fd(
+    fd: BorrowedFd<'_>,
+    events: PollFlags,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    let mut pfds = [PollFd::new(&fd, events)];
 
     loop {
-        let timeout_ms: libc::c_int = match deadline {
-            None => -1,
+        let timeout: Option<Timespec> = match deadline {
+            None => None,
             Some(d) => {
                 let remaining = d.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Err(io::Error::from(io::ErrorKind::TimedOut));
                 }
-                let ms = remaining.as_millis().min(i32::MAX as u128) as i32;
-                if remaining > Duration::ZERO && ms == 0 {
-                    1
-                } else {
-                    ms
-                }
+                let secs = remaining.as_secs().min(i64::MAX as u64) as i64;
+                let nanos = remaining.subsec_nanos() as i64;
+                Some(Timespec { tv_sec: secs, tv_nsec: nanos })
             }
         };
 
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
+        match poll(&mut pfds, timeout.as_ref()) {
+            Ok(0) => {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
             }
-            return Err(err);
-        }
-        if rc == 0 {
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                let io_err = io::Error::from(err);
+                if io_err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(io_err);
             }
-            continue;
         }
-        return Ok(());
     }
 }
 
 /// Receives bytes and any `SCM_RIGHTS` file descriptors via `recvmsg(2)`.
 pub(crate) fn recvmsg_once(
-    fd: RawFd,
+    fd: BorrowedFd<'_>,
     buf: &mut [u8],
     fds_out: &mut VecDeque<OwnedFd>,
 ) -> io::Result<usize> {
-    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-    let mut cbuf = ControlBuf([0u8; 4096]);
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cbuf.0.as_mut_ptr().cast();
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(RECV_MAX_FDS))];
 
-    let n = loop {
-        msg.msg_controllen = cbuf.0.len() as _;
-        msg.msg_flags = 0;
-
-        let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
+    let (bytes, flags, mut control) = loop {
+        let mut iov = [IoSliceMut::new(buf)];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        match recvmsg(fd, &mut iov, &mut control, RecvFlags::CMSG_CLOEXEC) {
+            Ok(msg) => break (msg.bytes, msg.flags, control),
+            Err(err) => {
+                let io_err = io::Error::from(err);
+                if io_err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(io_err);
             }
-            return Err(err);
         }
-        break n as usize;
     };
 
     let mut received_fds = Vec::new();
-    let hdr_len = unsafe { libc::CMSG_LEN(0) as usize };
-    let control_end = unsafe { cbuf.0.as_ptr().add(msg.msg_controllen as usize) };
-
-    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-    while !cmsg.is_null() {
-        let header = unsafe { &*cmsg };
-        if header.cmsg_level == libc::SOL_SOCKET && header.cmsg_type == libc::SCM_RIGHTS {
-            let data_ptr = unsafe { libc::CMSG_DATA(cmsg) };
-            let avail_bytes = (control_end as usize).saturating_sub(data_ptr as usize);
-            let fd_bytes = (header.cmsg_len as usize)
-                .saturating_sub(hdr_len)
-                .min(avail_bytes);
-            let fd_count = fd_bytes / std::mem::size_of::<RawFd>();
-            for i in 0..fd_count {
-                let raw_fd = unsafe { std::ptr::read_unaligned(data_ptr.cast::<RawFd>().add(i)) };
-                received_fds.push(unsafe { OwnedFd::from_raw_fd(raw_fd) });
-            }
+    for cmsg in control.drain() {
+        if let RecvAncillaryMessage::ScmRights(fds) = cmsg {
+            received_fds.extend(fds);
         }
-        cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
     }
 
-    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+    if flags.contains(ReturnFlags::CTRUNC) {
         drop(received_fds);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -108,72 +116,45 @@ pub(crate) fn recvmsg_once(
     }
 
     fds_out.extend(received_fds);
-    Ok(n)
+    Ok(bytes)
 }
 
 /// Sends bytes and optional `SCM_RIGHTS` file descriptors via `sendmsg(2)`.
-pub(crate) fn sendmsg_once(fd: RawFd, buf: &[u8], fds: &[RawFd]) -> io::Result<usize> {
-    let mut iov = libc::iovec { iov_base: buf.as_ptr().cast_mut().cast(), iov_len: buf.len() };
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-
-    let mut cbuf: Vec<u64>;
-    if !fds.is_empty() {
-        let payload_bytes = fds
-            .len()
-            .checked_mul(std::mem::size_of::<RawFd>())
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "too many file descriptors")
-            })?;
-
-        let space = unsafe { libc::CMSG_SPACE(payload_bytes) } as usize;
-        let words = space.div_ceil(std::mem::size_of::<u64>());
-        cbuf = vec![0u64; words];
-        msg.msg_control = cbuf.as_mut_ptr().cast();
-        msg.msg_controllen = space as _;
-
-        let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-        if cmsg.is_null() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "failed to initialize control header",
-            ));
-        }
-        unsafe {
-            (*cmsg).cmsg_level = libc::SOL_SOCKET;
-            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(payload_bytes) as _;
-            std::ptr::copy_nonoverlapping(
-                fds.as_ptr().cast::<u8>(),
-                libc::CMSG_DATA(cmsg),
-                payload_bytes as usize,
-            );
-        }
+pub(crate) fn sendmsg_once(
+    fd: BorrowedFd<'_>,
+    buf: &[u8],
+    fds: &[BorrowedFd<'_>],
+) -> io::Result<usize> {
+    let iov = [IoSlice::new(buf)];
+    let mut space = if fds.is_empty() {
+        Vec::new()
     } else {
-        msg.msg_control = std::ptr::null_mut();
-        msg.msg_controllen = 0;
+        vec![MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(fds.len()))]
+    };
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    if !fds.is_empty() && !control.push(SendAncillaryMessage::ScmRights(fds)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many file descriptors"));
     }
 
     loop {
-        let n = unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
+        match sendmsg(fd, &iov, &mut control, SendFlags::NOSIGNAL) {
+            Ok(n) => return Ok(n),
+            Err(err) => {
+                let io_err = io::Error::from(err);
+                if io_err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(io_err);
             }
-            return Err(err);
         }
-        return Ok(n as usize);
     }
 }
 
 /// Writes the entire `buf` along with `fds` (attached until at least 1 byte is sent).
 pub(crate) fn write_all_with_fds(
-    fd: RawFd,
+    fd: BorrowedFd<'_>,
     mut buf: &[u8],
-    fds: &[RawFd],
+    fds: &[BorrowedFd<'_>],
     deadline: Option<Instant>,
 ) -> io::Result<()> {
     let mut pending_fds = fds;
@@ -185,7 +166,7 @@ pub(crate) fn write_all_with_fds(
                 pending_fds = &[];
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                poll_fd(fd, libc::POLLOUT, deadline)?;
+                poll_fd(fd, PollFlags::OUT, deadline)?;
             }
             Err(e) => return Err(e),
         }
@@ -210,11 +191,13 @@ mod tests {
         collections::VecDeque,
         io::{Read, Write},
         os::{
-            fd::{AsRawFd, OwnedFd},
+            fd::{AsFd, OwnedFd},
             unix::net::UnixStream,
         },
         time::{Duration, Instant},
     };
+
+    use rustix::event::PollFlags;
 
     use crate::wire::WireError;
 
@@ -227,19 +210,18 @@ mod tests {
         let fd_to_send: OwnedFd = pipe_r.into();
 
         write_all_with_fds(
-            tx.as_raw_fd(),
+            tx.as_fd(),
             b"hello",
-            &[fd_to_send.as_raw_fd()],
+            &[fd_to_send.as_fd()],
             Some(Instant::now() + Duration::from_secs(1)),
         )
         .unwrap();
         drop(fd_to_send);
 
-        poll_fd(rx.as_raw_fd(), libc::POLLIN, Some(Instant::now() + Duration::from_secs(1)))
-            .unwrap();
+        poll_fd(rx.as_fd(), PollFlags::IN, Some(Instant::now() + Duration::from_secs(1))).unwrap();
         let mut buf = [0u8; 16];
         let mut fds = VecDeque::new();
-        let n = recvmsg_once(rx.as_raw_fd(), &mut buf, &mut fds).unwrap();
+        let n = recvmsg_once(rx.as_fd(), &mut buf, &mut fds).unwrap();
         assert_eq!(&buf[..n], b"hello");
 
         let mut received = take_fds(&mut fds, 1).unwrap();
