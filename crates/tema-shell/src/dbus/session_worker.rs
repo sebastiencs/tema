@@ -21,9 +21,10 @@ use {
 };
 
 use {
-    super::{mpris, notifications, polkit, storage, system, tray, DbusMode, DbusSnapshot},
+    super::{mpris, network, notifications, polkit, storage, system, tray, DbusMode, DbusSnapshot},
     crate::{
         mpris::MediaCommand,
+        network::NetworkCommand,
         notifications::NotificationCommand,
         polkit::{PolkitCommand, PolkitHelperEvent},
         storage::StorageCommand,
@@ -58,6 +59,8 @@ pub(super) enum SessionCommand {
     System(SystemCommand),
     RefreshGamingBatteries,
     Storage(StorageCommand),
+    Network(NetworkCommand),
+    NetworkNmcliFinished { err_msg: Option<String> },
     Shutdown,
 }
 
@@ -77,6 +80,7 @@ pub(super) enum SessionWorkerAction {
     Polkit(polkit::PolkitAction),
     System(system::SystemAction),
     Storage(storage::StorageAction),
+    Network(network::NetworkAction),
     Stop,
 }
 
@@ -118,6 +122,7 @@ pub(super) struct SessionWorkerModel {
     polkit: polkit::PolkitManager,
     system: system::SystemManager,
     storage: storage::StorageManager,
+    network: network::NetworkManager,
     conn_id: DbusConnectionId<SessionState>,
     connected: bool,
     system_connected: bool,
@@ -142,6 +147,7 @@ impl SessionWorkerModel {
             polkit: polkit::PolkitManager::default(),
             system: system::SystemManager::default(),
             storage: storage::StorageManager::default(),
+            network: network::NetworkManager::default(),
             conn_id,
             connected,
             system_connected,
@@ -200,6 +206,11 @@ impl Model for SessionWorkerModel {
                 self.system.setup(
                     state,
                     self.mode,
+                    self.system_connected.then_some(SYSTEM_CONN_ID),
+                    dispatcher,
+                );
+                self.network.setup(
+                    state,
                     self.system_connected.then_some(SYSTEM_CONN_ID),
                     dispatcher,
                 );
@@ -308,6 +319,27 @@ impl Model for SessionWorkerModel {
                     );
                 }
             }
+            SessionWorkerAction::Command(SessionCommand::Network(cmd)) => {
+                if !self.stopped {
+                    self.network.handle_command(
+                        state,
+                        self.system_connected.then_some(SYSTEM_CONN_ID),
+                        &self.cmd_tx,
+                        dispatcher,
+                        cmd,
+                    );
+                }
+            }
+            SessionWorkerAction::Command(SessionCommand::NetworkNmcliFinished { err_msg }) => {
+                if !self.stopped {
+                    self.network.handle_nmcli_finished(
+                        state,
+                        self.system_connected.then_some(SYSTEM_CONN_ID),
+                        dispatcher,
+                        err_msg,
+                    );
+                }
+            }
             SessionWorkerAction::InboundMethodCall(received) => {
                 if !self.stopped && self.connected {
                     self.server
@@ -388,6 +420,16 @@ impl Model for SessionWorkerModel {
                     );
                 }
             }
+            SessionWorkerAction::Network(action) => {
+                if !self.stopped {
+                    self.network.handle_action(
+                        state,
+                        self.system_connected.then_some(SYSTEM_CONN_ID),
+                        dispatcher,
+                        action,
+                    );
+                }
+            }
             SessionWorkerAction::Disconnected(err) => {
                 log::warn!("session D-Bus disconnected: {err}");
                 self.connected = false;
@@ -411,11 +453,14 @@ impl Model for SessionWorkerModel {
                         self.storage
                             .handle_signal(SYSTEM_CONN_ID, dispatcher, &received.msg);
                     }
+                    self.network
+                        .handle_signal(state, SYSTEM_CONN_ID, dispatcher, &received.msg);
                 }
             }
             SessionWorkerAction::SystemDisconnected(err) => {
                 log::warn!("system D-Bus disconnected: {err}");
                 self.system_connected = false;
+                self.network.handle_disconnect();
             }
             SessionWorkerAction::RequestNameReply { name, result } => match result {
                 Ok(reply) => match bus::decode_u32_reply(&reply.msg) {
@@ -825,6 +870,126 @@ mod tests {
         assert_eq!(reply.error_name.as_deref(), Some(tema_dbus::server::ERR_UNKNOWN_OBJECT));
         assert_eq!(reply.reply_serial, Some(20));
         assert_eq!(reply.destination.as_deref(), Some(":1.88"));
+
+        let shutdown_start = Instant::now();
+        cmd_tx.send(SessionCommand::Shutdown).unwrap();
+        handle.join().unwrap();
+        assert!(shutdown_start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn session_worker_starts_network_manager_and_dispatches_command() {
+        use std::collections::HashSet;
+
+        if IoUringState::<SessionState>::try_new().is_err() {
+            return;
+        }
+
+        let (client_stream, mut peer_stream) = UnixStream::pair().unwrap();
+        peer_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let hs = HandshakeResult {
+            stream: client_stream,
+            unique_name: ":1.70".to_string(),
+            unix_fds_supported: true,
+            buffered_bytes: Vec::new(),
+            buffered_fds: VecDeque::new(),
+        };
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+
+        let handle = thread::spawn(move || {
+            let sys_conn =
+                DbusConnection::from_handshake(SYSTEM_CONN_ID, hs, system_callbacks()).unwrap();
+            let (cmd_tx, bridge_model) =
+                command_bridge::<SessionState, SessionCommand>(Redispatcher::to::<
+                    SessionWorkerModel,
+                >(
+                    SessionWorkerAction::Command
+                ))
+                .unwrap();
+            tx.send(cmd_tx.clone()).unwrap();
+            run_session_worker_with_conn(
+                DbusMode::SettingsClient,
+                snapshot,
+                None,
+                cmd_tx,
+                bridge_model,
+                None,
+                Some(sys_conn),
+            );
+        });
+        let cmd_tx = rx.recv().unwrap();
+
+        let mut seen_matches = HashSet::new();
+        let mut saw_get_devices = false;
+        while !(seen_matches.len() == 3 && saw_get_devices) {
+            let req = read_frame(&mut peer_stream);
+            assert_eq!(req.kind, MessageType::MethodCall);
+            let reply = match (req.interface.as_deref(), req.member.as_deref()) {
+                (Some("org.freedesktop.DBus"), Some("AddMatch")) => {
+                    if let Some(Value::String(rule)) = req.body().first() {
+                        if rule.contains("NetworkManager") {
+                            seen_matches.insert(rule.clone());
+                        }
+                    }
+                    Message::method_return(req.serial, req.sender)
+                }
+                (Some(crate::network::NM_IFACE), Some("GetDevices")) => {
+                    saw_get_devices = true;
+                    Message::method_return(req.serial, req.sender)
+                        .arg(Value::Array { elem_sig: "o".to_string(), items: Vec::new() })
+                }
+                _ => Message::error(
+                    req.serial,
+                    "org.freedesktop.DBus.Error.ServiceUnknown",
+                    req.sender,
+                ),
+            };
+            peer_stream.write_all(&reply.encode().unwrap()).unwrap();
+        }
+        assert!(seen_matches.contains(super::super::network_wire::MATCH_NM_ROOT_PROPS));
+        assert!(seen_matches.contains(super::super::network_wire::MATCH_NM_VPN_STATE));
+        assert!(seen_matches.contains(super::super::network_wire::MATCH_NM_ACTIVE_CONN_STATE));
+
+        cmd_tx
+            .send(SessionCommand::Network(NetworkCommand::SetWifiEnabled(true)))
+            .unwrap();
+
+        let mut saw_set_wireless_enabled = false;
+        while !saw_set_wireless_enabled {
+            let req = read_frame(&mut peer_stream);
+            assert_eq!(req.kind, MessageType::MethodCall);
+            let reply = match (req.path.as_deref(), req.interface.as_deref(), req.member.as_deref())
+            {
+                (
+                    Some(crate::network::NM_PATH),
+                    Some("org.freedesktop.DBus.Properties"),
+                    Some("Set"),
+                ) => {
+                    assert_eq!(req.body().len(), 3);
+                    assert_eq!(req.body()[0], Value::String(crate::network::NM_IFACE.to_string()));
+                    assert_eq!(req.body()[1], Value::String("WirelessEnabled".to_string()));
+                    assert_eq!(req.body()[2], Value::Variant(Box::new(Value::Boolean(true))));
+                    saw_set_wireless_enabled = true;
+                    Message::method_return(req.serial, req.sender)
+                }
+                (Some(crate::network::NM_IFACE), Some("GetDevices"), _)
+                | (_, Some(crate::network::NM_IFACE), Some("GetDevices")) => {
+                    Message::method_return(req.serial, req.sender)
+                        .arg(Value::Array { elem_sig: "o".to_string(), items: Vec::new() })
+                }
+                _ => Message::error(
+                    req.serial,
+                    "org.freedesktop.DBus.Error.ServiceUnknown",
+                    req.sender,
+                ),
+            };
+            peer_stream.write_all(&reply.encode().unwrap()).unwrap();
+        }
 
         let shutdown_start = Instant::now();
         cmd_tx.send(SessionCommand::Shutdown).unwrap();
