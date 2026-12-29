@@ -21,7 +21,7 @@ use {
 };
 
 use {
-    super::{mpris, notifications, polkit, storage, system, tray, DbusMode, DbusSnapshot},
+    super::{mpris, network, notifications, polkit, storage, system, tray, DbusMode, DbusSnapshot},
     crate::{
         mpris::MediaCommand,
         notifications::NotificationCommand,
@@ -77,6 +77,7 @@ pub(super) enum SessionWorkerAction {
     Polkit(polkit::PolkitAction),
     System(system::SystemAction),
     Storage(storage::StorageAction),
+    Network(#[allow(dead_code)] network::NetworkAction),
     Stop,
 }
 
@@ -388,6 +389,7 @@ impl Model for SessionWorkerModel {
                     );
                 }
             }
+            SessionWorkerAction::Network(_) => {}
             SessionWorkerAction::Disconnected(err) => {
                 log::warn!("session D-Bus disconnected: {err}");
                 self.connected = false;
