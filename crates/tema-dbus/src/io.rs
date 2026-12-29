@@ -33,9 +33,9 @@ use rustix::{
 
 use crate::wire::WireError;
 
-/// Maximum number of file descriptors received in a single `recvmsg(2)` call
+/// Maximum number of file descriptors transferred in a single `sendmsg(2)`/`recvmsg(2)` call
 /// (Linux `SCM_MAX_FD` is 253).
-const RECV_MAX_FDS: usize = 253;
+const MAX_SCM_RIGHTS_FDS: usize = 253;
 
 /// Polls `fd` for `events` until ready or `deadline` expires.
 pub(crate) fn poll_fd(
@@ -54,7 +54,7 @@ pub(crate) fn poll_fd(
                     return Err(io::Error::from(io::ErrorKind::TimedOut));
                 }
                 let secs = remaining.as_secs().min(i64::MAX as u64) as i64;
-                let nanos = remaining.subsec_nanos() as i64;
+                let nanos = remaining.subsec_nanos() as _;
                 Some(Timespec { tv_sec: secs, tv_nsec: nanos })
             }
         };
@@ -83,7 +83,7 @@ pub(crate) fn recvmsg_once(
     buf: &mut [u8],
     fds_out: &mut VecDeque<OwnedFd>,
 ) -> io::Result<usize> {
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(RECV_MAX_FDS))];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_SCM_RIGHTS_FDS))];
 
     let (bytes, flags, mut control) = loop {
         let mut iov = [IoSliceMut::new(buf)];
@@ -125,16 +125,21 @@ pub(crate) fn sendmsg_once(
     buf: &[u8],
     fds: &[BorrowedFd<'_>],
 ) -> io::Result<usize> {
-    let iov = [IoSlice::new(buf)];
-    let mut space = if fds.is_empty() {
-        Vec::new()
-    } else {
-        vec![MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(fds.len()))]
-    };
-    let mut control = SendAncillaryBuffer::new(&mut space);
-    if !fds.is_empty() && !control.push(SendAncillaryMessage::ScmRights(fds)) {
+    if fds.len() > MAX_SCM_RIGHTS_FDS {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many file descriptors"));
     }
+
+    let iov = [IoSlice::new(buf)];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_SCM_RIGHTS_FDS))];
+    let mut control = if fds.is_empty() {
+        SendAncillaryBuffer::new(&mut [])
+    } else {
+        let mut buf = SendAncillaryBuffer::new(&mut space);
+        if !buf.push(SendAncillaryMessage::ScmRights(fds)) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many file descriptors"));
+        }
+        buf
+    };
 
     loop {
         match sendmsg(fd, &iov, &mut control, SendFlags::NOSIGNAL) {
@@ -241,5 +246,13 @@ mod tests {
             take_fds(&mut fds, 1).unwrap_err(),
             WireError::InvalidHeader("missing unix fds")
         );
+    }
+
+    #[test]
+    fn sendmsg_once_rejects_more_than_scm_max_fd() {
+        let (tx, _rx) = UnixStream::pair().unwrap();
+        let fds = vec![tx.as_fd(); super::MAX_SCM_RIGHTS_FDS + 1];
+        let err = super::sendmsg_once(tx.as_fd(), b"x", &fds).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
