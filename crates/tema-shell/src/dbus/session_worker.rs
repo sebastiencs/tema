@@ -21,11 +21,12 @@ use {
 };
 
 use {
-    super::{mpris, notifications, polkit, tray, DbusMode, DbusSnapshot},
+    super::{mpris, notifications, polkit, system, tray, DbusMode, DbusSnapshot},
     crate::{
         mpris::MediaCommand,
         notifications::NotificationCommand,
         polkit::{PolkitCommand, PolkitHelperEvent},
+        system::SystemCommand,
         tray::TrayCommand,
     },
 };
@@ -33,7 +34,6 @@ use {
 pub(super) const SESSION_CONN_ID: DbusConnectionId<SessionState> = DbusConnectionId::new(1);
 pub(super) const SYSTEM_CONN_ID: DbusConnectionId<SessionState> = DbusConnectionId::new(2);
 pub(super) const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
-#[allow(dead_code)] // used starting in Phase 3
 pub(super) const DBUS_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
 const NAME_OWNER_CHANGED_MATCH: &str =
     "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
@@ -54,6 +54,8 @@ pub(super) enum SessionCommand {
     Tray(TrayCommand),
     Polkit(PolkitCommand),
     PolkitHelper(String, u64, PolkitHelperEvent),
+    System(SystemCommand),
+    RefreshGamingBatteries,
     Shutdown,
 }
 
@@ -71,6 +73,7 @@ pub(super) enum SessionWorkerAction {
     Mpris(mpris::MprisAction),
     Tray(tray::TrayAction),
     Polkit(polkit::PolkitAction),
+    System(system::SystemAction),
     Stop,
 }
 
@@ -86,7 +89,6 @@ impl SessionWorkerHandle {
         let _ = self.cmd_tx.send(cmd);
     }
 
-    #[allow(dead_code)] // used starting in Phase 3
     pub(super) fn sender(&self) -> CommandSender<SessionCommand> {
         self.cmd_tx.clone()
     }
@@ -111,6 +113,7 @@ pub(super) struct SessionWorkerModel {
     mpris: mpris::MprisManager,
     tray: tray::TrayManager,
     polkit: polkit::PolkitManager,
+    system: system::SystemManager,
     conn_id: DbusConnectionId<SessionState>,
     connected: bool,
     system_connected: bool,
@@ -133,6 +136,7 @@ impl SessionWorkerModel {
             mpris: mpris::MprisManager::default(),
             tray: tray::TrayManager::default(),
             polkit: polkit::PolkitManager::default(),
+            system: system::SystemManager::default(),
             conn_id,
             connected,
             system_connected,
@@ -181,9 +185,16 @@ impl Model for SessionWorkerModel {
                     self.polkit
                         .setup(&mut self.system_server, SYSTEM_CONN_ID, dispatcher);
                 }
+                self.system.setup(
+                    state,
+                    self.mode,
+                    self.system_connected.then_some(SYSTEM_CONN_ID),
+                    dispatcher,
+                );
             }
             SessionWorkerAction::Command(SessionCommand::Shutdown) => {
                 self.stopped = true;
+                self.system.shutdown();
                 if self.mode.owns_daemon_services() {
                     self.polkit
                         .shutdown(state, &mut self.system_server, dispatcher);
@@ -254,6 +265,23 @@ impl Model for SessionWorkerModel {
                     );
                 }
             }
+            SessionWorkerAction::Command(SessionCommand::System(cmd)) => {
+                if !self.stopped {
+                    self.system.handle_command(
+                        state,
+                        self.mode,
+                        self.system_connected.then_some(SYSTEM_CONN_ID),
+                        dispatcher,
+                        cmd,
+                    );
+                }
+            }
+            SessionWorkerAction::Command(SessionCommand::RefreshGamingBatteries) => {
+                if !self.stopped && self.mode.owns_daemon_services() && self.system_connected {
+                    self.system
+                        .refresh_gaming_batteries(SYSTEM_CONN_ID, dispatcher);
+                }
+            }
             SessionWorkerAction::InboundMethodCall(received) => {
                 if !self.stopped && self.connected {
                     self.server
@@ -314,6 +342,16 @@ impl Model for SessionWorkerModel {
                     );
                 }
             }
+            SessionWorkerAction::System(action) => {
+                if !self.stopped {
+                    self.system.handle_action(
+                        state,
+                        self.system_connected.then_some(SYSTEM_CONN_ID),
+                        dispatcher,
+                        action,
+                    );
+                }
+            }
             SessionWorkerAction::Disconnected(err) => {
                 log::warn!("session D-Bus disconnected: {err}");
                 self.connected = false;
@@ -324,7 +362,17 @@ impl Model for SessionWorkerModel {
                         .dispatch_method_call(state, received, dispatcher);
                 }
             }
-            SessionWorkerAction::SystemInboundSignal(_received) => {}
+            SessionWorkerAction::SystemInboundSignal(received) => {
+                if !self.stopped && self.system_connected {
+                    self.system.handle_signal(
+                        state,
+                        self.mode,
+                        Some(SYSTEM_CONN_ID),
+                        dispatcher,
+                        &received.msg,
+                    );
+                }
+            }
             SessionWorkerAction::SystemDisconnected(err) => {
                 log::warn!("system D-Bus disconnected: {err}");
                 self.system_connected = false;
@@ -349,6 +397,7 @@ impl Model for SessionWorkerModel {
             },
             SessionWorkerAction::Stop => {
                 self.stopped = true;
+                self.system.shutdown();
                 if self.mode.owns_daemon_services() {
                     self.polkit
                         .shutdown(state, &mut self.system_server, dispatcher);
@@ -717,7 +766,21 @@ mod tests {
             .with_sender(":1.88");
         peer_stream.write_all(&ping.encode().unwrap()).unwrap();
 
-        let reply = read_frame(&mut peer_stream);
+        let reply = loop {
+            let msg = read_frame(&mut peer_stream);
+            if msg.kind == MessageType::MethodCall {
+                let err_reply = Message::error(
+                    msg.serial,
+                    "org.freedesktop.DBus.Error.ServiceUnknown",
+                    msg.sender,
+                );
+                peer_stream.write_all(&err_reply.encode().unwrap()).unwrap();
+                continue;
+            }
+            if msg.reply_serial == Some(20) {
+                break msg;
+            }
+        };
         assert_eq!(reply.kind, MessageType::Error);
         assert_eq!(reply.error_name.as_deref(), Some(tema_dbus::server::ERR_UNKNOWN_OBJECT));
         assert_eq!(reply.reply_serial, Some(20));

@@ -10,6 +10,7 @@ use std::{
 
 use {
     futures_lite::{future, stream::StreamExt},
+    tema_dbus::bridge::CommandSender,
     zbus::{
         fdo::{DBusProxy, NameOwnerChangedStream, PropertiesChangedStream},
         Connection, Variant,
@@ -17,7 +18,7 @@ use {
 };
 
 use crate::{
-    battery::{apply_upower_properties, BatteryState},
+    battery::BatteryState,
     bluetooth::{BluetoothCommand, BluetoothState},
     mpris::{MediaCommand, MediaState},
     network::{NetworkCommand, WifiState},
@@ -27,10 +28,7 @@ use crate::{
     polkit::{PolkitCommand, PolkitState},
     printers::{PrinterCommand, PrintersState},
     storage::{StorageCommand, StorageFeedbackKind, StorageOpFeedback, StorageState},
-    system::{
-        apply_upower_root_properties, BrightnessState, DateTimeState, PowerAction,
-        PowerProfileState, SystemCommand,
-    },
+    system::{BrightnessState, DateTimeState, PowerAction, PowerProfileState, SystemCommand},
     tray::{TrayCommand, TrayState},
     vpn::{VpnCommand, VpnServicesState},
 };
@@ -125,7 +123,6 @@ pub struct DbusSnapshot {
 }
 
 enum RuntimeCommand {
-    System(SystemCommand),
     Network(NetworkCommand),
     Bluetooth(BluetoothCommand),
     Storage(StorageCommand),
@@ -142,8 +139,6 @@ enum RuntimeCommand {
 
 enum LoopEvent {
     Cmd(Result<RuntimeCommand, async_channel::RecvError>),
-    Upower(Option<zbus::fdo::PropertiesChanged>),
-    UpowerRoot(Option<zbus::fdo::PropertiesChanged>),
     Network(Option<zbus::fdo::PropertiesChanged>),
     WifiDevice(Option<zbus::fdo::PropertiesChanged>),
     WifiStateChanged(Option<zbus::Message>),
@@ -155,8 +150,6 @@ enum LoopEvent {
     BtProps(Option<Result<zbus::Message, zbus::Error>>),
     SystemNameOwner(Option<zbus::fdo::NameOwnerChanged>),
     BtCoalesceTick(Result<(), async_channel::RecvError>),
-    UpowerDevices(Option<Result<zbus::Message, zbus::Error>>),
-    PowerProfiles(Option<zbus::fdo::PropertiesChanged>),
     Fwupd(Option<zbus::fdo::PropertiesChanged>),
     Storage(Option<storage::StorageLoopEvent>),
     FprintEnroll(Option<Result<zbus::Message, zbus::Error>>),
@@ -274,6 +267,9 @@ impl DbusRuntime {
             Arc::clone(&snapshot),
             wakeup_write_fd.clone(),
         );
+        let session_cmd_tx = session_worker
+            .as_ref()
+            .map(session_worker::SessionWorkerHandle::sender);
 
         let thread_name = match mode {
             DbusMode::Daemon => "tema-dbus",
@@ -283,7 +279,14 @@ impl DbusRuntime {
         let thread = match thread::Builder::new()
             .name(thread_name.to_string())
             .spawn(move || {
-                zbus::block_on(run_dbus_loop(mode, snap_bg, wakeup_write_fd, cmd_rx, replies_bg));
+                zbus::block_on(run_dbus_loop(
+                    mode,
+                    snap_bg,
+                    wakeup_write_fd,
+                    cmd_rx,
+                    replies_bg,
+                    session_cmd_tx,
+                ));
             }) {
             Ok(handle) => Some(handle),
             Err(err) => {
@@ -451,7 +454,9 @@ impl DbusRuntime {
 
     /// Queue a system brightness or power command.
     pub fn send_system(&self, cmd: SystemCommand) {
-        let _ = self.cmd_tx.try_send(RuntimeCommand::System(cmd));
+        if let Some(worker) = self.session_worker.as_ref() {
+            worker.send(session_worker::SessionCommand::System(cmd));
+        }
     }
 
     /// Queue a NetworkManager Wi-Fi command for execution on the D-Bus runtime thread.
@@ -669,6 +674,7 @@ async fn run_dbus_loop(
     wakeup_write_fd: Option<Arc<OwnedFd>>,
     cmd_rx: async_channel::Receiver<RuntimeCommand>,
     pending_pairing_replies: bluetooth::PendingPairingReplies,
+    session_cmd_tx: Option<CommandSender<session_worker::SessionCommand>>,
 ) {
     let daemon = mode.owns_daemon_services();
 
@@ -700,26 +706,6 @@ async fn run_dbus_loop(
         false
     };
 
-    let mut upower_stream = match system_conn.as_ref() {
-        Some(conn) => system::setup_upower(conn, &snapshot, wakeup_write_fd.as_deref()).await,
-        None => None,
-    };
-    let mut upower_root_stream = match system_conn.as_ref() {
-        Some(conn) => system::setup_upower_root(conn, &snapshot, wakeup_write_fd.as_deref()).await,
-        None => None,
-    };
-    if let Some(conn) = system_conn.as_ref() {
-        let caps = system::query_power_capabilities(conn).await;
-        update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-            if snap.power_capabilities != caps {
-                snap.power_capabilities = caps;
-                true
-            } else {
-                false
-            }
-        });
-    }
-    let mut lid_inhibitor: Option<zbus::OwnedFd> = None;
     let mut nm_stream = match system_conn.as_ref() {
         Some(conn) => network::setup_network_stream(conn).await,
         None => None,
@@ -752,23 +738,7 @@ async fn run_dbus_loop(
     let mut last_bt_signal_refresh: Option<Instant> = None;
     let mut bt_refresh_pending = false;
     let mut bt_gaming_battery_pending = false;
-    let mut upower_devices_stream = if daemon {
-        match system_conn.as_ref() {
-            Some(conn) => system::setup_upower_devices_stream(conn).await,
-            None => None,
-        }
-    } else {
-        None
-    };
-    let mut ppd_stream = match system_conn.as_ref() {
-        Some(conn) => {
-            system::setup_power_profiles(conn, &snapshot, wakeup_write_fd.as_deref()).await
-        }
-        None => None,
-    };
 
-    system::refresh_brightness(&snapshot, wakeup_write_fd.as_deref());
-    system::refresh_datetime(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
     let mut wifi_tracker = network::WifiTracker::default();
     network::refresh_wifi(
         system_conn.as_ref(),
@@ -809,14 +779,6 @@ async fn run_dbus_loop(
         &bt_op_state,
     )
     .await;
-    if daemon {
-        system::refresh_gaming_batteries(
-            system_conn.as_ref(),
-            &snapshot,
-            wakeup_write_fd.as_deref(),
-        )
-        .await;
-    }
 
     let (storage_tx, mut storage_rx) = if daemon {
         if let Some(sys) = system_conn.as_ref() {
@@ -859,18 +821,6 @@ async fn run_dbus_loop(
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 RuntimeCommand::Shutdown => break 'main,
-                RuntimeCommand::System(sys_cmd) => {
-                    system::handle_system_command(
-                        system_conn.as_ref(),
-                        system_interactive_conn.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_ref(),
-                        daemon,
-                        &mut lid_inhibitor,
-                        sys_cmd,
-                    )
-                    .await;
-                }
                 RuntimeCommand::Network(net_cmd) => {
                     network::handle_network_command(
                         system_conn.as_ref(),
@@ -1003,112 +953,68 @@ async fn run_dbus_loop(
         let event = future::or(
             async { LoopEvent::Cmd(cmd_rx.recv().await) },
             future::or(
-                async { LoopEvent::Upower(next_opt(&mut upower_stream).await) },
+                async { LoopEvent::Network(next_opt(&mut nm_stream).await) },
                 future::or(
-                    async { LoopEvent::UpowerRoot(next_opt(&mut upower_root_stream).await) },
                     future::or(
-                        async { LoopEvent::Network(next_opt(&mut nm_stream).await) },
                         future::or(
+                            async { LoopEvent::WifiDevice(next_opt(&mut wifi_dev_stream).await) },
+                            async {
+                                LoopEvent::WifiStateChanged(next_opt(&mut wifi_state_stream).await)
+                            },
+                        ),
+                        future::or(
+                            async {
+                                LoopEvent::NmVpnStateChanged(next_opt(&mut nm_vpn_stream).await)
+                            },
                             future::or(
+                                async {
+                                    LoopEvent::NmActiveConnStateChanged(
+                                        next_opt(&mut nm_ac_stream).await,
+                                    )
+                                },
+                                async {
+                                    LoopEvent::WiredDevice(next_opt(&mut wired_dev_stream).await)
+                                },
+                            ),
+                        ),
+                    ),
+                    future::or(
+                        async { LoopEvent::BtAdded(next_opt(&mut bt_added_stream).await) },
+                        future::or(
+                            async { LoopEvent::BtRemoved(next_opt(&mut bt_removed_stream).await) },
+                            future::or(
+                                async { LoopEvent::BtProps(next_opt(&mut bt_props_stream).await) },
                                 future::or(
-                                    async {
-                                        LoopEvent::WifiDevice(next_opt(&mut wifi_dev_stream).await)
-                                    },
-                                    async {
-                                        LoopEvent::WifiStateChanged(
-                                            next_opt(&mut wifi_state_stream).await,
-                                        )
-                                    },
-                                ),
-                                future::or(
-                                    async {
-                                        LoopEvent::NmVpnStateChanged(
-                                            next_opt(&mut nm_vpn_stream).await,
-                                        )
-                                    },
                                     future::or(
                                         async {
-                                            LoopEvent::NmActiveConnStateChanged(
-                                                next_opt(&mut nm_ac_stream).await,
+                                            LoopEvent::SystemNameOwner(
+                                                next_opt(&mut sys_name_owner_stream).await,
                                             )
                                         },
                                         async {
-                                            LoopEvent::WiredDevice(
-                                                next_opt(&mut wired_dev_stream).await,
-                                            )
+                                            LoopEvent::BtCoalesceTick(bt_coalesce_rx.recv().await)
                                         },
                                     ),
-                                ),
-                            ),
-                            future::or(
-                                async { LoopEvent::BtAdded(next_opt(&mut bt_added_stream).await) },
-                                future::or(
-                                    async {
-                                        LoopEvent::BtRemoved(next_opt(&mut bt_removed_stream).await)
-                                    },
                                     future::or(
-                                        async {
-                                            LoopEvent::BtProps(next_opt(&mut bt_props_stream).await)
-                                        },
                                         future::or(
-                                            future::or(
-                                                async {
-                                                    LoopEvent::SystemNameOwner(
-                                                        next_opt(&mut sys_name_owner_stream).await,
-                                                    )
-                                                },
-                                                async {
-                                                    LoopEvent::BtCoalesceTick(
-                                                        bt_coalesce_rx.recv().await,
-                                                    )
-                                                },
-                                            ),
-                                            future::or(
-                                                async {
-                                                    LoopEvent::UpowerDevices(
-                                                        next_opt(&mut upower_devices_stream).await,
-                                                    )
-                                                },
-                                                future::or(
-                                                    async {
-                                                        LoopEvent::PowerProfiles(
-                                                            next_opt(&mut ppd_stream).await,
-                                                        )
-                                                    },
-                                                    future::or(
-                                                        future::or(
-                                                            async {
-                                                                LoopEvent::Fwupd(
-                                                                    next_opt(&mut fwupd_stream)
-                                                                        .await,
-                                                                )
-                                                            },
-                                                            async {
-                                                                LoopEvent::Storage(
-                                                                    recv_opt(&storage_rx).await,
-                                                                )
-                                                            },
-                                                        ),
-                                                        future::or(
-                                                            async {
-                                                                LoopEvent::FprintEnroll(
-                                                                    fprint_actor
-                                                                        .next_enroll_signal()
-                                                                        .await,
-                                                                )
-                                                            },
-                                                            async {
-                                                                LoopEvent::PermissionChanged(
-                                                                    next_opt(
-                                                                        &mut permission_stream,
-                                                                    )
-                                                                    .await,
-                                                                )
-                                                            },
-                                                        ),
-                                                    ),
-                                                ),
-                                            ),
+                                            async {
+                                                LoopEvent::Fwupd(next_opt(&mut fwupd_stream).await)
+                                            },
+                                            async {
+                                                LoopEvent::Storage(recv_opt(&storage_rx).await)
+                                            },
+                                        ),
+                                        future::or(
+                                            async {
+                                                LoopEvent::FprintEnroll(
+                                                    fprint_actor.next_enroll_signal().await,
+                                                )
+                                            },
+                                            async {
+                                                LoopEvent::PermissionChanged(
+                                                    next_opt(&mut permission_stream).await,
+                                                )
+                                            },
                                         ),
                                     ),
                                 ),
@@ -1122,18 +1028,6 @@ async fn run_dbus_loop(
 
         match event {
             LoopEvent::Cmd(Ok(RuntimeCommand::Shutdown)) | LoopEvent::Cmd(Err(_)) => break 'main,
-            LoopEvent::Cmd(Ok(RuntimeCommand::System(sys_cmd))) => {
-                system::handle_system_command(
-                    system_conn.as_ref(),
-                    system_interactive_conn.as_ref(),
-                    &snapshot,
-                    wakeup_write_fd.as_ref(),
-                    daemon,
-                    &mut lid_inhibitor,
-                    sys_cmd,
-                )
-                .await;
-            }
             LoopEvent::Cmd(Ok(RuntimeCommand::Network(net_cmd))) => {
                 network::handle_network_command(
                     system_conn.as_ref(),
@@ -1283,36 +1177,6 @@ async fn run_dbus_loop(
                     wakeup_write_fd.as_ref(),
                     sharing_cmd,
                 );
-            }
-            LoopEvent::Upower(None) => {
-                upower_stream = None;
-            }
-            LoopEvent::Upower(Some(signal)) => {
-                if let Ok(args) = signal.args() {
-                    if args.interface_name == system::UPOWER_IFACE_NAME {
-                        update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-                            apply_upower_properties(
-                                &mut snap.battery,
-                                args.changed_properties.iter().map(|(k, v)| (*k, v)),
-                            )
-                        });
-                    }
-                }
-            }
-            LoopEvent::UpowerRoot(None) => {
-                upower_root_stream = None;
-            }
-            LoopEvent::UpowerRoot(Some(signal)) => {
-                if let Ok(args) = signal.args() {
-                    if args.interface_name == system::UPOWER_ROOT_IFACE_NAME {
-                        update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-                            apply_upower_root_properties(
-                                &mut snap.upower_root,
-                                args.changed_properties.iter().map(|(k, v)| (*k, v)),
-                            )
-                        });
-                    }
-                }
             }
             LoopEvent::Network(None) => {
                 nm_stream = None;
@@ -1505,12 +1369,10 @@ async fn run_dbus_loop(
                         .await;
                         if needs_gaming || bt_gaming_battery_pending {
                             bt_gaming_battery_pending = false;
-                            system::refresh_gaming_batteries(
-                                system_conn.as_ref(),
-                                &snapshot,
-                                wakeup_write_fd.as_deref(),
-                            )
-                            .await;
+                            if let Some(tx) = session_cmd_tx.as_ref() {
+                                let _ =
+                                    tx.send(session_worker::SessionCommand::RefreshGamingBatteries);
+                            }
                         }
                     } else {
                         match bt_signal_refresh_delay(&mut last_bt_signal_refresh, Instant::now()) {
@@ -1525,12 +1387,11 @@ async fn run_dbus_loop(
                                 .await;
                                 if needs_gaming || bt_gaming_battery_pending {
                                     bt_gaming_battery_pending = false;
-                                    system::refresh_gaming_batteries(
-                                        system_conn.as_ref(),
-                                        &snapshot,
-                                        wakeup_write_fd.as_deref(),
-                                    )
-                                    .await;
+                                    if let Some(tx) = session_cmd_tx.as_ref() {
+                                        let _ = tx.send(
+                                            session_worker::SessionCommand::RefreshGamingBatteries,
+                                        );
+                                    }
                                 }
                             }
                             Some(delay) => {
@@ -1611,43 +1472,13 @@ async fn run_dbus_loop(
                     }
                     if bt_gaming_battery_pending {
                         bt_gaming_battery_pending = false;
-                        system::refresh_gaming_batteries(
-                            system_conn.as_ref(),
-                            &snapshot,
-                            wakeup_write_fd.as_deref(),
-                        )
-                        .await;
+                        if let Some(tx) = session_cmd_tx.as_ref() {
+                            let _ = tx.send(session_worker::SessionCommand::RefreshGamingBatteries);
+                        }
                     }
                 }
             }
             LoopEvent::BtCoalesceTick(Err(_)) => {}
-            LoopEvent::UpowerDevices(None) => {
-                upower_devices_stream = None;
-            }
-            LoopEvent::UpowerDevices(Some(Err(err))) => {
-                log::debug!("upower devices stream error: {err}");
-            }
-            LoopEvent::UpowerDevices(Some(Ok(msg))) => {
-                if system::should_refresh_gaming_batteries(&msg) {
-                    system::refresh_gaming_batteries(
-                        system_conn.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                    )
-                    .await;
-                }
-            }
-            LoopEvent::PowerProfiles(None) => {
-                ppd_stream = None;
-            }
-            LoopEvent::PowerProfiles(Some(_)) => {
-                system::refresh_power_profile(
-                    system_conn.as_ref(),
-                    &snapshot,
-                    wakeup_write_fd.as_deref(),
-                )
-                .await;
-            }
             LoopEvent::Fwupd(None) => {
                 fwupd_stream = None;
             }
@@ -1715,7 +1546,6 @@ async fn run_dbus_loop(
     fprint_actor
         .shutdown(system_interactive_conn.as_ref())
         .await;
-    drop(lid_inhibitor);
     if bt_op_state.take_discovery_owned() {
         let adapter_path = snapshot
             .lock()
