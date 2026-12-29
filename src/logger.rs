@@ -14,7 +14,7 @@ struct MyLogger {
 
 fn parse_log_level(raw: Option<&str>) -> log::LevelFilter {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return log::LevelFilter::Trace;
+        return log::LevelFilter::Info;
     };
     match raw.to_ascii_lowercase().as_str() {
         "off" | "none" => log::LevelFilter::Off,
@@ -23,7 +23,7 @@ fn parse_log_level(raw: Option<&str>) -> log::LevelFilter {
         "info" => log::LevelFilter::Info,
         "debug" => log::LevelFilter::Debug,
         "trace" => log::LevelFilter::Trace,
-        _ => log::LevelFilter::Trace,
+        _ => log::LevelFilter::Info,
     }
 }
 
@@ -177,9 +177,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_log_level_respects_rust_log_and_defaults_to_trace() {
-        assert_eq!(super::parse_log_level(None), log::LevelFilter::Trace);
-        assert_eq!(super::parse_log_level(Some("")), log::LevelFilter::Trace);
+    fn parse_log_level_respects_rust_log_and_defaults_to_info() {
+        assert_eq!(super::parse_log_level(None), log::LevelFilter::Info);
+        assert_eq!(super::parse_log_level(Some("")), log::LevelFilter::Info);
         assert_eq!(super::parse_log_level(Some("off")), log::LevelFilter::Off);
         assert_eq!(super::parse_log_level(Some("NONE")), log::LevelFilter::Off);
         assert_eq!(super::parse_log_level(Some("error")), log::LevelFilter::Error);
@@ -187,6 +187,6 @@ mod tests {
         assert_eq!(super::parse_log_level(Some("info")), log::LevelFilter::Info);
         assert_eq!(super::parse_log_level(Some("debug")), log::LevelFilter::Debug);
         assert_eq!(super::parse_log_level(Some("trace")), log::LevelFilter::Trace);
-        assert_eq!(super::parse_log_level(Some("bogus")), log::LevelFilter::Trace);
+        assert_eq!(super::parse_log_level(Some("bogus")), log::LevelFilter::Info);
     }
 }

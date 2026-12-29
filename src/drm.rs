@@ -688,6 +688,8 @@ pub struct Drm {
     supports_syncobj_timeline: bool,
     supports_syncobj_eventfd: bool,
     supports_async_flip: bool,
+    supports_cursor_hotspot: bool,
+    supports_color_pipeline: bool,
     /// Bumped on each in-place restore. Flip events armed earlier are ignored.
     event_generation: u64,
     /// A modeset may have changed the primary plane's scanout formats.
@@ -752,6 +754,7 @@ pub struct DrmOutput {
     pipeline: output_pipeline::OutputPipeline,
     cursor_slots: [Option<CachedCursorPlaneSlot>; 2],
     cursor_plane_supported: bool,
+    cursor_plane_disabled_reason: Option<String>,
     cursor_plane_state: CursorPlaneState,
     cursor_animation_delay_msec: Option<u32>,
     allow_in_fence_fd: bool,
@@ -2976,6 +2979,18 @@ pub struct ConnectorHdrProperties {
 }
 
 #[derive(Debug)]
+pub(crate) enum DrmCreateError {
+    RenderOnly { devnode: String, driver: String },
+    Failed(String),
+}
+
+impl From<String> for DrmCreateError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+#[derive(Debug)]
 pub struct Driver {
     pub name: String,
     pub date: String,
@@ -4190,54 +4205,80 @@ impl Drm {
         }
     }
 
-    pub fn create_drm(
+    pub(crate) fn create_drm(
         fd: OwnedFd,
         device: udev::Device,
         selection: crate::config::RendererSelection,
         color: impl Fn(&str) -> crate::config::OutputColorConfig,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, DrmCreateError> {
         let drm = DrmFd { fd: Rc::new(fd) };
         set_nonblocking(drm.as_raw_fd()).map_err(|error| format!("set nonblocking: {error}"))?;
-        match drm.kms().set_client_cap(ClientCap::UniversalPlanes, true) {
-            Ok(()) => log::info!("Enabled DRM client capability: UniversalPlanes"),
-            Err(error) => {
-                log::warn!("Failed to enable DRM client capability UniversalPlanes: {:?}", error)
+        let driver: Driver = drm
+            .kms()
+            .get_driver()
+            .map_err(|error| DrmCreateError::Failed(format!("driver: {error}")))?
+            .into();
+        let devnode = device
+            .devnode()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| drm.describe_node());
+        let universal_planes = drm.kms().set_client_cap(ClientCap::UniversalPlanes, true);
+        match drm.kms().set_client_cap(ClientCap::Atomic, true) {
+            Ok(()) => {
+                log::info!("Enabled DRM client capability: Atomic");
+                match universal_planes {
+                    Ok(()) => log::info!("Enabled DRM client capability: UniversalPlanes"),
+                    Err(error) => {
+                        log::warn!(
+                            "Failed to enable DRM client capability UniversalPlanes: {:?}",
+                            error
+                        )
+                    }
+                }
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+                return Err(DrmCreateError::RenderOnly { devnode, driver: driver.name });
+            }
+            Err(err) => {
+                return Err(DrmCreateError::Failed(format!("atomic capability: {err}")));
             }
         }
-        drm.kms()
-            .set_client_cap(ClientCap::Atomic, true)
-            .map(|()| log::info!("Enabled DRM client capability: Atomic"))
-            .map_err(|error| format!("atomic capability: {error}"))?;
         let supports_async_flip = drm
             .kms()
             .get_driver_cap(DriverCap::AtomicAsyncPageFlip)
             .unwrap_or(0)
             == 1;
         log::info!("DRM atomic async page flip capability: {supports_async_flip}");
-        match drm
+        let supports_cursor_hotspot = match drm
             .kms()
             .set_client_cap(ClientCap::CursorPlaneHotspot, true)
         {
-            Ok(()) => log::info!("Enabled DRM client capability: CursorPlaneHotspot"),
-            Err(error) => {
-                log::warn!("Failed to enable DRM client capability CursorPlaneHotspot: {:?}", error)
+            Ok(()) => {
+                log::info!("Enabled DRM client capability: CursorPlaneHotspot");
+                true
             }
-        }
-        match drm
+            Err(error) => {
+                log::debug!(
+                    "Failed to enable DRM client capability CursorPlaneHotspot: {:?}",
+                    error
+                );
+                false
+            }
+        };
+        let supports_color_pipeline = match drm
             .kms()
             .set_client_cap(ClientCap::PlaneColorPipeline, true)
         {
-            Ok(()) => log::info!("Enabled DRM client capability: PlaneColorPipeline"),
-            Err(error) => {
-                log::debug!("DRM client capability PlaneColorPipeline unsupported: {:?}", error)
+            Ok(()) => {
+                log::info!("Enabled DRM client capability: PlaneColorPipeline");
+                true
             }
-        }
+            Err(error) => {
+                log::debug!("DRM client capability PlaneColorPipeline unsupported: {:?}", error);
+                false
+            }
+        };
 
-        let driver: Driver = drm
-            .kms()
-            .get_driver()
-            .map_err(|error| format!("driver: {error}"))?
-            .into();
         log::info!(
             "Initializing DRM backend: devnode={:?} driver={} desc={}",
             device.devnode(),
@@ -4246,7 +4287,7 @@ impl Drm {
         );
         let mut resources = Self::list_resources(&drm)?;
         if !resources_support_display(&resources.crtcs, &resources.connectors) {
-            return Err("DRM device has no display CRTCs or connectors".into());
+            return Err(DrmCreateError::RenderOnly { devnode, driver: driver.name });
         }
         log::info!(
             "Discovered DRM resources: connectors={} crtcs={} planes={}",
@@ -4299,6 +4340,8 @@ impl Drm {
             supports_syncobj_timeline,
             supports_syncobj_eventfd,
             supports_async_flip,
+            supports_cursor_hotspot,
+            supports_color_pipeline,
             event_generation: 0,
             scanout_feedback_dirty: false,
             device_lost: false,
@@ -4442,6 +4485,56 @@ impl Drm {
     /// DRM render node `dev_t` reported by the active renderer, if any.
     pub fn render_node_dev(&self) -> Option<libc::dev_t> {
         self.renderer.render_node_dev()
+    }
+
+    pub(crate) fn device_info(&self) -> tema_ipc::DrmDeviceInfo {
+        let kms_node = self
+            .device
+            .devnode()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| self.fd.describe_node());
+        let kms_driver = self.driver.name.clone();
+        let (render_node, render_driver) = if let Some(dev) = self.renderer.render_node_dev() {
+            let maj = nix::sys::stat::major(dev);
+            let min = nix::sys::stat::minor(dev);
+            let node = if min >= 128 {
+                format!("/dev/dri/renderD{min}")
+            } else {
+                format!("/dev/dri/card{min}")
+            };
+            let driver = std::fs::read_link(format!("/sys/dev/char/{maj}:{min}/device/driver"))
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            (node, driver)
+        } else {
+            (self.gbm.describe_node(), None)
+        };
+        let renderer = match self.renderer.api() {
+            crate::render::GraphicsApi::OpenGl => "opengl",
+            crate::render::GraphicsApi::Vulkan => "vulkan",
+            crate::render::GraphicsApi::AmdGpu => "amdgpu",
+        }
+        .to_string();
+        tema_ipc::DrmDeviceInfo {
+            kms_node,
+            kms_driver,
+            render_node,
+            render_driver,
+            renderer,
+            allocator_origin: self.gbm.allocator_origin_label().to_string(),
+            atomic: true,
+            async_flip: self.supports_async_flip,
+            syncobj_timeline: self.supports_syncobj_timeline,
+            syncobj_eventfd: self.supports_syncobj_eventfd,
+            color_pipeline: self.supports_color_pipeline,
+            cursor_hotspot: self.supports_cursor_hotspot,
+        }
+    }
+
+    pub(crate) fn output_cursor_info(&self, crtc_id: u32) -> (bool, Option<String>) {
+        self.output(crtc_id)
+            .map(|o| (o.cursor_plane_supported, o.cursor_plane_disabled_reason.clone()))
+            .unwrap_or((false, None))
     }
 
     pub(crate) fn take_scanout_feedback_dirty(&mut self) -> bool {
@@ -5922,11 +6015,15 @@ impl Drm {
     }
 
     fn initialize_cursor_plane_slots(&mut self, drm_crtc_id: u32) {
-        let Some(plane_format) = self.cursor_plane_format(drm_crtc_id) else {
-            if let Some(output) = self.output_mut(drm_crtc_id) {
-                output.cursor_plane_supported = false;
+        let plane_format = match self.cursor_plane_format(drm_crtc_id) {
+            Ok(plane_format) => plane_format,
+            Err(reason) => {
+                if let Some(output) = self.output_mut(drm_crtc_id) {
+                    output.cursor_plane_supported = false;
+                    output.cursor_plane_disabled_reason = Some(reason.to_string());
+                }
+                return;
             }
-            return;
         };
         if self
             .output(drm_crtc_id)
@@ -5969,6 +6066,7 @@ impl Drm {
         let Some(output) = self.output_mut(drm_crtc_id) else {
             return;
         };
+        output.cursor_plane_disabled_reason = None;
         for (slot, buffer) in [first, second].into_iter().enumerate() {
             log::debug!(
                 "Preallocated DRM cursor plane slot: slot={slot} fb_size={fb_width}x{fb_height} fb={:?} target={}x{}",
@@ -5987,21 +6085,27 @@ impl Drm {
         }
     }
 
-    fn cursor_plane_format(&self, drm_crtc_id: u32) -> Option<PlaneFormat> {
-        let Some(plane) = self.output(drm_crtc_id)?.in_use.cursor_plane() else {
-            log::warn!("Disabling hardware cursor: output has no ARGB8888 cursor plane");
-            return None;
+    fn cursor_plane_format(&self, drm_crtc_id: u32) -> Result<PlaneFormat, &'static str> {
+        let Some(plane) = self
+            .output(drm_crtc_id)
+            .and_then(|output| output.in_use.cursor_plane())
+        else {
+            log::debug!("Disabling hardware cursor: output has no ARGB8888 cursor plane");
+            return Err("no ARGB8888 cursor plane");
         };
-        let plane_format = plane.formats.get(&DrmFourcc::Argb8888)?.clone();
+        let Some(plane_format) = plane.formats.get(&DrmFourcc::Argb8888).cloned() else {
+            log::debug!("Disabling hardware cursor: output has no ARGB8888 cursor plane");
+            return Err("no ARGB8888 cursor plane");
+        };
         let render_modifiers = argb8888_render_modifiers(self.renderer.capabilities());
         if cursor_buffer_allocations(&plane_format.modifiers, render_modifiers).is_empty() {
-            log::warn!(
+            log::debug!(
                 "Disabling hardware cursor: no shared renderable linear or implicit ARGB8888 modifier; plane={:?} render={render_modifiers:?}",
                 plane_format.modifiers
             );
-            return None;
+            return Err("no shared renderable ARGB8888 modifier");
         }
-        Some(plane_format)
+        Ok(plane_format)
     }
 
     fn min_cursor_plane_size(&self) -> u32 {
@@ -6677,6 +6781,7 @@ impl Drm {
             pipeline: output_pipeline::OutputPipeline::new(buffers),
             cursor_slots: [None, None],
             cursor_plane_supported: true,
+            cursor_plane_disabled_reason: None,
             cursor_plane_state: CursorPlaneState::Ready,
             cursor_animation_delay_msec: None,
             allow_in_fence_fd: true,
@@ -8276,6 +8381,43 @@ pub struct VisualAnimationPump;
 
 pub fn sync_output_nodes_for_backend(state: &mut State, drm_id: DrmId) -> Vec<OutputId> {
     state.refresh_outputs_for_backend(BackendOutputRef::new(drm_id))
+}
+
+pub(crate) fn build_system_info(state: &State) -> tema_ipc::SystemInfo {
+    let mut outputs: Vec<tema_ipc::OutputSummary> = state
+        .outputs
+        .iter()
+        .map(|(_, output)| {
+            let (hw_cursor, hw_cursor_disabled_reason) = match output.backend {
+                OutputBackend::Drm { drm_id, crtc_id } => state
+                    .drm
+                    .try_get(drm_id)
+                    .map(|drm| drm.output_cursor_info(crtc_id))
+                    .unwrap_or((false, None)),
+                OutputBackend::Virtual { .. } => (false, Some("virtual output".to_string())),
+            };
+            tema_ipc::OutputSummary {
+                name: output.name.clone(),
+                width: output.current_mode.width,
+                height: output.current_mode.height,
+                refresh_mhz: output.current_mode.refresh_millihz,
+                scale: output.scale.as_f64(),
+                enabled: output.enabled,
+                supersample: output.supersample_ipc_label(),
+                hw_cursor,
+                hw_cursor_disabled_reason,
+                vrr_enabled: output.vrr_enabled,
+            }
+        })
+        .collect();
+    outputs.sort_by(|left, right| left.name.cmp(&right.name));
+
+    tema_ipc::SystemInfo {
+        compositor_version: env!("CARGO_PKG_VERSION").to_string(),
+        drm_devices: state.drm.iter().map(|(_, drm)| drm.device_info()).collect(),
+        skipped_drm_devices: state.skipped_drm_devices.clone(),
+        outputs,
+    }
 }
 
 pub(crate) fn dispatch_output_render_frame(

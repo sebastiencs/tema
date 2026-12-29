@@ -25,6 +25,7 @@ pub const MAX_LINE: usize = 64 * 1024;
 #[serde(tag = "request", rename_all = "snake_case")]
 pub enum Request {
     Version,
+    Info,
     Outputs,
     Workspaces,
     Windows,
@@ -178,6 +179,7 @@ pub enum Reply {
 #[serde(rename_all = "snake_case")]
 pub enum Response {
     Version(Version),
+    Info(SystemInfo),
     Outputs(Vec<Output>),
     Workspaces(Vec<Workspace>),
     Windows(Vec<Window>),
@@ -460,6 +462,124 @@ pub struct Output {
     /// absent when supersampling is inactive or from older compositors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersample: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SystemInfo {
+    pub compositor_version: String,
+    pub drm_devices: Vec<DrmDeviceInfo>,
+    pub skipped_drm_devices: Vec<SkippedDrmDevice>,
+    pub outputs: Vec<OutputSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrmDeviceInfo {
+    pub kms_node: String,
+    pub kms_driver: String,
+    pub render_node: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_driver: Option<String>,
+    pub renderer: String,
+    pub allocator_origin: String,
+    pub atomic: bool,
+    pub async_flip: bool,
+    pub syncobj_timeline: bool,
+    pub syncobj_eventfd: bool,
+    pub color_pipeline: bool,
+    pub cursor_hotspot: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedDrmDevice {
+    pub devnode: String,
+    pub driver: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OutputSummary {
+    pub name: String,
+    pub width: i32,
+    pub height: i32,
+    pub refresh_mhz: i32,
+    pub scale: f64,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersample: Option<String>,
+    pub hw_cursor: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hw_cursor_disabled_reason: Option<String>,
+    pub vrr_enabled: bool,
+}
+
+pub fn format_system_info(info: &SystemInfo) -> String {
+    use std::fmt::Write as _;
+
+    let yes_no = |flag: bool| if flag { "yes" } else { "no" };
+    let mut out = String::new();
+    let _ = writeln!(out, "Tema {}", info.compositor_version);
+
+    if info.drm_devices.is_empty() {
+        let _ = writeln!(out, "  DRM:      none");
+    } else {
+        for dev in &info.drm_devices {
+            match dev.render_driver.as_deref() {
+                Some(driver) => {
+                    let _ = writeln!(
+                        out,
+                        "  DRM:      kms={} ({}), render={} ({driver})",
+                        dev.kms_node, dev.kms_driver, dev.render_node
+                    );
+                }
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "  DRM:      kms={} ({}), render={}",
+                        dev.kms_node, dev.kms_driver, dev.render_node
+                    );
+                }
+            }
+            let _ = writeln!(out, "  Renderer: {} (GBM {})", dev.renderer, dev.allocator_origin);
+            let _ = writeln!(
+                out,
+                "  DRM caps: atomic={}, async_flip={}, syncobj={}, color_pipeline={}, cursor_hotspot={}",
+                yes_no(dev.atomic),
+                yes_no(dev.async_flip),
+                yes_no(dev.syncobj_timeline && dev.syncobj_eventfd),
+                yes_no(dev.color_pipeline),
+                yes_no(dev.cursor_hotspot),
+            );
+        }
+    }
+
+    for skip in &info.skipped_drm_devices {
+        let _ = writeln!(out, "  Skipped:  {} ({}: {})", skip.devnode, skip.driver, skip.reason);
+    }
+
+    if info.outputs.is_empty() {
+        let _ = writeln!(out, "  Outputs:  none");
+    } else {
+        for output in &info.outputs {
+            let hz = f64::from(output.refresh_mhz) / 1000.0;
+            let ss = output.supersample.as_deref().unwrap_or("off");
+            let cursor = if output.hw_cursor {
+                "yes".to_string()
+            } else if let Some(reason) = output.hw_cursor_disabled_reason.as_deref() {
+                format!("no ({reason})")
+            } else {
+                "no".to_string()
+            };
+            let vrr = if output.vrr_enabled { "on" } else { "off" };
+            let disabled_suffix = if output.enabled { "" } else { " (disabled)" };
+            let _ = writeln!(
+                out,
+                "  Output:   {} {}x{}@{hz:.2}Hz scale={:.2} supersample={ss} hw_cursor={cursor} vrr={vrr}{disabled_suffix}",
+                output.name, output.width, output.height, output.scale
+            );
+        }
+    }
+
+    out
 }
 
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1435,6 +1555,134 @@ mod tests {
         assert_json(
             &mono,
             r#"{"id":"ws-1-2","name":"2","index":2,"coordinates":[1],"outputs":["DP-1"],"active":true,"focused":true,"windows":3,"monocle":true,"monocle_index":2,"monocle_count":3}"#,
+        );
+    }
+
+    #[test]
+    fn format_system_info_renders_split_drm_skipped_and_cursor_reason() {
+        let split = SystemInfo {
+            compositor_version: "0.1.0".to_string(),
+            drm_devices: vec![DrmDeviceInfo {
+                kms_node: "/dev/dri/card1".to_string(),
+                kms_driver: "apple-drm".to_string(),
+                render_node: "/dev/dri/renderD128".to_string(),
+                render_driver: Some("drm_aurora".to_string()),
+                renderer: "opengl".to_string(),
+                allocator_origin: "PrimaryLease".to_string(),
+                atomic: true,
+                async_flip: false,
+                syncobj_timeline: true,
+                syncobj_eventfd: true,
+                color_pipeline: false,
+                cursor_hotspot: true,
+            }],
+            skipped_drm_devices: vec![SkippedDrmDevice {
+                devnode: "/dev/dri/card0".to_string(),
+                driver: "drm_aurora".to_string(),
+                reason: "render-only, no KMS".to_string(),
+            }],
+            outputs: vec![
+                OutputSummary {
+                    name: "eDP-1".to_string(),
+                    width: 3024,
+                    height: 1964,
+                    refresh_mhz: 120_000,
+                    scale: 2.0,
+                    enabled: true,
+                    supersample: Some("hw-kms (5760x3240 -> 3840x2160)".to_string()),
+                    hw_cursor: false,
+                    hw_cursor_disabled_reason: Some("no ARGB8888 cursor plane".to_string()),
+                    vrr_enabled: true,
+                },
+                OutputSummary {
+                    name: "DP-1".to_string(),
+                    width: 2560,
+                    height: 1440,
+                    refresh_mhz: 59_950,
+                    scale: 1.0,
+                    enabled: false,
+                    supersample: None,
+                    hw_cursor: false,
+                    hw_cursor_disabled_reason: None,
+                    vrr_enabled: false,
+                },
+            ],
+        };
+        assert_eq!(
+            format_system_info(&split),
+            concat!(
+                "Tema 0.1.0\n",
+                "  DRM:      kms=/dev/dri/card1 (apple-drm), render=/dev/dri/renderD128 (drm_aurora)\n",
+                "  Renderer: opengl (GBM PrimaryLease)\n",
+                "  DRM caps: atomic=yes, async_flip=no, syncobj=yes, color_pipeline=no, cursor_hotspot=yes\n",
+                "  Skipped:  /dev/dri/card0 (drm_aurora: render-only, no KMS)\n",
+                "  Output:   eDP-1 3024x1964@120.00Hz scale=2.00 supersample=hw-kms (5760x3240 -> 3840x2160) hw_cursor=no (no ARGB8888 cursor plane) vrr=on\n",
+                "  Output:   DP-1 2560x1440@59.95Hz scale=1.00 supersample=off hw_cursor=no vrr=off (disabled)\n",
+            )
+        );
+
+        let empty = SystemInfo {
+            compositor_version: "0.1.0".to_string(),
+            drm_devices: Vec::new(),
+            skipped_drm_devices: Vec::new(),
+            outputs: Vec::new(),
+        };
+        assert_eq!(format_system_info(&empty), "Tema 0.1.0\n  DRM:      none\n  Outputs:  none\n");
+    }
+
+    #[test]
+    fn request_info_and_response_info_json_roundtrip() {
+        assert_json(&Request::Info, r#"{"request":"info"}"#);
+
+        let info = SystemInfo {
+            compositor_version: "0.1.0".to_string(),
+            drm_devices: vec![DrmDeviceInfo {
+                kms_node: "/dev/dri/card1".to_string(),
+                kms_driver: "apple-drm".to_string(),
+                render_node: "/dev/dri/renderD128".to_string(),
+                render_driver: Some("drm_aurora".to_string()),
+                renderer: "opengl".to_string(),
+                allocator_origin: "PrimaryLease".to_string(),
+                atomic: true,
+                async_flip: false,
+                syncobj_timeline: true,
+                syncobj_eventfd: true,
+                color_pipeline: false,
+                cursor_hotspot: true,
+            }],
+            skipped_drm_devices: vec![SkippedDrmDevice {
+                devnode: "/dev/dri/card0".to_string(),
+                driver: "drm_aurora".to_string(),
+                reason: "render-only, no KMS".to_string(),
+            }],
+            outputs: vec![OutputSummary {
+                name: "eDP-1".to_string(),
+                width: 3024,
+                height: 1964,
+                refresh_mhz: 120_000,
+                scale: 2.0,
+                enabled: true,
+                supersample: Some("hw-kms (5760x3240 -> 3840x2160)".to_string()),
+                hw_cursor: false,
+                hw_cursor_disabled_reason: Some("no ARGB8888 cursor plane".to_string()),
+                vrr_enabled: true,
+            }],
+        };
+
+        assert_json(
+            &Reply::Ok(Response::Info(info)),
+            concat!(
+                r#"{"ok":{"info":{"compositor_version":"0.1.0","drm_devices":[{"#,
+                r#""kms_node":"/dev/dri/card1","kms_driver":"apple-drm","#,
+                r#""render_node":"/dev/dri/renderD128","render_driver":"drm_aurora","#,
+                r#""renderer":"opengl","allocator_origin":"PrimaryLease","#,
+                r#""atomic":true,"async_flip":false,"syncobj_timeline":true,"#,
+                r#""syncobj_eventfd":true,"color_pipeline":false,"cursor_hotspot":true}],"#,
+                r#""skipped_drm_devices":[{"devnode":"/dev/dri/card0","driver":"drm_aurora","reason":"render-only, no KMS"}],"#,
+                r#""outputs":[{"name":"eDP-1","width":3024,"height":1964,"refresh_mhz":120000,"#,
+                r#""scale":2.0,"enabled":true,"supersample":"hw-kms (5760x3240 -> 3840x2160)","#,
+                r#""hw_cursor":false,"hw_cursor_disabled_reason":"no ARGB8888 cursor plane","vrr_enabled":true}]}}}"#,
+            ),
         );
     }
 }

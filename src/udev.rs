@@ -103,6 +103,7 @@ pub struct Udev {
     /// Timestamp of the last input-triggered probe of `awaiting_monitor` devices.
     last_input_probe: Option<Instant>,
     poll_op_id: Option<RingId>,
+    startup_summary_logged: bool,
 }
 
 struct ParkedSessionDevice {
@@ -411,6 +412,7 @@ impl Udev {
             awaiting_monitor: BTreeSet::new(),
             last_input_probe: None,
             poll_op_id: None,
+            startup_summary_logged: false,
         }))
     }
 
@@ -1167,13 +1169,29 @@ impl Udev {
             return Ok(());
         }
 
-        eprintln!("DRM TAKEN {:?}", device.devnode());
+        log::debug!("DRM device taken: {:?}", device.devnode());
 
         let renderer = state.config.general.renderer;
         let drm =
             match Drm::create_drm(fd, device, renderer, |name| state.config.output_color(name)) {
                 Ok(drm) => drm,
-                Err(error) => {
+                Err(crate::drm::DrmCreateError::RenderOnly { devnode, driver }) => {
+                    log::info!("skipping render-only DRM device {devnode} ({driver}): no KMS");
+                    if !state
+                        .skipped_drm_devices
+                        .iter()
+                        .any(|skipped| skipped.devnode == devnode)
+                    {
+                        state.skipped_drm_devices.push(tema_ipc::SkippedDrmDevice {
+                            devnode,
+                            driver,
+                            reason: "render-only, no KMS".to_string(),
+                        });
+                    }
+                    dispatcher.dispatch(DbusAction::ReleaseDevice { devnum });
+                    return self.settle_initial_drm(devnum, state);
+                }
+                Err(crate::drm::DrmCreateError::Failed(error)) => {
                     if from_resume {
                         crate::runner::isolate_session_fault(
                             crate::runner::SessionFault::UnusableResumeFd,
@@ -1275,7 +1293,15 @@ impl Udev {
         if !self.initial_drm.remove(&devnum) {
             return Ok(());
         }
-        self.fatal_if_no_output(state)
+        self.fatal_if_no_output(state)?;
+        if self.initial_drm.is_empty() && !self.startup_summary_logged {
+            self.startup_summary_logged = true;
+            log::info!(
+                "Tema startup summary:\n{}",
+                tema_ipc::format_system_info(&crate::drm::build_system_info(state)).trim_end()
+            );
+        }
+        Ok(())
     }
 
     fn fatal_if_no_output(&self, state: &State) -> std::result::Result<(), ModelFailure> {

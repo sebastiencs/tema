@@ -19,6 +19,7 @@ Usage: temactl <command>
 
 Commands:
   version
+  info [-j]
   outputs [-j]
   output-power on|off [NAME]
   create-output [--name NAME] WxH[@Hz] [--scale SCALE] [-j]
@@ -62,6 +63,7 @@ const EX_USAGE: u8 = 64;
 enum Command {
     Help,
     Version,
+    Info { json: bool },
     Outputs { json: bool },
     OutputPower { on: bool, output: Option<String> },
     CreateOutput(CreateOutputCommand),
@@ -161,6 +163,8 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Command, ()
     match args.as_slice() {
         ["-h" | "--help"] => Ok(Command::Help),
         ["version"] => Ok(Command::Version),
+        ["info"] => Ok(Command::Info { json: false }),
+        ["info", "-j"] => Ok(Command::Info { json: true }),
         ["outputs"] => Ok(Command::Outputs { json: false }),
         ["outputs", "-j"] => Ok(Command::Outputs { json: true }),
         ["output-power", "on"] => Ok(Command::OutputPower { on: true, output: None }),
@@ -440,6 +444,12 @@ fn execute(command: Command) -> Result<(), Failure> {
                 format_version(env!("CARGO_PKG_VERSION"), proto::PROTOCOL_VERSION, &version)
             );
             Ok(())
+        }
+        Command::Info { json } => {
+            show(request(&proto::Request::Info)?, json, |response| match response {
+                proto::Response::Info(info) => Some(proto::format_system_info(info)),
+                _ => None,
+            })
         }
         Command::Outputs { json } => {
             show(request(&proto::Request::Outputs)?, json, |response| match response {
@@ -2349,5 +2359,72 @@ Workspace 2 (active, focused)
             let _ = fs::remove_file(path_for_cleanup);
         });
         path
+    }
+
+    #[test]
+    fn parse_info_command() {
+        assert_eq!(parse_args(["info"]).unwrap(), Command::Info { json: false });
+        assert_eq!(parse_args(["info", "-j"]).unwrap(), Command::Info { json: true });
+        assert!(parse_args(["info", "-j", "-j"]).is_err());
+        assert!(parse_args(["info", "extra"]).is_err());
+        assert!(USAGE.contains("info [-j]"));
+    }
+
+    #[test]
+    fn format_info_response() {
+        let info = proto::SystemInfo {
+            compositor_version: "0.1.0".to_string(),
+            drm_devices: vec![proto::DrmDeviceInfo {
+                kms_node: "/dev/dri/card1".to_string(),
+                kms_driver: "apple-drm".to_string(),
+                render_node: "/dev/dri/renderD128".to_string(),
+                render_driver: Some("drm_aurora".to_string()),
+                renderer: "opengl".to_string(),
+                allocator_origin: "PrimaryLease".to_string(),
+                atomic: true,
+                async_flip: false,
+                syncobj_timeline: true,
+                syncobj_eventfd: true,
+                color_pipeline: false,
+                cursor_hotspot: true,
+            }],
+            skipped_drm_devices: vec![proto::SkippedDrmDevice {
+                devnode: "/dev/dri/card0".to_string(),
+                driver: "drm_aurora".to_string(),
+                reason: "render-only, no KMS".to_string(),
+            }],
+            outputs: vec![proto::OutputSummary {
+                name: "eDP-1".to_string(),
+                width: 3024,
+                height: 1964,
+                refresh_mhz: 120_000,
+                scale: 2.0,
+                enabled: true,
+                supersample: None,
+                hw_cursor: true,
+                hw_cursor_disabled_reason: None,
+                vrr_enabled: false,
+            }],
+        };
+
+        let response = proto::Response::Info(info.clone());
+        let formatted = match &response {
+            proto::Response::Info(system_info) => proto::format_system_info(system_info),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            formatted,
+            concat!(
+                "Tema 0.1.0\n",
+                "  DRM:      kms=/dev/dri/card1 (apple-drm), render=/dev/dri/renderD128 (drm_aurora)\n",
+                "  Renderer: opengl (GBM PrimaryLease)\n",
+                "  DRM caps: atomic=yes, async_flip=no, syncobj=yes, color_pipeline=no, cursor_hotspot=yes\n",
+                "  Skipped:  /dev/dri/card0 (drm_aurora: render-only, no KMS)\n",
+                "  Output:   eDP-1 3024x1964@120.00Hz scale=2.00 supersample=off hw_cursor=yes vrr=off\n",
+            )
+        );
+        let json = json_line(&response);
+        assert!(json.starts_with(r#"{"info":{"compositor_version":"0.1.0""#));
+        assert!(json.ends_with('\n'));
     }
 }
