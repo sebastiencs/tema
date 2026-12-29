@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::OsStr,
     fmt::Write as _,
     fs::{DirBuilder, OpenOptions},
@@ -15,11 +15,25 @@ use std::{
     sync::Arc,
 };
 
-use zbus::OwnedVariant;
+use {
+    tema_dbus::{
+        server::{
+            CallContext, CallOutcome, InterfaceHandler, ObjectServer, PropertyError, ERR_FAILED,
+            ERR_INVALID_ARGS,
+        },
+        wire::Value,
+    },
+    tema_runner::Dispatcher,
+    zbus::OwnedVariant,
+};
 
 use {
     super::{
         request::{CloseCallback, PortalRegistry},
+        server::{
+            arg_object_path, arg_str, arg_vardict, portal_response_body,
+            CloseCallback as ServerCloseCallback, PortalServerState,
+        },
         PortalResponse, RESPONSE_CANCELLED, RESPONSE_OTHER, RESPONSE_SUCCESS,
     },
     crate::{screenshot, wayland::proto},
@@ -439,6 +453,167 @@ impl ScreenshotPortal {
     }
 }
 
+pub type ScreenshotDispatchFn = Arc<dyn Fn(String, ScreenshotKind) -> bool + Send + Sync>;
+pub type ScreenshotCancelFn = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Parses `interactive` boolean from `Screenshot` options vardict (defaults to `false`).
+pub fn parse_interactive_option_value(options: &HashMap<&str, &Value>) -> bool {
+    options
+        .get("interactive")
+        .and_then(|v| match v {
+            Value::Boolean(b) => Some(*b),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// Maps a [`ScreenshotReply`] to a standard `(ua{sv})` `tema_dbus::wire::Value` response body.
+pub fn map_screenshot_reply_value(reply: Option<ScreenshotReply>) -> Vec<Value> {
+    match reply {
+        Some(ScreenshotReply::Uri(uri)) => {
+            portal_response_body(RESPONSE_SUCCESS, vec![("uri".into(), Value::String(uri))])
+        }
+        Some(ScreenshotReply::Color((r, g, b))) => portal_response_body(
+            RESPONSE_SUCCESS,
+            vec![(
+                "color".into(),
+                Value::Struct(vec![Value::Double(r), Value::Double(g), Value::Double(b)]),
+            )],
+        ),
+        Some(ScreenshotReply::Cancelled) => portal_response_body(RESPONSE_CANCELLED, vec![]),
+        Some(ScreenshotReply::Error(err)) => {
+            log::warn!("portal screenshot failed: {err}");
+            portal_response_body(RESPONSE_OTHER, vec![])
+        }
+        None => portal_response_body(RESPONSE_OTHER, vec![]),
+    }
+}
+
+const SCREENSHOT_INTROSPECTION_XML: &str = "\
+    <method name=\"Screenshot\">\n\
+      <arg type=\"o\" name=\"handle\" direction=\"in\"/>\n\
+      <arg type=\"s\" name=\"app_id\" direction=\"in\"/>\n\
+      <arg type=\"s\" name=\"parent_window\" direction=\"in\"/>\n\
+      <arg type=\"a{sv}\" name=\"options\" direction=\"in\"/>\n\
+      <arg type=\"u\" name=\"response\" direction=\"out\"/>\n\
+      <arg type=\"a{sv}\" name=\"results\" direction=\"out\"/>\n\
+    </method>\n\
+    <method name=\"PickColor\">\n\
+      <arg type=\"o\" name=\"handle\" direction=\"in\"/>\n\
+      <arg type=\"s\" name=\"app_id\" direction=\"in\"/>\n\
+      <arg type=\"s\" name=\"parent_window\" direction=\"in\"/>\n\
+      <arg type=\"a{sv}\" name=\"options\" direction=\"in\"/>\n\
+      <arg type=\"u\" name=\"response\" direction=\"out\"/>\n\
+      <arg type=\"a{sv}\" name=\"results\" direction=\"out\"/>\n\
+    </method>\n\
+    <property name=\"version\" type=\"u\" access=\"read\"/>";
+
+/// `tema-dbus` `InterfaceHandler` for `org.freedesktop.impl.portal.Screenshot` (version = 2).
+#[derive(Clone)]
+pub struct ScreenshotPortalHandler {
+    dispatch_work: ScreenshotDispatchFn,
+    cancel_work: ScreenshotCancelFn,
+}
+
+impl ScreenshotPortalHandler {
+    /// Creates a new `ScreenshotPortalHandler` using `dispatch_work` and `cancel_work` callbacks.
+    pub fn new(dispatch_work: ScreenshotDispatchFn, cancel_work: ScreenshotCancelFn) -> Self {
+        Self { dispatch_work, cancel_work }
+    }
+}
+
+impl InterfaceHandler<PortalServerState> for ScreenshotPortalHandler {
+    fn call(
+        &mut self,
+        state: &mut PortalServerState,
+        ctx: &mut CallContext<'_, PortalServerState>,
+        member: &str,
+        args: Vec<Value>,
+        _fds: Vec<OwnedFd>,
+    ) -> CallOutcome {
+        match member {
+            "Screenshot" | "PickColor" => {
+                let (Some(handle), Some(_app_id), Some(_parent_window), Some(options)) = (
+                    arg_object_path(&args, 0),
+                    arg_str(&args, 1),
+                    arg_str(&args, 2),
+                    arg_vardict(&args, 3),
+                ) else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.into(),
+                        message: "expected (ossa{sv})".into(),
+                    };
+                };
+
+                let kind = if member == "Screenshot" {
+                    if parse_interactive_option_value(&options) {
+                        ScreenshotKind::Interactive
+                    } else {
+                        ScreenshotKind::Fullscreen
+                    }
+                } else {
+                    ScreenshotKind::PickColor
+                };
+
+                let cancel_work = Arc::clone(&self.cancel_work);
+                let cancel_handle = handle.to_string();
+                let on_close: ServerCloseCallback = Box::new(move || {
+                    cancel_work(cancel_handle);
+                });
+                if state
+                    .queue_export_request(handle.to_string(), on_close)
+                    .is_err()
+                {
+                    return CallOutcome::Reply(portal_response_body(RESPONSE_OTHER, vec![]));
+                }
+                if !(self.dispatch_work)(handle.to_string(), kind) {
+                    state.cancel_queued_request(handle);
+                    return CallOutcome::Reply(portal_response_body(RESPONSE_OTHER, vec![]));
+                }
+                let Some(reply) = ctx.defer_reply() else {
+                    state.cancel_queued_request(handle);
+                    return CallOutcome::Error {
+                        name: ERR_FAILED.into(),
+                        message: "failed to defer Screenshot reply".into(),
+                    };
+                };
+                state.pending_screenshots.insert(handle.to_string(), reply);
+                CallOutcome::Deferred
+            }
+            _ => CallOutcome::UnknownMethod,
+        }
+    }
+
+    fn get_property(&self, _state: &PortalServerState, name: &str) -> Result<Value, PropertyError> {
+        match name {
+            "version" => Ok(Value::Uint32(2)),
+            _ => Err(PropertyError::UnknownProperty),
+        }
+    }
+
+    fn get_all_properties(&self, _state: &PortalServerState) -> BTreeMap<String, Value> {
+        BTreeMap::from([("version".to_string(), Value::Uint32(2))])
+    }
+
+    fn introspection_xml(&self) -> Option<&str> {
+        Some(SCREENSHOT_INTROSPECTION_XML)
+    }
+}
+
+/// Completes a deferred `Screenshot` or `PickColor` call and unexports its `Request` object.
+pub fn complete_screenshot_request(
+    state: &mut PortalServerState,
+    server: &mut ObjectServer<PortalServerState>,
+    dispatcher: &mut Dispatcher<PortalServerState>,
+    handle: &str,
+    reply: Option<ScreenshotReply>,
+) {
+    state.remove_request(server, handle);
+    if let Some(reply_handle) = state.pending_screenshots.remove(handle) {
+        reply_handle.reply(dispatcher, map_screenshot_reply_value(reply));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -664,5 +839,399 @@ mod tests {
         let (code, res) = map_screenshot_reply(Err(async_channel::RecvError));
         assert_eq!(code, RESPONSE_OTHER);
         assert!(res.is_empty());
+    }
+
+    fn received_screenshot_call(
+        serial: u32,
+        path: &str,
+        interface: &str,
+        member: &str,
+        body: Vec<Value>,
+    ) -> tema_dbus::ReceivedMessage {
+        let mut msg = tema_dbus::wire::Message::method_call(
+            "org.freedesktop.impl.portal.desktop.tema",
+            path,
+            interface,
+            member,
+        );
+        msg.serial = serial;
+        msg.sender = Some(":1.42".to_string());
+        msg.body = body;
+        tema_dbus::ReceivedMessage { msg, fds: Vec::new() }
+    }
+
+    fn take_screenshot_sends(
+        dispatcher: &mut Dispatcher<PortalServerState>,
+        conn_id: tema_dbus::connection::DbusConnectionId<PortalServerState>,
+    ) -> Vec<tema_dbus::wire::Message> {
+        dispatcher
+            .test_take_actions_for::<tema_dbus::connection::DbusAction, _>(conn_id)
+            .into_iter()
+            .map(|action| match action {
+                tema_dbus::connection::DbusAction::Send { msg, .. } => msg,
+                other => panic!("unexpected DbusAction: {:?}", std::mem::discriminant(&other)),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn screenshot_handler_version_interactive_and_pick_color_defer_and_complete() {
+        use {
+            std::sync::Mutex,
+            tema_dbus::{
+                connection::DbusConnectionId,
+                server::{
+                    ObjectServer, ERR_UNKNOWN_METHOD, INTROSPECTABLE_INTERFACE,
+                    PROPERTIES_INTERFACE,
+                },
+                wire::MessageType,
+            },
+        };
+
+        let conn_id = DbusConnectionId::<PortalServerState>::new(1);
+        let mut server = ObjectServer::new(conn_id);
+        let mut state = PortalServerState::new();
+        let mut dispatcher = Dispatcher::<PortalServerState>::default();
+
+        let dispatched = Arc::new(Mutex::new(Vec::<(String, ScreenshotKind)>::new()));
+        let dispatched_cb = Arc::clone(&dispatched);
+        let cancelled = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cancelled_cb = Arc::clone(&cancelled);
+
+        server.at(
+            super::super::PORTAL_OBJECT_PATH,
+            super::super::server::SCREENSHOT_IFACE,
+            ScreenshotPortalHandler::new(
+                Arc::new(move |handle, kind| {
+                    dispatched_cb.lock().unwrap().push((handle, kind));
+                    true
+                }),
+                Arc::new(move |handle| {
+                    cancelled_cb.lock().unwrap().push(handle);
+                }),
+            ),
+        );
+
+        // Properties.Get("version") == 2 and Introspect
+        server.dispatch_method_call(
+            &mut state,
+            received_screenshot_call(
+                1,
+                super::super::PORTAL_OBJECT_PATH,
+                PROPERTIES_INTERFACE,
+                "Get",
+                vec![
+                    Value::String(super::super::server::SCREENSHOT_IFACE.into()),
+                    Value::String("version".into()),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_screenshot_call(
+                2,
+                super::super::PORTAL_OBJECT_PATH,
+                INTROSPECTABLE_INTERFACE,
+                "Introspect",
+                vec![],
+            ),
+            &mut dispatcher,
+        );
+
+        // Fullscreen Screenshot (default interactive=false)
+        let req_full = "/org/freedesktop/portal/desktop/request/1/full";
+        server.dispatch_method_call(
+            &mut state,
+            received_screenshot_call(
+                3,
+                super::super::PORTAL_OBJECT_PATH,
+                super::super::server::SCREENSHOT_IFACE,
+                "Screenshot",
+                vec![
+                    Value::ObjectPath(req_full.into()),
+                    Value::String(String::new()),
+                    Value::String(String::new()),
+                    Value::dict_sv(vec![]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        // Interactive Screenshot
+        let req_inter = "/org/freedesktop/portal/desktop/request/1/inter";
+        server.dispatch_method_call(
+            &mut state,
+            received_screenshot_call(
+                4,
+                super::super::PORTAL_OBJECT_PATH,
+                super::super::server::SCREENSHOT_IFACE,
+                "Screenshot",
+                vec![
+                    Value::ObjectPath(req_inter.into()),
+                    Value::String("org.example.App".into()),
+                    Value::String("wayland:1".into()),
+                    Value::dict_sv(vec![("interactive".into(), Value::Boolean(true))]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        // PickColor
+        let req_color = "/org/freedesktop/portal/desktop/request/1/color";
+        server.dispatch_method_call(
+            &mut state,
+            received_screenshot_call(
+                5,
+                super::super::PORTAL_OBJECT_PATH,
+                super::super::server::SCREENSHOT_IFACE,
+                "PickColor",
+                vec![
+                    Value::ObjectPath(req_color.into()),
+                    Value::String(String::new()),
+                    Value::String(String::new()),
+                    Value::dict_sv(vec![]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        // Invalid args & unknown method
+        server.dispatch_method_call(
+            &mut state,
+            received_screenshot_call(
+                6,
+                super::super::PORTAL_OBJECT_PATH,
+                super::super::server::SCREENSHOT_IFACE,
+                "Screenshot",
+                vec![Value::Uint32(7)],
+            ),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_screenshot_call(
+                7,
+                super::super::PORTAL_OBJECT_PATH,
+                super::super::server::SCREENSHOT_IFACE,
+                "Bogus",
+                vec![],
+            ),
+            &mut dispatcher,
+        );
+
+        state.apply_pending_ops(&mut server);
+        assert_eq!(
+            *dispatched.lock().unwrap(),
+            vec![
+                (req_full.to_string(), ScreenshotKind::Fullscreen),
+                (req_inter.to_string(), ScreenshotKind::Interactive),
+                (req_color.to_string(), ScreenshotKind::PickColor),
+            ]
+        );
+        assert_eq!(state.registry.active_counts(), (3, 0));
+        assert_eq!(state.pending_screenshots.len(), 3);
+
+        // Complete all three requests (Request is removed without invoking cancel_work).
+        complete_screenshot_request(
+            &mut state,
+            &mut server,
+            &mut dispatcher,
+            req_full,
+            Some(ScreenshotReply::Uri("file:///tmp/full.png".to_string())),
+        );
+        complete_screenshot_request(
+            &mut state,
+            &mut server,
+            &mut dispatcher,
+            req_inter,
+            Some(ScreenshotReply::Cancelled),
+        );
+        complete_screenshot_request(
+            &mut state,
+            &mut server,
+            &mut dispatcher,
+            req_color,
+            Some(ScreenshotReply::Color((0.25, 0.5, 0.75))),
+        );
+
+        assert!(cancelled.lock().unwrap().is_empty());
+        assert_eq!(state.registry.active_counts(), (0, 0));
+        assert!(state.pending_screenshots.is_empty());
+        assert!(!server.has_path(req_full));
+        assert!(!server.has_path(req_inter));
+        assert!(!server.has_path(req_color));
+
+        let sent = take_screenshot_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 7);
+
+        assert_eq!(sent[0].kind, MessageType::MethodReturn);
+        assert_eq!(sent[0].body, vec![Value::Variant(Box::new(Value::Uint32(2)))]);
+
+        let Value::String(xml) = &sent[1].body[0] else {
+            panic!("expected introspection xml string");
+        };
+        assert!(xml.contains("<method name=\"Screenshot\">"));
+        assert!(xml.contains("<method name=\"PickColor\">"));
+        assert!(xml.contains("<property name=\"version\" type=\"u\" access=\"read\"/>"));
+
+        assert_eq!(sent[2].kind, MessageType::Error);
+        assert_eq!(sent[2].error_name.as_deref(), Some(ERR_INVALID_ARGS));
+        assert_eq!(sent[3].kind, MessageType::Error);
+        assert_eq!(sent[3].error_name.as_deref(), Some(ERR_UNKNOWN_METHOD));
+
+        assert_eq!(sent[4].kind, MessageType::MethodReturn);
+        assert_eq!(sent[4].reply_serial, Some(3));
+        assert_eq!(
+            sent[4].body,
+            portal_response_body(
+                RESPONSE_SUCCESS,
+                vec![("uri".into(), Value::String("file:///tmp/full.png".into()))],
+            )
+        );
+
+        assert_eq!(sent[5].kind, MessageType::MethodReturn);
+        assert_eq!(sent[5].reply_serial, Some(4));
+        assert_eq!(sent[5].body, portal_response_body(RESPONSE_CANCELLED, vec![]));
+
+        assert_eq!(sent[6].kind, MessageType::MethodReturn);
+        assert_eq!(sent[6].reply_serial, Some(5));
+        assert_eq!(
+            sent[6].body,
+            portal_response_body(
+                RESPONSE_SUCCESS,
+                vec![(
+                    "color".into(),
+                    Value::Struct(vec![
+                        Value::Double(0.25),
+                        Value::Double(0.5),
+                        Value::Double(0.75)
+                    ]),
+                )],
+            )
+        );
+    }
+
+    #[test]
+    fn screenshot_handler_request_close_triggers_cancel_callback() {
+        use {
+            std::sync::Mutex,
+            tema_dbus::{connection::DbusConnectionId, server::ObjectServer, wire::MessageType},
+        };
+
+        let conn_id = DbusConnectionId::<PortalServerState>::new(2);
+        let mut server = ObjectServer::new(conn_id);
+        let mut state = PortalServerState::new();
+        let mut dispatcher = Dispatcher::<PortalServerState>::default();
+
+        let cancelled = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cancelled_cb = Arc::clone(&cancelled);
+
+        server.at(
+            super::super::PORTAL_OBJECT_PATH,
+            super::super::server::SCREENSHOT_IFACE,
+            ScreenshotPortalHandler::new(
+                Arc::new(|_, _| true),
+                Arc::new(move |handle| {
+                    cancelled_cb.lock().unwrap().push(handle);
+                }),
+            ),
+        );
+
+        let req_path = "/org/freedesktop/portal/desktop/request/1/close";
+        server.dispatch_method_call(
+            &mut state,
+            received_screenshot_call(
+                10,
+                super::super::PORTAL_OBJECT_PATH,
+                super::super::server::SCREENSHOT_IFACE,
+                "Screenshot",
+                vec![
+                    Value::ObjectPath(req_path.into()),
+                    Value::String(String::new()),
+                    Value::String(String::new()),
+                    Value::dict_sv(vec![]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        state.apply_pending_ops(&mut server);
+        assert!(server.has_interface(req_path, super::super::server::REQUEST_IFACE));
+
+        // Request.Close invokes cancel_work and unexports the Request object.
+        server.dispatch_method_call(
+            &mut state,
+            received_screenshot_call(
+                11,
+                req_path,
+                super::super::server::REQUEST_IFACE,
+                "Close",
+                vec![],
+            ),
+            &mut dispatcher,
+        );
+        assert_eq!(*cancelled.lock().unwrap(), vec![req_path.to_string()]);
+        assert!(!server.has_path(req_path));
+        assert_eq!(state.registry.active_counts(), (0, 0));
+
+        complete_screenshot_request(
+            &mut state,
+            &mut server,
+            &mut dispatcher,
+            req_path,
+            Some(ScreenshotReply::Cancelled),
+        );
+
+        let sent = take_screenshot_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].kind, MessageType::MethodReturn);
+        assert_eq!(sent[0].reply_serial, Some(11));
+        assert!(sent[0].body.is_empty());
+        assert_eq!(sent[1].kind, MessageType::MethodReturn);
+        assert_eq!(sent[1].reply_serial, Some(10));
+        assert_eq!(sent[1].body, portal_response_body(RESPONSE_CANCELLED, vec![]));
+    }
+
+    #[test]
+    fn screenshot_handler_dispatch_failure_returns_response_other_without_leaking_request() {
+        use tema_dbus::{connection::DbusConnectionId, server::ObjectServer, wire::MessageType};
+
+        let conn_id = DbusConnectionId::<PortalServerState>::new(3);
+        let mut server = ObjectServer::new(conn_id);
+        let mut state = PortalServerState::new();
+        let mut dispatcher = Dispatcher::<PortalServerState>::default();
+
+        server.at(
+            super::super::PORTAL_OBJECT_PATH,
+            super::super::server::SCREENSHOT_IFACE,
+            ScreenshotPortalHandler::new(Arc::new(|_, _| false), Arc::new(|_| {})),
+        );
+
+        let req_path = "/org/freedesktop/portal/desktop/request/1/fail";
+        server.dispatch_method_call(
+            &mut state,
+            received_screenshot_call(
+                20,
+                super::super::PORTAL_OBJECT_PATH,
+                super::super::server::SCREENSHOT_IFACE,
+                "Screenshot",
+                vec![
+                    Value::ObjectPath(req_path.into()),
+                    Value::String(String::new()),
+                    Value::String(String::new()),
+                    Value::dict_sv(vec![]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        state.apply_pending_ops(&mut server);
+
+        assert!(!server.has_path(req_path));
+        assert_eq!(state.registry.active_counts(), (0, 0));
+        assert!(state.pending_ops.is_empty());
+        assert!(state.pending_screenshots.is_empty());
+
+        let sent = take_screenshot_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].kind, MessageType::MethodReturn);
+        assert_eq!(sent[0].reply_serial, Some(20));
+        assert_eq!(sent[0].body, portal_response_body(RESPONSE_OTHER, vec![]));
     }
 }
