@@ -19,6 +19,13 @@ pub const SESSION_IFACE: &str = "org.freedesktop.impl.portal.Session";
 pub const SETTINGS_IFACE: &str = "org.freedesktop.impl.portal.Settings";
 pub const INHIBIT_IFACE: &str = "org.freedesktop.impl.portal.Inhibit";
 pub const SCREENSHOT_IFACE: &str = "org.freedesktop.impl.portal.Screenshot";
+pub const SCREENCAST_IFACE: &str = "org.freedesktop.impl.portal.ScreenCast";
+pub const REMOTE_DESKTOP_IFACE: &str = "org.freedesktop.impl.portal.RemoteDesktop";
+pub const INPUT_CAPTURE_IFACE: &str = "org.freedesktop.impl.portal.InputCapture";
+pub const GLOBAL_SHORTCUTS_IFACE: &str = "org.freedesktop.impl.portal.GlobalShortcuts";
+
+pub const PORTAL_ERR_FAILED: &str = "org.freedesktop.portal.Error.Failed";
+pub const PORTAL_ERR_NOT_SUPPORTED: &str = "org.freedesktop.portal.Error.NotSupported";
 
 const REQUEST_INTROSPECTION_XML: &str = "    <method name=\"Close\"/>";
 const SESSION_INTROSPECTION_XML: &str = "\
@@ -29,6 +36,12 @@ const SESSION_INTROSPECTION_XML: &str = "\
 /// Callback invoked when a portal `Request` or `Session` is closed.
 pub type CloseCallback = Box<dyn FnOnce() + Send + 'static>;
 pub type CloseSlot = Arc<Mutex<Option<CloseCallback>>>;
+
+/// Dispatches a portal permission consent prompt; returns `false` if unavailable.
+pub type ConsentDispatchFn =
+    Arc<dyn Fn(String, crate::ui::PortalConsentRequest) -> bool + Send + Sync>;
+/// Cancels a pending portal permission consent prompt by request handle.
+pub type ConsentCancelFn = Arc<dyn Fn(String) + Send + Sync>;
 
 /// Invokes the callback inside `slot` at most once.
 pub fn invoke_slot_once(slot: &CloseSlot) {
@@ -178,6 +191,11 @@ pub struct PortalServerState {
     pub pending_ops: VecDeque<PortalServerOp>,
     pub pending_login1_inhibits: VecDeque<PendingLogin1Inhibit>,
     pub pending_screenshots: HashMap<String, ReplyHandle<PortalServerState>>,
+    pub pending_screencasts: HashMap<String, ReplyHandle<PortalServerState>>,
+    pub pending_remote_desktops: HashMap<String, ReplyHandle<PortalServerState>>,
+    pub pending_input_captures: HashMap<String, ReplyHandle<PortalServerState>>,
+    pub pending_gs_binds: HashMap<String, ReplyHandle<PortalServerState>>,
+    pub pending_gs_configures: HashMap<String, ReplyHandle<PortalServerState>>,
 }
 
 impl RunnerState for PortalServerState {
@@ -221,6 +239,15 @@ impl PortalServerState {
         self.pending_ops
             .push_back(PortalServerOp::ExportSession { path, on_close: slot });
         Ok(())
+    }
+
+    /// Cancels a queued `Session` export before `apply_pending_ops`, dropping its callback.
+    pub fn cancel_queued_session(&mut self, path: &str) {
+        if let Some(slot) = self.registry.remove_session_entry(path) {
+            drop_slot_callback(&slot);
+        }
+        self.pending_ops
+            .retain(|op| !matches!(op, PortalServerOp::ExportSession { path: p, .. } if p == path));
     }
 
     /// Removes a completed `Request`, dropping its close callback without invoking it.
@@ -415,9 +442,8 @@ pub fn arg_string_array(body: &[Value], idx: usize) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// Extracts a `a{sv}` dictionary at `idx`, unwrapping nested variant values.
-pub fn arg_vardict<'a>(body: &'a [Value], idx: usize) -> Option<HashMap<&'a str, &'a Value>> {
-    let Value::Array { elem_sig, items } = body.get(idx)? else {
+fn parse_vardict<'a>(val: &'a Value) -> Option<HashMap<&'a str, &'a Value>> {
+    let Value::Array { elem_sig, items } = val else {
         return None;
     };
     if elem_sig != "{sv}" {
@@ -437,6 +463,25 @@ pub fn arg_vardict<'a>(body: &'a [Value], idx: usize) -> Option<HashMap<&'a str,
         map.insert(k.as_str(), unwrap_variant(v));
     }
     Some(map)
+}
+
+/// Extracts a `a{sv}` dictionary at `idx`, unwrapping nested variant values.
+pub fn arg_vardict<'a>(body: &'a [Value], idx: usize) -> Option<HashMap<&'a str, &'a Value>> {
+    parse_vardict(body.get(idx)?)
+}
+
+/// Extracts an array of `a{sv}` dictionaries (`aa{sv}`) at `idx`, unwrapping nested variant values.
+pub fn arg_vardict_array<'a>(
+    body: &'a [Value],
+    idx: usize,
+) -> Option<Vec<HashMap<&'a str, &'a Value>>> {
+    let Value::Array { elem_sig, items } = body.get(idx)? else {
+        return None;
+    };
+    if elem_sig != "a{sv}" {
+        return None;
+    }
+    items.iter().map(parse_vardict).collect()
 }
 
 /// Encodes a standard `(ua{sv})` portal response body.
@@ -912,5 +957,87 @@ mod tests {
                 Value::dict_sv(vec![("uri".into(), Value::String("file:///a.png".into()))]),
             ]
         );
+    }
+
+    #[test]
+    fn cancel_queued_session_drops_callback_without_invoking_and_skips_export() {
+        let conn_id = DbusConnectionId::<PortalServerState>::new(6);
+        let mut server = ObjectServer::new(conn_id);
+        let mut state = PortalServerState::new();
+
+        let invoked = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let invoked_cb = Arc::clone(&invoked);
+        let guard = DropCounter(Arc::clone(&dropped));
+
+        let queued_path = "/org/freedesktop/portal/desktop/session/1/queued";
+        let kept_path = "/org/freedesktop/portal/desktop/session/1/kept";
+        state
+            .queue_export_session(
+                queued_path.to_string(),
+                Box::new(move || {
+                    let _keep = &guard;
+                    invoked_cb.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .unwrap();
+        state
+            .queue_export_session(kept_path.to_string(), Box::new(|| {}))
+            .unwrap();
+        assert_eq!(state.pending_ops.len(), 2);
+
+        state.cancel_queued_session(queued_path);
+        assert_eq!(state.pending_ops.len(), 1);
+        assert_eq!(state.registry.active_counts(), (0, 1));
+        assert_eq!(invoked.load(Ordering::SeqCst), 0);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+
+        state.apply_pending_ops(&mut server);
+        assert!(!server.has_path(queued_path));
+        assert!(server.has_interface(kept_path, SESSION_IFACE));
+    }
+
+    #[test]
+    fn arg_vardict_array_decodes_valid_and_rejects_malformed() {
+        let body = vec![
+            Value::Array {
+                elem_sig: "a{sv}".into(),
+                items: vec![
+                    Value::dict_sv(vec![
+                        ("id".into(), Value::String("toggle".into())),
+                        ("nested".into(), Value::Variant(Box::new(Value::Uint32(9)))),
+                    ]),
+                    Value::dict_sv(vec![("barrier_id".into(), Value::Uint32(1))]),
+                ],
+            },
+            Value::Array { elem_sig: "a{sv}".into(), items: vec![] },
+            Value::Array { elem_sig: "{sv}".into(), items: vec![] },
+            Value::Array {
+                elem_sig: "a{sv}".into(),
+                items: vec![Value::Array {
+                    elem_sig: "{sv}".into(),
+                    items: vec![Value::DictEntry(
+                        Box::new(Value::String("bad".into())),
+                        Box::new(Value::Uint32(1)),
+                    )],
+                }],
+            },
+            Value::Array {
+                elem_sig: "a{sv}".into(),
+                items: vec![Value::String("not-a-dict".into())],
+            },
+        ];
+
+        let parsed = arg_vardict_array(&body, 0).expect("valid aa{sv}");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].get("id"), Some(&&Value::String("toggle".into())));
+        assert_eq!(parsed[0].get("nested"), Some(&&Value::Uint32(9)));
+        assert_eq!(parsed[1].get("barrier_id"), Some(&&Value::Uint32(1)));
+
+        assert_eq!(arg_vardict_array(&body, 1).expect("empty aa{sv}").len(), 0);
+        assert!(arg_vardict_array(&body, 2).is_none());
+        assert!(arg_vardict_array(&body, 3).is_none());
+        assert!(arg_vardict_array(&body, 4).is_none());
+        assert!(arg_vardict_array(&body, 5).is_none());
     }
 }
