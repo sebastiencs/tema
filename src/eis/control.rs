@@ -362,6 +362,7 @@ impl EisControlConn {
     fn submit_send(&mut self, outgoing: OutgoingReply, dispatcher: &mut Dispatcher) {
         self.send_in_flight = true;
         dispatcher.dispatch(IoUringAction::Sendmsg {
+            id: None,
             fd: self.fd.as_raw_fd(),
             buffer: outgoing.bytes,
             fds: outgoing.fds,

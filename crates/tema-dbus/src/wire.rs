@@ -1,6 +1,7 @@
 //! Zero-dependency D-Bus wire protocol v1 encoder and decoder.
 
 pub const FLAG_NO_REPLY_EXPECTED: u8 = 0x01;
+pub const FLAG_ALLOW_INTERACTIVE_AUTHORIZATION: u8 = 0x04;
 pub const MAX_MESSAGE_SIZE: usize = 128 * 1024 * 1024;
 pub const MAX_ARRAY_SIZE: usize = 64 * 1024 * 1024;
 pub const MAX_SIGNATURE_LEN: usize = 255;
@@ -288,6 +289,16 @@ impl Message {
         )
     }
 
+    pub fn with_flags(mut self, flags: u8) -> Self {
+        self.flags = flags;
+        self
+    }
+
+    pub fn allow_interactive_auth(mut self) -> Self {
+        self.flags |= FLAG_ALLOW_INTERACTIVE_AUTHORIZATION;
+        self
+    }
+
     pub fn with_serial(mut self, serial: u32) -> Self {
         self.serial = serial;
         self
@@ -475,6 +486,41 @@ impl Message {
         out[12..16].copy_from_slice(&fields_len_u32.to_le_bytes());
         out.extend_from_slice(&body_buf);
         Ok(out)
+    }
+
+    /// Inspects a buffered byte slice and returns `Ok(Some(total_len))` once
+    /// at least the 16-byte D-Bus header is present and valid, or `Ok(None)`
+    /// if fewer than 16 bytes are buffered. Rejects invalid endianness,
+    /// invalid message type, unsupported version, oversized header fields
+    /// (`> MAX_ARRAY_SIZE`), or total sizes exceeding `MAX_MESSAGE_SIZE`.
+    pub fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, WireError> {
+        if buf.len() < HEADER_LEN {
+            return Ok(None);
+        }
+
+        let endian = match buf[0] {
+            b'l' => Endian::Little,
+            b'B' => Endian::Big,
+            other => return Err(WireError::InvalidEndian(other)),
+        };
+        MessageType::from_u8(buf[1])?;
+        if buf[3] != PROTOCOL_VERSION {
+            return Err(WireError::UnsupportedVersion(buf[3]));
+        }
+
+        let body_len = endian.u32(&buf[4..8]);
+        let fields_len = endian.u32(&buf[12..16]) as usize;
+        if fields_len > MAX_ARRAY_SIZE {
+            return Err(WireError::MessageTooLarge);
+        }
+        let aligned_fields = align_up(fields_len, 8).ok_or(WireError::MessageTooLarge)?;
+        let total = HEADER_LEN
+            .checked_add(aligned_fields)
+            .and_then(|n| n.checked_add(body_len as usize));
+        let Some(total) = total.filter(|&n| n <= MAX_MESSAGE_SIZE) else {
+            return Err(WireError::MessageTooLarge);
+        };
+        Ok(Some(total))
     }
 
     /// Decodes a single D-Bus v1 message from `bytes`, returning the message and bytes consumed.
@@ -1836,5 +1882,86 @@ mod tests {
         }
         out.extend_from_slice(body);
         out
+    }
+
+    #[test]
+    fn allow_interactive_auth_sets_header_flag_and_round_trips() {
+        let call = Message::method_call(
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Screencast",
+            "CreateSession",
+        )
+        .with_serial(11)
+        .with_flags(FLAG_NO_REPLY_EXPECTED)
+        .allow_interactive_auth()
+        .arg("session_token");
+
+        assert_eq!(call.flags, FLAG_NO_REPLY_EXPECTED | FLAG_ALLOW_INTERACTIVE_AUTHORIZATION);
+
+        let bytes = call
+            .encode()
+            .expect("encode call with interactive auth flag");
+        assert_eq!(bytes[2], FLAG_NO_REPLY_EXPECTED | FLAG_ALLOW_INTERACTIVE_AUTHORIZATION);
+
+        let (decoded, consumed) = Message::decode(&bytes).expect("decode call");
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(decoded.flags, FLAG_NO_REPLY_EXPECTED | FLAG_ALLOW_INTERACTIVE_AUTHORIZATION);
+        assert_eq!(decoded, call);
+    }
+
+    #[test]
+    fn peek_frame_len_handles_short_little_endian_big_endian_and_oversized() {
+        // Short buffers (< 16 bytes)
+        assert_eq!(Message::peek_frame_len(&[]), Ok(None));
+        assert_eq!(Message::peek_frame_len(&[b'l'; 15]), Ok(None));
+
+        // Little-endian full message and header-only slice
+        let le_msg = Message::method_call("a.b", "/", "a.b.C", "Ping")
+            .arg("hello")
+            .encode()
+            .unwrap();
+        assert_eq!(Message::peek_frame_len(&le_msg), Ok(Some(le_msg.len())));
+        assert_eq!(Message::peek_frame_len(&le_msg[..HEADER_LEN]), Ok(Some(le_msg.len())));
+
+        // Big-endian header with fields_len = 5 (aligns to 8) and body_len = 12 => 16 + 8 + 12 = 36
+        let mut be_hdr = Vec::new();
+        be_hdr.push(b'B');
+        be_hdr.push(MessageType::MethodReturn as u8);
+        be_hdr.push(FLAG_NO_REPLY_EXPECTED);
+        be_hdr.push(PROTOCOL_VERSION);
+        be_hdr.extend_from_slice(&12u32.to_be_bytes());
+        be_hdr.extend_from_slice(&1u32.to_be_bytes());
+        be_hdr.extend_from_slice(&5u32.to_be_bytes());
+        assert_eq!(Message::peek_frame_len(&be_hdr), Ok(Some(36)));
+
+        // Invalid endianness
+        let mut bad_endian = be_hdr.clone();
+        bad_endian[0] = b'x';
+        assert_eq!(Message::peek_frame_len(&bad_endian), Err(WireError::InvalidEndian(b'x')));
+
+        // Invalid message type
+        let mut bad_type = be_hdr.clone();
+        bad_type[1] = 0;
+        assert_eq!(Message::peek_frame_len(&bad_type), Err(WireError::InvalidMessageType(0)));
+
+        // Unsupported protocol version
+        let mut bad_ver = be_hdr.clone();
+        bad_ver[3] = 2;
+        assert_eq!(Message::peek_frame_len(&bad_ver), Err(WireError::UnsupportedVersion(2)));
+
+        // Oversized header fields (> MAX_ARRAY_SIZE)
+        let mut big_fields = be_hdr.clone();
+        let over_array = (MAX_ARRAY_SIZE as u32) + 1;
+        big_fields[12..16].copy_from_slice(&over_array.to_be_bytes());
+        assert_eq!(Message::peek_frame_len(&big_fields), Err(WireError::MessageTooLarge));
+
+        // Total message size exceeding MAX_MESSAGE_SIZE (fields within MAX_ARRAY_SIZE, body pushes over)
+        let mut big_total = be_hdr;
+        let max_fields = MAX_ARRAY_SIZE as u32;
+        let body_len = (MAX_MESSAGE_SIZE - HEADER_LEN - MAX_ARRAY_SIZE + 1) as u32;
+        big_total[4..8].copy_from_slice(&body_len.to_be_bytes());
+        big_total[12..16].copy_from_slice(&max_fields.to_be_bytes());
+        assert_eq!(Message::peek_frame_len(&big_total), Err(WireError::MessageTooLarge));
     }
 }

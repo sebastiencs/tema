@@ -67,6 +67,7 @@ pub enum IoUringAction {
         dispatch_to: Redispatcher<std::io::Result<ReadWriteCompleted>>,
     },
     Sendmsg {
+        id: Option<RingId>,
         fd: RawFd,
         buffer: Box<[u8]>,
         fds: Vec<Rc<OwnedFd>>,
@@ -134,8 +135,9 @@ impl std::fmt::Debug for IoUringAction {
                 .field("buffer_len", &buffer.len())
                 .field("dispatch_to", dispatch_to)
                 .finish(),
-            Self::Sendmsg { fd, dispatch_to, buffer, fds } => f
+            Self::Sendmsg { id, fd, dispatch_to, buffer, fds } => f
                 .debug_struct("Sendmsg")
+                .field("id", id)
                 .field("fd", fd)
                 .field("buffer_len", &buffer.len())
                 .field("fds", fds)
@@ -283,8 +285,8 @@ impl<S: RunnerState> Model for IoUringState<S> {
                 data.msghdr.msg_controllen = data.buffer_aux.len();
                 self.push_op(Operation::Recvmsg { id, fd, data, dispatch_to });
             }
-            IoUringAction::Sendmsg { fd, buffer, fds, dispatch_to } => {
-                let id = self.next_id();
+            IoUringAction::Sendmsg { id, fd, buffer, fds, dispatch_to } => {
+                let id = id.unwrap_or_else(RingId::fresh);
                 // The kernel transfers a reference and leaves the sender's copy
                 // open, so the references travel with the message: dropping them
                 // once it is out closes a sole-owner fd — a clipboard pipe end
@@ -581,14 +583,28 @@ impl<S: RunnerState> IoUringState<S> {
                 let buffer = Box::from(&buffer[..nbytes]);
                 dispatcher.redispatch_to(to, Ok(ReadWriteCompleted { fd, offset, buffer }));
             }
-            Operation::Sendmsg { id: _, fd, data, dispatch_to: to } => {
+            Operation::Sendmsg { id, fd, mut data, dispatch_to: to } => {
+                let nbytes = result as usize;
                 let expected = data.iovec.iov_len;
-                if (result as usize) != expected {
-                    error!(
-                        "io_uring sendmsg partial write fd={fd} sent={result} expected={expected}"
+                if nbytes >= expected {
+                    dispatcher.redispatch_to(to, Ok(SendmsgCompleted { fd }));
+                } else if nbytes == 0 {
+                    id.release();
+                    dispatcher.redispatch_to(
+                        to,
+                        Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
                     );
+                    return;
+                } else {
+                    data.iovec.iov_base = unsafe { data.iovec.iov_base.byte_add(nbytes) };
+                    data.iovec.iov_len -= nbytes;
+                    data.msghdr.msg_iov = &raw mut data.iovec;
+                    data.msghdr.msg_control = std::ptr::null_mut();
+                    data.msghdr.msg_controllen = 0;
+                    data.fds.clear();
+                    self.push_op(Operation::Sendmsg { id, fd, data, dispatch_to: to });
+                    return;
                 }
-                dispatcher.redispatch_to(to, Ok(SendmsgCompleted { fd }));
             }
             Operation::Accept { id: _, fd, dispatch_to: to } => {
                 let new_client: RawFd = result;
@@ -1029,6 +1045,7 @@ mod write_fds_tests {
         ring.process(
             &mut state,
             IoUringAction::Sendmsg {
+                id: None,
                 fd: sender.as_raw_fd(),
                 buffer: Box::from(&b"hello"[..]),
                 fds: vec![Rc::new(pipe_write)],
@@ -1229,6 +1246,7 @@ mod write_fds_tests {
         ring.process(
             &mut state,
             IoUringAction::Sendmsg {
+                id: None,
                 fd: sender.as_raw_fd(),
                 buffer: Box::from(&b"keymap"[..]),
                 fds: vec![Rc::clone(&owner)],
@@ -1317,5 +1335,106 @@ mod write_fds_tests {
         );
         assert!(ring.pending.is_empty());
         assert!(ring.drained);
+    }
+
+    #[test]
+    fn sendmsg_completes_partial_write_without_resending_fds() {
+        use std::cell::RefCell;
+
+        use crate::runner::{AnyAction, Redispatcher};
+
+        let Ok(mut ring) = IoUringState::<DummyState>::try_new() else {
+            return;
+        };
+        let mut state = DummyState;
+        let mut dispatcher = Dispatcher::<DummyState>::default();
+        let (receiver, sender) = socket_pair();
+
+        let sndbuf: libc::c_int = 4096;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    sender.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&raw const sndbuf).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            },
+            0
+        );
+
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected_payload = payload.clone();
+        let (_pipe_read, pipe_write) = pipe();
+
+        let reader_handle = std::thread::spawn(move || {
+            let mut received_bytes = Vec::with_capacity(256 * 1024);
+            let mut received_fds = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let mut control = [0u8; 256];
+
+            while received_bytes.len() < 256 * 1024 {
+                let mut iovec =
+                    libc::iovec { iov_base: chunk.as_mut_ptr().cast(), iov_len: chunk.len() };
+                let mut msghdr: libc::msghdr = unsafe { std::mem::zeroed() };
+                msghdr.msg_iov = &mut iovec;
+                msghdr.msg_iovlen = 1;
+                msghdr.msg_control = control.as_mut_ptr().cast();
+                msghdr.msg_controllen = control.len();
+
+                let n = unsafe { libc::recvmsg(receiver.as_raw_fd(), &mut msghdr, 0) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    panic!("recvmsg failed: {err}");
+                }
+                if n == 0 {
+                    break;
+                }
+                received_bytes.extend_from_slice(&chunk[..n as usize]);
+                if msghdr.msg_controllen > 0 {
+                    let fds = read_fds(&control[..msghdr.msg_controllen as usize]).unwrap();
+                    received_fds.extend(fds);
+                }
+            }
+
+            (received_bytes, received_fds)
+        });
+
+        let completion: Rc<RefCell<Option<std::io::Result<SendmsgCompleted>>>> =
+            Rc::new(RefCell::new(None));
+        let completion_cb = completion.clone();
+        ring.process(
+            &mut state,
+            IoUringAction::Sendmsg {
+                id: None,
+                fd: sender.as_raw_fd(),
+                buffer: payload.into_boxed_slice(),
+                fds: vec![Rc::new(pipe_write)],
+                dispatch_to: Redispatcher::to_any(
+                    move |result: std::io::Result<SendmsgCompleted>| {
+                        *completion_cb.borrow_mut() = Some(result);
+                        AnyAction::empty()
+                    },
+                ),
+            },
+            &mut dispatcher,
+        )
+        .unwrap();
+
+        pump(&mut ring, &mut dispatcher, |ring| {
+            ring.pending.is_empty() && completion.borrow().is_some()
+        });
+
+        let result = completion.borrow_mut().take().expect("sendmsg completion");
+        assert!(result.is_ok(), "sendmsg failed: {result:?}");
+
+        let (received_bytes, received_fds) = reader_handle.join().expect("reader thread");
+        assert_eq!(received_bytes.len(), expected_payload.len());
+        assert_eq!(received_bytes, expected_payload);
+        assert_eq!(received_fds.len(), 1, "expected exactly 1 FD without resending");
     }
 }

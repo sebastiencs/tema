@@ -225,6 +225,7 @@ impl ProcessManager {
         };
         self.send_in_flight = true;
         dispatcher.dispatch(IoUringAction::Sendmsg {
+            id: None,
             fd: socket,
             buffer: outgoing.bytes,
             fds: outgoing.fds,
