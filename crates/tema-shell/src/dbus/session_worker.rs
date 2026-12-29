@@ -22,8 +22,8 @@ use {
 
 use {
     super::{
-        bluetooth, fprintd, mpris, network, notifications, permissions, polkit, storage, system,
-        tray, DbusMode, DbusSnapshot,
+        bluetooth, fprintd, fwupd, mpris, network, notifications, permissions, polkit, storage,
+        system, tray, DbusMode, DbusSnapshot,
     },
     crate::{
         bluetooth::BluetoothCommand,
@@ -67,6 +67,7 @@ pub(super) enum SessionCommand {
     Bluetooth(BluetoothCommand),
     Permission(permissions::PermissionCommand),
     Fingerprint(fprintd::FingerprintCommand),
+    Firmware(fwupd::FirmwareCommand),
     Shutdown,
 }
 
@@ -90,6 +91,7 @@ pub(super) enum SessionWorkerAction {
     Bluetooth(bluetooth::BluetoothAction),
     Permissions(permissions::PermissionsAction),
     Fprint(fprintd::FprintAction),
+    FwupdMatchReply(CallResult),
     Stop,
 }
 
@@ -131,6 +133,7 @@ pub(super) struct SessionWorkerModel {
     bluetooth: bluetooth::BluetoothManager,
     permissions: permissions::PermissionsManager,
     fprint: fprintd::FprintManager,
+    fwupd: fwupd::FwupdManager,
     conn_id: DbusConnectionId<SessionState>,
     connected: bool,
     system_connected: bool,
@@ -159,6 +162,7 @@ impl SessionWorkerModel {
             bluetooth: bluetooth::BluetoothManager::default(),
             permissions: permissions::PermissionsManager::default(),
             fprint: fprintd::FprintManager::new(),
+            fwupd: fwupd::FwupdManager::default(),
             conn_id,
             connected,
             system_connected,
@@ -363,6 +367,20 @@ impl Model for SessionWorkerModel {
                     );
                 }
             }
+            SessionWorkerAction::Command(SessionCommand::Firmware(cmd)) => {
+                if !self.mode.supports_firmware() {
+                    log::debug!("ignoring firmware command in daemon mode");
+                    return Ok(());
+                }
+                if !self.stopped {
+                    self.fwupd.handle_command(
+                        state,
+                        self.system_connected.then_some(SYSTEM_CONN_ID),
+                        dispatcher,
+                        cmd,
+                    );
+                }
+            }
             SessionWorkerAction::Command(SessionCommand::Storage(cmd)) => {
                 if !self.mode.owns_daemon_services() {
                     log::debug!("ignoring storage command in settings-client mode");
@@ -529,6 +547,11 @@ impl Model for SessionWorkerModel {
                     );
                 }
             }
+            SessionWorkerAction::FwupdMatchReply(result) => {
+                if !self.stopped && self.mode.supports_firmware() {
+                    self.fwupd.handle_match_reply(result);
+                }
+            }
             SessionWorkerAction::Disconnected(err) => {
                 log::warn!("session D-Bus disconnected: {err}");
                 self.connected = false;
@@ -574,6 +597,9 @@ impl Model for SessionWorkerModel {
                             &received.msg,
                         );
                     }
+                    if self.mode.supports_firmware() {
+                        self.fwupd.handle_signal(state, &received.msg);
+                    }
                 }
             }
             SessionWorkerAction::SystemDisconnected(err) => {
@@ -584,6 +610,9 @@ impl Model for SessionWorkerModel {
                     .handle_disconnect(state, &mut self.system_server, dispatcher);
                 if self.mode.supports_fingerprint() {
                     self.fprint.handle_disconnect(state);
+                }
+                if self.mode.supports_firmware() {
+                    self.fwupd.handle_disconnect();
                 }
             }
             SessionWorkerAction::RequestNameReply { name, result } => match result {

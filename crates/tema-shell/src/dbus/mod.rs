@@ -5,13 +5,13 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-use {
-    futures_lite::{future, stream::StreamExt},
-    zbus::{fdo::PropertiesChangedStream, Connection, Variant},
-};
+#[cfg(test)]
+use std::time::Duration;
+#[cfg(test)]
+use zbus::Connection;
 
 use crate::{
     battery::BatteryState,
@@ -121,13 +121,7 @@ pub struct DbusSnapshot {
 }
 
 enum RuntimeCommand {
-    Firmware(FirmwareCommand),
     Shutdown,
-}
-
-enum LoopEvent {
-    Cmd(Result<RuntimeCommand, async_channel::RecvError>),
-    Fwupd(Option<zbus::fdo::PropertiesChanged>),
 }
 
 /// Operating mode for [`DbusRuntime`].
@@ -234,21 +228,17 @@ impl DbusRuntime {
         let wakeup_write_weak = wakeup_write_fd.as_ref().map(Arc::downgrade);
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
 
-        let session_worker = session_worker::start_session_worker(
-            mode,
-            Arc::clone(&snapshot),
-            wakeup_write_fd.clone(),
-        );
+        let session_worker =
+            session_worker::start_session_worker(mode, Arc::clone(&snapshot), wakeup_write_fd);
 
         let thread_name = match mode {
             DbusMode::Daemon => "tema-dbus",
             DbusMode::SettingsClient => "tema-settings-dbus",
         };
-        let snap_bg = Arc::clone(&snapshot);
         let thread = match thread::Builder::new()
             .name(thread_name.to_string())
             .spawn(move || {
-                zbus::block_on(run_dbus_loop(mode, snap_bg, wakeup_write_fd, cmd_rx));
+                zbus::block_on(run_dbus_loop(cmd_rx));
             }) {
             Ok(handle) => Some(handle),
             Err(err) => {
@@ -517,7 +507,9 @@ impl DbusRuntime {
 
     /// Queue a lazy firmware update command (handled in `SettingsClient` mode).
     pub fn send_firmware(&self, cmd: FirmwareCommand) {
-        let _ = self.cmd_tx.try_send(RuntimeCommand::Firmware(cmd));
+        if let Some(worker) = self.session_worker.as_ref() {
+            worker.send(session_worker::SessionCommand::Firmware(cmd));
+        }
     }
 
     /// Queue a lazy `firewalld` command (handled in `SettingsClient` mode).
@@ -598,33 +590,19 @@ fn update_snapshot(
     }
 }
 
-async fn next_opt<S>(stream: &mut Option<S>) -> Option<S::Item>
-where
-    S: futures_lite::Stream + Unpin,
-{
-    match stream.as_mut() {
-        Some(s) => s.next().await,
-        None => std::future::pending().await,
-    }
-}
-
 /// Upper bound on any outbound D-Bus method call made on `tema-dbus` connections
 /// so a hung peer (e.g. a frozen MPRIS player or tray app) cannot stall the loop.
+#[cfg(test)]
 const DBUS_METHOD_TIMEOUT: Duration = Duration::from_secs(5);
-
-async fn connect_system_bus() -> zbus::Result<Connection> {
-    zbus::connection::Builder::system()
-        .method_timeout(DBUS_METHOD_TIMEOUT)
-        .build()
-        .await
-}
 
 /// Upper bound on interactive/long-running system D-Bus method calls (Polkit
 /// prompts, `cups-pk-helper` device discovery, cold `fwupd` probes, `UDisks2`
 /// unlock/unmount flush, `fprintd` claim/enroll). Never `.await`ed inline on
 /// `Daemon`'s `run_dbus_loop`.
+#[cfg(test)]
 const DBUS_INTERACTIVE_METHOD_TIMEOUT: Duration = Duration::from_secs(120);
 
+#[cfg(test)]
 async fn connect_system_interactive_bus() -> zbus::Result<Connection> {
     zbus::connection::Builder::system()
         .method_timeout(DBUS_INTERACTIVE_METHOD_TIMEOUT)
@@ -640,124 +618,16 @@ async fn connect_session_bus() -> zbus::Result<Connection> {
         .await
 }
 
-async fn run_dbus_loop(
-    mode: DbusMode,
-    snapshot: Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<Arc<OwnedFd>>,
-    cmd_rx: async_channel::Receiver<RuntimeCommand>,
-) {
-    let system_conn = match connect_system_bus().await {
-        Ok(conn) => Some(conn),
-        Err(err) => {
-            log::debug!("system D-Bus unavailable: {err}");
-            None
-        }
-    };
-    let system_interactive_conn = match connect_system_interactive_bus().await {
-        Ok(conn) => Some(conn),
-        Err(err) => {
-            log::debug!("interactive system D-Bus unavailable: {err}");
-            system_conn.clone()
-        }
-    };
-
-    let mut fwupd_stream: Option<PropertiesChangedStream> = None;
-
-    'main: loop {
+async fn run_dbus_loop(cmd_rx: async_channel::Receiver<RuntimeCommand>) {
+    loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                RuntimeCommand::Shutdown => break 'main,
-                RuntimeCommand::Firmware(fw_cmd) => {
-                    dispatch_firmware_command(
-                        mode,
-                        system_conn.as_ref(),
-                        system_interactive_conn.as_ref(),
-                        &mut fwupd_stream,
-                        &snapshot,
-                        wakeup_write_fd.as_ref(),
-                        fw_cmd,
-                    )
-                    .await;
-                }
+                RuntimeCommand::Shutdown => return,
             }
         }
-
-        let event = future::or(async { LoopEvent::Cmd(cmd_rx.recv().await) }, async {
-            LoopEvent::Fwupd(next_opt(&mut fwupd_stream).await)
-        })
-        .await;
-
-        match event {
-            LoopEvent::Cmd(Ok(RuntimeCommand::Shutdown)) | LoopEvent::Cmd(Err(_)) => break 'main,
-            LoopEvent::Cmd(Ok(RuntimeCommand::Firmware(fw_cmd))) => {
-                dispatch_firmware_command(
-                    mode,
-                    system_conn.as_ref(),
-                    system_interactive_conn.as_ref(),
-                    &mut fwupd_stream,
-                    &snapshot,
-                    wakeup_write_fd.as_ref(),
-                    fw_cmd,
-                )
-                .await;
-            }
-            LoopEvent::Fwupd(None) => {
-                fwupd_stream = None;
-            }
-            LoopEvent::Fwupd(Some(signal)) => {
-                if let Ok(args) = signal.args() {
-                    if args.interface_name == fwupd::FWUPD_IFACE_NAME {
-                        update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-                            fwupd::apply_fwupd_properties(
-                                &mut snap.firmware,
-                                args.changed_properties.iter().map(|(k, v)| (*k, v)),
-                            )
-                        });
-                    }
-                }
-            }
+        match cmd_rx.recv().await {
+            Ok(RuntimeCommand::Shutdown) | Err(_) => return,
         }
-    }
-}
-
-async fn dispatch_firmware_command(
-    mode: DbusMode,
-    system_conn: Option<&Connection>,
-    system_interactive_conn: Option<&Connection>,
-    fwupd_stream: &mut Option<PropertiesChangedStream>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&Arc<OwnedFd>>,
-    cmd: FirmwareCommand,
-) {
-    if !mode.supports_firmware() {
-        log::debug!("ignoring firmware command in daemon mode");
-        return;
-    }
-    if fwupd_stream.is_none() {
-        if let Some(conn) = system_conn {
-            *fwupd_stream = fwupd::setup_fwupd_stream(conn).await;
-        }
-    }
-    fwupd::spawn_fwupd_command(
-        system_interactive_conn.cloned(),
-        Arc::clone(snapshot),
-        wakeup_write_fd.cloned(),
-        cmd,
-    );
-}
-
-fn unwrap_variant<'a, 'b>(mut v: &'a Variant<'b>) -> &'a Variant<'b> {
-    while let Variant::Variant(inner) = v {
-        v = inner.as_ref();
-    }
-    v
-}
-
-fn extract_str(v: &Variant<'_>) -> Option<String> {
-    match unwrap_variant(v) {
-        Variant::Str(s) => Some(s.as_str().to_string()),
-        Variant::ObjectPath(p) => Some(p.as_str().to_string()),
-        _ => None,
     }
 }
 
