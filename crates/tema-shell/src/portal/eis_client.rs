@@ -144,7 +144,7 @@ impl EisControlClient {
         pointer: bool,
         keyboard: bool,
         transient_seat: bool,
-        event_tx: Option<async_channel::Sender<EisCaptureEvent>>,
+        event_tx: Option<mpsc::Sender<EisCaptureEvent>>,
     ) -> Result<(Self, OwnedFd), String> {
         let mut stream = UnixStream::connect(path)
             .map_err(|err| format!("connect EIS control socket {}: {err}", path.display()))?;
@@ -200,7 +200,7 @@ impl EisControlClient {
         pointer: bool,
         keyboard: bool,
         transient_seat: bool,
-        event_tx: Option<async_channel::Sender<EisCaptureEvent>>,
+        event_tx: Option<mpsc::Sender<EisCaptureEvent>>,
     ) -> Result<(Self, OwnedFd), String> {
         Self::connect_path(
             &default_eis_socket_path(),
@@ -582,11 +582,11 @@ fn send_sync_request(
 
 fn forward_capture_reply(
     reply: EisControlReply,
-    event_tx: &async_channel::Sender<EisCaptureEvent>,
+    event_tx: &mpsc::Sender<EisCaptureEvent>,
 ) -> Option<EisControlReply> {
     match reply {
         EisControlReply::CaptureActivated { session_id, barrier_id, activation_id, cursor_pos } => {
-            let _ = event_tx.try_send(EisCaptureEvent::Activated {
+            let _ = event_tx.send(EisCaptureEvent::Activated {
                 session_id,
                 barrier_id,
                 activation_id,
@@ -595,7 +595,7 @@ fn forward_capture_reply(
             None
         }
         EisControlReply::CaptureDeactivated { session_id, activation_id } => {
-            let _ = event_tx.try_send(EisCaptureEvent::Deactivated { session_id, activation_id });
+            let _ = event_tx.send(EisCaptureEvent::Deactivated { session_id, activation_id });
             None
         }
         other => Some(other),
@@ -604,7 +604,7 @@ fn forward_capture_reply(
 
 fn drain_idle_lines(
     line_buf: &mut LineBuffer,
-    event_tx: &async_channel::Sender<EisCaptureEvent>,
+    event_tx: &mpsc::Sender<EisCaptureEvent>,
 ) -> Result<(), String> {
     while let Some(line) = line_buf
         .next_line()
@@ -637,7 +637,7 @@ fn await_command_reply(
     stream: &UnixStream,
     line_buf: &mut LineBuffer,
     wakeup_read_fd: BorrowedFd<'_>,
-    event_tx: &async_channel::Sender<EisCaptureEvent>,
+    event_tx: &mpsc::Sender<EisCaptureEvent>,
     closed: &AtomicBool,
 ) -> ReplyWaitOutcome {
     let deadline = Instant::now() + CONTROL_IO_TIMEOUT;
@@ -730,7 +730,7 @@ fn reader_loop(
     mut line_buf: LineBuffer,
     cmd_rx: mpsc::Receiver<ClientCommand>,
     wakeup_read_fd: OwnedFd,
-    event_tx: async_channel::Sender<EisCaptureEvent>,
+    event_tx: mpsc::Sender<EisCaptureEvent>,
     closed: Arc<AtomicBool>,
 ) {
     let mut discard_fds = Vec::new();
@@ -739,13 +739,13 @@ fn reader_loop(
     loop {
         if let Err(err) = drain_idle_lines(&mut line_buf, &event_tx) {
             log::debug!("EIS reader stopping on line error: {err}");
-            let _ = event_tx.try_send(EisCaptureEvent::Disconnected { session_id });
+            let _ = event_tx.send(EisCaptureEvent::Disconnected { session_id });
             fail_pending_commands(&cmd_rx, &err);
             return;
         }
 
         if socket_eof {
-            let _ = event_tx.try_send(EisCaptureEvent::Disconnected { session_id });
+            let _ = event_tx.send(EisCaptureEvent::Disconnected { session_id });
             fail_pending_commands(&cmd_rx, "EIS control socket closed");
             return;
         }
@@ -759,7 +759,7 @@ fn reader_loop(
         loop {
             if let Err(err) = drain_idle_lines(&mut line_buf, &event_tx) {
                 log::debug!("EIS reader stopping on line error: {err}");
-                let _ = event_tx.try_send(EisCaptureEvent::Disconnected { session_id });
+                let _ = event_tx.send(EisCaptureEvent::Disconnected { session_id });
                 fail_pending_commands(&cmd_rx, &err);
                 return;
             }
@@ -791,7 +791,7 @@ fn reader_loop(
                             fail_pending_commands(&cmd_rx, "EIS control client is closed");
                             write_close_session_best_effort(&mut stream, session_id);
                         } else {
-                            let _ = event_tx.try_send(EisCaptureEvent::Disconnected { session_id });
+                            let _ = event_tx.send(EisCaptureEvent::Disconnected { session_id });
                             fail_pending_commands(&cmd_rx, &err);
                         }
                         return;
@@ -815,7 +815,7 @@ fn reader_loop(
                         }
                         ReplyWaitOutcome::Disconnected(err) => {
                             let _ = reply_tx.send(Err(err.clone()));
-                            let _ = event_tx.try_send(EisCaptureEvent::Disconnected { session_id });
+                            let _ = event_tx.send(EisCaptureEvent::Disconnected { session_id });
                             fail_pending_commands(&cmd_rx, &err);
                             return;
                         }
@@ -838,7 +838,7 @@ fn reader_loop(
             Err(Errno::EINTR) => continue,
             Err(err) => {
                 let err_msg = format!("poll on EIS socket failed: {err}");
-                let _ = event_tx.try_send(EisCaptureEvent::Disconnected { session_id });
+                let _ = event_tx.send(EisCaptureEvent::Disconnected { session_id });
                 fail_pending_commands(&cmd_rx, &err_msg);
                 return;
             }
@@ -864,7 +864,7 @@ fn reader_loop(
                 Err(err) => {
                     discard_fds.clear();
                     log::debug!("EIS reader socket error: {err}");
-                    let _ = event_tx.try_send(EisCaptureEvent::Disconnected { session_id });
+                    let _ = event_tx.send(EisCaptureEvent::Disconnected { session_id });
                     fail_pending_commands(&cmd_rx, &err);
                     return;
                 }
@@ -1110,7 +1110,7 @@ mod tests {
             );
         });
 
-        let (event_tx, event_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = mpsc::channel();
         let (client, eis_fd) = EisControlClient::connect_path(
             &sock_path,
             EisSessionMode::Receiver,
@@ -1144,7 +1144,7 @@ mod tests {
         client.disable_capture().unwrap();
 
         assert_eq!(
-            event_rx.recv_blocking().unwrap(),
+            event_rx.recv().unwrap(),
             EisCaptureEvent::Activated {
                 session_id: 42,
                 barrier_id: 1,
@@ -1153,7 +1153,7 @@ mod tests {
             }
         );
         assert_eq!(
-            event_rx.recv_blocking().unwrap(),
+            event_rx.recv().unwrap(),
             EisCaptureEvent::Deactivated { session_id: 42, activation_id: 7 }
         );
 
@@ -1193,7 +1193,7 @@ mod tests {
             drop(stream);
         });
 
-        let (event_tx, event_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = mpsc::channel();
         let (client, _eis_fd) = EisControlClient::connect_path(
             &sock_path,
             EisSessionMode::Receiver,
@@ -1205,13 +1205,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            event_rx.recv_blocking().unwrap(),
+            event_rx.recv().unwrap(),
             EisCaptureEvent::Deactivated { session_id: 9, activation_id: 11 }
         );
-        assert_eq!(
-            event_rx.recv_blocking().unwrap(),
-            EisCaptureEvent::Disconnected { session_id: 9 }
-        );
+        assert_eq!(event_rx.recv().unwrap(), EisCaptureEvent::Disconnected { session_id: 9 });
 
         let drop_start = Instant::now();
         drop(client);

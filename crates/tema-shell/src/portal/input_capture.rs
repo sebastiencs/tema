@@ -459,37 +459,33 @@ fn query_ipc_outputs_with_timeout(sock_path: &Path) -> Result<Vec<tema_ipc::Outp
     }
 }
 
-async fn forward_eis_event(
+fn forward_eis_event(
     session_handle: &OwnedObjectPath,
     ev: EisCaptureEvent,
     event_tx: &async_channel::Sender<InputCaptureEvent>,
 ) -> bool {
     match ev {
         EisCaptureEvent::Activated { barrier_id, activation_id, cursor_pos, .. } => {
-            let _ = event_tx
-                .send(InputCaptureEvent::Activated {
-                    session_handle: session_handle.clone(),
-                    activation_id,
-                    barrier_id,
-                    cursor_pos,
-                })
-                .await;
+            let _ = event_tx.send_blocking(InputCaptureEvent::Activated {
+                session_handle: session_handle.clone(),
+                activation_id,
+                barrier_id,
+                cursor_pos,
+            });
             true
         }
         EisCaptureEvent::Deactivated { activation_id, .. } => {
-            let _ = event_tx
-                .send(InputCaptureEvent::Deactivated {
-                    session_handle: session_handle.clone(),
-                    activation_id,
-                    cursor_pos: None,
-                })
-                .await;
+            let _ = event_tx.send_blocking(InputCaptureEvent::Deactivated {
+                session_handle: session_handle.clone(),
+                activation_id,
+                cursor_pos: None,
+            });
             true
         }
         EisCaptureEvent::Disconnected { .. } => {
-            let _ = event_tx
-                .send(InputCaptureEvent::Disabled { session_handle: session_handle.clone() })
-                .await;
+            let _ = event_tx.send_blocking(InputCaptureEvent::Disabled {
+                session_handle: session_handle.clone(),
+            });
             false
         }
     }
@@ -497,63 +493,33 @@ async fn forward_eis_event(
 
 /// Bridges a session's `EisCaptureEvent` stream and explicit `Disable` calls into `event_tx`
 /// in strict FIFO order so `Deactivated` always precedes `Disabled`.
-async fn run_session_event_bridge(
+fn run_session_event_bridge(
     session_handle: OwnedObjectPath,
-    eis_rx: async_channel::Receiver<EisCaptureEvent>,
+    eis_rx: std::sync::mpsc::Receiver<EisCaptureEvent>,
     disabled_rx: async_channel::Receiver<async_channel::Sender<()>>,
     event_tx: async_channel::Sender<InputCaptureEvent>,
 ) {
     loop {
         while let Ok(ev) = eis_rx.try_recv() {
-            if !forward_eis_event(&session_handle, ev, &event_tx).await {
+            if !forward_eis_event(&session_handle, ev, &event_tx) {
                 return;
             }
         }
         while let Ok(ack_tx) = disabled_rx.try_recv() {
-            let _ = event_tx
-                .send(InputCaptureEvent::Disabled { session_handle: session_handle.clone() })
-                .await;
+            let _ = event_tx.send_blocking(InputCaptureEvent::Disabled {
+                session_handle: session_handle.clone(),
+            });
             let _ = ack_tx.try_send(());
         }
 
-        enum BridgeWake {
-            Eis(Result<EisCaptureEvent, async_channel::RecvError>),
-            Disable(Result<async_channel::Sender<()>, async_channel::RecvError>),
-        }
-
-        let wake =
-            futures_lite::future::or(async { BridgeWake::Eis(eis_rx.recv().await) }, async {
-                BridgeWake::Disable(disabled_rx.recv().await)
-            })
-            .await;
-
-        match wake {
-            BridgeWake::Eis(Ok(ev)) => {
-                if !forward_eis_event(&session_handle, ev, &event_tx).await {
+        match eis_rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(ev) => {
+                if !forward_eis_event(&session_handle, ev, &event_tx) {
                     return;
                 }
             }
-            BridgeWake::Eis(Err(_)) => return,
-            BridgeWake::Disable(Ok(ack_tx)) => {
-                while let Ok(ev) = eis_rx.try_recv() {
-                    if !forward_eis_event(&session_handle, ev, &event_tx).await {
-                        let _ = ack_tx.try_send(());
-                        return;
-                    }
-                }
-                let _ = event_tx
-                    .send(InputCaptureEvent::Disabled { session_handle: session_handle.clone() })
-                    .await;
-                let _ = ack_tx.try_send(());
-            }
-            BridgeWake::Disable(Err(_)) => {
-                while let Ok(ev) = eis_rx.recv().await {
-                    if !forward_eis_event(&session_handle, ev, &event_tx).await {
-                        return;
-                    }
-                }
-                return;
-            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
         }
     }
 }
@@ -747,7 +713,7 @@ impl InputCapturePortal {
             }
         };
 
-        let (eis_tx, eis_rx) = async_channel::unbounded();
+        let (eis_tx, eis_rx) = std::sync::mpsc::channel();
         let pointer = (caps & CAPABILITY_POINTER) != 0;
         let keyboard = (caps & CAPABILITY_KEYBOARD) != 0;
         let (client, eis_fd) = match EisControlClient::connect_default(
@@ -775,12 +741,7 @@ impl InputCapturePortal {
         if let Err(err) = std::thread::Builder::new()
             .name(format!("ic-eis-bridge-{eis_session_id}"))
             .spawn(move || {
-                futures_lite::future::block_on(run_session_event_bridge(
-                    bridge_session,
-                    eis_rx,
-                    disabled_rx,
-                    bridge_event_tx,
-                ));
+                run_session_event_bridge(bridge_session, eis_rx, disabled_rx, bridge_event_tx);
             })
         {
             log::warn!("failed to spawn InputCapture event bridge: {err}");
@@ -1363,7 +1324,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&tmp_dir);
         });
 
-        let (eis_tx, _eis_rx) = async_channel::unbounded();
+        let (eis_tx, _eis_rx) = std::sync::mpsc::channel();
         let (client, fd) = EisControlClient::connect_path(
             &sock_path,
             EisSessionMode::Receiver,
@@ -1403,12 +1364,12 @@ mod tests {
     fn input_capture_bridge_preserves_deactivated_before_disabled_fifo_order() {
         let sess =
             OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/1/ic_fifo").unwrap();
-        let (eis_tx, eis_rx) = async_channel::unbounded();
+        let (eis_tx, eis_rx) = std::sync::mpsc::channel();
         let (disabled_tx, disabled_rx) = async_channel::unbounded();
         let (event_tx, event_rx) = async_channel::unbounded();
 
         eis_tx
-            .try_send(EisCaptureEvent::Activated {
+            .send(EisCaptureEvent::Activated {
                 session_id: 1,
                 barrier_id: 3,
                 activation_id: 9,
@@ -1416,7 +1377,7 @@ mod tests {
             })
             .unwrap();
         eis_tx
-            .try_send(EisCaptureEvent::Deactivated { session_id: 1, activation_id: 9 })
+            .send(EisCaptureEvent::Deactivated { session_id: 1, activation_id: 9 })
             .unwrap();
         let (ack_tx, ack_rx) = async_channel::bounded(1);
         disabled_tx.try_send(ack_tx).unwrap();
@@ -1424,7 +1385,7 @@ mod tests {
         drop(eis_tx);
 
         futures_lite::future::block_on(async move {
-            run_session_event_bridge(sess, eis_rx, disabled_rx, event_tx).await;
+            run_session_event_bridge(sess, eis_rx, disabled_rx, event_tx);
             ack_rx.recv().await.unwrap();
 
             assert!(matches!(
