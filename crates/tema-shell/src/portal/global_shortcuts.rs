@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     env,
     ffi::OsStr,
     fs::{DirBuilder, OpenOptions},
@@ -22,10 +22,18 @@ use std::{
 use {
     nix::poll::{poll, PollFd, PollFlags, PollTimeout},
     serde::{Deserialize, Serialize},
+    tema_dbus::{
+        server::{
+            CallContext, CallOutcome, InterfaceHandler, ObjectServer, PropertyError, ERR_FAILED,
+            ERR_INVALID_ARGS,
+        },
+        wire::Value,
+    },
     tema_ipc::{
         encode_line, socket_path, Event, GlobalShortcutSpec, LineBuffer, Reply, Request, Response,
         Topic,
     },
+    tema_runner::Dispatcher,
     zbus::{
         object_server::SignalEmitter,
         wire::{Array, Str},
@@ -36,8 +44,13 @@ use {
 use {
     super::{
         request::{CloseCallback, PortalRegistry},
+        server::{
+            arg_object_path, arg_str, arg_vardict, portal_response_body,
+            CloseCallback as ServerCloseCallback, ConsentCancelFn, ConsentDispatchFn,
+            PortalServerState, GLOBAL_SHORTCUTS_IFACE,
+        },
         wayland_worker::{ConsentReply, ConsentWork},
-        PortalResponse, RESPONSE_CANCELLED, RESPONSE_OTHER, RESPONSE_SUCCESS,
+        PortalResponse, PORTAL_OBJECT_PATH, RESPONSE_CANCELLED, RESPONSE_OTHER, RESPONSE_SUCCESS,
     },
     crate::ui::PortalConsentRequest,
 };
@@ -177,6 +190,34 @@ struct StoreInner {
     sessions: HashMap<String, GlobalShortcutSession>,
 }
 
+/// Loads persisted shortcuts from `path`, returning an empty map on missing or corrupt files.
+fn load_persisted_shortcuts(path: &Path) -> HashMap<String, Vec<BoundShortcut>> {
+    let mut persisted = match std::fs::read_to_string(path) {
+        Ok(content) => {
+            match serde_json::from_str::<HashMap<String, Vec<BoundShortcut>>>(&content) {
+                Ok(map) => map,
+                Err(err) => {
+                    log::warn!("ignoring corrupt global shortcuts store {}: {err}", path.display());
+                    HashMap::new()
+                }
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            log::debug!("global shortcuts store {} missing; starting empty", path.display());
+            HashMap::new()
+        }
+        Err(err) => {
+            log::warn!(
+                "failed to read global shortcuts store {}: {err}; starting empty",
+                path.display()
+            );
+            HashMap::new()
+        }
+    };
+    persisted.retain(|app_id, _| !app_id.is_empty());
+    persisted
+}
+
 /// Persistent per-`app_id` shortcut store and active session registry for `GlobalShortcutsPortal`.
 #[derive(Clone)]
 pub struct GlobalShortcutsStore {
@@ -191,33 +232,7 @@ impl GlobalShortcutsStore {
 
     /// Loads the persistent shortcut store from `path` (starting empty on missing/corrupt files).
     pub fn load_path(path: PathBuf) -> Self {
-        let mut persisted = match std::fs::read_to_string(&path) {
-            Ok(content) => {
-                match serde_json::from_str::<HashMap<String, Vec<BoundShortcut>>>(&content) {
-                    Ok(map) => map,
-                    Err(err) => {
-                        log::warn!(
-                            "ignoring corrupt global shortcuts store {}: {err}",
-                            path.display()
-                        );
-                        HashMap::new()
-                    }
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                log::debug!("global shortcuts store {} missing; starting empty", path.display());
-                HashMap::new()
-            }
-            Err(err) => {
-                log::warn!(
-                    "failed to read global shortcuts store {}: {err}; starting empty",
-                    path.display()
-                );
-                HashMap::new()
-            }
-        };
-        persisted.retain(|app_id, _| !app_id.is_empty());
-
+        let persisted = load_persisted_shortcuts(&path);
         Self {
             inner: Arc::new(Mutex::new(StoreInner { path, persisted, sessions: HashMap::new() })),
         }
@@ -354,11 +369,48 @@ fn save_store_atomic(
     })
 }
 
-#[derive(Clone, Debug)]
-struct RequestedShortcut {
-    id: String,
-    description: String,
-    preferred_trigger: String,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RequestedShortcut {
+    pub id: String,
+    pub description: String,
+    pub preferred_trigger: String,
+}
+
+fn is_bind_auto_approved(
+    app_id: &str,
+    persisted: Option<&[BoundShortcut]>,
+    requested: &[RequestedShortcut],
+) -> bool {
+    !app_id.is_empty()
+        && persisted.is_some_and(|saved| {
+            requested
+                .iter()
+                .all(|req| saved.iter().any(|p| p.id == req.id))
+        })
+}
+
+fn resolve_bound_shortcuts(
+    requested: Vec<RequestedShortcut>,
+    persisted: Option<&[BoundShortcut]>,
+) -> Vec<BoundShortcut> {
+    requested
+        .into_iter()
+        .map(|req| {
+            let saved_match = persisted.and_then(|list| list.iter().find(|p| p.id == req.id));
+            let trigger = saved_match
+                .map(|p| p.trigger.clone())
+                .unwrap_or(req.preferred_trigger);
+            let description = if req.description.is_empty() {
+                saved_match
+                    .map(|p| p.description.clone())
+                    .unwrap_or_default()
+            } else {
+                req.description
+            };
+            let trigger_description = format_trigger_description(&trigger);
+            BoundShortcut { id: req.id, description, trigger, trigger_description }
+        })
+        .collect()
 }
 
 fn unwrap_variant<'a, 'b>(mut v: &'a Variant<'b>) -> &'a Variant<'b> {
@@ -595,12 +647,7 @@ impl GlobalShortcutsPortal {
         };
 
         let requested = parse_requested_shortcuts(shortcuts);
-        let auto_approved = !app_id.is_empty()
-            && persisted.as_ref().is_some_and(|saved| {
-                requested
-                    .iter()
-                    .all(|req| saved.iter().any(|p| p.id == req.id))
-            });
+        let auto_approved = is_bind_auto_approved(&app_id, persisted.as_deref(), &requested);
 
         if !auto_approved {
             let Some((consent_tx, wakeup_fd)) = &self.consent_target else {
@@ -654,26 +701,7 @@ impl GlobalShortcutsPortal {
             }
         }
 
-        let bound: Vec<BoundShortcut> = requested
-            .into_iter()
-            .map(|req| {
-                let saved_match = persisted
-                    .as_ref()
-                    .and_then(|list| list.iter().find(|p| p.id == req.id));
-                let trigger = saved_match
-                    .map(|p| p.trigger.clone())
-                    .unwrap_or(req.preferred_trigger);
-                let description = if req.description.is_empty() {
-                    saved_match
-                        .map(|p| p.description.clone())
-                        .unwrap_or_default()
-                } else {
-                    req.description
-                };
-                let trigger_description = format_trigger_description(&trigger);
-                BoundShortcut { id: req.id, description, trigger, trigger_description }
-            })
-            .collect();
+        let bound = resolve_bound_shortcuts(requested, persisted.as_deref());
 
         if !self
             .store
@@ -780,6 +808,658 @@ impl GlobalShortcutsPortal {
         session_handle: ObjectPath<'_>,
         shortcuts: Vec<(String, HashMap<String, OwnedVariant>)>,
     ) -> zbus::Result<()>;
+}
+
+/// Callback registering bound shortcuts for a session over `tema-ipc`.
+pub type RegisterShortcutsFn = Arc<dyn Fn(&str, &[BoundShortcut]) + Send + Sync>;
+/// Callback unregistering bound shortcuts for a closed session over `tema-ipc`.
+pub type UnregisterShortcutsFn = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Clone, Debug)]
+struct GlobalShortcutPathSession {
+    app_id: String,
+    bound: Option<Vec<BoundShortcut>>,
+}
+
+struct PendingGsBind {
+    session_handle: String,
+    requested: Vec<RequestedShortcut>,
+    persisted: Option<Vec<BoundShortcut>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct PathStoreInner {
+    path: PathBuf,
+    persisted: HashMap<String, Vec<BoundShortcut>>,
+    sessions: HashMap<String, GlobalShortcutPathSession>,
+    pending_binds: HashMap<String, PendingGsBind>,
+}
+
+/// Zero-`zbus` persistent per-`app_id` shortcut store and `String`-keyed session registry
+/// for [`GlobalShortcutsPortalHandler`].
+#[derive(Clone)]
+pub struct GlobalShortcutsPathStore {
+    inner: Arc<Mutex<PathStoreInner>>,
+}
+
+impl GlobalShortcutsPathStore {
+    /// Loads the persistent shortcut store from [`default_shortcuts_store_path`].
+    pub fn load_default() -> Self {
+        Self::load_path(default_shortcuts_store_path())
+    }
+
+    /// Loads the persistent shortcut store from `path` (starting empty on missing/corrupt files).
+    pub fn load_path(path: PathBuf) -> Self {
+        let persisted = load_persisted_shortcuts(&path);
+        Self {
+            inner: Arc::new(Mutex::new(PathStoreInner {
+                path,
+                persisted,
+                sessions: HashMap::new(),
+                pending_binds: HashMap::new(),
+            })),
+        }
+    }
+
+    /// Inserts a newly created session if `session_handle` is not already tracked.
+    pub fn insert_session(&self, session_handle: String, app_id: String) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.sessions.contains_key(&session_handle) {
+            return false;
+        }
+        guard
+            .sessions
+            .insert(session_handle, GlobalShortcutPathSession { app_id, bound: None });
+        true
+    }
+
+    /// Removes `session_handle` when its `PortalSessionHandler` is closed.
+    pub fn remove_session(&self, session_handle: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.sessions.remove(session_handle);
+    }
+
+    /// Returns `true` if `session_handle` is currently tracked as an open session.
+    pub fn has_session(&self, session_handle: &str) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.sessions.contains_key(session_handle)
+    }
+
+    fn session_bind_context(&self, session_handle: &str) -> Option<SessionBindContext> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let session = guard.sessions.get(session_handle)?;
+        let persisted = if session.app_id.is_empty() {
+            None
+        } else {
+            guard.persisted.get(&session.app_id).cloned()
+        };
+        Some(SessionBindContext { app_id: session.app_id.clone(), persisted })
+    }
+
+    fn current_shortcuts_for_session(
+        &self,
+        session_handle: &str,
+    ) -> Option<(String, Vec<BoundShortcut>)> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let session = guard.sessions.get(session_handle)?;
+        let shortcuts = if let Some(bound) = &session.bound {
+            bound.clone()
+        } else if !session.app_id.is_empty() {
+            guard
+                .persisted
+                .get(&session.app_id)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Some((session.app_id.clone(), shortcuts))
+    }
+
+    /// Updates `bound` on an open session and persists it for non-empty `app_id`.
+    /// Returns `false` if the session was already closed.
+    fn commit_bound_shortcuts(&self, session_handle: &str, bound: Vec<BoundShortcut>) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(session) = guard.sessions.get_mut(session_handle) else {
+            return false;
+        };
+        let app_id = session.app_id.clone();
+        session.bound = Some(bound.clone());
+
+        if !app_id.is_empty() {
+            guard.persisted.insert(app_id, bound);
+            if let Err(err) = save_store_atomic(&guard.path, &guard.persisted) {
+                log::warn!(
+                    "failed to persist global shortcuts store {}: {err}",
+                    guard.path.display()
+                );
+            }
+        }
+        true
+    }
+
+    fn insert_pending_bind(&self, handle: String, pending: PendingGsBind) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending_binds.insert(handle, pending);
+    }
+
+    fn take_pending_bind(&self, handle: &str) -> Option<PendingGsBind> {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending_binds.remove(handle)
+    }
+}
+
+/// Encodes `shortcuts` into a `tema-dbus` `a(sa{sv})` `Value::Array`.
+pub fn build_shortcuts_value_array(shortcuts: &[BoundShortcut]) -> Value {
+    let items = shortcuts
+        .iter()
+        .map(|shortcut| {
+            Value::Struct(vec![
+                Value::String(shortcut.id.clone()),
+                Value::dict_sv(vec![
+                    ("description".to_string(), Value::String(shortcut.description.clone())),
+                    (
+                        "trigger_description".to_string(),
+                        Value::String(shortcut.trigger_description.clone()),
+                    ),
+                ]),
+            ])
+        })
+        .collect();
+    Value::Array { elem_sig: "(sa{sv})".to_string(), items }
+}
+
+/// Decodes a `tema-dbus` `a(sa{sv})` `Value` into requested shortcut descriptors.
+pub fn parse_requested_shortcuts_value(val: &Value) -> Option<Vec<RequestedShortcut>> {
+    let Value::Array { elem_sig, items } = val else {
+        return None;
+    };
+    if elem_sig != "(sa{sv})" {
+        return None;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Struct(fields) = item else {
+            return None;
+        };
+        if fields.len() != 2 {
+            return None;
+        }
+        let Value::String(id) = &fields[0] else {
+            return None;
+        };
+        let props = arg_vardict(std::slice::from_ref(&fields[1]), 0)?;
+        let description = props
+            .get("description")
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .unwrap_or("")
+            .to_string();
+        let preferred_trigger = props
+            .get("preferred_trigger")
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .unwrap_or("")
+            .to_string();
+        out.push(RequestedShortcut { id: id.clone(), description, preferred_trigger });
+    }
+    Some(out)
+}
+
+/// Emits `org.freedesktop.impl.portal.GlobalShortcuts.ShortcutsChanged` on `/org/freedesktop/portal/desktop`.
+pub fn emit_shortcuts_changed(
+    emitter: tema_dbus::server::SignalEmitter<PortalServerState>,
+    dispatcher: &mut Dispatcher<PortalServerState>,
+    session_handle: &str,
+    shortcuts: &[BoundShortcut],
+) {
+    emitter.emit(
+        dispatcher,
+        PORTAL_OBJECT_PATH,
+        GLOBAL_SHORTCUTS_IFACE,
+        "ShortcutsChanged",
+        vec![Value::ObjectPath(session_handle.to_string()), build_shortcuts_value_array(shortcuts)],
+    );
+}
+
+/// Emits `org.freedesktop.impl.portal.GlobalShortcuts.Activated` or `Deactivated` on
+/// `/org/freedesktop/portal/desktop`.
+pub fn emit_global_shortcut_event(
+    emitter: tema_dbus::server::SignalEmitter<PortalServerState>,
+    dispatcher: &mut Dispatcher<PortalServerState>,
+    session_handle: &str,
+    shortcut_id: &str,
+    timestamp: u64,
+    activated: bool,
+) {
+    let member = if activated { "Activated" } else { "Deactivated" };
+    emitter.emit(
+        dispatcher,
+        PORTAL_OBJECT_PATH,
+        GLOBAL_SHORTCUTS_IFACE,
+        member,
+        vec![
+            Value::ObjectPath(session_handle.to_string()),
+            Value::String(shortcut_id.to_string()),
+            Value::Uint64(timestamp),
+            Value::dict_sv(vec![]),
+        ],
+    );
+}
+
+const GLOBAL_SHORTCUTS_INTROSPECTION_XML: &str = "\
+    <method name=\"CreateSession\">\n\
+      <arg type=\"o\" name=\"handle\" direction=\"in\"/>\n\
+      <arg type=\"o\" name=\"session_handle\" direction=\"in\"/>\n\
+      <arg type=\"s\" name=\"app_id\" direction=\"in\"/>\n\
+      <arg type=\"a{sv}\" name=\"options\" direction=\"in\"/>\n\
+      <arg type=\"u\" name=\"response\" direction=\"out\"/>\n\
+      <arg type=\"a{sv}\" name=\"results\" direction=\"out\"/>\n\
+    </method>\n\
+    <method name=\"BindShortcuts\">\n\
+      <arg type=\"o\" name=\"handle\" direction=\"in\"/>\n\
+      <arg type=\"o\" name=\"session_handle\" direction=\"in\"/>\n\
+      <arg type=\"a(sa{sv})\" name=\"shortcuts\" direction=\"in\"/>\n\
+      <arg type=\"s\" name=\"parent_window\" direction=\"in\"/>\n\
+      <arg type=\"a{sv}\" name=\"options\" direction=\"in\"/>\n\
+      <arg type=\"u\" name=\"response\" direction=\"out\"/>\n\
+      <arg type=\"a{sv}\" name=\"results\" direction=\"out\"/>\n\
+    </method>\n\
+    <method name=\"ListShortcuts\">\n\
+      <arg type=\"o\" name=\"handle\" direction=\"in\"/>\n\
+      <arg type=\"o\" name=\"session_handle\" direction=\"in\"/>\n\
+      <arg type=\"u\" name=\"response\" direction=\"out\"/>\n\
+      <arg type=\"a{sv}\" name=\"results\" direction=\"out\"/>\n\
+    </method>\n\
+    <method name=\"ConfigureShortcuts\">\n\
+      <arg type=\"o\" name=\"session_handle\" direction=\"in\"/>\n\
+      <arg type=\"s\" name=\"parent_window\" direction=\"in\"/>\n\
+      <arg type=\"a{sv}\" name=\"options\" direction=\"in\"/>\n\
+    </method>\n\
+    <signal name=\"Activated\">\n\
+      <arg type=\"o\" name=\"session_handle\"/>\n\
+      <arg type=\"s\" name=\"shortcut_id\"/>\n\
+      <arg type=\"t\" name=\"timestamp\"/>\n\
+      <arg type=\"a{sv}\" name=\"options\"/>\n\
+    </signal>\n\
+    <signal name=\"Deactivated\">\n\
+      <arg type=\"o\" name=\"session_handle\"/>\n\
+      <arg type=\"s\" name=\"shortcut_id\"/>\n\
+      <arg type=\"t\" name=\"timestamp\"/>\n\
+      <arg type=\"a{sv}\" name=\"options\"/>\n\
+    </signal>\n\
+    <signal name=\"ShortcutsChanged\">\n\
+      <arg type=\"o\" name=\"session_handle\"/>\n\
+      <arg type=\"a(sa{sv})\" name=\"shortcuts\"/>\n\
+    </signal>\n\
+    <property name=\"version\" type=\"u\" access=\"read\"/>";
+
+/// `tema-dbus` `InterfaceHandler` for `org.freedesktop.impl.portal.GlobalShortcuts` (version = 2).
+#[derive(Clone)]
+pub struct GlobalShortcutsPortalHandler {
+    store: GlobalShortcutsPathStore,
+    consent_dispatch: Option<ConsentDispatchFn>,
+    consent_cancel: Option<ConsentCancelFn>,
+    register_ipc: RegisterShortcutsFn,
+    unregister_ipc: UnregisterShortcutsFn,
+}
+
+impl GlobalShortcutsPortalHandler {
+    /// Creates a new `GlobalShortcutsPortalHandler` with injected consent and IPC callbacks.
+    pub fn new(
+        store: GlobalShortcutsPathStore,
+        consent_dispatch: Option<ConsentDispatchFn>,
+        consent_cancel: Option<ConsentCancelFn>,
+        register_ipc: RegisterShortcutsFn,
+        unregister_ipc: UnregisterShortcutsFn,
+    ) -> Self {
+        Self {
+            store,
+            consent_dispatch,
+            consent_cancel,
+            register_ipc,
+            unregister_ipc,
+        }
+    }
+
+    /// Returns a reference to the shared shortcut store.
+    pub fn store(&self) -> &GlobalShortcutsPathStore {
+        &self.store
+    }
+}
+
+impl InterfaceHandler<PortalServerState> for GlobalShortcutsPortalHandler {
+    fn call(
+        &mut self,
+        state: &mut PortalServerState,
+        ctx: &mut CallContext<'_, PortalServerState>,
+        member: &str,
+        args: Vec<Value>,
+        _fds: Vec<OwnedFd>,
+    ) -> CallOutcome {
+        match member {
+            "CreateSession" => {
+                let (Some(_handle), Some(session_handle), Some(app_id), Some(_options)) = (
+                    arg_object_path(&args, 0),
+                    arg_object_path(&args, 1),
+                    arg_str(&args, 2),
+                    arg_vardict(&args, 3),
+                ) else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.into(),
+                        message: "expected (oosa{sv})".into(),
+                    };
+                };
+
+                let close_store = self.store.clone();
+                let close_cancel = self.consent_cancel.clone();
+                let close_unregister = Arc::clone(&self.unregister_ipc);
+                let close_session = session_handle.to_string();
+                let on_close: ServerCloseCallback = Box::new(move || {
+                    if let Some(cancel) = close_cancel {
+                        cancel(close_session.clone());
+                    }
+                    close_store.remove_session(&close_session);
+                    close_unregister(&close_session);
+                });
+
+                if let Err(err) = state.queue_export_session(session_handle.to_string(), on_close) {
+                    log::warn!(
+                        "failed to export GlobalShortcuts session at {session_handle}: {err}"
+                    );
+                    return CallOutcome::Reply(portal_response_body(RESPONSE_OTHER, vec![]));
+                }
+                if !self
+                    .store
+                    .insert_session(session_handle.to_string(), app_id.to_string())
+                {
+                    state.cancel_queued_session(session_handle);
+                    return CallOutcome::Reply(portal_response_body(RESPONSE_OTHER, vec![]));
+                }
+
+                CallOutcome::Reply(portal_response_body(RESPONSE_SUCCESS, vec![]))
+            }
+            "BindShortcuts" => {
+                let (
+                    Some(handle),
+                    Some(session_handle),
+                    Some(requested),
+                    Some(_parent_window),
+                    Some(_options),
+                ) = (
+                    arg_object_path(&args, 0),
+                    arg_object_path(&args, 1),
+                    args.get(2).and_then(parse_requested_shortcuts_value),
+                    arg_str(&args, 3),
+                    arg_vardict(&args, 4),
+                )
+                else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.into(),
+                        message: "expected (ooa(sa{sv})sa{sv})".into(),
+                    };
+                };
+
+                let Some(SessionBindContext { app_id, persisted }) =
+                    self.store.session_bind_context(session_handle)
+                else {
+                    return CallOutcome::Reply(portal_response_body(RESPONSE_OTHER, vec![]));
+                };
+
+                if is_bind_auto_approved(&app_id, persisted.as_deref(), &requested) {
+                    let bound = resolve_bound_shortcuts(requested, persisted.as_deref());
+                    if !self
+                        .store
+                        .commit_bound_shortcuts(session_handle, bound.clone())
+                    {
+                        return CallOutcome::Reply(portal_response_body(
+                            RESPONSE_CANCELLED,
+                            vec![],
+                        ));
+                    }
+                    (self.register_ipc)(session_handle, &bound);
+                    return CallOutcome::Reply(portal_response_body(
+                        RESPONSE_SUCCESS,
+                        vec![("shortcuts".to_string(), build_shortcuts_value_array(&bound))],
+                    ));
+                }
+
+                let Some(consent_dispatch) = &self.consent_dispatch else {
+                    return CallOutcome::Reply(portal_response_body(RESPONSE_OTHER, vec![]));
+                };
+
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let cancel_flag = Arc::clone(&cancelled);
+                let close_cancel = self.consent_cancel.clone();
+                let cancel_handle = handle.to_string();
+                let on_close: ServerCloseCallback = Box::new(move || {
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    if let Some(cancel) = close_cancel {
+                        cancel(cancel_handle);
+                    }
+                });
+
+                if state
+                    .queue_export_request(handle.to_string(), on_close)
+                    .is_err()
+                {
+                    return CallOutcome::Reply(portal_response_body(RESPONSE_OTHER, vec![]));
+                }
+
+                let request = PortalConsentRequest {
+                    app_id,
+                    title: "Allow Global Shortcuts".to_string(),
+                    body: format_bind_consent_body(&requested),
+                    icon_glyph: None,
+                    allow_persist: false,
+                    confirm_label: "Allow".to_string(),
+                    deny_label: "Deny".to_string(),
+                };
+
+                self.store.insert_pending_bind(
+                    handle.to_string(),
+                    PendingGsBind {
+                        session_handle: session_handle.to_string(),
+                        requested,
+                        persisted,
+                        cancelled,
+                    },
+                );
+
+                if !consent_dispatch(handle.to_string(), request) {
+                    self.store.take_pending_bind(handle);
+                    state.cancel_queued_request(handle);
+                    return CallOutcome::Reply(portal_response_body(RESPONSE_OTHER, vec![]));
+                }
+
+                let Some(reply) = ctx.defer_reply() else {
+                    self.store.take_pending_bind(handle);
+                    state.cancel_queued_request(handle);
+                    return CallOutcome::Error {
+                        name: ERR_FAILED.into(),
+                        message: "failed to defer BindShortcuts reply".into(),
+                    };
+                };
+                state.pending_gs_binds.insert(handle.to_string(), reply);
+                CallOutcome::Deferred
+            }
+            "ListShortcuts" => {
+                let (Some(_handle), Some(session_handle)) =
+                    (arg_object_path(&args, 0), arg_object_path(&args, 1))
+                else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.into(),
+                        message: "expected (oo)".into(),
+                    };
+                };
+
+                let Some((_app_id, shortcuts)) =
+                    self.store.current_shortcuts_for_session(session_handle)
+                else {
+                    return CallOutcome::Reply(portal_response_body(RESPONSE_OTHER, vec![]));
+                };
+
+                CallOutcome::Reply(portal_response_body(
+                    RESPONSE_SUCCESS,
+                    vec![("shortcuts".to_string(), build_shortcuts_value_array(&shortcuts))],
+                ))
+            }
+            "ConfigureShortcuts" => {
+                let (Some(session_handle), Some(_parent_window), Some(_options)) =
+                    (arg_object_path(&args, 0), arg_str(&args, 1), arg_vardict(&args, 2))
+                else {
+                    return CallOutcome::Error {
+                        name: ERR_INVALID_ARGS.into(),
+                        message: "expected (osa{sv})".into(),
+                    };
+                };
+
+                let Some((app_id, list)) = self.store.current_shortcuts_for_session(session_handle)
+                else {
+                    return CallOutcome::Error {
+                        name: ERR_FAILED.into(),
+                        message: "unknown session".into(),
+                    };
+                };
+
+                if state.pending_gs_configures.contains_key(session_handle) {
+                    return CallOutcome::Reply(vec![]);
+                }
+
+                let Some(consent_dispatch) = &self.consent_dispatch else {
+                    return CallOutcome::Reply(vec![]);
+                };
+
+                let request = PortalConsentRequest {
+                    app_id,
+                    title: "Configure Global Shortcuts".to_string(),
+                    body: format_configure_consent_body(&list),
+                    icon_glyph: None,
+                    allow_persist: false,
+                    confirm_label: "Allow".to_string(),
+                    deny_label: "Deny".to_string(),
+                };
+
+                if !consent_dispatch(session_handle.to_string(), request) {
+                    return CallOutcome::Reply(vec![]);
+                }
+
+                let Some(reply) = ctx.defer_reply() else {
+                    return CallOutcome::Error {
+                        name: ERR_FAILED.into(),
+                        message: "failed to defer ConfigureShortcuts reply".into(),
+                    };
+                };
+                state
+                    .pending_gs_configures
+                    .insert(session_handle.to_string(), reply);
+                CallOutcome::Deferred
+            }
+            _ => CallOutcome::UnknownMethod,
+        }
+    }
+
+    fn get_property(&self, _state: &PortalServerState, name: &str) -> Result<Value, PropertyError> {
+        match name {
+            "version" => Ok(Value::Uint32(GLOBAL_SHORTCUTS_VERSION)),
+            _ => Err(PropertyError::UnknownProperty),
+        }
+    }
+
+    fn get_all_properties(&self, _state: &PortalServerState) -> BTreeMap<String, Value> {
+        BTreeMap::from([("version".to_string(), Value::Uint32(GLOBAL_SHORTCUTS_VERSION))])
+    }
+
+    fn introspection_xml(&self) -> Option<&str> {
+        Some(GLOBAL_SHORTCUTS_INTROSPECTION_XML)
+    }
+}
+
+/// Completes a deferred `BindShortcuts` call, unexporting its `Request` object and persisting
+/// or cancelling shortcut registration.
+pub fn complete_global_shortcuts_bind(
+    state: &mut PortalServerState,
+    server: &mut ObjectServer<PortalServerState>,
+    dispatcher: &mut Dispatcher<PortalServerState>,
+    handler: &GlobalShortcutsPortalHandler,
+    handle: &str,
+    reply: Option<ConsentReply>,
+) {
+    let pending = handler.store.take_pending_bind(handle);
+    state.remove_request(server, handle);
+    let reply_handle = state.pending_gs_binds.remove(handle);
+
+    let body = match pending {
+        Some(pending) => {
+            if pending.cancelled.load(Ordering::SeqCst) {
+                portal_response_body(RESPONSE_CANCELLED, vec![])
+            } else {
+                match reply {
+                    Some(ConsentReply::Allowed { .. }) => {
+                        let bound = resolve_bound_shortcuts(
+                            pending.requested,
+                            pending.persisted.as_deref(),
+                        );
+                        if !handler
+                            .store
+                            .commit_bound_shortcuts(&pending.session_handle, bound.clone())
+                        {
+                            portal_response_body(RESPONSE_CANCELLED, vec![])
+                        } else {
+                            (handler.register_ipc)(&pending.session_handle, &bound);
+                            portal_response_body(
+                                RESPONSE_SUCCESS,
+                                vec![(
+                                    "shortcuts".to_string(),
+                                    build_shortcuts_value_array(&bound),
+                                )],
+                            )
+                        }
+                    }
+                    Some(ConsentReply::Denied) => portal_response_body(RESPONSE_CANCELLED, vec![]),
+                    Some(ConsentReply::Error) | None => {
+                        portal_response_body(RESPONSE_OTHER, vec![])
+                    }
+                }
+            }
+        }
+        None => portal_response_body(RESPONSE_OTHER, vec![]),
+    };
+
+    if let Some(rh) = reply_handle {
+        rh.reply(dispatcher, body);
+    }
+}
+
+/// Completes a deferred `ConfigureShortcuts` call, emitting `ShortcutsChanged` when allowed.
+pub fn complete_global_shortcuts_configure(
+    state: &mut PortalServerState,
+    server: &mut ObjectServer<PortalServerState>,
+    dispatcher: &mut Dispatcher<PortalServerState>,
+    handler: &GlobalShortcutsPortalHandler,
+    session_handle: &str,
+    reply: Option<ConsentReply>,
+) {
+    let reply_handle = state.pending_gs_configures.remove(session_handle);
+    if matches!(reply, Some(ConsentReply::Allowed { .. })) {
+        if let Some((_app_id, latest_list)) =
+            handler.store.current_shortcuts_for_session(session_handle)
+        {
+            emit_shortcuts_changed(
+                server.signal_emitter(),
+                dispatcher,
+                session_handle,
+                &latest_list,
+            );
+        }
+    }
+    if let Some(rh) = reply_handle {
+        rh.reply(dispatcher, vec![]);
+    }
 }
 
 enum WatchConnectionOutcome {
@@ -1287,6 +1967,716 @@ mod tests {
         .unwrap();
 
         server_handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn received_gs_call(
+        serial: u32,
+        path: &str,
+        interface: &str,
+        member: &str,
+        body: Vec<Value>,
+    ) -> tema_dbus::ReceivedMessage {
+        let mut msg = tema_dbus::wire::Message::method_call(
+            "org.freedesktop.impl.portal.desktop.tema",
+            path,
+            interface,
+            member,
+        );
+        msg.serial = serial;
+        msg.sender = Some(":1.42".to_string());
+        msg.body = body;
+        tema_dbus::ReceivedMessage { msg, fds: Vec::new() }
+    }
+
+    fn take_gs_sends(
+        dispatcher: &mut Dispatcher<PortalServerState>,
+        conn_id: tema_dbus::connection::DbusConnectionId<PortalServerState>,
+    ) -> Vec<tema_dbus::wire::Message> {
+        dispatcher
+            .test_take_actions_for::<tema_dbus::connection::DbusAction, _>(conn_id)
+            .into_iter()
+            .map(|action| match action {
+                tema_dbus::connection::DbusAction::Send { msg, .. } => msg,
+                other => panic!("unexpected DbusAction: {:?}", std::mem::discriminant(&other)),
+            })
+            .collect()
+    }
+
+    fn requested_shortcut_value(id: &str, description: &str, preferred_trigger: &str) -> Value {
+        Value::Struct(vec![
+            Value::String(id.to_string()),
+            Value::dict_sv(vec![
+                ("description".to_string(), Value::String(description.to_string())),
+                ("preferred_trigger".to_string(), Value::String(preferred_trigger.to_string())),
+            ]),
+        ])
+    }
+
+    fn requested_shortcuts_arg(items: Vec<Value>) -> Value {
+        Value::Array { elem_sig: "(sa{sv})".to_string(), items }
+    }
+
+    #[test]
+    fn global_shortcuts_handler_create_bind_list_configure_and_signals() {
+        use tema_dbus::{
+            connection::DbusConnectionId,
+            server::{
+                ObjectServer, ERR_UNKNOWN_METHOD, ERR_UNKNOWN_PROPERTY, INTROSPECTABLE_INTERFACE,
+                PROPERTIES_INTERFACE,
+            },
+            wire::MessageType,
+        };
+
+        let tmp_dir = unique_temp_dir("tema-gs-handler-test");
+        let store_path = tmp_dir.join("portal-global-shortcuts.json");
+        let store = GlobalShortcutsPathStore::load_path(store_path.clone());
+
+        let conn_id = DbusConnectionId::<PortalServerState>::new(10);
+        let mut server = ObjectServer::new(conn_id);
+        let mut state = PortalServerState::new();
+        let mut dispatcher = Dispatcher::<PortalServerState>::default();
+
+        let consents = Arc::new(Mutex::new(Vec::<(String, PortalConsentRequest)>::new()));
+        let consents_cb = Arc::clone(&consents);
+        let registered = Arc::new(Mutex::new(Vec::<(String, Vec<BoundShortcut>)>::new()));
+        let registered_cb = Arc::clone(&registered);
+        let unregistered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let unregistered_cb = Arc::clone(&unregistered);
+        let dispatch_allow = Arc::new(AtomicBool::new(true));
+        let dispatch_allow_cb = Arc::clone(&dispatch_allow);
+
+        let handler = GlobalShortcutsPortalHandler::new(
+            store.clone(),
+            Some(Arc::new(move |handle, req| {
+                if !dispatch_allow_cb.load(Ordering::SeqCst) {
+                    return false;
+                }
+                consents_cb.lock().unwrap().push((handle, req));
+                true
+            })),
+            Some(Arc::new(|_| {})),
+            Arc::new(move |session_id, shortcuts| {
+                registered_cb
+                    .lock()
+                    .unwrap()
+                    .push((session_id.to_string(), shortcuts.to_vec()));
+            }),
+            Arc::new(move |session_id| {
+                unregistered_cb.lock().unwrap().push(session_id.to_string());
+            }),
+        );
+        server.at(PORTAL_OBJECT_PATH, GLOBAL_SHORTCUTS_IFACE, handler.clone());
+
+        // Malformed requested shortcuts array is rejected.
+        assert!(parse_requested_shortcuts_value(&Value::String("bad".into())).is_none());
+        assert!(parse_requested_shortcuts_value(&Value::Array {
+            elem_sig: "(ss)".into(),
+            items: vec![],
+        })
+        .is_none());
+
+        // Properties, Introspect, invalid args, unknown method.
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                1,
+                PORTAL_OBJECT_PATH,
+                PROPERTIES_INTERFACE,
+                "Get",
+                vec![Value::String(GLOBAL_SHORTCUTS_IFACE.into()), Value::String("version".into())],
+            ),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                2,
+                PORTAL_OBJECT_PATH,
+                PROPERTIES_INTERFACE,
+                "GetAll",
+                vec![Value::String(GLOBAL_SHORTCUTS_IFACE.into())],
+            ),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                3,
+                PORTAL_OBJECT_PATH,
+                PROPERTIES_INTERFACE,
+                "Get",
+                vec![Value::String(GLOBAL_SHORTCUTS_IFACE.into()), Value::String("missing".into())],
+            ),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(4, PORTAL_OBJECT_PATH, INTROSPECTABLE_INTERFACE, "Introspect", vec![]),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                5,
+                PORTAL_OBJECT_PATH,
+                GLOBAL_SHORTCUTS_IFACE,
+                "BindShortcuts",
+                vec![Value::Uint32(99)],
+            ),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(6, PORTAL_OBJECT_PATH, GLOBAL_SHORTCUTS_IFACE, "Bogus", vec![]),
+            &mut dispatcher,
+        );
+
+        let sent = take_gs_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 6);
+        assert_eq!(sent[0].body, vec![Value::Variant(Box::new(Value::Uint32(2)))]);
+        assert_eq!(
+            sent[1].body,
+            vec![Value::dict_sv(vec![("version".to_string(), Value::Uint32(2))])]
+        );
+        assert_eq!(sent[2].error_name.as_deref(), Some(ERR_UNKNOWN_PROPERTY));
+        let Value::String(xml) = &sent[3].body[0] else {
+            panic!("expected introspection xml");
+        };
+        assert!(!xml.contains("<method name=\"CreateSession\"/>"));
+        assert!(xml.contains("<method name=\"CreateSession\">"));
+        assert!(xml.contains("<method name=\"BindShortcuts\">"));
+        assert!(xml.contains("<method name=\"ListShortcuts\">"));
+        assert!(xml.contains("<method name=\"ConfigureShortcuts\">"));
+        assert!(xml.contains("<signal name=\"Activated\">"));
+        assert!(xml.contains("<signal name=\"Deactivated\">"));
+        assert!(xml.contains("<signal name=\"ShortcutsChanged\">"));
+        assert_eq!(sent[4].error_name.as_deref(), Some(ERR_INVALID_ARGS));
+        assert_eq!(sent[5].error_name.as_deref(), Some(ERR_UNKNOWN_METHOD));
+
+        // CreateSession + duplicate rejection.
+        let sess1 = "/org/freedesktop/portal/desktop/session/1/gs1";
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                10,
+                PORTAL_OBJECT_PATH,
+                GLOBAL_SHORTCUTS_IFACE,
+                "CreateSession",
+                vec![
+                    Value::ObjectPath("/org/freedesktop/portal/desktop/request/1/cs1".into()),
+                    Value::ObjectPath(sess1.into()),
+                    Value::String("org.example.Recorder".into()),
+                    Value::dict_sv(vec![]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        state.apply_pending_ops(&mut server);
+        assert!(server.has_interface(sess1, super::super::server::SESSION_IFACE));
+        assert!(store.has_session(sess1));
+
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                11,
+                PORTAL_OBJECT_PATH,
+                GLOBAL_SHORTCUTS_IFACE,
+                "CreateSession",
+                vec![
+                    Value::ObjectPath("/org/freedesktop/portal/desktop/request/1/cs2".into()),
+                    Value::ObjectPath(sess1.into()),
+                    Value::String("org.example.Other".into()),
+                    Value::dict_sv(vec![]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        let sent = take_gs_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent[0].body, portal_response_body(RESPONSE_SUCCESS, vec![]));
+        assert_eq!(sent[1].body, portal_response_body(RESPONSE_OTHER, vec![]));
+        assert!(store.has_session(sess1));
+
+        // BindShortcuts first time -> dispatches consent prompt & defers reply.
+        let req_bind1 = "/org/freedesktop/portal/desktop/request/1/bind1";
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                12,
+                PORTAL_OBJECT_PATH,
+                GLOBAL_SHORTCUTS_IFACE,
+                "BindShortcuts",
+                vec![
+                    Value::ObjectPath(req_bind1.into()),
+                    Value::ObjectPath(sess1.into()),
+                    requested_shortcuts_arg(vec![requested_shortcut_value(
+                        "toggle-mic",
+                        "Toggle Mic",
+                        "CTRL+ALT+k",
+                    )]),
+                    Value::String(String::new()),
+                    Value::dict_sv(vec![]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        state.apply_pending_ops(&mut server);
+        assert!(server.has_interface(req_bind1, super::super::server::REQUEST_IFACE));
+        assert_eq!(state.pending_gs_binds.len(), 1);
+        assert_eq!(consents.lock().unwrap().len(), 1);
+        assert_eq!(consents.lock().unwrap()[0].0, req_bind1);
+        assert!(consents.lock().unwrap()[0]
+            .1
+            .body
+            .contains("Toggle Mic (Ctrl+Alt+K)"));
+
+        complete_global_shortcuts_bind(
+            &mut state,
+            &mut server,
+            &mut dispatcher,
+            &handler,
+            req_bind1,
+            Some(ConsentReply::Allowed { remember: false }),
+        );
+        assert!(!server.has_path(req_bind1));
+        assert!(state.pending_gs_binds.is_empty());
+        assert_eq!(std::fs::metadata(&store_path).unwrap().mode() & 0o777, 0o600);
+
+        let expected_bound = vec![BoundShortcut {
+            id: "toggle-mic".to_string(),
+            description: "Toggle Mic".to_string(),
+            trigger: "CTRL+ALT+k".to_string(),
+            trigger_description: "Ctrl+Alt+K".to_string(),
+        }];
+        assert_eq!(*registered.lock().unwrap(), vec![(sess1.to_string(), expected_bound.clone())]);
+
+        let sent = take_gs_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].reply_serial, Some(12));
+        assert_eq!(
+            sent[0].body,
+            portal_response_body(
+                RESPONSE_SUCCESS,
+                vec![("shortcuts".to_string(), build_shortcuts_value_array(&expected_bound))],
+            )
+        );
+
+        // ListShortcuts returns bound shortcuts (and RESPONSE_OTHER for unknown session).
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                13,
+                PORTAL_OBJECT_PATH,
+                GLOBAL_SHORTCUTS_IFACE,
+                "ListShortcuts",
+                vec![
+                    Value::ObjectPath("/org/freedesktop/portal/desktop/request/1/list1".into()),
+                    Value::ObjectPath(sess1.into()),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                14,
+                PORTAL_OBJECT_PATH,
+                GLOBAL_SHORTCUTS_IFACE,
+                "ListShortcuts",
+                vec![
+                    Value::ObjectPath("/org/freedesktop/portal/desktop/request/1/list2".into()),
+                    Value::ObjectPath("/org/freedesktop/portal/desktop/session/1/missing".into()),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        let sent = take_gs_sends(&mut dispatcher, conn_id);
+        assert_eq!(
+            sent[0].body,
+            portal_response_body(
+                RESPONSE_SUCCESS,
+                vec![("shortcuts".to_string(), build_shortcuts_value_array(&expected_bound))],
+            )
+        );
+        assert_eq!(sent[1].body, portal_response_body(RESPONSE_OTHER, vec![]));
+
+        // Second session for same app_id auto-approves from persisted store without consent.
+        let sess2 = "/org/freedesktop/portal/desktop/session/1/gs2";
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                15,
+                PORTAL_OBJECT_PATH,
+                GLOBAL_SHORTCUTS_IFACE,
+                "CreateSession",
+                vec![
+                    Value::ObjectPath("/org/freedesktop/portal/desktop/request/1/cs3".into()),
+                    Value::ObjectPath(sess2.into()),
+                    Value::String("org.example.Recorder".into()),
+                    Value::dict_sv(vec![]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        state.apply_pending_ops(&mut server);
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                16,
+                PORTAL_OBJECT_PATH,
+                GLOBAL_SHORTCUTS_IFACE,
+                "BindShortcuts",
+                vec![
+                    Value::ObjectPath("/org/freedesktop/portal/desktop/request/1/bind2".into()),
+                    Value::ObjectPath(sess2.into()),
+                    requested_shortcuts_arg(vec![requested_shortcut_value("toggle-mic", "", "F9")]),
+                    Value::String(String::new()),
+                    Value::dict_sv(vec![]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        // No new consent dispatched; saved trigger & description kept.
+        assert_eq!(consents.lock().unwrap().len(), 1);
+        assert_eq!(registered.lock().unwrap().len(), 2);
+        let sent = take_gs_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent[1].reply_serial, Some(16));
+        assert_eq!(
+            sent[1].body,
+            portal_response_body(
+                RESPONSE_SUCCESS,
+                vec![("shortcuts".to_string(), build_shortcuts_value_array(&expected_bound))],
+            )
+        );
+
+        // BindShortcuts with consent_dispatch failing rolls back queued Request + pending bind.
+        dispatch_allow.store(false, Ordering::SeqCst);
+        let req_fail = "/org/freedesktop/portal/desktop/request/1/bind_fail";
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                17,
+                PORTAL_OBJECT_PATH,
+                GLOBAL_SHORTCUTS_IFACE,
+                "BindShortcuts",
+                vec![
+                    Value::ObjectPath(req_fail.into()),
+                    Value::ObjectPath(sess1.into()),
+                    requested_shortcuts_arg(vec![requested_shortcut_value("new-id", "New", "F8")]),
+                    Value::String(String::new()),
+                    Value::dict_sv(vec![]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        state.apply_pending_ops(&mut server);
+        assert!(!server.has_path(req_fail));
+        assert!(state.pending_gs_binds.is_empty());
+        let sent = take_gs_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent[0].body, portal_response_body(RESPONSE_OTHER, vec![]));
+        dispatch_allow.store(true, Ordering::SeqCst);
+
+        // ConfigureShortcuts: unknown session -> ERR_FAILED; known -> deferred + ShortcutsChanged on Allow.
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                18,
+                PORTAL_OBJECT_PATH,
+                GLOBAL_SHORTCUTS_IFACE,
+                "ConfigureShortcuts",
+                vec![
+                    Value::ObjectPath("/org/freedesktop/portal/desktop/session/1/missing".into()),
+                    Value::String(String::new()),
+                    Value::dict_sv(vec![]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                19,
+                PORTAL_OBJECT_PATH,
+                GLOBAL_SHORTCUTS_IFACE,
+                "ConfigureShortcuts",
+                vec![
+                    Value::ObjectPath(sess1.into()),
+                    Value::String(String::new()),
+                    Value::dict_sv(vec![]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        // Duplicate ConfigureShortcuts while pending returns immediate empty reply.
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                20,
+                PORTAL_OBJECT_PATH,
+                GLOBAL_SHORTCUTS_IFACE,
+                "ConfigureShortcuts",
+                vec![
+                    Value::ObjectPath(sess1.into()),
+                    Value::String(String::new()),
+                    Value::dict_sv(vec![]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        assert_eq!(state.pending_gs_configures.len(), 1);
+        assert_eq!(consents.lock().unwrap().len(), 2);
+        assert_eq!(consents.lock().unwrap()[1].0, sess1);
+
+        complete_global_shortcuts_configure(
+            &mut state,
+            &mut server,
+            &mut dispatcher,
+            &handler,
+            sess1,
+            Some(ConsentReply::Allowed { remember: false }),
+        );
+        assert!(state.pending_gs_configures.is_empty());
+
+        // Activated / Deactivated signal emission.
+        emit_global_shortcut_event(
+            server.signal_emitter(),
+            &mut dispatcher,
+            sess1,
+            "toggle-mic",
+            1234,
+            true,
+        );
+        emit_global_shortcut_event(
+            server.signal_emitter(),
+            &mut dispatcher,
+            sess1,
+            "toggle-mic",
+            5678,
+            false,
+        );
+
+        let sent = take_gs_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 6);
+
+        assert_eq!(sent[0].kind, MessageType::Error);
+        assert_eq!(sent[0].error_name.as_deref(), Some(ERR_FAILED));
+
+        assert_eq!(sent[1].kind, MessageType::MethodReturn);
+        assert_eq!(sent[1].reply_serial, Some(20));
+        assert!(sent[1].body.is_empty());
+
+        // ShortcutsChanged emitted before ConfigureShortcuts reply.
+        assert_eq!(sent[2].kind, MessageType::Signal);
+        assert_eq!(sent[2].path.as_deref(), Some(PORTAL_OBJECT_PATH));
+        assert_eq!(sent[2].interface.as_deref(), Some(GLOBAL_SHORTCUTS_IFACE));
+        assert_eq!(sent[2].member.as_deref(), Some("ShortcutsChanged"));
+        assert_eq!(
+            sent[2].body,
+            vec![Value::ObjectPath(sess1.into()), build_shortcuts_value_array(&expected_bound),]
+        );
+
+        assert_eq!(sent[3].kind, MessageType::MethodReturn);
+        assert_eq!(sent[3].reply_serial, Some(19));
+        assert!(sent[3].body.is_empty());
+
+        assert_eq!(sent[4].kind, MessageType::Signal);
+        assert_eq!(sent[4].member.as_deref(), Some("Activated"));
+        assert_eq!(
+            sent[4].body,
+            vec![
+                Value::ObjectPath(sess1.into()),
+                Value::String("toggle-mic".into()),
+                Value::Uint64(1234),
+                Value::dict_sv(vec![]),
+            ]
+        );
+
+        assert_eq!(sent[5].kind, MessageType::Signal);
+        assert_eq!(sent[5].member.as_deref(), Some("Deactivated"));
+        assert_eq!(
+            sent[5].body,
+            vec![
+                Value::ObjectPath(sess1.into()),
+                Value::String("toggle-mic".into()),
+                Value::Uint64(5678),
+                Value::dict_sv(vec![]),
+            ]
+        );
+
+        assert!(unregistered.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn global_shortcuts_handler_session_close_cancels_consent_and_unregisters_ipc() {
+        use tema_dbus::{connection::DbusConnectionId, server::ObjectServer, wire::MessageType};
+
+        let tmp_dir = unique_temp_dir("tema-gs-close-test");
+        let store = GlobalShortcutsPathStore::load_path(tmp_dir.join("store.json"));
+
+        let conn_id = DbusConnectionId::<PortalServerState>::new(11);
+        let mut server = ObjectServer::new(conn_id);
+        let mut state = PortalServerState::new();
+        let mut dispatcher = Dispatcher::<PortalServerState>::default();
+
+        let cancelled = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cancelled_cb = Arc::clone(&cancelled);
+        let registered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let registered_cb = Arc::clone(&registered);
+        let unregistered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let unregistered_cb = Arc::clone(&unregistered);
+
+        let handler = GlobalShortcutsPortalHandler::new(
+            store.clone(),
+            Some(Arc::new(|_, _| true)),
+            Some(Arc::new(move |handle| {
+                cancelled_cb.lock().unwrap().push(handle);
+            })),
+            Arc::new(move |session_id, _| {
+                registered_cb.lock().unwrap().push(session_id.to_string());
+            }),
+            Arc::new(move |session_id| {
+                unregistered_cb.lock().unwrap().push(session_id.to_string());
+            }),
+        );
+        server.at(PORTAL_OBJECT_PATH, GLOBAL_SHORTCUTS_IFACE, handler.clone());
+
+        let sess = "/org/freedesktop/portal/desktop/session/1/close_gs";
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                1,
+                PORTAL_OBJECT_PATH,
+                GLOBAL_SHORTCUTS_IFACE,
+                "CreateSession",
+                vec![
+                    Value::ObjectPath("/org/freedesktop/portal/desktop/request/1/cs".into()),
+                    Value::ObjectPath(sess.into()),
+                    Value::String("org.example.App".into()),
+                    Value::dict_sv(vec![]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        state.apply_pending_ops(&mut server);
+
+        // Request.Close cancels BindShortcuts even if a stale Allowed reply later arrives.
+        let req1 = "/org/freedesktop/portal/desktop/request/1/bind_close";
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                2,
+                PORTAL_OBJECT_PATH,
+                GLOBAL_SHORTCUTS_IFACE,
+                "BindShortcuts",
+                vec![
+                    Value::ObjectPath(req1.into()),
+                    Value::ObjectPath(sess.into()),
+                    requested_shortcuts_arg(vec![requested_shortcut_value("mute", "Mute", "F9")]),
+                    Value::String(String::new()),
+                    Value::dict_sv(vec![]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        state.apply_pending_ops(&mut server);
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(3, req1, super::super::server::REQUEST_IFACE, "Close", vec![]),
+            &mut dispatcher,
+        );
+        assert_eq!(*cancelled.lock().unwrap(), vec![req1.to_string()]);
+        assert!(!server.has_path(req1));
+
+        complete_global_shortcuts_bind(
+            &mut state,
+            &mut server,
+            &mut dispatcher,
+            &handler,
+            req1,
+            Some(ConsentReply::Allowed { remember: false }),
+        );
+        assert!(registered.lock().unwrap().is_empty());
+
+        // Start a ConfigureShortcuts + second BindShortcuts, then close the Session before completion.
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                4,
+                PORTAL_OBJECT_PATH,
+                GLOBAL_SHORTCUTS_IFACE,
+                "ConfigureShortcuts",
+                vec![
+                    Value::ObjectPath(sess.into()),
+                    Value::String(String::new()),
+                    Value::dict_sv(vec![]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        let req2 = "/org/freedesktop/portal/desktop/request/1/bind_session_closed";
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(
+                5,
+                PORTAL_OBJECT_PATH,
+                GLOBAL_SHORTCUTS_IFACE,
+                "BindShortcuts",
+                vec![
+                    Value::ObjectPath(req2.into()),
+                    Value::ObjectPath(sess.into()),
+                    requested_shortcuts_arg(vec![requested_shortcut_value("mute", "Mute", "F9")]),
+                    Value::String(String::new()),
+                    Value::dict_sv(vec![]),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        state.apply_pending_ops(&mut server);
+
+        server.dispatch_method_call(
+            &mut state,
+            received_gs_call(6, sess, super::super::server::SESSION_IFACE, "Close", vec![]),
+            &mut dispatcher,
+        );
+        assert!(!server.has_path(sess));
+        assert!(!store.has_session(sess));
+        assert_eq!(*cancelled.lock().unwrap(), vec![req1.to_string(), sess.to_string()]);
+        assert_eq!(*unregistered.lock().unwrap(), vec![sess.to_string()]);
+
+        // Completing pending BindShortcuts and ConfigureShortcuts after Session.Close must not
+        // commit/register or emit ShortcutsChanged.
+        complete_global_shortcuts_bind(
+            &mut state,
+            &mut server,
+            &mut dispatcher,
+            &handler,
+            req2,
+            Some(ConsentReply::Allowed { remember: false }),
+        );
+        complete_global_shortcuts_configure(
+            &mut state,
+            &mut server,
+            &mut dispatcher,
+            &handler,
+            sess,
+            Some(ConsentReply::Allowed { remember: false }),
+        );
+        assert!(registered.lock().unwrap().is_empty());
+
+        let sent = take_gs_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 6);
+        assert_eq!(sent[0].body, portal_response_body(RESPONSE_SUCCESS, vec![]));
+        assert_eq!(sent[1].reply_serial, Some(3));
+        assert_eq!(sent[2].reply_serial, Some(2));
+        assert_eq!(sent[2].body, portal_response_body(RESPONSE_CANCELLED, vec![]));
+        assert_eq!(sent[3].reply_serial, Some(6));
+        assert_eq!(sent[4].reply_serial, Some(5));
+        assert_eq!(sent[4].body, portal_response_body(RESPONSE_CANCELLED, vec![]));
+        assert_eq!(sent[5].kind, MessageType::MethodReturn);
+        assert_eq!(sent[5].reply_serial, Some(4));
+        assert!(sent[5].body.is_empty());
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
