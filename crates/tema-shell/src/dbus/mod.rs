@@ -34,6 +34,8 @@ use crate::{
 };
 
 mod bluetooth;
+#[allow(dead_code)]
+mod bluetooth_wire;
 pub mod firewall;
 pub mod fprintd;
 pub mod fwupd;
