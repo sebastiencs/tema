@@ -29,6 +29,7 @@ pub mod screencast_picker_modal;
 pub mod screenshot_feedback;
 pub mod screenshot_overlay;
 pub mod settings;
+pub mod systemd_popup;
 pub mod text_input;
 pub mod tray_menu;
 pub mod wallpaper;
@@ -114,6 +115,10 @@ pub use {
     settings::{
         CompositorUiData, SettingsAction, SettingsKeyOutcome, SettingsModal, SettingsPage,
         SettingsSlider, SettingsStatus, SettingsView,
+    },
+    systemd_popup::{
+        SystemdPopupAction, SystemdPopupView, SYSTEMD_POPUP_LOGICAL_W,
+        SYSTEMD_POPUP_MAX_VISIBLE_UNITS,
     },
     text_input::{TextInput, TextInputEvent},
     tray_menu::{

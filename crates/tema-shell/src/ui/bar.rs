@@ -17,6 +17,7 @@ use crate::{
     ipc::TemaState,
     mpris::{format_media_label, player_icon_glyph, PlaybackStatus},
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
+    systemd_health::SystemdSeverity,
     telemetry::{format_rate_bps_fixed, TelemetrySnapshot},
     tray::TrayItem,
     ui::{
@@ -46,6 +47,7 @@ pub enum BarAction {
     ToggleControlCenter,
     StopRecording,
     ToggleCalendar,
+    ToggleSystemdHealth,
 }
 
 struct CachedFocusedWindow {
@@ -181,6 +183,14 @@ impl BarView {
         })
     }
 
+    /// Return the physical center X coordinate of the systemd health pill from the most recent layout pass.
+    pub fn systemd_pill_center_x(&self) -> Option<f32> {
+        self.last_layout.hit_rects.iter().find_map(|hr| {
+            matches!(self.hit_actions.get(&hr.id), Some(BarAction::ToggleSystemdHealth))
+                .then_some(hr.rect.x + hr.rect.width * 0.5)
+        })
+    }
+
     /// Return the clamped scroll step (`1..=100`) if `id` corresponds to an audio pill.
     pub fn audio_step_for_hit(&self, id: HitId) -> Option<u8> {
         self.audio_hit_steps.get(&id).copied()
@@ -308,7 +318,7 @@ impl BarView {
             tema,
             phys_h,
             scale,
-            None,
+            Vec::new(),
             &mut next_hit_id,
             &mut active_ids,
             &mut audio_hit_steps,
@@ -322,7 +332,7 @@ impl BarView {
             tema,
             phys_h,
             scale,
-            None,
+            Vec::new(),
             &mut next_hit_id,
             &mut active_ids,
             &mut audio_hit_steps,
@@ -339,6 +349,23 @@ impl BarView {
                 &mut active_ids,
             )
         });
+        let systemd_pill = self.dbus.systemd_health.is_unhealthy().then(|| {
+            self.build_systemd_pill(
+                config,
+                bar_cfg,
+                phys_h,
+                scale,
+                &mut next_hit_id,
+                &mut active_ids,
+            )
+        });
+        let mut right_leading = Vec::with_capacity(2);
+        if let Some(pill) = recording_pill {
+            right_leading.push(pill);
+        }
+        if let Some(pill) = systemd_pill {
+            right_leading.push(pill);
+        }
         let mut right = self.build_section(
             &bar_cfg.right,
             config,
@@ -347,7 +374,7 @@ impl BarView {
             tema,
             phys_h,
             scale,
-            recording_pill,
+            right_leading,
             &mut next_hit_id,
             &mut active_ids,
             &mut audio_hit_steps,
@@ -475,16 +502,14 @@ impl BarView {
         tema: &TemaState,
         phys_h: f32,
         scale: f32,
-        prepend: Option<UiNode>,
+        prepend: Vec<UiNode>,
         next_hit_id: &mut u64,
         active_ids: &mut HashSet<HitId>,
         audio_hit_steps: &mut HashMap<HitId, u8>,
         tray_icon_sentinels: &mut HashMap<HitId, String>,
     ) -> UiNode {
-        let mut children = Vec::with_capacity(modules.len() + usize::from(prepend.is_some()));
-        if let Some(node) = prepend {
-            children.push(node);
-        }
+        let mut children = Vec::with_capacity(modules.len() + prepend.len());
+        children.extend(prepend);
         children.extend(modules.iter().filter_map(|module| {
             self.build_pill_node(
                 module,
@@ -626,6 +651,110 @@ impl BarView {
             }),
             hit_id: Some(hit_id),
             content: UiContent::Container(vec![dot_node, text_node]),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_systemd_pill(
+        &mut self,
+        config: &ShellConfig,
+        bar_cfg: &BarConfig,
+        phys_h: f32,
+        scale: f32,
+        next_hit_id: &mut u64,
+        active_ids: &mut HashSet<HitId>,
+    ) -> UiNode {
+        const AMBER: Rgba = Rgba::rgb(245, 169, 58);
+
+        let pill_h = (phys_h - 8.0 * scale).max(1.0);
+        let pill_radius = (bar_cfg.radius as f32 * scale).min(pill_h * 0.5);
+        let border_width = (1.0 * scale).max(1.0);
+
+        let hit_id = HitId(*next_hit_id);
+        *next_hit_id += 1;
+        active_ids.insert(hit_id);
+        self.hit_actions
+            .insert(hit_id, BarAction::ToggleSystemdHealth);
+
+        let count = self.dbus.systemd_health.failed_count();
+        let severity = self.dbus.systemd_health.severity();
+        let (accent_color, label) = match severity {
+            SystemdSeverity::Critical => (
+                config.theme.danger,
+                if count == 0 {
+                    "\u{f0026} maint".to_string()
+                } else {
+                    format!("\u{f0026} {count}")
+                },
+            ),
+            SystemdSeverity::Degraded => (
+                AMBER,
+                if count == 0 { "\u{f0026} deg".to_string() } else { format!("\u{f0026} {count}") },
+            ),
+            SystemdSeverity::Starting => (config.theme.highlight, "\u{f04e6} starting".to_string()),
+            SystemdSeverity::Healthy => (config.theme.success, "\u{f0026} 0".to_string()),
+        };
+
+        let hover_t = self
+            .hover_anims
+            .get(&hit_id)
+            .map(MotionFloat::value)
+            .unwrap_or(0.0);
+        let hover_target = if severity == SystemdSeverity::Starting {
+            config.theme.text
+        } else {
+            config.theme.highlight
+        };
+        let border_color = lerp_rgba(accent_color, hover_target, hover_t);
+        let fill_color = lerp_rgba(config.theme.surface, accent_color, 0.16);
+
+        let text_node = UiNode {
+            style: Style::default(),
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Text(TextSpec {
+                text: label,
+                font_family: config.theme.font.clone(),
+                font_size_px: 12.0 * scale,
+                bold: true,
+                color: accent_color,
+            }),
+        };
+
+        let pad_x = 10.0 * scale;
+        UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                justify_content: JustifyContent::CENTER,
+                box_sizing: BoxSizing::BorderBox,
+                size: Size { width: Dimension::auto(), height: Dimension::length(pill_h) },
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(pad_x),
+                    right: LengthPercentage::length(pad_x),
+                    top: LengthPercentage::ZERO,
+                    bottom: LengthPercentage::ZERO,
+                },
+                border: taffy::Rect {
+                    left: LengthPercentage::length(border_width),
+                    right: LengthPercentage::length(border_width),
+                    top: LengthPercentage::length(border_width),
+                    bottom: LengthPercentage::length(border_width),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(RoundedRectStyle {
+                fill: fill_color,
+                radius: pill_radius,
+                border_width,
+                border_color,
+                shadow_radius: 0.0,
+                shadow_offset_y: 0.0,
+                shadow_color: Rgba::new(0, 0, 0, 0),
+            }),
+            hit_id: Some(hit_id),
+            content: UiContent::Container(vec![text_node]),
         }
     }
 
@@ -3212,5 +3341,86 @@ mod tests {
             (clock_right - 1268.0).abs() <= 1.0,
             "expected clock pill right edge near 1268.0, got {clock_right}"
         );
+    }
+
+    #[test]
+    fn systemd_health_pill_hidden_when_healthy_and_shown_when_degraded_or_critical() {
+        use crate::systemd_health::{FailedSystemdUnit, SystemdManagerState, SystemdScope};
+
+        let config = ShellConfig::default();
+        let mut bar_cfg = config.bar_for_output(Some("eDP-1"));
+        bar_cfg.left.clear();
+        bar_cfg.center.clear();
+        bar_cfg.right = vec![BarModule::ControlCenter];
+
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut bar = BarView::new();
+
+        // Healthy: no systemd pill, only ControlCenter.
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(bar.last_layout().hit_rects.len(), 1);
+        assert_eq!(bar.systemd_pill_center_x(), None);
+
+        // Starting: blue highlight pill with "starting" label.
+        let mut snap = DbusSnapshot::default();
+        snap.systemd_health.system_state = SystemdManagerState::Starting;
+        bar.set_dbus_snapshot(snap.clone());
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(bar.last_layout().hit_rects.len(), 2);
+        let sys_hr = &bar.last_layout().hit_rects[0];
+        assert_eq!(bar.action_for_hit(sys_hr.id), Some(BarAction::ToggleSystemdHealth));
+        assert_eq!(bar.systemd_pill_center_x(), Some(sys_hr.rect.x + sys_hr.rect.width * 0.5));
+        match &bar.last_layout().draw_ops[0] {
+            DrawOp::RoundedRect { style, .. } => {
+                assert_eq!(style.border_color, config.theme.highlight)
+            }
+            other => panic!("expected RoundedRect, got {other:?}"),
+        }
+
+        // Degraded with 2 failed units: amber pill preceding ControlCenter.
+        snap.systemd_health.system_state = SystemdManagerState::Degraded;
+        snap.systemd_health.failed_units = vec![
+            FailedSystemdUnit {
+                scope: SystemdScope::System,
+                name: "foo.service".into(),
+                description: "Foo".into(),
+                sub_state: "failed".into(),
+            },
+            FailedSystemdUnit {
+                scope: SystemdScope::User,
+                name: "bar.service".into(),
+                description: "Bar".into(),
+                sub_state: "failed".into(),
+            },
+        ];
+        bar.set_dbus_snapshot(snap.clone());
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(bar.last_layout().hit_rects.len(), 2);
+        assert_eq!(
+            bar.action_for_hit(bar.last_layout().hit_rects[0].id),
+            Some(BarAction::ToggleSystemdHealth)
+        );
+        match &bar.last_layout().draw_ops[0] {
+            DrawOp::RoundedRect { style, .. } => {
+                assert_eq!(style.border_color, Rgba::rgb(245, 169, 58));
+            }
+            other => panic!("expected RoundedRect, got {other:?}"),
+        }
+
+        // Critical (Maintenance): danger pill.
+        snap.systemd_health.system_state = SystemdManagerState::Maintenance;
+        bar.set_dbus_snapshot(snap);
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+        assert_eq!(
+            bar.action_for_hit(bar.last_layout().hit_rects[0].id),
+            Some(BarAction::ToggleSystemdHealth)
+        );
+        match &bar.last_layout().draw_ops[0] {
+            DrawOp::RoundedRect { style, .. } => {
+                assert_eq!(style.border_color, config.theme.danger)
+            }
+            other => panic!("expected RoundedRect, got {other:?}"),
+        }
     }
 }
