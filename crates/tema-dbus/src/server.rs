@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, fmt, os::fd::OwnedFd};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    os::fd::OwnedFd,
+};
 
 use tema_runner::{Dispatcher, RunnerState};
 
@@ -11,6 +15,42 @@ use crate::{
 pub const PEER_INTERFACE: &str = "org.freedesktop.DBus.Peer";
 pub const INTROSPECTABLE_INTERFACE: &str = "org.freedesktop.DBus.Introspectable";
 pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
+
+const INTROSPECT_DOCTYPE: &str = "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n";
+
+const STANDARD_INTERFACES_XML: &str = "\
+  <interface name=\"org.freedesktop.DBus.Peer\">\n\
+    <method name=\"Ping\"/>\n\
+    <method name=\"GetMachineId\">\n\
+      <arg type=\"s\" name=\"machine_uuid\" direction=\"out\"/>\n\
+    </method>\n\
+  </interface>\n\
+  <interface name=\"org.freedesktop.DBus.Introspectable\">\n\
+    <method name=\"Introspect\">\n\
+      <arg type=\"s\" name=\"xml_data\" direction=\"out\"/>\n\
+    </method>\n\
+  </interface>\n\
+  <interface name=\"org.freedesktop.DBus.Properties\">\n\
+    <method name=\"Get\">\n\
+      <arg type=\"s\" name=\"interface_name\" direction=\"in\"/>\n\
+      <arg type=\"s\" name=\"property_name\" direction=\"in\"/>\n\
+      <arg type=\"v\" name=\"value\" direction=\"out\"/>\n\
+    </method>\n\
+    <method name=\"Set\">\n\
+      <arg type=\"s\" name=\"interface_name\" direction=\"in\"/>\n\
+      <arg type=\"s\" name=\"property_name\" direction=\"in\"/>\n\
+      <arg type=\"v\" name=\"value\" direction=\"in\"/>\n\
+    </method>\n\
+    <method name=\"GetAll\">\n\
+      <arg type=\"s\" name=\"interface_name\" direction=\"in\"/>\n\
+      <arg type=\"a{sv}\" name=\"properties\" direction=\"out\"/>\n\
+    </method>\n\
+    <signal name=\"PropertiesChanged\">\n\
+      <arg type=\"s\" name=\"interface_name\"/>\n\
+      <arg type=\"a{sv}\" name=\"changed_properties\"/>\n\
+      <arg type=\"as\" name=\"invalidated_properties\"/>\n\
+    </signal>\n\
+  </interface>\n";
 
 pub const ERR_UNKNOWN_OBJECT: &str = "org.freedesktop.DBus.Error.UnknownObject";
 pub const ERR_UNKNOWN_INTERFACE: &str = "org.freedesktop.DBus.Error.UnknownInterface";
@@ -72,6 +112,26 @@ impl<S: RunnerState> SignalEmitter<S> {
         let mut msg = Message::signal(path, interface, member);
         msg.body = body;
         dispatcher.dispatch_to(self.conn_id, DbusAction::Send { msg, fds });
+    }
+
+    /// Emits an `org.freedesktop.DBus.Properties.PropertiesChanged` signal.
+    pub fn properties_changed(
+        &self,
+        dispatcher: &mut Dispatcher<S>,
+        path: impl Into<String>,
+        interface: impl Into<String>,
+        changed: BTreeMap<String, Value>,
+        invalidated: Vec<String>,
+    ) {
+        let changed_dict = Value::dict_sv(changed.into_iter().collect());
+        let invalidated_arr = Value::string_array(invalidated);
+        self.emit(
+            dispatcher,
+            path,
+            PROPERTIES_INTERFACE,
+            "PropertiesChanged",
+            vec![Value::String(interface.into()), changed_dict, invalidated_arr],
+        );
     }
 }
 
@@ -302,6 +362,189 @@ impl<S: RunnerState> ObjectServer<S> {
             .contains_key(&(path.to_owned(), interface.to_owned()))
     }
 
+    fn path_exists_or_is_ancestor(&self, path: &str) -> bool {
+        if self.has_path(path) {
+            return true;
+        }
+        if !path.starts_with('/') {
+            return false;
+        }
+        if path == "/" {
+            return self.handlers.keys().any(|(p, _)| p.starts_with('/'));
+        }
+        let prefix = format!("{path}/");
+        self.handlers.keys().any(|(p, _)| p.starts_with(&prefix))
+    }
+
+    fn child_nodes(&self, path: &str) -> BTreeSet<&str> {
+        let mut children = BTreeSet::new();
+        let prefix_owned = (path != "/").then(|| format!("{path}/"));
+        let prefix = prefix_owned.as_deref().unwrap_or("/");
+        for (exported_path, _) in self.handlers.keys() {
+            let Some(rest) = exported_path.strip_prefix(prefix) else {
+                continue;
+            };
+            if let Some(child) = rest.split('/').next() {
+                if !child.is_empty() {
+                    children.insert(child);
+                }
+            }
+        }
+        children
+    }
+
+    fn build_introspection_xml(&self, path: &str) -> String {
+        let mut xml = String::from(INTROSPECT_DOCTYPE);
+        xml.push_str("<node>\n");
+        if self.has_path(path) {
+            xml.push_str(STANDARD_INTERFACES_XML);
+            for ((p, iface), handler) in &self.handlers {
+                if p != path {
+                    continue;
+                }
+                if let Some(body) = handler.introspection_xml() {
+                    xml.push_str(&format!(
+                        "  <interface name=\"{iface}\">\n{body}\n  </interface>\n"
+                    ));
+                } else {
+                    xml.push_str(&format!("  <interface name=\"{iface}\"/>\n"));
+                }
+            }
+        }
+        for child in self.child_nodes(path) {
+            xml.push_str(&format!("  <node name=\"{child}\"/>\n"));
+        }
+        xml.push_str("</node>\n");
+        xml
+    }
+
+    fn dispatch_peer(&self, path: &str, member: &str) -> CallOutcome {
+        if !self.path_exists_or_is_ancestor(path) {
+            return CallOutcome::Error {
+                name: ERR_UNKNOWN_OBJECT.to_owned(),
+                message: format!("unknown object {path}"),
+            };
+        }
+        match member {
+            "Ping" => CallOutcome::Reply(Vec::new()),
+            "GetMachineId" => match read_machine_id() {
+                Ok(id) => CallOutcome::Reply(vec![Value::String(id)]),
+                Err(message) => CallOutcome::Error { name: ERR_FAILED.to_owned(), message },
+            },
+            _ => CallOutcome::UnknownMethod,
+        }
+    }
+
+    fn dispatch_introspectable(&self, path: &str, member: &str) -> CallOutcome {
+        if !self.path_exists_or_is_ancestor(path) {
+            return CallOutcome::Error {
+                name: ERR_UNKNOWN_OBJECT.to_owned(),
+                message: format!("unknown object {path}"),
+            };
+        }
+        match member {
+            "Introspect" => {
+                CallOutcome::Reply(vec![Value::String(self.build_introspection_xml(path))])
+            }
+            _ => CallOutcome::UnknownMethod,
+        }
+    }
+
+    fn dispatch_properties(
+        &mut self,
+        state: &mut S,
+        path: &str,
+        member: &str,
+        body: Vec<Value>,
+    ) -> CallOutcome {
+        if !self.has_path(path) {
+            return CallOutcome::Error {
+                name: ERR_UNKNOWN_OBJECT.to_owned(),
+                message: format!("unknown object {path}"),
+            };
+        }
+        let mut args = body.into_iter();
+        match member {
+            "Get" => match (args.next(), args.next(), args.next()) {
+                (Some(Value::String(iface)), Some(Value::String(prop)), None) => {
+                    let Some(handler) = self.handlers.get(&(path.to_owned(), iface.clone())) else {
+                        return CallOutcome::Error {
+                            name: ERR_UNKNOWN_INTERFACE.to_owned(),
+                            message: format!("unknown interface {iface}"),
+                        };
+                    };
+                    match handler.get_property(state, &prop) {
+                        Ok(val) => CallOutcome::Reply(vec![Value::Variant(Box::new(val))]),
+                        Err(err) => property_error_outcome(&prop, err),
+                    }
+                }
+                _ => CallOutcome::Error {
+                    name: ERR_INVALID_ARGS.to_owned(),
+                    message: "Properties.Get expects (string interface_name, string property_name)"
+                        .to_owned(),
+                },
+            },
+            "Set" => match (args.next(), args.next(), args.next(), args.next()) {
+                (
+                    Some(Value::String(iface)),
+                    Some(Value::String(prop)),
+                    Some(Value::Variant(inner)),
+                    None,
+                ) => {
+                    let Some(handler) = self.handlers.get_mut(&(path.to_owned(), iface.clone()))
+                    else {
+                        return CallOutcome::Error {
+                            name: ERR_UNKNOWN_INTERFACE.to_owned(),
+                            message: format!("unknown interface {iface}"),
+                        };
+                    };
+                    match handler.set_property(state, &prop, *inner) {
+                        Ok(()) => CallOutcome::Reply(Vec::new()),
+                        Err(err) => property_error_outcome(&prop, err),
+                    }
+                }
+                _ => CallOutcome::Error {
+                    name: ERR_INVALID_ARGS.to_owned(),
+                    message: "Properties.Set expects (string interface_name, string property_name, variant value)"
+                        .to_owned(),
+                },
+            },
+            "GetAll" => match (args.next(), args.next()) {
+                (Some(Value::String(iface)), None) => {
+                    let props = if iface.is_empty() {
+                        let mut merged = BTreeMap::new();
+                        for ((p, _), handler) in &self.handlers {
+                            if p == path {
+                                merged.extend(handler.get_all_properties(state));
+                            }
+                        }
+                        merged
+                    } else if matches!(
+                        iface.as_str(),
+                        PEER_INTERFACE | INTROSPECTABLE_INTERFACE | PROPERTIES_INTERFACE
+                    ) {
+                        BTreeMap::new()
+                    } else {
+                        let Some(handler) = self.handlers.get(&(path.to_owned(), iface.clone()))
+                        else {
+                            return CallOutcome::Error {
+                                name: ERR_UNKNOWN_INTERFACE.to_owned(),
+                                message: format!("unknown interface {iface}"),
+                            };
+                        };
+                        handler.get_all_properties(state)
+                    };
+                    CallOutcome::Reply(vec![Value::dict_sv(props.into_iter().collect())])
+                }
+                _ => CallOutcome::Error {
+                    name: ERR_INVALID_ARGS.to_owned(),
+                    message: "Properties.GetAll expects (string interface_name)".to_owned(),
+                },
+            },
+            _ => CallOutcome::UnknownMethod,
+        }
+    }
+
     /// Dispatches an inbound `METHOD_CALL` and sends the resulting reply via `dispatcher`.
     pub fn dispatch_method_call(
         &mut self,
@@ -325,6 +568,32 @@ impl<S: RunnerState> ObjectServer<S> {
 
         match msg.interface {
             Some(iface) => {
+                match iface.as_str() {
+                    PEER_INTERFACE | INTROSPECTABLE_INTERFACE | PROPERTIES_INTERFACE => {
+                        let outcome = match iface.as_str() {
+                            PEER_INTERFACE => self.dispatch_peer(&path, &member),
+                            INTROSPECTABLE_INTERFACE => {
+                                self.dispatch_introspectable(&path, &member)
+                            }
+                            PROPERTIES_INTERFACE => {
+                                self.dispatch_properties(state, &path, &member, msg.body)
+                            }
+                            _ => unreachable!(),
+                        };
+                        send_reply(
+                            self.conn_id,
+                            serial,
+                            sender,
+                            no_reply_expected,
+                            dispatcher,
+                            &member,
+                            outcome,
+                        );
+                        return;
+                    }
+                    _ => {}
+                }
+
                 let key = (path, iface);
                 if let Some((reply_taken, outcome)) = self.invoke_handler(
                     key.clone(),
@@ -368,13 +637,7 @@ impl<S: RunnerState> ObjectServer<S> {
                 }
             }
             None => {
-                let keys: Vec<(String, String)> = self
-                    .handlers
-                    .keys()
-                    .filter(|(p, _)| p == &path)
-                    .cloned()
-                    .collect();
-                if keys.is_empty() {
+                if !self.path_exists_or_is_ancestor(&path) {
                     self.reply_handle(serial, sender, no_reply_expected).error(
                         dispatcher,
                         ERR_UNKNOWN_OBJECT,
@@ -382,6 +645,13 @@ impl<S: RunnerState> ObjectServer<S> {
                     );
                     return;
                 }
+
+                let keys: Vec<(String, String)> = self
+                    .handlers
+                    .keys()
+                    .filter(|(p, _)| p == &path)
+                    .cloned()
+                    .collect();
 
                 let mut fds_opt = (keys.len() == 1).then_some(received.fds);
                 for key in keys {
@@ -415,10 +685,25 @@ impl<S: RunnerState> ObjectServer<S> {
                     }
                 }
 
-                self.reply_handle(serial, sender, no_reply_expected).error(
+                let outcome = match self.dispatch_peer(&path, &member) {
+                    CallOutcome::UnknownMethod => {
+                        match self.dispatch_introspectable(&path, &member) {
+                            CallOutcome::UnknownMethod if self.has_path(&path) => {
+                                self.dispatch_properties(state, &path, &member, msg.body)
+                            }
+                            other => other,
+                        }
+                    }
+                    other => other,
+                };
+                send_reply(
+                    self.conn_id,
+                    serial,
+                    sender,
+                    no_reply_expected,
                     dispatcher,
-                    ERR_UNKNOWN_METHOD,
-                    format!("unknown method {member}"),
+                    &member,
+                    outcome,
                 );
             }
         }
@@ -473,6 +758,35 @@ impl<S: RunnerState> ObjectServer<S> {
             self.handlers.insert(key, handler);
         }
         Some((reply_taken, outcome))
+    }
+}
+
+fn read_machine_id() -> Result<String, String> {
+    for candidate in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+        if let Ok(contents) = std::fs::read_to_string(candidate) {
+            let trimmed = contents.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_owned());
+            }
+        }
+    }
+    Err("failed to read machine-id from /etc/machine-id or /var/lib/dbus/machine-id".to_owned())
+}
+
+fn property_error_outcome(prop: &str, err: PropertyError) -> CallOutcome {
+    match err {
+        PropertyError::UnknownProperty => CallOutcome::Error {
+            name: ERR_UNKNOWN_PROPERTY.to_owned(),
+            message: format!("unknown property {prop}"),
+        },
+        PropertyError::ReadOnly => CallOutcome::Error {
+            name: ERR_PROPERTY_READ_ONLY.to_owned(),
+            message: format!("property {prop} is read-only"),
+        },
+        PropertyError::InvalidArgs(message) => {
+            CallOutcome::Error { name: ERR_INVALID_ARGS.to_owned(), message }
+        }
+        PropertyError::Custom { name, message } => CallOutcome::Error { name, message },
     }
 }
 
@@ -913,5 +1227,662 @@ mod tests {
         assert_eq!(sent[1].0.member.as_deref(), Some("PipeReady"));
         assert_eq!(sent[1].0.body, vec![Value::UnixFd(0)]);
         assert_eq!(sent[1].1.len(), 1);
+    }
+
+    struct IntrospectableHandler {
+        xml: Option<&'static str>,
+    }
+
+    impl InterfaceHandler<TestState> for IntrospectableHandler {
+        fn call(
+            &mut self,
+            _state: &mut TestState,
+            _ctx: &mut CallContext<'_, TestState>,
+            _member: &str,
+            _args: Vec<Value>,
+            _fds: Vec<OwnedFd>,
+        ) -> CallOutcome {
+            CallOutcome::UnknownMethod
+        }
+
+        fn introspection_xml(&self) -> Option<&str> {
+            self.xml
+        }
+    }
+
+    struct PropertiesHandler {
+        title: String,
+        version: u32,
+    }
+
+    impl InterfaceHandler<TestState> for PropertiesHandler {
+        fn call(
+            &mut self,
+            _state: &mut TestState,
+            _ctx: &mut CallContext<'_, TestState>,
+            _member: &str,
+            _args: Vec<Value>,
+            _fds: Vec<OwnedFd>,
+        ) -> CallOutcome {
+            CallOutcome::UnknownMethod
+        }
+
+        fn get_property(&self, _state: &TestState, name: &str) -> Result<Value, PropertyError> {
+            match name {
+                "Title" => Ok(Value::String(self.title.clone())),
+                "Version" => Ok(Value::Uint32(self.version)),
+                "CustomFail" => Err(PropertyError::Custom {
+                    name: "org.example.Error.Unavailable".to_owned(),
+                    message: "not ready".to_owned(),
+                }),
+                _ => Err(PropertyError::UnknownProperty),
+            }
+        }
+
+        fn set_property(
+            &mut self,
+            _state: &mut TestState,
+            name: &str,
+            value: Value,
+        ) -> Result<(), PropertyError> {
+            match name {
+                "Title" => match value {
+                    Value::String(s) => {
+                        self.title = s;
+                        Ok(())
+                    }
+                    _ => Err(PropertyError::InvalidArgs("Title expects string".to_owned())),
+                },
+                "Version" => Err(PropertyError::ReadOnly),
+                _ => Err(PropertyError::UnknownProperty),
+            }
+        }
+
+        fn get_all_properties(&self, _state: &TestState) -> BTreeMap<String, Value> {
+            BTreeMap::from([
+                ("Title".to_owned(), Value::String(self.title.clone())),
+                ("Version".to_owned(), Value::Uint32(self.version)),
+            ])
+        }
+    }
+
+    struct ExtraPropsHandler {
+        enabled: bool,
+    }
+
+    impl InterfaceHandler<TestState> for ExtraPropsHandler {
+        fn call(
+            &mut self,
+            _state: &mut TestState,
+            _ctx: &mut CallContext<'_, TestState>,
+            _member: &str,
+            _args: Vec<Value>,
+            _fds: Vec<OwnedFd>,
+        ) -> CallOutcome {
+            CallOutcome::UnknownMethod
+        }
+
+        fn get_property(&self, _state: &TestState, name: &str) -> Result<Value, PropertyError> {
+            match name {
+                "Enabled" => Ok(Value::Boolean(self.enabled)),
+                _ => Err(PropertyError::UnknownProperty),
+            }
+        }
+
+        fn get_all_properties(&self, _state: &TestState) -> BTreeMap<String, Value> {
+            BTreeMap::from([("Enabled".to_owned(), Value::Boolean(self.enabled))])
+        }
+    }
+
+    #[test]
+    fn peer_ping_and_get_machine_id_work_on_exported_path() {
+        let conn_id = DbusConnectionId::<TestState>::new(10);
+        let mut server = ObjectServer::new(conn_id);
+        server.at("/org/example/Obj", "org.example.Echo", EchoHandler { fail_with: None });
+
+        let mut state = TestState::default();
+        let mut dispatcher = Dispatcher::<TestState>::default();
+
+        // Ping on exported path, ancestor paths, interface-less Ping, unknown path, and GetMachineId.
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                1,
+                Some(":1.5"),
+                "/org/example/Obj",
+                Some(PEER_INTERFACE),
+                "Ping",
+                0,
+                Vec::new(),
+            ),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_call(2, Some(":1.5"), "/org", Some(PEER_INTERFACE), "Ping", 0, Vec::new()),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_call(3, Some(":1.5"), "/", None, "Ping", 0, Vec::new()),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                4,
+                Some(":1.5"),
+                "/org/other",
+                Some(PEER_INTERFACE),
+                "Ping",
+                0,
+                Vec::new(),
+            ),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                5,
+                Some(":1.5"),
+                "/org/example/Obj",
+                Some(PEER_INTERFACE),
+                "GetMachineId",
+                0,
+                Vec::new(),
+            ),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                6,
+                Some(":1.5"),
+                "/org/example/Obj",
+                Some(PEER_INTERFACE),
+                "Bogus",
+                0,
+                Vec::new(),
+            ),
+            &mut dispatcher,
+        );
+
+        let sent = take_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 6);
+
+        assert_eq!(sent[0].0.kind, MessageType::MethodReturn);
+        assert_eq!(sent[0].0.reply_serial, Some(1));
+        assert!(sent[0].0.body.is_empty());
+
+        assert_eq!(sent[1].0.kind, MessageType::MethodReturn);
+        assert_eq!(sent[1].0.reply_serial, Some(2));
+        assert!(sent[1].0.body.is_empty());
+
+        assert_eq!(sent[2].0.kind, MessageType::MethodReturn);
+        assert_eq!(sent[2].0.reply_serial, Some(3));
+        assert!(sent[2].0.body.is_empty());
+
+        assert_eq!(sent[3].0.kind, MessageType::Error);
+        assert_eq!(sent[3].0.reply_serial, Some(4));
+        assert_eq!(sent[3].0.error_name.as_deref(), Some(ERR_UNKNOWN_OBJECT));
+
+        match read_machine_id() {
+            Ok(expected_id) => {
+                assert_eq!(sent[4].0.kind, MessageType::MethodReturn);
+                assert_eq!(sent[4].0.reply_serial, Some(5));
+                assert_eq!(sent[4].0.body, vec![Value::String(expected_id)]);
+            }
+            Err(_) => {
+                assert_eq!(sent[4].0.kind, MessageType::Error);
+                assert_eq!(sent[4].0.reply_serial, Some(5));
+                assert_eq!(sent[4].0.error_name.as_deref(), Some(ERR_FAILED));
+            }
+        }
+
+        assert_eq!(sent[5].0.kind, MessageType::Error);
+        assert_eq!(sent[5].0.reply_serial, Some(6));
+        assert_eq!(sent[5].0.error_name.as_deref(), Some(ERR_UNKNOWN_METHOD));
+    }
+
+    #[test]
+    fn introspect_lists_interfaces_custom_xml_and_ancestor_child_nodes() {
+        let conn_id = DbusConnectionId::<TestState>::new(11);
+        let mut server = ObjectServer::new(conn_id);
+        server.at(
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Screenshot",
+            IntrospectableHandler { xml: Some("    <method name=\"Screenshot\"/>") },
+        );
+        server.at(
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Empty",
+            IntrospectableHandler { xml: None },
+        );
+        server.at(
+            "/org/freedesktop/portal/desktop/child",
+            "org.example.Child",
+            IntrospectableHandler { xml: None },
+        );
+        server.at("/org/other/Thing", "org.example.Thing", IntrospectableHandler { xml: None });
+
+        let mut state = TestState::default();
+        let mut dispatcher = Dispatcher::<TestState>::default();
+
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                1,
+                Some(":1.6"),
+                "/",
+                Some(INTROSPECTABLE_INTERFACE),
+                "Introspect",
+                0,
+                Vec::new(),
+            ),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                2,
+                Some(":1.6"),
+                "/org",
+                Some(INTROSPECTABLE_INTERFACE),
+                "Introspect",
+                0,
+                Vec::new(),
+            ),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                3,
+                Some(":1.6"),
+                "/org/freedesktop/portal/desktop",
+                None,
+                "Introspect",
+                0,
+                Vec::new(),
+            ),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                4,
+                Some(":1.6"),
+                "/missing",
+                Some(INTROSPECTABLE_INTERFACE),
+                "Introspect",
+                0,
+                Vec::new(),
+            ),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                5,
+                Some(":1.6"),
+                "/",
+                Some(INTROSPECTABLE_INTERFACE),
+                "Bogus",
+                0,
+                Vec::new(),
+            ),
+            &mut dispatcher,
+        );
+
+        let sent = take_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 5);
+
+        let Value::String(root_xml) = &sent[0].0.body[0] else {
+            panic!("expected XML string for /");
+        };
+        assert!(root_xml.starts_with(INTROSPECT_DOCTYPE));
+        assert!(root_xml.contains("<node name=\"org\"/>"));
+        assert!(!root_xml.contains("org.freedesktop.DBus.Properties"));
+        assert!(!root_xml.contains("<node name=\"freedesktop\"/>"));
+
+        let Value::String(org_xml) = &sent[1].0.body[0] else {
+            panic!("expected XML string for /org");
+        };
+        assert!(org_xml.contains("<node name=\"freedesktop\"/>"));
+        assert!(org_xml.contains("<node name=\"other\"/>"));
+        assert!(!org_xml.contains("org.freedesktop.DBus.Properties"));
+
+        let Value::String(desktop_xml) = &sent[2].0.body[0] else {
+            panic!("expected XML string for desktop");
+        };
+        assert!(desktop_xml.contains("<interface name=\"org.freedesktop.DBus.Peer\">"));
+        assert!(desktop_xml.contains("<interface name=\"org.freedesktop.DBus.Introspectable\">"));
+        assert!(desktop_xml.contains("<interface name=\"org.freedesktop.DBus.Properties\">"));
+        assert!(desktop_xml.contains("PropertiesChanged"));
+        assert!(desktop_xml.contains(
+            "<interface name=\"org.freedesktop.portal.Screenshot\">\n    <method name=\"Screenshot\"/>\n  </interface>"
+        ));
+        assert!(desktop_xml.contains("<interface name=\"org.freedesktop.portal.Empty\"/>"));
+        assert!(desktop_xml.contains("<node name=\"child\"/>"));
+
+        assert_eq!(sent[3].0.kind, MessageType::Error);
+        assert_eq!(sent[3].0.error_name.as_deref(), Some(ERR_UNKNOWN_OBJECT));
+
+        assert_eq!(sent[4].0.kind, MessageType::Error);
+        assert_eq!(sent[4].0.error_name.as_deref(), Some(ERR_UNKNOWN_METHOD));
+    }
+
+    #[test]
+    fn properties_get_set_get_all_and_error_mapping() {
+        let conn_id = DbusConnectionId::<TestState>::new(12);
+        let mut server = ObjectServer::new(conn_id);
+        server.at(
+            "/org/example/Doc",
+            "org.example.Doc",
+            PropertiesHandler { title: "Initial".to_owned(), version: 3 },
+        );
+        server.at("/org/example/Doc", "org.example.Extra", ExtraPropsHandler { enabled: true });
+
+        let mut state = TestState::default();
+        let mut dispatcher = Dispatcher::<TestState>::default();
+
+        // 1: Get valid property.
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                1,
+                Some(":1.8"),
+                "/org/example/Doc",
+                Some(PROPERTIES_INTERFACE),
+                "Get",
+                0,
+                vec![Value::String("org.example.Doc".into()), Value::String("Title".into())],
+            ),
+            &mut dispatcher,
+        );
+        // 2: Set valid property.
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                2,
+                Some(":1.8"),
+                "/org/example/Doc",
+                Some(PROPERTIES_INTERFACE),
+                "Set",
+                0,
+                vec![
+                    Value::String("org.example.Doc".into()),
+                    Value::String("Title".into()),
+                    Value::Variant(Box::new(Value::String("Updated".into()))),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        // 3: GetAll for specific interface sees updated property.
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                3,
+                Some(":1.8"),
+                "/org/example/Doc",
+                Some(PROPERTIES_INTERFACE),
+                "GetAll",
+                0,
+                vec![Value::String("org.example.Doc".into())],
+            ),
+            &mut dispatcher,
+        );
+        // 4: GetAll with empty interface merges across all interfaces at path.
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                4,
+                Some(":1.8"),
+                "/org/example/Doc",
+                Some(PROPERTIES_INTERFACE),
+                "GetAll",
+                0,
+                vec![Value::String(String::new())],
+            ),
+            &mut dispatcher,
+        );
+        // 5: GetAll for standard built-in interface returns empty dict.
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                5,
+                Some(":1.8"),
+                "/org/example/Doc",
+                Some(PROPERTIES_INTERFACE),
+                "GetAll",
+                0,
+                vec![Value::String(PROPERTIES_INTERFACE.into())],
+            ),
+            &mut dispatcher,
+        );
+        // 6: Unknown property.
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                6,
+                Some(":1.8"),
+                "/org/example/Doc",
+                Some(PROPERTIES_INTERFACE),
+                "Get",
+                0,
+                vec![Value::String("org.example.Doc".into()), Value::String("Missing".into())],
+            ),
+            &mut dispatcher,
+        );
+        // 7: Read-only property on Set.
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                7,
+                Some(":1.8"),
+                "/org/example/Doc",
+                Some(PROPERTIES_INTERFACE),
+                "Set",
+                0,
+                vec![
+                    Value::String("org.example.Doc".into()),
+                    Value::String("Version".into()),
+                    Value::Variant(Box::new(Value::Uint32(4))),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        // 8: Handler InvalidArgs on Set (wrong variant type for Title).
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                8,
+                Some(":1.8"),
+                "/org/example/Doc",
+                Some(PROPERTIES_INTERFACE),
+                "Set",
+                0,
+                vec![
+                    Value::String("org.example.Doc".into()),
+                    Value::String("Title".into()),
+                    Value::Variant(Box::new(Value::Uint32(99))),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        // 9: Custom error on Get.
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                9,
+                Some(":1.8"),
+                "/org/example/Doc",
+                Some(PROPERTIES_INTERFACE),
+                "Get",
+                0,
+                vec![Value::String("org.example.Doc".into()), Value::String("CustomFail".into())],
+            ),
+            &mut dispatcher,
+        );
+        // 10: Unknown interface.
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                10,
+                Some(":1.8"),
+                "/org/example/Doc",
+                Some(PROPERTIES_INTERFACE),
+                "Get",
+                0,
+                vec![Value::String("org.example.Nope".into()), Value::String("Title".into())],
+            ),
+            &mut dispatcher,
+        );
+        // 11: Malformed Get args.
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                11,
+                Some(":1.8"),
+                "/org/example/Doc",
+                Some(PROPERTIES_INTERFACE),
+                "Get",
+                0,
+                vec![Value::String("org.example.Doc".into())],
+            ),
+            &mut dispatcher,
+        );
+        // 12: Properties on ancestor-only path returns UnknownObject.
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                12,
+                Some(":1.8"),
+                "/org",
+                Some(PROPERTIES_INTERFACE),
+                "GetAll",
+                0,
+                vec![Value::String(String::new())],
+            ),
+            &mut dispatcher,
+        );
+        // 13: Interface-less GetAll on ancestor-only path falls through to UnknownMethod.
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                13,
+                Some(":1.8"),
+                "/org",
+                None,
+                "GetAll",
+                0,
+                vec![Value::String(String::new())],
+            ),
+            &mut dispatcher,
+        );
+
+        let sent = take_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 13);
+
+        assert_eq!(sent[0].0.kind, MessageType::MethodReturn);
+        assert_eq!(sent[0].0.body, vec![Value::Variant(Box::new(Value::String("Initial".into())))]);
+
+        assert_eq!(sent[1].0.kind, MessageType::MethodReturn);
+        assert!(sent[1].0.body.is_empty());
+
+        assert_eq!(sent[2].0.kind, MessageType::MethodReturn);
+        assert_eq!(
+            sent[2].0.body,
+            vec![Value::dict_sv(vec![
+                ("Title".to_owned(), Value::String("Updated".into())),
+                ("Version".to_owned(), Value::Uint32(3)),
+            ])]
+        );
+
+        assert_eq!(sent[3].0.kind, MessageType::MethodReturn);
+        assert_eq!(
+            sent[3].0.body,
+            vec![Value::dict_sv(vec![
+                ("Enabled".to_owned(), Value::Boolean(true)),
+                ("Title".to_owned(), Value::String("Updated".into())),
+                ("Version".to_owned(), Value::Uint32(3)),
+            ])]
+        );
+
+        assert_eq!(sent[4].0.kind, MessageType::MethodReturn);
+        assert_eq!(sent[4].0.body, vec![Value::dict_sv(Vec::new())]);
+
+        assert_eq!(sent[5].0.kind, MessageType::Error);
+        assert_eq!(sent[5].0.error_name.as_deref(), Some(ERR_UNKNOWN_PROPERTY));
+
+        assert_eq!(sent[6].0.kind, MessageType::Error);
+        assert_eq!(sent[6].0.error_name.as_deref(), Some(ERR_PROPERTY_READ_ONLY));
+
+        assert_eq!(sent[7].0.kind, MessageType::Error);
+        assert_eq!(sent[7].0.error_name.as_deref(), Some(ERR_INVALID_ARGS));
+
+        assert_eq!(sent[8].0.kind, MessageType::Error);
+        assert_eq!(sent[8].0.error_name.as_deref(), Some("org.example.Error.Unavailable"));
+        assert_eq!(sent[8].0.body, vec![Value::String("not ready".into())]);
+
+        assert_eq!(sent[9].0.kind, MessageType::Error);
+        assert_eq!(sent[9].0.error_name.as_deref(), Some(ERR_UNKNOWN_INTERFACE));
+
+        assert_eq!(sent[10].0.kind, MessageType::Error);
+        assert_eq!(sent[10].0.error_name.as_deref(), Some(ERR_INVALID_ARGS));
+
+        assert_eq!(sent[11].0.kind, MessageType::Error);
+        assert_eq!(sent[11].0.error_name.as_deref(), Some(ERR_UNKNOWN_OBJECT));
+
+        assert_eq!(sent[12].0.kind, MessageType::Error);
+        assert_eq!(sent[12].0.error_name.as_deref(), Some(ERR_UNKNOWN_METHOD));
+    }
+
+    #[test]
+    fn properties_changed_signal_encodes_as_expected_wire_format() {
+        let conn_id = DbusConnectionId::<TestState>::new(13);
+        let server = ObjectServer::new(conn_id);
+        let emitter = server.signal_emitter();
+        let mut dispatcher = Dispatcher::<TestState>::default();
+
+        let changed = BTreeMap::from([
+            ("Count".to_owned(), Value::Uint32(42)),
+            ("Title".to_owned(), Value::String("Updated".into())),
+        ]);
+        let invalidated = vec!["Cache".to_owned()];
+
+        emitter.properties_changed(
+            &mut dispatcher,
+            "/org/example/Doc",
+            "org.example.Doc",
+            changed,
+            invalidated,
+        );
+
+        let sent = take_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 1);
+        let (msg, fds) = &sent[0];
+        assert!(fds.is_empty());
+        assert_eq!(msg.kind, MessageType::Signal);
+        assert_eq!(msg.path.as_deref(), Some("/org/example/Doc"));
+        assert_eq!(msg.interface.as_deref(), Some(PROPERTIES_INTERFACE));
+        assert_eq!(msg.member.as_deref(), Some("PropertiesChanged"));
+
+        let wire_bytes = msg
+            .encode()
+            .expect("PropertiesChanged signal encodes cleanly");
+        let (decoded, consumed) = Message::decode(&wire_bytes).expect("PropertiesChanged decodes");
+        assert_eq!(consumed, wire_bytes.len());
+        assert_eq!(
+            decoded.body,
+            vec![
+                Value::String("org.example.Doc".into()),
+                Value::dict_sv(vec![
+                    ("Count".to_owned(), Value::Uint32(42)),
+                    ("Title".to_owned(), Value::String("Updated".into())),
+                ]),
+                Value::string_array(vec!["Cache".to_owned()]),
+            ]
+        );
     }
 }
