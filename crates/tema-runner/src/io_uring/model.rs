@@ -1,0 +1,1316 @@
+use std::{
+    collections::VecDeque,
+    io::ErrorKind::UnexpectedEof,
+    marker::PhantomData,
+    ops::Range,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    rc::Rc,
+};
+
+use {libc::cmsghdr, log::error};
+
+use crate::{
+    io_uring::ring::{Operation, PollCompleted, SendmsgData},
+    runner::{Dispatcher, Model, ModelAction, Redispatcher, RunnerState},
+};
+
+use super::ring::{
+    AcceptCompleted, Completed, IoUring, PendingOps, ReadOrWrite, ReadWriteCompleted,
+    RecvmsgCompleted, RecvmsgData, RingId, SendmsgCompleted, Submit,
+};
+pub use super::types::empty_msghdr;
+
+pub enum IoUringAction {
+    Completion,
+    WaitForCompletion,
+    Read {
+        id: Option<RingId>,
+        fd: RawFd,
+        offset: usize,
+        length: usize,
+        dispatch_to: Redispatcher<std::io::Result<ReadWriteCompleted>>,
+    },
+    ReadSome {
+        id: Option<RingId>,
+        fd: RawFd,
+        offset: usize,
+        length: usize,
+        dispatch_to: Redispatcher<std::io::Result<ReadWriteCompleted>>,
+    },
+    Recvmsg {
+        id: Option<RingId>,
+        fd: RawFd,
+        dispatch_to: Redispatcher<std::io::Result<RecvmsgCompleted>>,
+    },
+    Cancel {
+        target: RingId,
+    },
+    Poll {
+        id: Option<RingId>,
+        fd: RawFd,
+        dispatch_to: Redispatcher<std::io::Result<PollCompleted>>,
+    },
+    /// One-shot `POLLOUT` readiness notification (not multishot).
+    PollOut {
+        id: Option<RingId>,
+        fd: RawFd,
+        dispatch_to: Redispatcher<std::io::Result<PollCompleted>>,
+    },
+    PollRemove {
+        target: RingId,
+    },
+    Write {
+        id: Option<RingId>,
+        fd: RawFd,
+        offset: usize,
+        buffer: Box<[u8]>,
+        dispatch_to: Redispatcher<std::io::Result<ReadWriteCompleted>>,
+    },
+    Sendmsg {
+        fd: RawFd,
+        buffer: Box<[u8]>,
+        fds: Vec<Rc<OwnedFd>>,
+        dispatch_to: Redispatcher<std::io::Result<SendmsgCompleted>>,
+    },
+    Accept {
+        id: Option<RingId>,
+        fd: RawFd,
+        dispatch_to: Redispatcher<std::io::Result<AcceptCompleted>>,
+    },
+    /// Cancel outstanding operations and consume their completions.
+    /// Callbacks are not run, so a late completion cannot reach a removed model.
+    Drain,
+}
+
+impl std::fmt::Debug for IoUringAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Completion => write!(f, "Completion"),
+            Self::WaitForCompletion => write!(f, "WaitForCompletion"),
+            Self::Read { id, fd, offset, length, dispatch_to } => f
+                .debug_struct("Read")
+                .field("id", id)
+                .field("fd", fd)
+                .field("offset", offset)
+                .field("length", length)
+                .field("dispatch_to", dispatch_to)
+                .finish(),
+            Self::ReadSome { id, fd, offset, length, dispatch_to } => f
+                .debug_struct("ReadSome")
+                .field("id", id)
+                .field("fd", fd)
+                .field("offset", offset)
+                .field("length", length)
+                .field("dispatch_to", dispatch_to)
+                .finish(),
+            Self::Recvmsg { id, fd, dispatch_to } => f
+                .debug_struct("Recvmsg")
+                .field("id", id)
+                .field("fd", fd)
+                .field("dispatch_to", dispatch_to)
+                .finish(),
+            Self::Cancel { target } => f.debug_struct("Cancel").field("target", target).finish(),
+            Self::Poll { id, fd, dispatch_to } => f
+                .debug_struct("Poll")
+                .field("id", id)
+                .field("fd", fd)
+                .field("dispatch_to", dispatch_to)
+                .finish(),
+            Self::PollOut { id, fd, dispatch_to } => f
+                .debug_struct("PollOut")
+                .field("id", id)
+                .field("fd", fd)
+                .field("dispatch_to", dispatch_to)
+                .finish(),
+            Self::PollRemove { target } => f
+                .debug_struct("PollRemove")
+                .field("target", target)
+                .finish(),
+            Self::Write { id, fd, offset, buffer, dispatch_to } => f
+                .debug_struct("Write")
+                .field("id", id)
+                .field("fd", fd)
+                .field("offset", offset)
+                .field("buffer_len", &buffer.len())
+                .field("dispatch_to", dispatch_to)
+                .finish(),
+            Self::Sendmsg { fd, dispatch_to, buffer, fds } => f
+                .debug_struct("Sendmsg")
+                .field("fd", fd)
+                .field("buffer_len", &buffer.len())
+                .field("fds", fds)
+                .field("dispatch_to", dispatch_to)
+                .finish(),
+            Self::Accept { id, fd, dispatch_to } => f
+                .debug_struct("Accept")
+                .field("id", id)
+                .field("fd", fd)
+                .field("dispatch_to", dispatch_to)
+                .finish(),
+            Self::Drain => write!(f, "Drain"),
+        }
+    }
+}
+
+impl ModelAction for IoUringAction {}
+
+pub struct IoUringState<S: RunnerState> {
+    ring: IoUring,
+    /// Pushed to the sq
+    pending: PendingOps,
+    completed: VecDeque<Completed>,
+    /// Operations that needs to be pushed to the sqe
+    to_push: VecDeque<Operation>,
+    /// New submissions are refused and completions are not redispatched.
+    draining: bool,
+    drained: bool,
+    _state: PhantomData<fn() -> S>,
+}
+
+impl<S: RunnerState> IoUringState<S> {
+    pub fn try_new() -> std::io::Result<Self> {
+        Ok(IoUringState {
+            ring: IoUring::new(256)?,
+            pending: PendingOps::new(),
+            completed: VecDeque::with_capacity(128),
+            to_push: VecDeque::with_capacity(32),
+            draining: false,
+            drained: false,
+            _state: PhantomData,
+        })
+    }
+}
+
+impl<S: RunnerState> Default for IoUringState<S> {
+    fn default() -> Self {
+        Self::try_new().expect("failed to create io_uring")
+    }
+}
+
+impl<S: RunnerState> Model for IoUringState<S> {
+    type State = S;
+    type Action = IoUringAction;
+
+    fn process(
+        &mut self,
+        _state: &mut S,
+        action: IoUringAction,
+        dispatcher: &mut Dispatcher<S>,
+    ) -> std::result::Result<(), crate::runner::ModelFailure> {
+        // log::trace!("action={:?}", action);
+        if self.draining && !matches!(action, IoUringAction::Drain) {
+            return Ok(());
+        }
+        match action {
+            IoUringAction::Completion => {
+                while let Some(completed) = self.completed.pop_front() {
+                    self.process_completed(completed, dispatcher);
+                }
+            }
+            IoUringAction::WaitForCompletion => {
+                let mut completed = Some(self.ring.wait_pop().unwrap());
+                while let Some(c) = completed {
+                    self.completed.push_back(c);
+                    completed = self.ring.pop();
+                }
+                if !self.completed.is_empty() {
+                    dispatcher.dispatch(IoUringAction::Completion);
+                }
+            }
+            IoUringAction::Read { id, fd, offset, length, dispatch_to } => {
+                let id = id.unwrap_or_else(RingId::fresh);
+                let buffer = Self::make_buffer(length);
+                let kind = ReadOrWrite::Read;
+                let nbytes_processed = 0;
+                let neof = 0;
+                self.push_op(Operation::ReadWrite {
+                    id,
+                    fd,
+                    offset,
+                    buffer,
+                    dispatch_to,
+                    kind,
+                    nbytes_processed,
+                    neof,
+                });
+            }
+            IoUringAction::ReadSome { id, fd, offset, length, dispatch_to } => {
+                let id = id.unwrap_or_else(RingId::fresh);
+                let buffer = Self::make_buffer(length);
+                self.push_op(Operation::ReadSome { id, fd, offset, buffer, dispatch_to });
+            }
+            IoUringAction::Cancel { target } => {
+                if self.pending.contains(target)
+                    || self.to_push.iter().any(|op| op.id() == Some(target))
+                {
+                    self.pending.mark_ignored(target);
+                }
+                let id = self.next_id();
+                self.push_op(Operation::Cancel { id, target });
+            }
+            IoUringAction::Write { id, fd, offset, buffer, dispatch_to } => {
+                let id = id.unwrap_or_else(RingId::fresh);
+                let kind = ReadOrWrite::Write;
+                let nbytes_processed = 0;
+                let neof = 0;
+                self.push_op(Operation::ReadWrite {
+                    fd,
+                    offset,
+                    buffer,
+                    dispatch_to,
+                    id,
+                    kind,
+                    nbytes_processed,
+                    neof,
+                });
+            }
+            IoUringAction::Recvmsg { id, fd, dispatch_to } => {
+                let id = id.unwrap_or_else(RingId::fresh);
+                let buffer_read = vec![0; RECVMSG_BUFFER_LEN];
+                let buffer_aux = vec![0; 32 * 1024];
+                let mut data = Box::new(RecvmsgData {
+                    iovec: libc::iovec {
+                        iov_base: buffer_read.as_ptr() as *mut _,
+                        iov_len: buffer_read.len(),
+                    },
+                    msghdr: empty_msghdr(),
+                    buffer_aux,
+                    buffer_read,
+                });
+                data.msghdr.msg_iov = &data.iovec as *const _ as *mut _;
+                data.msghdr.msg_iovlen = 1;
+                data.msghdr.msg_control = data.buffer_aux.as_ptr() as *mut _;
+                data.msghdr.msg_controllen = data.buffer_aux.len();
+                self.push_op(Operation::Recvmsg { id, fd, data, dispatch_to });
+            }
+            IoUringAction::Sendmsg { fd, buffer, fds, dispatch_to } => {
+                let id = self.next_id();
+                // The kernel transfers a reference and leaves the sender's copy
+                // open, so the references travel with the message: dropping them
+                // once it is out closes a sole-owner fd — a clipboard pipe end
+                // received with a `receive` request must not stay open or the
+                // pasting client never sees EOF — and keeps a shared fd open,
+                // like the keymap, whose owner holds another reference.
+                let buffer_aux = write_fds(&fds);
+                let mut data = Box::new(SendmsgData {
+                    iovec: libc::iovec {
+                        iov_base: buffer.as_ptr() as *mut _,
+                        iov_len: buffer.len(),
+                    },
+                    msghdr: empty_msghdr(),
+                    buffer_aux,
+                    buffer,
+                    fds,
+                });
+                data.msghdr.msg_iov = &data.iovec as *const _ as *mut _;
+                data.msghdr.msg_iovlen = 1;
+                if !data.buffer_aux.is_empty() {
+                    data.msghdr.msg_control = data.buffer_aux.as_ptr() as *mut _;
+                    data.msghdr.msg_controllen = data.buffer_aux.len();
+                }
+                self.push_op(Operation::Sendmsg { id, fd, data, dispatch_to });
+            }
+            IoUringAction::Accept { id, fd, dispatch_to } => {
+                let id = id.unwrap_or_else(RingId::fresh);
+                self.push_op(Operation::Accept { id, fd, dispatch_to });
+            }
+            IoUringAction::Poll { id, fd, dispatch_to } => {
+                let id = id.unwrap_or_else(RingId::fresh);
+                self.push_op(Operation::Poll { id, fd, dispatch_to });
+            }
+            IoUringAction::PollOut { id, fd, dispatch_to } => {
+                let id = id.unwrap_or_else(RingId::fresh);
+                self.push_op(Operation::PollOut { id, fd, dispatch_to });
+            }
+            IoUringAction::PollRemove { target } => {
+                if self.pending.contains(target)
+                    || self.to_push.iter().any(|op| op.id() == Some(target))
+                {
+                    self.pending.mark_ignored(target);
+                }
+                let id = self.next_id();
+                self.push_op(Operation::PollRemove { id, target });
+            }
+            IoUringAction::Drain => self.drain(dispatcher),
+        }
+
+        Ok(())
+    }
+}
+
+/// The most bytes one `Recvmsg` completion carries.
+pub const RECVMSG_BUFFER_LEN: usize = 32 * 1024;
+
+impl<S: RunnerState> IoUringState<S> {
+    fn make_buffer(length: usize) -> Box<[u8]> {
+        Box::<[u8]>::from(vec![0; length])
+    }
+
+    fn next_id(&mut self) -> RingId {
+        RingId::fresh()
+    }
+
+    fn push_op(&mut self, op: Operation) {
+        self.to_push.push_back(op);
+        self.ring
+            .push_entries(|| self.to_push.pop_front(), &mut self.pending);
+    }
+
+    /// Stop accepting work, cancel what is already submitted, and consume every
+    /// completion. Callbacks are not run.
+    fn drain(&mut self, dispatcher: &mut Dispatcher<S>) {
+        if self.drained {
+            return;
+        }
+        self.draining = true;
+        for op in self.to_push.drain(..) {
+            if let Some(id) = op.id() {
+                id.release();
+            }
+        }
+        if let Err(error) = self.ring.submit(Submit::All) {
+            log::warn!("io_uring submit before cancel failed: {error}");
+        }
+        self.harvest(dispatcher);
+
+        for target in self.pending.cancellable_ids() {
+            self.pending.mark_ignored(target);
+            let id = RingId::fresh();
+            self.push_op(Operation::Cancel { id, target });
+        }
+        // Also cancel any in-flight kernel SQEs that raced with completion or re-arm.
+        self.push_op(Operation::CancelAll { id: RingId::fresh() });
+
+        const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+        let deadline = std::time::Instant::now() + DRAIN_TIMEOUT;
+        let mut spins = 0;
+        loop {
+            self.ring
+                .push_entries(|| self.to_push.pop_front(), &mut self.pending);
+            if let Err(error) = self.ring.submit(Submit::All) {
+                log::warn!("io_uring drain submit failed: {error}");
+                break;
+            }
+            self.harvest(dispatcher);
+            if self.pending.is_empty()
+                && self.to_push.is_empty()
+                && self.ring.sq_pending() == 0
+                && self.ring.cq_pending() == 0
+            {
+                break;
+            }
+            spins += 1;
+            if spins > 10_000 {
+                log::warn!(
+                    "io_uring drain stopped with {} operations still pending",
+                    self.pending.len()
+                );
+                break;
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                log::warn!(
+                    "io_uring drain timed out after {:?} with {} operations still pending",
+                    DRAIN_TIMEOUT,
+                    self.pending.len()
+                );
+                break;
+            };
+            match self.ring.wait_pop_timeout(remaining) {
+                Ok(Some(completed)) => {
+                    self.completed.push_back(completed);
+                    while let Some(extra) = self.ring.pop() {
+                        self.completed.push_back(extra);
+                    }
+                }
+                Ok(None) => {
+                    self.harvest(dispatcher);
+                    if !self.pending.is_empty() {
+                        log::warn!(
+                            "io_uring drain timed out after {:?} with {} operations still pending",
+                            DRAIN_TIMEOUT,
+                            self.pending.len()
+                        );
+                    }
+                    break;
+                }
+                Err(error) => {
+                    log::warn!("io_uring drain wait failed: {error}");
+                    break;
+                }
+            }
+        }
+        for op in self.to_push.drain(..) {
+            if let Some(id) = op.id() {
+                id.release();
+            }
+        }
+        self.pending.clear_and_release();
+        self.drained = true;
+    }
+
+    fn harvest(&mut self, dispatcher: &mut Dispatcher<S>) {
+        while let Some(completed) = self.ring.pop() {
+            self.completed.push_back(completed);
+        }
+        while let Some(completed) = self.completed.pop_front() {
+            self.process_completed(completed, dispatcher);
+        }
+    }
+
+    #[cfg(test)]
+    fn raw_fd(&self) -> RawFd {
+        self.ring.raw_fd()
+    }
+
+    fn is_eof(nbytes: usize, neof: &mut u8) -> bool {
+        // Try twice
+        // https://github.com/facebook/rocksdb/pull/6441#issuecomment-589843435
+        // EOF reached when `neof` == 2
+        if nbytes == 0 {
+            *neof += 1;
+            return *neof == 2;
+        }
+        false
+    }
+
+    fn process_completed(&mut self, completed: Completed, dispatcher: &mut Dispatcher<S>) {
+        let Completed { id, result } = completed;
+        let Some((op, was_ignored)) = self.pending.remove(id) else {
+            self.pending.clear_ignored_if_absent(id);
+            return;
+        };
+
+        // A cancelled or late completion must not call back into a model that
+        // shutdown has already stopped.
+        if self.draining || was_ignored {
+            if let Operation::Accept { .. } = op {
+                if result >= 0 {
+                    // Nobody will adopt this connection; close it instead of leaking it.
+                    drop(unsafe { OwnedFd::from_raw_fd(result) });
+                }
+            }
+            id.release();
+            return;
+        }
+
+        if result < 0 {
+            let io_err = || std::io::Error::from_raw_os_error(-result);
+            match op {
+                Operation::Cancel { target, .. } => {
+                    self.pending.clear_ignored_if_absent(target);
+                    if result != -libc::ENOENT {
+                        error!(
+                            "io_uring async cancel failed target={:?} error_code={:?}",
+                            target, result
+                        );
+                    }
+                }
+                Operation::CancelAll { .. } => {}
+                Operation::PollRemove { target, .. } => {
+                    self.pending.clear_ignored_if_absent(target);
+                    if result != -libc::ENOENT {
+                        error!(
+                            "io_uring poll remove failed target={:?} error_code={:?}",
+                            target, result
+                        );
+                    }
+                }
+                Operation::ReadSome { dispatch_to, .. } => {
+                    dispatcher.redispatch_to(dispatch_to, Err(io_err()));
+                }
+                Operation::ReadWrite { dispatch_to, .. } => {
+                    dispatcher.redispatch_to(dispatch_to, Err(io_err()));
+                }
+                Operation::Recvmsg { dispatch_to, .. } => {
+                    dispatcher.redispatch_to(dispatch_to, Err(io_err()));
+                }
+                Operation::Sendmsg { fd, dispatch_to, .. } => {
+                    error!("io_uring sendmsg failed fd={fd} error_code={result:?}");
+                    dispatcher.redispatch_to(dispatch_to, Err(io_err()));
+                }
+                Operation::Accept { dispatch_to, .. } => {
+                    dispatcher.redispatch_to(dispatch_to, Err(io_err()));
+                }
+                Operation::Poll { dispatch_to, .. } => {
+                    dispatcher.redispatch_to(dispatch_to, Err(io_err()));
+                }
+                Operation::PollOut { dispatch_to, .. } => {
+                    dispatcher.redispatch_to(dispatch_to, Err(io_err()));
+                }
+                Operation::NoOp => {
+                    error!("io_uring NoOp failed error_code={result:?}");
+                }
+            }
+            id.release();
+            return;
+        }
+        // log::trace!("result={} completed={:?}", result, op);
+        match op {
+            Operation::NoOp => {}
+            Operation::Cancel { target, .. } => {
+                self.pending.clear_ignored_if_absent(target);
+            }
+            Operation::CancelAll { .. } => {}
+            Operation::PollRemove { target, .. } => {
+                self.pending.clear_ignored_if_absent(target);
+            }
+            Operation::Poll { id, fd, dispatch_to: to } => {
+                let dispatch_to = to.clone();
+                self.pending
+                    .insert(id, Operation::Poll { id, fd, dispatch_to });
+                dispatcher.redispatch_to(to, Ok(PollCompleted {}));
+                return;
+            }
+            Operation::PollOut { dispatch_to: to, .. } => {
+                dispatcher.redispatch_to(to, Ok(PollCompleted {}));
+            }
+            Operation::Recvmsg { id: _, fd, data, dispatch_to: to } => {
+                let nbytes = result as usize;
+                let buffer = Box::from(&data.buffer_read[..nbytes]);
+                let fds =
+                    read_fds(&data.buffer_aux[..data.msghdr.msg_controllen]).unwrap_or_default();
+                dispatcher.redispatch_to(to, Ok(RecvmsgCompleted { fd, buffer, fds }));
+            }
+            Operation::ReadSome { id: _, fd, offset, buffer, dispatch_to: to } => {
+                let nbytes = result as usize;
+                if nbytes == 0 {
+                    id.release();
+                    dispatcher.redispatch_to(to, Err(UnexpectedEof.into()));
+                    return;
+                }
+                let buffer = Box::from(&buffer[..nbytes]);
+                dispatcher.redispatch_to(to, Ok(ReadWriteCompleted { fd, offset, buffer }));
+            }
+            Operation::Sendmsg { id: _, fd, data, dispatch_to: to } => {
+                let expected = data.iovec.iov_len;
+                if (result as usize) != expected {
+                    error!(
+                        "io_uring sendmsg partial write fd={fd} sent={result} expected={expected}"
+                    );
+                }
+                dispatcher.redispatch_to(to, Ok(SendmsgCompleted { fd }));
+            }
+            Operation::Accept { id: _, fd, dispatch_to: to } => {
+                let new_client: RawFd = result;
+                dispatcher.redispatch_to(to, Ok(AcceptCompleted { new_client, fd }));
+            }
+            Operation::ReadWrite {
+                id,
+                buffer,
+                fd,
+                mut nbytes_processed,
+                offset,
+                mut neof,
+                kind,
+                dispatch_to: to,
+            } => {
+                // Number of bytes read/writen in this call
+                let nbytes = result as usize;
+                nbytes_processed += nbytes;
+                if nbytes_processed == buffer.len() {
+                    id.release();
+                    dispatcher.redispatch_to(to, Ok(ReadWriteCompleted { fd, offset, buffer }));
+                    return;
+                }
+                // Handle partial read/write
+                assert!(nbytes_processed < buffer.len());
+                if Self::is_eof(nbytes, &mut neof) {
+                    id.release();
+                    dispatcher.redispatch_to(to, Err(UnexpectedEof.into()));
+                    return;
+                }
+                self.push_op(Operation::ReadWrite {
+                    id,
+                    fd,
+                    offset,
+                    kind,
+                    nbytes_processed,
+                    neof,
+                    buffer,
+                    dispatch_to: to,
+                });
+                return;
+            }
+        }
+        id.release();
+    }
+}
+
+impl<S: RunnerState> Drop for IoUringState<S> {
+    fn drop(&mut self) {
+        if !self.drained {
+            let mut dispatcher = Dispatcher::<S>::default();
+            self.drain(&mut dispatcher);
+        }
+    }
+}
+
+const CMSG_HEADER_LENGTH: usize = 16;
+
+fn align(size: usize) -> usize {
+    size.next_multiple_of(std::mem::size_of::<usize>())
+}
+
+pub fn write_fds(fds: &[impl AsRawFd]) -> Box<[u8]> {
+    if fds.is_empty() {
+        return Box::new([]);
+    }
+
+    // `cmsg_len` counts the header plus the fd array exactly, because the kernel
+    // derives the number of file descriptors from it: one 4-byte int per fd.
+    // Padding it up to the alignment would transfer the padding as a bogus fd 0,
+    // shifting every later fd argument on the client: the keymap would take the
+    // right fd, and the next fd event (a clipboard send) would take the stale
+    // leftover.
+    let data_len = fds.len() * std::mem::size_of::<RawFd>();
+    let header = cmsghdr {
+        cmsg_len: CMSG_HEADER_LENGTH + data_len,
+        cmsg_level: libc::SOL_SOCKET,
+        cmsg_type: libc::SCM_RIGHTS,
+    };
+    let mut bytes = Vec::with_capacity(align(header.cmsg_len));
+
+    // Write header
+    bytes.extend(header.cmsg_len.to_ne_bytes());
+    bytes.extend(header.cmsg_level.to_ne_bytes());
+    bytes.extend(header.cmsg_type.to_ne_bytes());
+    // write fds
+    bytes.extend(
+        fds.iter()
+            .map(|fd| fd.as_raw_fd())
+            .flat_map(i32::to_ne_bytes),
+    );
+    // Pad the control buffer to the alignment. The kernel stops at cmsg_len.
+    bytes.extend(std::iter::repeat(0).take(align(header.cmsg_len) - bytes.len()));
+
+    bytes.into_boxed_slice()
+}
+
+fn read_fds(mut data: &[u8]) -> std::io::Result<Vec<OwnedFd>> {
+    let mut fds = Vec::default();
+
+    while !data.is_empty() {
+        let (header, msg_data) = read_cmsg(data)?;
+        data = &data[align(header.cmsg_len)..];
+
+        if header.cmsg_type != libc::SCM_RIGHTS {
+            continue;
+        }
+
+        for raw in msg_data
+            .chunks_exact(4)
+            .map(|b| i32::from_ne_bytes(b.try_into().unwrap()))
+        {
+            if fds.capacity() == 0 {
+                fds.reserve(8); // avoid reallocations
+            }
+            fds.push(unsafe { OwnedFd::from_raw_fd(raw) });
+        }
+    }
+
+    Ok(fds)
+}
+
+fn read_cmsg(data: &[u8]) -> std::io::Result<(cmsghdr, &[u8])> {
+    use std::io::ErrorKind::InvalidData;
+
+    static_assertions::assert_eq_size!(usize, libc::size_t);
+    static_assertions::assert_eq_size!(i32, libc::c_int);
+
+    let read_n = |range: Range<usize>| -> std::io::Result<&[u8]> {
+        data.get(range).ok_or_else(|| InvalidData.into())
+    };
+    if data.len() < CMSG_HEADER_LENGTH {
+        return Err(InvalidData.into());
+    }
+    let header = cmsghdr {
+        cmsg_len: usize::from_ne_bytes(read_n(0..8)?.try_into().unwrap()),
+        cmsg_level: i32::from_ne_bytes(read_n(8..12)?.try_into().unwrap()),
+        cmsg_type: i32::from_ne_bytes(read_n(12..16)?.try_into().unwrap()),
+    };
+    if header.cmsg_len < CMSG_HEADER_LENGTH {
+        return Err(InvalidData.into());
+    }
+    let msg = read_n(CMSG_HEADER_LENGTH..header.cmsg_len)?;
+
+    Ok((header, msg))
+}
+
+#[cfg(test)]
+struct DummyState;
+
+#[cfg(test)]
+impl RunnerState for DummyState {}
+
+#[cfg(test)]
+mod drain_tests {
+    use std::{
+        cell::Cell,
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+        rc::Rc,
+    };
+
+    use crate::runner::{AnyAction, Model, Redispatcher};
+
+    use super::*;
+
+    fn pipe() -> (OwnedFd, OwnedFd) {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        (read, write)
+    }
+
+    fn poll_action(fd: RawFd, hit: Rc<Cell<bool>>) -> IoUringAction {
+        IoUringAction::Poll {
+            id: None,
+            fd,
+            dispatch_to: Redispatcher::to_any(move |_| {
+                hit.set(true);
+                AnyAction::from(IoUringAction::Completion)
+            }),
+        }
+    }
+
+    fn fill_pipe(write: &OwnedFd) {
+        let flags = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let chunk = [0u8; 4096];
+        loop {
+            let written =
+                unsafe { libc::write(write.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) };
+            if written < 0 {
+                let error = std::io::Error::last_os_error();
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+                break;
+            }
+        }
+        assert_eq!(unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFL, flags) }, 0);
+    }
+
+    #[test]
+    fn cancel_drops_a_blocked_write_completion() {
+        let Ok(mut ring) = IoUringState::<DummyState>::try_new() else {
+            return;
+        };
+        let (read, write) = pipe();
+        fill_pipe(&write);
+        let hit = Rc::new(Cell::new(false));
+        let id = RingId::fresh();
+        let mut state = DummyState;
+        let mut dispatcher = Dispatcher::<DummyState>::default();
+        let callback = hit.clone();
+        ring.process(
+            &mut state,
+            IoUringAction::Write {
+                id: Some(id),
+                fd: write.as_raw_fd(),
+                offset: 0,
+                buffer: vec![1u8; 4096].into_boxed_slice(),
+                dispatch_to: Redispatcher::to_any(move |_| {
+                    callback.set(true);
+                    AnyAction::from(IoUringAction::Completion)
+                }),
+            },
+            &mut dispatcher,
+        )
+        .unwrap();
+        ring.ring.submit(Submit::All).unwrap();
+        ring.process(&mut state, IoUringAction::Cancel { target: id }, &mut dispatcher)
+            .unwrap();
+        ring.ring.submit(Submit::All).unwrap();
+
+        for _ in 0..50 {
+            while let Some(completed) = ring.ring.pop() {
+                ring.completed.push_back(completed);
+            }
+            if !ring.completed.is_empty() {
+                ring.process(&mut state, IoUringAction::Completion, &mut dispatcher)
+                    .unwrap();
+            }
+            for action in dispatcher.test_take_queued_actions::<IoUringAction>() {
+                ring.process(&mut state, action, &mut dispatcher).unwrap();
+            }
+            if ring.pending.is_empty() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        if !ring.pending.is_empty() {
+            let mut byte = [0u8; 1];
+            let _ = unsafe { libc::read(read.as_raw_fd(), byte.as_mut_ptr().cast(), byte.len()) };
+            ring.process(&mut state, IoUringAction::WaitForCompletion, &mut dispatcher)
+                .unwrap();
+            for action in dispatcher.test_take_queued_actions::<IoUringAction>() {
+                ring.process(&mut state, action, &mut dispatcher).unwrap();
+            }
+        }
+
+        assert!(!hit.get());
+        assert!(ring.pending.is_empty());
+        drop(read);
+    }
+
+    #[test]
+    fn drain_cancels_a_blocked_poll_without_running_its_callback() {
+        let Ok(mut ring) = IoUringState::<DummyState>::try_new() else {
+            return;
+        };
+        let (read, _write) = pipe();
+        let hit = Rc::new(Cell::new(false));
+        let mut state = DummyState;
+        let mut dispatcher = Dispatcher::<DummyState>::default();
+        ring.process(&mut state, poll_action(read.as_raw_fd(), hit.clone()), &mut dispatcher)
+            .unwrap();
+        ring.process(&mut state, IoUringAction::Drain, &mut dispatcher)
+            .unwrap();
+        assert!(!hit.get());
+        assert!(ring.pending.is_empty());
+    }
+
+    #[test]
+    fn a_ready_poll_completion_is_not_redispatched_during_drain() {
+        let Ok(mut ring) = IoUringState::<DummyState>::try_new() else {
+            return;
+        };
+        let (read, write) = pipe();
+        let hit = Rc::new(Cell::new(false));
+        let mut state = DummyState;
+        let mut dispatcher = Dispatcher::<DummyState>::default();
+        ring.process(&mut state, poll_action(read.as_raw_fd(), hit.clone()), &mut dispatcher)
+            .unwrap();
+        let byte = [1u8];
+        assert_eq!(unsafe { libc::write(write.as_raw_fd(), byte.as_ptr().cast(), 1) }, 1);
+        ring.process(&mut state, IoUringAction::Drain, &mut dispatcher)
+            .unwrap();
+        assert!(!hit.get());
+        assert!(ring.pending.is_empty());
+    }
+
+    #[test]
+    fn drop_closes_the_ring_fd_after_unmap() {
+        let Ok(ring) = IoUringState::<DummyState>::try_new() else {
+            return;
+        };
+        let fd = ring.raw_fd();
+        // Hold a second reference so a reused descriptor number can be told
+        // apart from this ring. `cargo test` runs tests on other threads, and
+        // those threads open files in this same process.
+        let kept = unsafe { libc::dup(fd) };
+        assert!(kept >= 0, "{}", std::io::Error::last_os_error());
+        drop(ring);
+        let pid = unsafe { libc::getpid() };
+        let same = unsafe {
+            libc::syscall(
+                libc::SYS_kcmp,
+                pid,
+                pid,
+                libc::c_long::from(0), // KCMP_FILE
+                fd as libc::c_ulong,
+                kept as libc::c_ulong,
+            )
+        };
+        unsafe { libc::close(kept) };
+        assert_ne!(same, 0, "drop left the io_uring fd open");
+    }
+
+    #[test]
+    fn a_failed_cancel_submit_still_finishes_the_drain() {
+        let Ok(mut ring) = IoUringState::<DummyState>::try_new() else {
+            return;
+        };
+        let (read, _write) = pipe();
+        let hit = Rc::new(Cell::new(false));
+        let mut state = DummyState;
+        let mut dispatcher = Dispatcher::<DummyState>::default();
+        ring.process(&mut state, poll_action(read.as_raw_fd(), hit.clone()), &mut dispatcher)
+            .unwrap();
+
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let fd = ring.raw_fd();
+        assert_eq!(unsafe { libc::dup2(null.as_raw_fd(), fd) }, fd);
+        ring.process(&mut state, IoUringAction::Drain, &mut dispatcher)
+            .unwrap();
+        assert!(ring.drained);
+        assert!(!hit.get());
+    }
+}
+
+#[cfg(test)]
+mod write_fds_tests {
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+
+    use super::*;
+
+    fn pipe() -> (OwnedFd, OwnedFd) {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        (read, write)
+    }
+
+    /// Parse the control buffer back without taking ownership of the fds:
+    /// the real owners stay alive with the caller.
+    fn parse_raw(control: &[u8]) -> Vec<i32> {
+        read_fds(control)
+            .unwrap()
+            .into_iter()
+            .map(|fd| fd.into_raw_fd())
+            .collect()
+    }
+
+    #[test]
+    fn the_kernel_fd_count_round_trips_exactly() {
+        // The kernel derives the number of fds from cmsg_len, so the control
+        // data must parse back to exactly the fds we wrote. A padded cmsg_len
+        // transfers the padding as a bogus extra fd and shifts every later fd
+        // argument on the client: the keymap gets the right fd, and the next fd
+        // event (a clipboard send) gets a stale leftover instead.
+        let (a, b) = pipe();
+        let control = write_fds(&[a.as_raw_fd(), b.as_raw_fd()]);
+        let mut fds = parse_raw(&control);
+        let mut expected = vec![a.as_raw_fd(), b.as_raw_fd()];
+        fds.sort();
+        expected.sort();
+        assert_eq!(fds, expected);
+
+        let control = write_fds(&[a.as_raw_fd()]);
+        assert_eq!(parse_raw(&control), vec![a.as_raw_fd()]);
+
+        // One fd: the length field is the exact header plus the array, with no
+        // alignment padding inside it.
+        let control = write_fds(&[a.as_raw_fd()]);
+        let len = usize::from_ne_bytes(control[0..8].try_into().unwrap());
+        assert_eq!(len, CMSG_HEADER_LENGTH + 4);
+    }
+
+    #[test]
+    fn a_sendmsg_delivers_exactly_one_ancillary_fd() {
+        // Cross-client clipboard transfers pass a pipe end from one client to
+        // another through this exact path: Sendmsg on the owner's socket with
+        // the fd in the ancillary data. Verify the kernel really attaches it,
+        // and only it.
+        let Ok(mut ring) = IoUringState::<DummyState>::try_new() else {
+            return;
+        };
+        let mut state = DummyState;
+        let mut dispatcher = Dispatcher::<DummyState>::default();
+
+        let mut sockets = [0; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    sockets.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let receiver = unsafe { OwnedFd::from_raw_fd(sockets[0]) };
+        let sender = unsafe { OwnedFd::from_raw_fd(sockets[1]) };
+
+        let (pipe_read, pipe_write) = pipe();
+        // The clipboard path hands over the sole reference: once the message is
+        // out, dropping that reference closes the fd, so the pasting client's
+        // read end reaches EOF.
+        ring.process(
+            &mut state,
+            IoUringAction::Sendmsg {
+                fd: sender.as_raw_fd(),
+                buffer: Box::from(&b"hello"[..]),
+                fds: vec![Rc::new(pipe_write)],
+                dispatch_to: Redispatcher::None,
+            },
+            &mut dispatcher,
+        )
+        .unwrap();
+        ring.process(&mut state, IoUringAction::Drain, &mut dispatcher)
+            .unwrap();
+
+        let mut data = [0u8; 64];
+        let mut control = [0u8; 256];
+        let mut iovec = libc::iovec { iov_base: data.as_mut_ptr() as *mut _, iov_len: data.len() };
+        let mut msghdr: libc::msghdr = unsafe { std::mem::zeroed() };
+        msghdr.msg_iov = &mut iovec;
+        msghdr.msg_iovlen = 1;
+        msghdr.msg_control = control.as_mut_ptr() as *mut _;
+        msghdr.msg_controllen = control.len();
+        let size = unsafe { libc::recvmsg(receiver.as_raw_fd(), &mut msghdr, 0) };
+        assert_eq!(size, 5, "the sent message did not arrive");
+        assert_eq!(&data[..size as usize], b"hello");
+
+        let fds = read_fds(&control[..msghdr.msg_controllen as usize]).unwrap();
+        assert_eq!(fds.len(), 1, "exactly one ancillary fd must arrive");
+
+        // The received fd must be the other end of the pipe: write to it and
+        // read the bytes back through the pipe's read end.
+        let received = fds.into_iter().next().unwrap();
+        let probe = b"clipboard";
+        assert_eq!(
+            unsafe { libc::write(received.as_raw_fd(), probe.as_ptr() as *const _, probe.len()) },
+            probe.len() as isize
+        );
+        let mut buffer = [0u8; 16];
+        assert_eq!(
+            unsafe {
+                libc::read(pipe_read.as_raw_fd(), buffer.as_mut_ptr() as *mut _, buffer.len())
+            },
+            probe.len() as isize
+        );
+        assert_eq!(&buffer[..probe.len()], probe);
+
+        // The sender must not hold the pipe open: with the client copy closed
+        // and the message's sole reference gone, the read end reaches EOF. A
+        // retained reference would keep a clipboard transfer waiting forever.
+        let flags = unsafe { libc::fcntl(pipe_read.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        unsafe { libc::fcntl(pipe_read.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        drop(received);
+        let size = unsafe {
+            libc::read(pipe_read.as_raw_fd(), buffer.as_mut_ptr() as *mut _, buffer.len())
+        };
+        assert_eq!(size, 0, "the compositor must close its fd copy after the send");
+    }
+
+    fn socket_pair() -> (OwnedFd, OwnedFd) {
+        let mut sockets = [0; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    sockets.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        unsafe { (OwnedFd::from_raw_fd(sockets[0]), OwnedFd::from_raw_fd(sockets[1])) }
+    }
+
+    /// Submit what is queued and process completions until `done` or a deadline.
+    fn pump(
+        ring: &mut IoUringState<DummyState>,
+        dispatcher: &mut Dispatcher<DummyState>,
+        done: impl Fn(&IoUringState<DummyState>) -> bool,
+    ) {
+        for _ in 0..200 {
+            ring.push_op(Operation::NoOp);
+            ring.ring.submit(Submit::All).unwrap();
+            ring.harvest(dispatcher);
+            if done(ring) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the ring did not settle");
+    }
+
+    #[test]
+    fn poll_out_fires_once_when_socket_becomes_writable() {
+        use std::cell::Cell;
+
+        use crate::runner::{AnyAction, Redispatcher};
+
+        let Ok(mut ring) = IoUringState::<DummyState>::try_new() else {
+            return;
+        };
+        let mut state = DummyState;
+        let mut dispatcher = Dispatcher::<DummyState>::default();
+        let (receiver, sender) = socket_pair();
+
+        // Fill the send buffer until non-blocking send hits EAGAIN so POLLOUT is initially off.
+        let chunk = [0x55u8; 4096];
+        loop {
+            let sent = unsafe {
+                libc::send(
+                    sender.as_raw_fd(),
+                    chunk.as_ptr().cast(),
+                    chunk.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            if sent < 0 {
+                assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::WouldBlock);
+                break;
+            }
+        }
+
+        let hits = Rc::new(Cell::new(0usize));
+        let hits_cb = hits.clone();
+        ring.process(
+            &mut state,
+            IoUringAction::PollOut {
+                id: None,
+                fd: sender.as_raw_fd(),
+                dispatch_to: Redispatcher::to_any(move |result: std::io::Result<PollCompleted>| {
+                    assert!(result.is_ok());
+                    hits_cb.set(hits_cb.get() + 1);
+                    AnyAction::from(IoUringAction::Completion)
+                }),
+            },
+            &mut dispatcher,
+        )
+        .unwrap();
+        ring.ring.submit(Submit::All).unwrap();
+        ring.harvest(&mut dispatcher);
+        assert_eq!(hits.get(), 0);
+        assert_eq!(ring.pending.len(), 1);
+
+        // Drain the peer so the socket becomes writable.
+        let mut buf = [0u8; 4096];
+        loop {
+            let read = unsafe {
+                libc::recv(
+                    receiver.as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if read <= 0 {
+                break;
+            }
+        }
+
+        pump(&mut ring, &mut dispatcher, |ring| ring.pending.is_empty());
+        assert_eq!(hits.get(), 1);
+        assert!(ring.pending.is_empty());
+
+        // One-shot: a subsequent cycle must not fire again.
+        ring.push_op(Operation::NoOp);
+        ring.ring.submit(Submit::All).unwrap();
+        ring.harvest(&mut dispatcher);
+        assert_eq!(hits.get(), 1);
+    }
+
+    #[test]
+    fn a_sendmsg_keeps_shared_fds_open() {
+        // The keymap is one fd shared with every client and owned by the
+        // compositor state: the send must leave it open and usable.
+        let Ok(mut ring) = IoUringState::<DummyState>::try_new() else {
+            return;
+        };
+        let mut state = DummyState;
+        let mut dispatcher = Dispatcher::<DummyState>::default();
+
+        let mut sockets = [0; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    sockets.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let receiver = unsafe { OwnedFd::from_raw_fd(sockets[0]) };
+        let sender = unsafe { OwnedFd::from_raw_fd(sockets[1]) };
+
+        let (pipe_read, pipe_write) = pipe();
+        // The keymap path sends one of several references: the owner keeps the
+        // fd open after the message is out.
+        let owner = Rc::new(pipe_write);
+        ring.process(
+            &mut state,
+            IoUringAction::Sendmsg {
+                fd: sender.as_raw_fd(),
+                buffer: Box::from(&b"keymap"[..]),
+                fds: vec![Rc::clone(&owner)],
+                dispatch_to: Redispatcher::None,
+            },
+            &mut dispatcher,
+        )
+        .unwrap();
+        ring.process(&mut state, IoUringAction::Drain, &mut dispatcher)
+            .unwrap();
+
+        // The message and the ancillary fd arrived.
+        let mut data = [0u8; 64];
+        let mut control = [0u8; 256];
+        let mut iovec = libc::iovec { iov_base: data.as_mut_ptr() as *mut _, iov_len: data.len() };
+        let mut msghdr: libc::msghdr = unsafe { std::mem::zeroed() };
+        msghdr.msg_iov = &mut iovec;
+        msghdr.msg_iovlen = 1;
+        msghdr.msg_control = control.as_mut_ptr() as *mut _;
+        msghdr.msg_controllen = control.len();
+        let size = unsafe { libc::recvmsg(receiver.as_raw_fd(), &mut msghdr, 0) };
+        assert_eq!(size, 6);
+        let fds = read_fds(&control[..msghdr.msg_controllen as usize]).unwrap();
+        assert_eq!(fds.len(), 1);
+        std::mem::forget(fds);
+
+        // The original survived the send and stays usable for the next client.
+        let probe = b"next";
+        assert_eq!(
+            unsafe { libc::write(owner.as_raw_fd(), probe.as_ptr() as *const _, probe.len()) },
+            probe.len() as isize
+        );
+        let mut buffer = [0u8; 16];
+        assert_eq!(
+            unsafe {
+                libc::read(pipe_read.as_raw_fd(), buffer.as_mut_ptr() as *mut _, buffer.len())
+            },
+            probe.len() as isize
+        );
+    }
+
+    #[test]
+    fn an_ignored_accept_completion_closes_the_accepted_fd() {
+        use std::os::{fd::IntoRawFd, unix::net::UnixStream};
+
+        let Ok(mut ring) = IoUringState::<DummyState>::try_new() else {
+            return;
+        };
+        let (accepted, peer) = UnixStream::pair().unwrap();
+        let raw = accepted.into_raw_fd();
+        let id = RingId::fresh();
+        ring.pending
+            .insert(id, Operation::Accept { id, fd: -1, dispatch_to: Redispatcher::None });
+        ring.pending.mark_ignored(id);
+        let mut dispatcher = Dispatcher::<DummyState>::default();
+
+        ring.process_completed(Completed { id, result: raw }, &mut dispatcher);
+
+        let mut poll_fd = libc::pollfd { fd: peer.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        assert_eq!(unsafe { libc::poll(&mut poll_fd, 1, 0) }, 1);
+        assert_ne!(poll_fd.revents & libc::POLLHUP, 0);
+    }
+
+    #[test]
+    fn drain_times_out_instead_of_hanging_on_uncompletable_pending_op() {
+        let Ok(mut ring) = IoUringState::<DummyState>::try_new() else {
+            return;
+        };
+        // Simulate a tracked pending op whose kernel CQE will never arrive.
+        let orphan_id = RingId::fresh();
+        ring.pending.insert(
+            orphan_id,
+            Operation::Accept { id: orphan_id, fd: -1, dispatch_to: Redispatcher::None },
+        );
+
+        let mut state = DummyState;
+        let mut dispatcher = Dispatcher::<DummyState>::default();
+        let start = std::time::Instant::now();
+        ring.process(&mut state, IoUringAction::Drain, &mut dispatcher)
+            .unwrap();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "drain should return promptly on timeout, took {elapsed:?}"
+        );
+        assert!(ring.pending.is_empty());
+        assert!(ring.drained);
+    }
+}

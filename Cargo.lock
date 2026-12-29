@@ -1978,6 +1978,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tema-runner"
+version = "0.1.0"
+dependencies = [
+ "bitflags",
+ "libc",
+ "log",
+ "static_assertions",
+]
+
+[[package]]
 name = "tema-shell"
 version = "0.1.0"
 dependencies = [
