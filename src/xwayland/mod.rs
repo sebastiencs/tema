@@ -154,10 +154,10 @@ pub(crate) enum XwaylandAction {
 }
 
 impl ModelAction for XwaylandAction {
-    fn phase(&self) -> crate::runner::Phase {
+    fn phase(&self) -> usize {
         match self {
-            Self::Reconfigure => crate::runner::Phase::Layout,
-            _ => crate::runner::Phase::EventHandling,
+            Self::Reconfigure => crate::runner::Phase::Layout as usize,
+            _ => crate::runner::Phase::EventHandling as usize,
         }
     }
 
@@ -696,6 +696,7 @@ fn cancel_reads(reads: &[RingId], dispatcher: &mut Dispatcher) {
 }
 
 impl Model for Xwayland {
+    type State = State;
     type Action = XwaylandAction;
     const START: Option<Self::Action> = Some(XwaylandAction::Start);
     const STOP: Option<Self::Action> = Some(XwaylandAction::Stop);
@@ -817,13 +818,13 @@ mod tests {
             dispatcher.test_queued_phase::<XwaylandAction>(|a| {
                 matches!(a, XwaylandAction::Reconfigure)
             }),
-            Some(crate::runner::Phase::Layout)
+            Some(crate::runner::Phase::Layout as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<XwaylandAction>(|a| {
                 matches!(a, XwaylandAction::SetEnabled(_))
             }),
-            Some(crate::runner::Phase::EventHandling)
+            Some(crate::runner::Phase::EventHandling as usize)
         );
     }
 

@@ -244,6 +244,7 @@ impl SmoothScrollTimer {
 }
 
 impl Model for SmoothScrollTimer {
+    type State = State;
     type Action = SmoothScrollAction;
 
     const STOP: Option<Self::Action> = Some(SmoothScrollAction::Stop);

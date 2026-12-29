@@ -227,6 +227,7 @@ impl Drop for EisControlServer {
 }
 
 impl Model for EisControlServer {
+    type State = State;
     type Action = EisControlServerAction;
 
     const START: Option<Self::Action> = Some(EisControlServerAction::Start);
@@ -596,6 +597,7 @@ impl EisControlConn {
 }
 
 impl Model for EisControlConn {
+    type State = State;
     type Action = EisControlConnAction;
 
     const START: Option<Self::Action> = Some(EisControlConnAction::Start);
@@ -1220,6 +1222,7 @@ mod tests {
     }
 
     impl Model for ShutdownTrigger {
+        type State = State;
         type Action = ShutdownTriggerAction;
 
         fn process(

@@ -195,6 +195,7 @@ impl IdleScheduler {
 }
 
 impl Model for IdleScheduler {
+    type State = State;
     type Action = IdleSchedulerAction;
 
     const START: Option<Self::Action> = Some(IdleSchedulerAction::Start);

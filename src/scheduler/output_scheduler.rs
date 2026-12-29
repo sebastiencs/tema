@@ -145,9 +145,9 @@ pub enum OutputSchedulerAction {
 }
 
 impl ModelAction for OutputSchedulerAction {
-    fn phase(&self) -> Phase {
+    fn phase(&self) -> usize {
         match self {
-            Self::RequestFrame { .. } | Self::Fired => Phase::Present,
+            Self::RequestFrame { .. } | Self::Fired => Phase::Present as usize,
             Self::Start
             | Self::Arm
             | Self::RenderAttempted { .. }
@@ -159,7 +159,7 @@ impl ModelAction for OutputSchedulerAction {
             | Self::Disarm
             | Self::Restored
             | Self::Failed { .. }
-            | Self::Stop => Phase::EventHandling,
+            | Self::Stop => Phase::EventHandling as usize,
         }
     }
 }
@@ -634,6 +634,7 @@ impl OutputScheduler {
 }
 
 impl Model for OutputScheduler {
+    type State = State;
     type Action = OutputSchedulerAction;
 
     const START: Option<Self::Action> = Some(OutputSchedulerAction::Start);
@@ -1641,84 +1642,84 @@ mod tests {
                 a,
                 OutputSchedulerAction::RequestFrame { .. }
             )),
-            Some(crate::runner::Phase::Present)
+            Some(crate::runner::Phase::Present as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
                 a,
                 OutputSchedulerAction::Fired
             )),
-            Some(crate::runner::Phase::Present)
+            Some(crate::runner::Phase::Present as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
                 a,
                 OutputSchedulerAction::FrameCompleted(_)
             )),
-            Some(crate::runner::Phase::EventHandling)
+            Some(crate::runner::Phase::EventHandling as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
                 a,
                 OutputSchedulerAction::ScheduleAnimation { .. }
             )),
-            Some(crate::runner::Phase::EventHandling)
+            Some(crate::runner::Phase::EventHandling as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
                 a,
                 OutputSchedulerAction::RenderAttempted { .. }
             )),
-            Some(crate::runner::Phase::EventHandling)
+            Some(crate::runner::Phase::EventHandling as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
                 a,
                 OutputSchedulerAction::SessionChanged { .. }
             )),
-            Some(crate::runner::Phase::EventHandling)
+            Some(crate::runner::Phase::EventHandling as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
                 a,
                 OutputSchedulerAction::Disarm
             )),
-            Some(crate::runner::Phase::EventHandling)
+            Some(crate::runner::Phase::EventHandling as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
                 a,
                 OutputSchedulerAction::Restored
             )),
-            Some(crate::runner::Phase::EventHandling)
+            Some(crate::runner::Phase::EventHandling as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
                 a,
                 OutputSchedulerAction::ModeUpdated
             )),
-            Some(crate::runner::Phase::EventHandling)
+            Some(crate::runner::Phase::EventHandling as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
                 a,
                 OutputSchedulerAction::Arm
             )),
-            Some(crate::runner::Phase::EventHandling)
+            Some(crate::runner::Phase::EventHandling as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
                 a,
                 OutputSchedulerAction::Failed { .. }
             )),
-            Some(crate::runner::Phase::EventHandling)
+            Some(crate::runner::Phase::EventHandling as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
                 a,
                 OutputSchedulerAction::Stop
             )),
-            Some(crate::runner::Phase::EventHandling)
+            Some(crate::runner::Phase::EventHandling as usize)
         );
     }
 

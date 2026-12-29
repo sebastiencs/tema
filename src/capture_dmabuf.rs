@@ -70,6 +70,7 @@ impl CaptureFenceWaiter {
 }
 
 impl Model for CaptureFenceWaiter {
+    type State = State;
     type Action = CaptureFenceWaiterAction;
 
     const START: Option<Self::Action> = Some(CaptureFenceWaiterAction::Start);

@@ -28,6 +28,7 @@ serde_json = "1"
 static_assertions = "1.1"
 tema-dbus = { path = "crates/tema-dbus" }
 tema-ipc = { path = "crates/tema-ipc" }
+tema-runner = { path = "crates/tema-runner" }
 thiserror = "1.0"
 udev = "0.8"
 xkbcommon = { version = "0.7", default-features = false }
@@ -55,6 +56,7 @@ shaderc-dyn = "0.10"
 
 [dev-dependencies]
 quick-xml = "0.39"
+tema-runner = { path = "crates/tema-runner", features = ["test-support"] }
 
 [target.'cfg(loom)'.dependencies]
 loom = "0.5"

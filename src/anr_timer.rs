@@ -115,6 +115,7 @@ impl AnrTimer {
 }
 
 impl Model for AnrTimer {
+    type State = State;
     type Action = AnrTimerAction;
 
     const STOP: Option<Self::Action> = Some(AnrTimerAction::Stop);

@@ -346,6 +346,7 @@ impl CpuWorkerModel {
 }
 
 impl Model for CpuWorkerModel {
+    type State = State;
     type Action = CpuWorkerAction;
 
     const START: Option<Self::Action> = Some(CpuWorkerAction::Start);

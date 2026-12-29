@@ -129,6 +129,7 @@ fn handle_signo(signo: i32, dispatcher: &mut Dispatcher) {
 }
 
 impl Model for SignalHandler {
+    type State = State;
     type Action = SignalAction;
     const START: Option<Self::Action> = Some(SignalAction::Start);
     const STOP: Option<Self::Action> = Some(SignalAction::Stop);

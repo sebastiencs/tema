@@ -8007,6 +8007,7 @@ fn is_terminal_drm_reader_error(error: &std::io::Error) -> bool {
 }
 
 impl Model for DrmReader {
+    type State = crate::state::State;
     type Action = DrmReaderAction;
     const START: Option<Self::Action> = Some(DrmReaderAction::Start);
     const STOP: Option<Self::Action> = Some(DrmReaderAction::Stop);
@@ -8237,15 +8238,15 @@ pub enum DrmAction {
 }
 
 impl ModelAction for DrmAction {
-    fn phase(&self) -> Phase {
+    fn phase(&self) -> usize {
         match self {
-            Self::RenderFrame { .. } => Phase::Present,
+            Self::RenderFrame { .. } => Phase::Present as usize,
             Self::Start
             | Self::FlipComplete { .. }
             | Self::FlipWatchdog
             | Self::SessionChanged { .. }
             | Self::SyncPower
-            | Self::Stop => Phase::EventHandling,
+            | Self::Stop => Phase::EventHandling as usize,
         }
     }
 }
@@ -8259,10 +8260,10 @@ pub enum VisualAnimationPumpAction {
 }
 
 impl ModelAction for VisualAnimationPumpAction {
-    fn phase(&self) -> Phase {
+    fn phase(&self) -> usize {
         match self {
-            Self::Kick | Self::KickOutput { .. } => Phase::Present,
-            Self::Start | Self::Stop => Phase::EventHandling,
+            Self::Kick | Self::KickOutput { .. } => Phase::Present as usize,
+            Self::Start | Self::Stop => Phase::EventHandling as usize,
         }
     }
 
@@ -8596,6 +8597,7 @@ pub fn discard_backend_presentation_feedbacks(
 }
 
 impl Model for VisualAnimationPump {
+    type State = crate::state::State;
     type Action = VisualAnimationPumpAction;
     const START: Option<Self::Action> = Some(VisualAnimationPumpAction::Start);
     const STOP: Option<Self::Action> = Some(VisualAnimationPumpAction::Stop);
@@ -8775,6 +8777,7 @@ fn publish_completed_workspace_transitions(
 }
 
 impl Model for DrmOutputModel {
+    type State = crate::state::State;
     type Action = DrmAction;
     const START: Option<Self::Action> = Some(DrmAction::Start);
     const STOP: Option<Self::Action> = Some(DrmAction::Stop);
@@ -25653,25 +25656,25 @@ mod phase_tests {
         assert_eq!(
             dispatcher
                 .test_queued_phase::<DrmAction>(|a| matches!(a, DrmAction::RenderFrame { .. })),
-            Some(Phase::Present)
+            Some(Phase::Present as usize)
         );
         assert_eq!(
             dispatcher
                 .test_queued_phase::<DrmAction>(|a| matches!(a, DrmAction::FlipComplete { .. })),
-            Some(Phase::EventHandling)
+            Some(Phase::EventHandling as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<DrmAction>(|a| matches!(a, DrmAction::FlipWatchdog)),
-            Some(Phase::EventHandling)
+            Some(Phase::EventHandling as usize)
         );
         assert_eq!(
             dispatcher
                 .test_queued_phase::<DrmAction>(|a| matches!(a, DrmAction::SessionChanged { .. })),
-            Some(Phase::EventHandling)
+            Some(Phase::EventHandling as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<DrmAction>(|a| matches!(a, DrmAction::SyncPower)),
-            Some(Phase::EventHandling)
+            Some(Phase::EventHandling as usize)
         );
 
         dispatcher.dispatch(VisualAnimationPumpAction::Kick);
@@ -25688,7 +25691,7 @@ mod phase_tests {
                 a,
                 VisualAnimationPumpAction::Kick
             )),
-            Some(Phase::Present)
+            Some(Phase::Present as usize)
         );
 
         dispatcher
@@ -25707,7 +25710,7 @@ mod phase_tests {
                 a,
                 VisualAnimationPumpAction::KickOutput { .. }
             )),
-            Some(Phase::Present)
+            Some(Phase::Present as usize)
         );
     }
 

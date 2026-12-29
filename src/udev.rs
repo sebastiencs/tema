@@ -182,6 +182,7 @@ impl ModelAction for UdevAction {
 }
 
 impl Model for Udev {
+    type State = State;
     type Action = UdevAction;
     const START: Option<Self::Action> = Some(Self::Action::Start);
     const STOP: Option<Self::Action> = Some(Self::Action::Stop);

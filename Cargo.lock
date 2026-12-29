@@ -1955,6 +1955,7 @@ dependencies = [
  "static_assertions",
  "tema-dbus",
  "tema-ipc",
+ "tema-runner",
  "thiserror",
  "udev",
  "wayland-scanner",

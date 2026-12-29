@@ -427,6 +427,7 @@ impl CommitGateModel {
 }
 
 impl Model for CommitGateModel {
+    type State = State;
     type Action = CommitGateAction;
 
     const STOP: Option<Self::Action> = Some(CommitGateAction::Stop);

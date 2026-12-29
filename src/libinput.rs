@@ -567,6 +567,7 @@ impl From<std::io::Result<PollCompleted>> for LibinputAction {
 }
 
 impl Model for Libinput {
+    type State = State;
     type Action = LibinputAction;
 
     const START: Option<Self::Action> = Some(Self::Action::Start);

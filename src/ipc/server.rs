@@ -230,6 +230,7 @@ impl Drop for IpcServer {
 }
 
 impl Model for IpcServer {
+    type State = State;
     type Action = IpcServerAction;
 
     const START: Option<Self::Action> = Some(IpcServerAction::Start);

@@ -113,6 +113,7 @@ impl ContentTypeTimer {
 }
 
 impl Model for ContentTypeTimer {
+    type State = State;
     type Action = ContentTypeTimerAction;
 
     const STOP: Option<Self::Action> = Some(ContentTypeTimerAction::Stop);

@@ -3229,6 +3229,7 @@ impl ConfigWatcher {
 }
 
 impl Model for ConfigWatcher {
+    type State = State;
     type Action = ConfigWatcherAction;
     const START: Option<Self::Action> = Some(ConfigWatcherAction::Start);
     const STOP: Option<Self::Action> = Some(ConfigWatcherAction::Stop);

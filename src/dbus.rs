@@ -1297,6 +1297,7 @@ pub enum DbusAction {
 impl ModelAction for DbusAction {}
 
 impl Model for Dbus {
+    type State = State;
     type Action = DbusAction;
     const START: Option<Self::Action> = Some(Self::Action::Start);
     const STOP: Option<Self::Action> = Some(Self::Action::ReleaseControl);
@@ -1387,6 +1388,7 @@ enum DbusReaderAction {
 impl ModelAction for DbusReaderAction {}
 
 impl Model for DbusReader {
+    type State = State;
     type Action = DbusReaderAction;
     const START: Option<Self::Action> = Some(Self::Action::Start);
     const STOP: Option<Self::Action> = Some(Self::Action::Stop);

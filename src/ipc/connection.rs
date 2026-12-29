@@ -604,6 +604,7 @@ fn request_error(line: &str) -> String {
 }
 
 impl Model for IpcConnection {
+    type State = State;
     type Action = IpcConnectionAction;
 
     const START: Option<Self::Action> = Some(IpcConnectionAction::Start);

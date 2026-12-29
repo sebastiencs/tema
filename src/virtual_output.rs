@@ -47,14 +47,14 @@ pub enum VirtualOutputAction {
 }
 
 impl ModelAction for VirtualOutputAction {
-    fn phase(&self) -> Phase {
+    fn phase(&self) -> usize {
         match self {
-            Self::RenderFrame { .. } => Phase::Present,
+            Self::RenderFrame { .. } => Phase::Present as usize,
             Self::SessionChanged { .. }
             | Self::FlipWatchdog
             | Self::SyncPower
             | Self::VblankFired { .. }
-            | Self::Stop => Phase::EventHandling,
+            | Self::Stop => Phase::EventHandling as usize,
         }
     }
 }
@@ -197,6 +197,7 @@ impl VirtualOutputModel {
 }
 
 impl Model for VirtualOutputModel {
+    type State = State;
     type Action = VirtualOutputAction;
 
     const STOP: Option<Self::Action> = Some(VirtualOutputAction::Stop);

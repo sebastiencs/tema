@@ -512,6 +512,7 @@ fn log_level(level: u8) -> log::Level {
 }
 
 impl Model for ProcessManager {
+    type State = State;
     type Action = ProcessManagerAction;
     const START: Option<Self::Action> = Some(ProcessManagerAction::Start);
     const STOP: Option<Self::Action> = Some(ProcessManagerAction::Stop);
@@ -1161,6 +1162,7 @@ mod tests {
     impl crate::runner::ModelAction for ProbeAction {}
 
     impl Model for Probe {
+        type State = State;
         type Action = ProbeAction;
         const STOP: Option<Self::Action> = Some(ProbeAction::Stop);
 

@@ -426,6 +426,7 @@ pub enum AcquireReadyWaiterAction {
 impl ModelAction for AcquireReadyWaiterAction {}
 
 impl Model for AcquireReadyWaiter {
+    type State = State;
     type Action = AcquireReadyWaiterAction;
 
     const START: Option<Self::Action> = Some(Self::Action::Start);

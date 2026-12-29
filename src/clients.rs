@@ -297,10 +297,10 @@ pub enum ClientManagerAction {
 }
 
 impl ModelAction for ClientManagerAction {
-    fn phase(&self) -> Phase {
+    fn phase(&self) -> usize {
         match self {
-            Self::TiledResizeStep | Self::ReconcileLayout => Phase::Layout,
-            _ => Phase::EventHandling,
+            Self::TiledResizeStep | Self::ReconcileLayout => Phase::Layout as usize,
+            _ => Phase::EventHandling as usize,
         }
     }
 
@@ -557,6 +557,7 @@ impl Drop for ClientManager {
 }
 
 impl Model for ClientManager {
+    type State = State;
     type Action = ClientManagerAction;
 
     const START: Option<Self::Action> = Some(ClientManagerAction::Start);
@@ -1444,14 +1445,14 @@ pub enum ClientAction {
 }
 
 impl ModelAction for ClientAction {
-    fn phase(&self) -> Phase {
+    fn phase(&self) -> usize {
         match self {
             Self::ReconfigureToplevelsForRoots { .. }
             | Self::ReconcileLayout { .. }
             | Self::FlushCommitQueues
-            | Self::FlushDeferredResizeConfigure { .. } => Phase::Layout,
-            Self::Flush => Phase::Flush,
-            _ => Phase::EventHandling,
+            | Self::FlushDeferredResizeConfigure { .. } => Phase::Layout as usize,
+            Self::Flush => Phase::Flush as usize,
+            _ => Phase::EventHandling as usize,
         }
     }
 
@@ -4379,6 +4380,7 @@ impl Client {
 }
 
 impl Model for Client {
+    type State = State;
     type Action = ClientAction;
     const START: Option<Self::Action> = Some(Self::Action::Start);
     const STOP: Option<Self::Action> = Some(Self::Action::Close);
@@ -5146,6 +5148,7 @@ impl ClientReader {
 }
 
 impl Model for ClientReader {
+    type State = State;
     type Action = ClientReaderAction;
     const START: Option<Self::Action> = Some(Self::Action::Start);
     const STOP: Option<Self::Action> = Some(Self::Action::Stop);
@@ -7540,6 +7543,7 @@ impl ModelAction for BoomAction {}
 
 #[cfg(test)]
 impl Model for Boom {
+    type State = State;
     type Action = BoomAction;
     const STOP: Option<Self::Action> = Some(BoomAction::Stop);
 
@@ -9190,7 +9194,7 @@ mod phase_routing_tests {
             dispatcher.test_queued_phase::<ClientManagerAction>(|a| {
                 matches!(a, ClientManagerAction::ReconcileLayout)
             }),
-            Some(Phase::Layout)
+            Some(Phase::Layout as usize)
         );
         assert_eq!(
             dispatcher.test_queued_positions::<ClientManagerAction>(|a| {
@@ -9206,7 +9210,7 @@ mod phase_routing_tests {
             dispatcher.test_queued_phase::<ClientManagerAction>(|a| {
                 matches!(a, ClientManagerAction::TiledResizeStep)
             }),
-            Some(Phase::Layout)
+            Some(Phase::Layout as usize)
         );
         assert_eq!(
             dispatcher.test_count_queued_action::<ClientManagerAction>(|a| {
@@ -9218,7 +9222,7 @@ mod phase_routing_tests {
             dispatcher.test_queued_phase::<ClientManagerAction>(|a| {
                 matches!(a, ClientManagerAction::Close { .. })
             }),
-            Some(Phase::EventHandling)
+            Some(Phase::EventHandling as usize)
         );
     }
 
@@ -9265,41 +9269,41 @@ mod phase_routing_tests {
 
         assert_eq!(
             dispatcher.test_queued_phase::<ClientAction>(|a| matches!(a, ClientAction::Close)),
-            Some(Phase::EventHandling)
+            Some(Phase::EventHandling as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<ClientAction>(|a| {
                 matches!(a, ClientAction::SeatEvent { .. })
             }),
-            Some(Phase::EventHandling)
+            Some(Phase::EventHandling as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<ClientAction>(|a| {
                 matches!(a, ClientAction::ReconcileLayout { .. })
             }),
-            Some(Phase::Layout)
+            Some(Phase::Layout as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<ClientAction>(|a| {
                 matches!(a, ClientAction::FlushCommitQueues)
             }),
-            Some(Phase::Layout)
+            Some(Phase::Layout as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<ClientAction>(|a| {
                 matches!(a, ClientAction::ReconfigureToplevelsForRoots { .. })
             }),
-            Some(Phase::Layout)
+            Some(Phase::Layout as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<ClientAction>(|a| {
                 matches!(a, ClientAction::FlushDeferredResizeConfigure { .. })
             }),
-            Some(Phase::Layout)
+            Some(Phase::Layout as usize)
         );
         assert_eq!(
             dispatcher.test_queued_phase::<ClientAction>(|a| matches!(a, ClientAction::Flush)),
-            Some(Phase::Flush)
+            Some(Phase::Flush as usize)
         );
 
         let expected_reconciles = [(client1, 2), (client2, 1)];
@@ -9339,7 +9343,7 @@ mod phase_routing_tests {
             dispatcher.test_queued_phase::<ClientManagerAction>(|a| {
                 matches!(a, ClientManagerAction::ReconcileLayout)
             }),
-            Some(Phase::Layout)
+            Some(Phase::Layout as usize)
         );
         assert!(state.pending_layout.workspace);
         assert!(state.pending_layout.layer_shell);

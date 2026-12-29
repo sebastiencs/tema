@@ -60,6 +60,7 @@ impl AsyncShmModel {
 }
 
 impl Model for AsyncShmModel {
+    type State = State;
     type Action = AsyncShmAction;
     const STOP: Option<Self::Action> = Some(AsyncShmAction::Stop);
 

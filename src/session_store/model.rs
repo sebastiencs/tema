@@ -38,6 +38,7 @@ impl SessionStoreModel {
 }
 
 impl Model for SessionStoreModel {
+    type State = State;
     type Action = SessionStoreAction;
 
     const STOP: Option<Self::Action> = Some(SessionStoreAction::Stop);

@@ -1134,6 +1134,7 @@ fn event_input_time(time_usec: u64) -> InputTime {
 }
 
 impl Model for EisClient {
+    type State = State;
     type Action = EisClientAction;
 
     const START: Option<Self::Action> = Some(EisClientAction::Start);
