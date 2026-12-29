@@ -78,6 +78,14 @@ impl GbmDevice {
     pub(crate) fn allocator_fd(&self) -> DrmFd {
         self.inner.drm.clone()
     }
+
+    pub(crate) fn allocator_origin_label(&self) -> &'static str {
+        match self.inner.origin {
+            AllocatorOrigin::RenderNode => "RenderNode",
+            AllocatorOrigin::PrimaryLease => "PrimaryLease",
+            AllocatorOrigin::PrimaryReopen => "PrimaryReopen",
+        }
+    }
 }
 
 // impl Device
