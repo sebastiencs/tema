@@ -7,6 +7,7 @@ pub mod bus;
 pub mod connection;
 pub mod handshake;
 pub(crate) mod io;
+pub mod server;
 pub mod wire;
 
 pub use blocking::{DbusError, ReceivedMessage};

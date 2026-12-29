@@ -9,3 +9,6 @@ log = "0.4"
 rustix = { version = "1.1", features = ["event", "net", "process", "time"] }
 tema-runner = { path = "../tema-runner" }
 thiserror = "1.0"
+
+[dev-dependencies]
+tema-runner = { path = "../tema-runner", features = ["test-support"] }
