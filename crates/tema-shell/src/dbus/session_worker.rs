@@ -21,11 +21,12 @@ use {
 };
 
 use {
-    super::{mpris, notifications, polkit, system, tray, DbusMode, DbusSnapshot},
+    super::{mpris, notifications, polkit, storage, system, tray, DbusMode, DbusSnapshot},
     crate::{
         mpris::MediaCommand,
         notifications::NotificationCommand,
         polkit::{PolkitCommand, PolkitHelperEvent},
+        storage::StorageCommand,
         system::SystemCommand,
         tray::TrayCommand,
     },
@@ -56,6 +57,7 @@ pub(super) enum SessionCommand {
     PolkitHelper(String, u64, PolkitHelperEvent),
     System(SystemCommand),
     RefreshGamingBatteries,
+    Storage(StorageCommand),
     Shutdown,
 }
 
@@ -74,6 +76,7 @@ pub(super) enum SessionWorkerAction {
     Tray(tray::TrayAction),
     Polkit(polkit::PolkitAction),
     System(system::SystemAction),
+    Storage(storage::StorageAction),
     Stop,
 }
 
@@ -114,6 +117,7 @@ pub(super) struct SessionWorkerModel {
     tray: tray::TrayManager,
     polkit: polkit::PolkitManager,
     system: system::SystemManager,
+    storage: storage::StorageManager,
     conn_id: DbusConnectionId<SessionState>,
     connected: bool,
     system_connected: bool,
@@ -137,6 +141,7 @@ impl SessionWorkerModel {
             tray: tray::TrayManager::default(),
             polkit: polkit::PolkitManager::default(),
             system: system::SystemManager::default(),
+            storage: storage::StorageManager::default(),
             conn_id,
             connected,
             system_connected,
@@ -181,9 +186,16 @@ impl Model for SessionWorkerModel {
                     self.mpris.start(self.conn_id, dispatcher);
                     self.tray.setup(&mut self.server, self.conn_id, dispatcher);
                 }
-                if self.mode.owns_daemon_services() && self.system_connected {
-                    self.polkit
-                        .setup(&mut self.system_server, SYSTEM_CONN_ID, dispatcher);
+                if self.mode.owns_daemon_services() {
+                    if self.system_connected {
+                        self.polkit
+                            .setup(&mut self.system_server, SYSTEM_CONN_ID, dispatcher);
+                    }
+                    self.storage.setup(
+                        state,
+                        self.system_connected.then_some(SYSTEM_CONN_ID),
+                        dispatcher,
+                    );
                 }
                 self.system.setup(
                     state,
@@ -282,6 +294,20 @@ impl Model for SessionWorkerModel {
                         .refresh_gaming_batteries(SYSTEM_CONN_ID, dispatcher);
                 }
             }
+            SessionWorkerAction::Command(SessionCommand::Storage(cmd)) => {
+                if !self.mode.owns_daemon_services() {
+                    log::debug!("ignoring storage command in settings-client mode");
+                    return Ok(());
+                }
+                if !self.stopped {
+                    self.storage.handle_command(
+                        state,
+                        self.system_connected.then_some(SYSTEM_CONN_ID),
+                        dispatcher,
+                        cmd,
+                    );
+                }
+            }
             SessionWorkerAction::InboundMethodCall(received) => {
                 if !self.stopped && self.connected {
                     self.server
@@ -352,6 +378,16 @@ impl Model for SessionWorkerModel {
                     );
                 }
             }
+            SessionWorkerAction::Storage(action) => {
+                if !self.stopped && self.mode.owns_daemon_services() {
+                    self.storage.handle_action(
+                        state,
+                        self.system_connected.then_some(SYSTEM_CONN_ID),
+                        dispatcher,
+                        action,
+                    );
+                }
+            }
             SessionWorkerAction::Disconnected(err) => {
                 log::warn!("session D-Bus disconnected: {err}");
                 self.connected = false;
@@ -371,6 +407,10 @@ impl Model for SessionWorkerModel {
                         dispatcher,
                         &received.msg,
                     );
+                    if self.mode.owns_daemon_services() {
+                        self.storage
+                            .handle_signal(SYSTEM_CONN_ID, dispatcher, &received.msg);
+                    }
                 }
             }
             SessionWorkerAction::SystemDisconnected(err) => {

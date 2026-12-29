@@ -1,40 +1,151 @@
-use std::{collections::HashMap, thread};
+use std::collections::VecDeque;
 
 use {
-    futures_lite::future,
-    zbus::{fdo::ObjectManagerProxy, Connection, MatchRule, OwnedObjectPath, Variant},
+    tema_dbus::{
+        bus,
+        connection::{CallResult, DbusAction, DbusConnectionId},
+        wire::{Message, MessageType, Value, WireError},
+        DbusError,
+    },
+    tema_runner::{Dispatcher, Redispatcher},
 };
 
 use {
-    super::{extract_bytes, extract_str, next_opt, unwrap_variant},
+    super::{
+        session_worker::{
+            SessionState, SessionWorkerAction, SessionWorkerModel, DBUS_CALL_TIMEOUT,
+            DBUS_INTERACTIVE_TIMEOUT,
+        },
+        update_snapshot,
+    },
     crate::storage::{
         assemble_removable_storage, decode_udisks_mount_points, RawUdisksBlock, RawUdisksDrive,
-        RemovableDrive, RemovableVolume, StorageCommand, StorageFeedbackKind, VolumeKind,
+        RemovableDrive, RemovableVolume, StorageCommand, StorageFeedbackKind, StorageOpFeedback,
+        VolumeKind,
     },
 };
 
 const UDISKS_DEST: &str = "org.freedesktop.UDisks2";
 const UDISKS_ROOT_PATH: &str = "/org/freedesktop/UDisks2";
+const UDISKS_PATH_PREFIX: &str = "/org/freedesktop/UDisks2/";
+const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 const IFACE_DRIVE: &str = "org.freedesktop.UDisks2.Drive";
 const IFACE_BLOCK: &str = "org.freedesktop.UDisks2.Block";
 const IFACE_FILESYSTEM: &str = "org.freedesktop.UDisks2.Filesystem";
 const IFACE_ENCRYPTED: &str = "org.freedesktop.UDisks2.Encrypted";
 
+const MATCH_INTERFACES_ADDED: &str = "type='signal',sender='org.freedesktop.UDisks2',path='/org/freedesktop/UDisks2',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'";
+const MATCH_INTERFACES_REMOVED: &str = "type='signal',sender='org.freedesktop.UDisks2',path='/org/freedesktop/UDisks2',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved'";
+const MATCH_PROPERTIES_CHANGED: &str = "type='signal',sender='org.freedesktop.UDisks2',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'";
+
+#[derive(Clone, Debug)]
+pub(super) struct PowerOffChain {
+    drive_path: String,
+    drive_name: String,
+    unmount_targets: VecDeque<(String, String)>,
+    lock_targets: VecDeque<(String, String)>,
+    power_method: Option<&'static str>,
+}
+
 #[derive(Debug)]
-pub(super) enum StorageLoopEvent {
-    ObjectsChanged,
-    OpFinished(StorageFeedbackKind),
+pub(super) enum StorageAction {
+    MatchRuleReply(CallResult),
+    GetManagedObjectsReply(CallResult),
+    MountReply {
+        object_path: String,
+        drive_path: String,
+        label: String,
+        open_after: bool,
+        result: CallResult,
+    },
+    UnmountReply {
+        object_path: String,
+        label: String,
+        result: CallResult,
+    },
+    UnlockReply {
+        object_path: String,
+        drive_path: String,
+        label: String,
+        mount_after: bool,
+        open_after: bool,
+        result: CallResult,
+    },
+    UnlockMountReply {
+        object_path: String,
+        cleartext_path: String,
+        drive_path: String,
+        label: String,
+        open_after: bool,
+        result: CallResult,
+    },
+    PowerOffUnmountReply {
+        vol_path: String,
+        target_name: String,
+        chain: PowerOffChain,
+        result: CallResult,
+    },
+    PowerOffLockReply {
+        vol_path: String,
+        target_name: String,
+        chain: PowerOffChain,
+        result: CallResult,
+    },
+    PowerOffDriveReply {
+        chain: PowerOffChain,
+        result: CallResult,
+    },
 }
 
-fn extract_bool(v: &Variant<'_>) -> Option<bool> {
-    bool::try_from(unwrap_variant(v)).ok()
+fn unwrap_variant(mut v: &Value) -> &Value {
+    while let Value::Variant(inner) = v {
+        v = inner.as_ref();
+    }
+    v
 }
 
-fn extract_u64(v: &Variant<'_>) -> Option<u64> {
-    u64::try_from(unwrap_variant(v)).ok()
+fn extract_str(v: &Value) -> Option<String> {
+    match unwrap_variant(v) {
+        Value::String(s) | Value::ObjectPath(s) => Some(s.clone()),
+        _ => None,
+    }
 }
 
-fn extract_nul_terminated_str(v: &Variant<'_>) -> Option<String> {
+fn extract_bool(v: &Value) -> Option<bool> {
+    match unwrap_variant(v) {
+        Value::Boolean(b) => Some(*b),
+        _ => None,
+    }
+}
+
+fn extract_u64(v: &Value) -> Option<u64> {
+    match unwrap_variant(v) {
+        Value::Uint64(n) => Some(*n),
+        Value::Uint32(n) => Some(*n as u64),
+        Value::Uint16(n) => Some(*n as u64),
+        Value::Byte(n) => Some(*n as u64),
+        _ => None,
+    }
+}
+
+fn extract_bytes(v: &Value) -> Option<Vec<u8>> {
+    let Value::Array { elem_sig, items } = unwrap_variant(v) else {
+        return None;
+    };
+    if elem_sig != "y" {
+        return None;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Value::Byte(b) => out.push(*b),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn extract_nul_terminated_str(v: &Value) -> Option<String> {
     let bytes = extract_bytes(v)?;
     let mut slice = bytes.as_slice();
     while let Some(rest) = slice.strip_suffix(&[0]) {
@@ -46,23 +157,20 @@ fn extract_nul_terminated_str(v: &Variant<'_>) -> Option<String> {
     Some(String::from_utf8_lossy(slice).into_owned())
 }
 
-fn extract_byte_array_vec(v: &Variant<'_>) -> Vec<Vec<u8>> {
-    let inner = unwrap_variant(v);
-    if let Ok(owned) = inner.try_to_owned() {
-        if let Ok(arrays) = Vec::<Vec<u8>>::try_from(owned) {
-            return arrays;
+fn extract_byte_array_vec(v: &Value) -> Vec<Vec<u8>> {
+    let Value::Array { elem_sig, items } = unwrap_variant(v) else {
+        return Vec::new();
+    };
+    if elem_sig != "ay" {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(bytes) = extract_bytes(item) {
+            out.push(bytes);
         }
     }
-    if let Variant::Array(outer) = inner {
-        let mut out = Vec::with_capacity(outer.len());
-        for elem in outer.iter() {
-            if let Some(bytes) = extract_bytes(elem) {
-                out.push(bytes);
-            }
-        }
-        return out;
-    }
-    Vec::new()
+    out
 }
 
 fn contains_busy_phrase(lower: &str) -> bool {
@@ -72,45 +180,51 @@ fn contains_busy_phrase(lower: &str) -> bool {
         || lower.contains("device or resource busy")
 }
 
-fn is_busy_udisks_error(err: &zbus::Error) -> bool {
-    if let zbus::Error::MethodError(name, detail, _) = err {
-        if name.as_str() == "org.freedesktop.UDisks2.Error.DeviceBusy" {
+fn is_busy_udisks_error(err: &DbusError) -> bool {
+    if let DbusError::RemoteError { name, message } = err {
+        if name == "org.freedesktop.UDisks2.Error.DeviceBusy" {
             return true;
         }
-        if let Some(msg) = detail.as_deref() {
-            if contains_busy_phrase(&msg.to_ascii_lowercase()) {
-                return true;
-            }
+        if contains_busy_phrase(&message.to_ascii_lowercase()) {
+            return true;
         }
     }
     let text = err.to_string().to_ascii_lowercase();
     text.contains("devicebusy") || contains_busy_phrase(&text)
 }
 
-fn is_not_mounted_udisks_error(err: &zbus::Error) -> bool {
+fn is_not_mounted_udisks_error(err: &DbusError) -> bool {
     matches!(
         err,
-        zbus::Error::MethodError(name, _, _)
-            if name.as_str() == "org.freedesktop.UDisks2.Error.NotMounted"
+        DbusError::RemoteError { name, .. }
+            if name == "org.freedesktop.UDisks2.Error.NotMounted"
     )
 }
 
-fn is_auth_dismissed_udisks_error(err: &zbus::Error) -> bool {
+fn is_auth_dismissed_udisks_error(err: &DbusError) -> bool {
     matches!(
         err,
-        zbus::Error::MethodError(name, _, _)
-            if name.as_str() == "org.freedesktop.UDisks2.Error.NotAuthorizedDismissed"
+        DbusError::RemoteError { name, .. }
+            if name == "org.freedesktop.UDisks2.Error.NotAuthorizedDismissed"
     )
 }
 
-fn format_udisks_error(err: &zbus::Error) -> String {
-    if let zbus::Error::MethodError(_, Some(detail), _) = err {
-        let trimmed = detail.trim();
+fn format_udisks_error(err: &DbusError) -> String {
+    if let DbusError::RemoteError { message, .. } = err {
+        let trimmed = message.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
     }
     err.to_string()
+}
+
+fn unlock_err_message(err: &DbusError) -> String {
+    if is_auth_dismissed_udisks_error(err) {
+        "Authentication canceled".to_string()
+    } else {
+        format_udisks_error(err)
+    }
 }
 
 pub(super) fn object_path_fallback(path: &str) -> String {
@@ -124,7 +238,7 @@ pub(super) fn object_path_fallback(path: &str) -> String {
 fn classify_lock_error(
     object_path: String,
     target_name: String,
-    err: &zbus::Error,
+    err: &DbusError,
 ) -> StorageFeedbackKind {
     let message = format_udisks_error(err);
     if is_busy_udisks_error(err) {
@@ -175,80 +289,62 @@ pub(super) fn storage_command_error_target(
     }
 }
 
-fn empty_options() -> HashMap<&'static str, Variant<'static>> {
-    HashMap::new()
+fn empty_options() -> Value {
+    Value::dict_sv(Vec::new())
 }
 
-pub(super) async fn refresh_storage(
-    conn: &Connection,
-) -> Result<(Vec<RemovableDrive>, Vec<RemovableVolume>), zbus::Error> {
-    let obj_mgr = ObjectManagerProxy::builder(conn)
-        .destination(UDISKS_DEST)
-        .path(UDISKS_ROOT_PATH)
-        .build()
-        .await?;
-    let objects = obj_mgr.get_managed_objects().await?;
+fn decode_object_path_reply(msg: &Message) -> Result<String, DbusError> {
+    match msg.body.as_slice() {
+        [Value::ObjectPath(path)] => Ok(path.clone()),
+        _ => Err(DbusError::Wire(WireError::InvalidSignature(
+            "expected single object path body argument (o)".to_string(),
+        ))),
+    }
+}
 
+fn parse_managed_objects(
+    objects: &bus::ManagedObjects,
+) -> (Vec<RemovableDrive>, Vec<RemovableVolume>) {
     let mut raw_drives = Vec::new();
     let mut raw_blocks = Vec::new();
 
-    for (obj_path, ifaces) in &objects {
-        let path_str = obj_path.as_str().to_string();
-
-        if let Some((_, props)) = ifaces
-            .iter()
-            .find(|(iface, _)| iface.as_str() == IFACE_DRIVE)
-        {
+    for (path_str, ifaces) in objects {
+        if let Some(props) = ifaces.get(IFACE_DRIVE) {
             raw_drives.push(RawUdisksDrive {
                 object_path: path_str.clone(),
                 vendor: props
                     .get("Vendor")
-                    .and_then(|v| extract_str(v))
+                    .and_then(extract_str)
                     .unwrap_or_default(),
-                model: props
-                    .get("Model")
-                    .and_then(|v| extract_str(v))
-                    .unwrap_or_default(),
+                model: props.get("Model").and_then(extract_str).unwrap_or_default(),
                 connection_bus: props
                     .get("ConnectionBus")
-                    .and_then(|v| extract_str(v))
+                    .and_then(extract_str)
                     .unwrap_or_default(),
                 removable: props
                     .get("Removable")
-                    .and_then(|v| extract_bool(v))
+                    .and_then(extract_bool)
                     .unwrap_or(false),
                 media_removable: props
                     .get("MediaRemovable")
-                    .and_then(|v| extract_bool(v))
+                    .and_then(extract_bool)
                     .unwrap_or(false),
                 ejectable: props
                     .get("Ejectable")
-                    .and_then(|v| extract_bool(v))
+                    .and_then(extract_bool)
                     .unwrap_or(false),
                 can_power_off: props
                     .get("CanPowerOff")
-                    .and_then(|v| extract_bool(v))
+                    .and_then(extract_bool)
                     .unwrap_or(false),
-                optical: props
-                    .get("Optical")
-                    .and_then(|v| extract_bool(v))
-                    .unwrap_or(false),
-                size_bytes: props.get("Size").and_then(|v| extract_u64(v)).unwrap_or(0),
+                optical: props.get("Optical").and_then(extract_bool).unwrap_or(false),
+                size_bytes: props.get("Size").and_then(extract_u64).unwrap_or(0),
             });
         }
 
-        if let Some((_, props)) = ifaces
-            .iter()
-            .find(|(iface, _)| iface.as_str() == IFACE_BLOCK)
-        {
-            let fs_props = ifaces
-                .iter()
-                .find(|(iface, _)| iface.as_str() == IFACE_FILESYSTEM)
-                .map(|(_, p)| p);
-            let enc_props = ifaces
-                .iter()
-                .find(|(iface, _)| iface.as_str() == IFACE_ENCRYPTED)
-                .map(|(_, p)| p);
+        if let Some(props) = ifaces.get(IFACE_BLOCK) {
+            let fs_props = ifaces.get(IFACE_FILESYSTEM);
+            let enc_props = ifaces.get(IFACE_ENCRYPTED);
 
             let mount_points = fs_props
                 .and_then(|p| p.get("MountPoints"))
@@ -256,43 +352,40 @@ pub(super) async fn refresh_storage(
                 .unwrap_or_default();
             let cleartext_path = enc_props
                 .and_then(|p| p.get("CleartextDevice"))
-                .and_then(|v| extract_str(v))
+                .and_then(extract_str)
                 .unwrap_or_default();
 
             raw_blocks.push(RawUdisksBlock {
-                object_path: path_str,
-                drive_path: props
-                    .get("Drive")
-                    .and_then(|v| extract_str(v))
-                    .unwrap_or_default(),
+                object_path: path_str.clone(),
+                drive_path: props.get("Drive").and_then(extract_str).unwrap_or_default(),
                 crypto_backing_path: props
                     .get("CryptoBackingDevice")
-                    .and_then(|v| extract_str(v))
+                    .and_then(extract_str)
                     .unwrap_or_default(),
                 device_path: props
                     .get("Device")
-                    .and_then(|v| extract_nul_terminated_str(v))
+                    .and_then(extract_nul_terminated_str)
                     .unwrap_or_default(),
                 label: props
                     .get("IdLabel")
-                    .and_then(|v| extract_str(v))
+                    .and_then(extract_str)
                     .unwrap_or_default(),
                 uuid: props
                     .get("IdUUID")
-                    .and_then(|v| extract_str(v))
+                    .and_then(extract_str)
                     .unwrap_or_default(),
                 fs_type: props
                     .get("IdType")
-                    .and_then(|v| extract_str(v))
+                    .and_then(extract_str)
                     .unwrap_or_default(),
-                size_bytes: props.get("Size").and_then(|v| extract_u64(v)).unwrap_or(0),
+                size_bytes: props.get("Size").and_then(extract_u64).unwrap_or(0),
                 hint_system: props
                     .get("HintSystem")
-                    .and_then(|v| extract_bool(v))
+                    .and_then(extract_bool)
                     .unwrap_or(false),
                 hint_ignore: props
                     .get("HintIgnore")
-                    .and_then(|v| extract_bool(v))
+                    .and_then(extract_bool)
                     .unwrap_or(false),
                 has_filesystem: fs_props.is_some(),
                 mount_points,
@@ -302,389 +395,802 @@ pub(super) async fn refresh_storage(
         }
     }
 
-    Ok(assemble_removable_storage(&raw_drives, &raw_blocks))
+    assemble_removable_storage(&raw_drives, &raw_blocks)
 }
 
-pub(super) fn spawn_storage_watcher(conn: Connection, tx: async_channel::Sender<StorageLoopEvent>) {
-    if let Err(err) = thread::Builder::new()
-        .name("tema-udisks-watch".to_string())
-        .spawn(move || {
-            zbus::block_on(async move {
-                let obj_mgr = match ObjectManagerProxy::builder(&conn)
-                    .destination(UDISKS_DEST)
-                    .path(UDISKS_ROOT_PATH)
-                    .build()
-                    .await
-                {
-                    Ok(proxy) => Some(proxy),
-                    Err(err) => {
-                        log::debug!("udisks2 ObjectManagerProxy unavailable: {err}");
-                        None
-                    }
-                };
+fn is_udisks_signal(msg: &Message) -> bool {
+    if msg.kind != MessageType::Signal {
+        return false;
+    }
+    if !msg
+        .path()
+        .is_some_and(|p| p == UDISKS_ROOT_PATH || p.starts_with(UDISKS_PATH_PREFIX))
+    {
+        return false;
+    }
+    matches!(
+        (msg.interface(), msg.member()),
+        (Some(bus::OBJECT_MANAGER_INTERFACE), Some("InterfacesAdded" | "InterfacesRemoved"))
+            | (Some(PROPERTIES_IFACE), Some("PropertiesChanged"))
+    )
+}
 
-                let mut added_stream = match obj_mgr.as_ref() {
-                    Some(proxy) => proxy.receive_interfaces_added().await.ok(),
-                    None => None,
-                };
-                let mut removed_stream = match obj_mgr.as_ref() {
-                    Some(proxy) => proxy.receive_interfaces_removed().await.ok(),
-                    None => None,
-                };
-                let mut props_stream = match MatchRule::builder()
-                    .msg_type(zbus::message::Type::Signal)
-                    .sender(UDISKS_DEST)
-                    .interface("org.freedesktop.DBus.Properties")
-                    .member("PropertiesChanged")
-                    .build()
-                {
-                    Ok(rule) => zbus::MessageStream::for_match_rule(rule, &conn, None)
-                        .await
-                        .ok(),
-                    Err(err) => {
-                        log::debug!("udisks2 PropertiesChanged match rule failed: {err}");
-                        None
-                    }
-                };
+fn dispatch_add_match(
+    conn_id: DbusConnectionId<SessionState>,
+    dispatcher: &mut Dispatcher<SessionState>,
+    rule: &str,
+) {
+    dispatcher.dispatch_to(
+        conn_id,
+        DbusAction::Call {
+            msg: bus::add_match(rule),
+            fds: Vec::new(),
+            timeout: DBUS_CALL_TIMEOUT,
+            dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
+                SessionWorkerAction::Storage(StorageAction::MatchRuleReply(result))
+            }),
+        },
+    );
+}
 
-                enum WatchEvent {
-                    Added(Option<zbus::fdo::InterfacesAdded>),
-                    Removed(Option<zbus::fdo::InterfacesRemoved>),
-                    Props(Option<Result<zbus::Message, zbus::Error>>),
-                }
+#[derive(Default)]
+pub(super) struct StorageManager {
+    refresh_in_flight: bool,
+    refresh_queued: bool,
+    in_flight_feedback: Vec<StorageFeedbackKind>,
+    queued_feedback: Vec<StorageFeedbackKind>,
+    feedback_seq: u64,
+}
 
-                loop {
-                    if added_stream.is_none() && removed_stream.is_none() && props_stream.is_none()
-                    {
-                        break;
-                    }
-
-                    let event = future::or(
-                        async { WatchEvent::Added(next_opt(&mut added_stream).await) },
-                        future::or(
-                            async { WatchEvent::Removed(next_opt(&mut removed_stream).await) },
-                            async { WatchEvent::Props(next_opt(&mut props_stream).await) },
-                        ),
-                    )
-                    .await;
-
-                    let changed = match event {
-                        WatchEvent::Added(Some(_)) | WatchEvent::Removed(Some(_)) => true,
-                        WatchEvent::Added(None) => {
-                            added_stream = None;
-                            false
-                        }
-                        WatchEvent::Removed(None) => {
-                            removed_stream = None;
-                            false
-                        }
-                        WatchEvent::Props(Some(Ok(_))) => true,
-                        WatchEvent::Props(Some(Err(err))) => {
-                            log::debug!("udisks2 properties stream error: {err}");
-                            false
-                        }
-                        WatchEvent::Props(None) => {
-                            props_stream = None;
-                            false
-                        }
-                    };
-
-                    if changed && tx.send(StorageLoopEvent::ObjectsChanged).await.is_err() {
-                        break;
-                    }
+impl StorageManager {
+    pub(super) fn setup(
+        &mut self,
+        state: &SessionState,
+        conn_id: Option<DbusConnectionId<SessionState>>,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) {
+        let Some(cid) = conn_id else {
+            update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                if !snap.storage.initial_sync_done {
+                    snap.storage.initial_sync_done = true;
+                    true
+                } else {
+                    false
                 }
             });
-        })
-    {
-        log::warn!("failed to spawn tema-udisks-watch thread: {err}");
+            return;
+        };
+
+        dispatch_add_match(cid, dispatcher, MATCH_INTERFACES_ADDED);
+        dispatch_add_match(cid, dispatcher, MATCH_INTERFACES_REMOVED);
+        dispatch_add_match(cid, dispatcher, MATCH_PROPERTIES_CHANGED);
+        self.request_refresh(cid, dispatcher, None);
     }
-}
 
-async fn call_udisks_mount(conn: &Connection, object_path: &str) -> Result<String, zbus::Error> {
-    let reply = conn
-        .call_method(
-            Some(UDISKS_DEST),
-            object_path,
-            Some(IFACE_FILESYSTEM),
-            "Mount",
-            &(empty_options(),),
-        )
-        .await?;
-    reply.body().deserialize::<String>()
-}
-
-async fn call_udisks_unmount(conn: &Connection, object_path: &str) -> Result<(), zbus::Error> {
-    conn.call_method(
-        Some(UDISKS_DEST),
-        object_path,
-        Some(IFACE_FILESYSTEM),
-        "Unmount",
-        &(empty_options(),),
-    )
-    .await?;
-    Ok(())
-}
-
-fn feedback_event(feedback: Option<StorageFeedbackKind>) -> StorageLoopEvent {
-    match feedback {
-        Some(fb) => StorageLoopEvent::OpFinished(fb),
-        None => StorageLoopEvent::ObjectsChanged,
+    pub(super) fn handle_signal(
+        &mut self,
+        conn_id: DbusConnectionId<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        msg: &Message,
+    ) {
+        if is_udisks_signal(msg) {
+            self.request_refresh(conn_id, dispatcher, None);
+        }
     }
-}
 
-pub(super) fn spawn_storage_command(
-    conn: Connection,
-    cmd: StorageCommand,
-    snapshot_drives: Vec<RemovableDrive>,
-    snapshot_volumes: Vec<RemovableVolume>,
-    tx: async_channel::Sender<StorageLoopEvent>,
-) {
-    let spawn_err_target = storage_command_error_target(&cmd, &snapshot_drives, &snapshot_volumes);
-    let tx_err = tx.clone();
-    if let Err(err) = thread::Builder::new()
-        .name("tema-udisks-op".to_string())
-        .spawn(move || {
-            zbus::block_on(async move {
-                let find_drive =
-                    |drive_path: &str| snapshot_drives.iter().find(|d| d.object_path == drive_path);
+    pub(super) fn handle_command(
+        &mut self,
+        state: &SessionState,
+        conn_id: Option<DbusConnectionId<SessionState>>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        cmd: StorageCommand,
+    ) {
+        let (drives, volumes) = state
+            .snapshot
+            .lock()
+            .map(|s| (s.storage.drives.clone(), s.storage.volumes.clone()))
+            .unwrap_or_else(|poisoned| {
+                let guard = poisoned.into_inner();
+                (guard.storage.drives.clone(), guard.storage.volumes.clone())
+            });
 
-                let event = match cmd {
-                    StorageCommand::Refresh => StorageLoopEvent::ObjectsChanged,
-                    StorageCommand::Mount { object_path, open_after } => {
-                        let (drive_path, label) =
-                            volume_context(&object_path, &snapshot_drives, &snapshot_volumes);
-                        let feedback = match call_udisks_mount(&conn, &object_path).await {
-                            Ok(mount_point) => Some(StorageFeedbackKind::Mounted {
-                                object_path,
-                                crypto_backing_path: None,
-                                drive_path,
-                                label,
-                                mount_point,
+        let Some(cid) = conn_id else {
+            if matches!(cmd, StorageCommand::Refresh) {
+                return;
+            }
+            let Some((err_obj, err_name)) = storage_command_error_target(&cmd, &drives, &volumes)
+            else {
+                return;
+            };
+            self.feedback_seq += 1;
+            let seq = self.feedback_seq;
+            update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                snap.storage.push_feedback(StorageOpFeedback {
+                    seq,
+                    kind: StorageFeedbackKind::Error {
+                        object_path: err_obj,
+                        target_name: err_name,
+                        message: "System D-Bus unavailable".to_string(),
+                    },
+                });
+                true
+            });
+            return;
+        };
+
+        match cmd {
+            StorageCommand::Refresh => {
+                self.request_refresh(cid, dispatcher, None);
+            }
+            StorageCommand::Mount { object_path, open_after } => {
+                let (drive_path, label) = volume_context(&object_path, &drives, &volumes);
+                let msg = Message::method_call(
+                    UDISKS_DEST,
+                    object_path.as_str(),
+                    IFACE_FILESYSTEM,
+                    "Mount",
+                )
+                .arg(empty_options());
+                dispatcher.dispatch_to(
+                    cid,
+                    DbusAction::Call {
+                        msg,
+                        fds: Vec::new(),
+                        timeout: DBUS_INTERACTIVE_TIMEOUT,
+                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
+                            SessionWorkerAction::Storage(StorageAction::MountReply {
+                                object_path: object_path.clone(),
+                                drive_path: drive_path.clone(),
+                                label: label.clone(),
                                 open_after,
-                            }),
-                            Err(err) if is_auth_dismissed_udisks_error(&err) => None,
-                            Err(err) => Some(StorageFeedbackKind::Error {
-                                object_path: Some(object_path),
-                                target_name: label,
-                                message: format_udisks_error(&err),
-                            }),
-                        };
-                        feedback_event(feedback)
+                                result,
+                            })
+                        }),
+                    },
+                );
+            }
+            StorageCommand::Unmount { object_path } => {
+                let (_drive_path, label) = volume_context(&object_path, &drives, &volumes);
+                let msg = Message::method_call(
+                    UDISKS_DEST,
+                    object_path.as_str(),
+                    IFACE_FILESYSTEM,
+                    "Unmount",
+                )
+                .arg(empty_options());
+                dispatcher.dispatch_to(
+                    cid,
+                    DbusAction::Call {
+                        msg,
+                        fds: Vec::new(),
+                        timeout: DBUS_INTERACTIVE_TIMEOUT,
+                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
+                            SessionWorkerAction::Storage(StorageAction::UnmountReply {
+                                object_path: object_path.clone(),
+                                label: label.clone(),
+                                result,
+                            })
+                        }),
+                    },
+                );
+            }
+            StorageCommand::Unlock { object_path, passphrase, mount_after, open_after } => {
+                let (drive_path, label) = volume_context(&object_path, &drives, &volumes);
+                let msg = Message::method_call(
+                    UDISKS_DEST,
+                    object_path.as_str(),
+                    IFACE_ENCRYPTED,
+                    "Unlock",
+                )
+                .arg(passphrase.as_str())
+                .arg(empty_options());
+                drop(passphrase);
+                dispatcher.dispatch_to(
+                    cid,
+                    DbusAction::Call {
+                        msg,
+                        fds: Vec::new(),
+                        timeout: DBUS_INTERACTIVE_TIMEOUT,
+                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
+                            SessionWorkerAction::Storage(StorageAction::UnlockReply {
+                                object_path: object_path.clone(),
+                                drive_path: drive_path.clone(),
+                                label: label.clone(),
+                                mount_after,
+                                open_after,
+                                result,
+                            })
+                        }),
+                    },
+                );
+            }
+            StorageCommand::PowerOffDrive { drive_path } => {
+                let drive = drives.iter().find(|d| d.object_path == drive_path);
+                let drive_name = drive
+                    .map(|d| d.display_name())
+                    .unwrap_or_else(|| object_path_fallback(&drive_path));
+
+                let unmount_targets: VecDeque<(String, String)> = volumes
+                    .iter()
+                    .filter(|v| v.drive_path == drive_path && v.is_mounted())
+                    .map(|v| (v.object_path.clone(), v.display_label(Some(&drive_name))))
+                    .collect();
+                let lock_targets: VecDeque<(String, String)> = volumes
+                    .iter()
+                    .filter(|v| {
+                        v.drive_path == drive_path && v.kind == VolumeKind::Encrypted && !v.locked
+                    })
+                    .map(|v| (v.object_path.clone(), v.display_label(Some(&drive_name))))
+                    .collect();
+                let power_method = if drive.is_some_and(|d| d.can_power_off) {
+                    Some("PowerOff")
+                } else if drive.is_some_and(|d| d.ejectable) {
+                    Some("Eject")
+                } else {
+                    None
+                };
+
+                let chain = PowerOffChain {
+                    drive_path,
+                    drive_name,
+                    unmount_targets,
+                    lock_targets,
+                    power_method,
+                };
+                self.advance_power_off_chain(state, Some(cid), dispatcher, chain);
+            }
+        }
+    }
+
+    pub(super) fn handle_action(
+        &mut self,
+        state: &SessionState,
+        conn_id: Option<DbusConnectionId<SessionState>>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        action: StorageAction,
+    ) {
+        match action {
+            StorageAction::MatchRuleReply(result) => {
+                if let Err(err) = result {
+                    log::debug!("udisks2 match rule failed: {err}");
+                }
+            }
+            StorageAction::GetManagedObjectsReply(result) => {
+                let refreshed = match result {
+                    Ok(reply) => match bus::decode_managed_objects(&reply.msg) {
+                        Ok(objects) => Some(parse_managed_objects(&objects)),
+                        Err(err) => {
+                            log::debug!("udisks2 GetManagedObjects decode failed: {err}");
+                            None
+                        }
+                    },
+                    Err(err) => {
+                        log::debug!("udisks2 refresh failed: {err}");
+                        None
                     }
-                    StorageCommand::Unmount { object_path } => {
-                        let (_drive_path, label) =
-                            volume_context(&object_path, &snapshot_drives, &snapshot_volumes);
-                        let feedback = match call_udisks_unmount(&conn, &object_path).await {
-                            Ok(()) => Some(StorageFeedbackKind::Unmounted { object_path, label }),
-                            Err(err) if is_auth_dismissed_udisks_error(&err) => None,
-                            Err(err) if is_busy_udisks_error(&err) => {
-                                Some(StorageFeedbackKind::Busy {
-                                    target_name: label,
-                                    message: format_udisks_error(&err),
-                                })
-                            }
-                            Err(err) => Some(StorageFeedbackKind::Error {
-                                object_path: Some(object_path),
-                                target_name: label,
-                                message: format_udisks_error(&err),
-                            }),
-                        };
-                        feedback_event(feedback)
+                };
+
+                let feedbacks = std::mem::take(&mut self.in_flight_feedback);
+                self.publish_refresh_and_feedback(state, refreshed, feedbacks);
+
+                if self.refresh_queued {
+                    self.refresh_queued = false;
+                    self.in_flight_feedback = std::mem::take(&mut self.queued_feedback);
+                    if let Some(cid) = conn_id {
+                        self.dispatch_get_managed_objects(cid, dispatcher);
+                    } else {
+                        self.refresh_in_flight = false;
+                        let orphaned = std::mem::take(&mut self.in_flight_feedback);
+                        self.publish_refresh_and_feedback(state, None, orphaned);
                     }
-                    StorageCommand::PowerOffDrive { drive_path } => {
-                        let drive = find_drive(&drive_path);
-                        let drive_name = drive
-                            .map(|d| d.display_name())
-                            .unwrap_or_else(|| object_path_fallback(&drive_path));
-
-                        let feedback = 'eject: {
-                            for vol in snapshot_volumes
-                                .iter()
-                                .filter(|v| v.drive_path == drive_path && v.is_mounted())
-                            {
-                                if let Err(err) = call_udisks_unmount(&conn, &vol.object_path).await
-                                {
-                                    if is_not_mounted_udisks_error(&err) {
-                                        continue;
-                                    }
-                                    if is_auth_dismissed_udisks_error(&err) {
-                                        break 'eject None;
-                                    }
-                                    let target_name = vol.display_label(Some(&drive_name));
-                                    if is_busy_udisks_error(&err) {
-                                        break 'eject Some(StorageFeedbackKind::Busy {
-                                            target_name,
-                                            message: format_udisks_error(&err),
-                                        });
-                                    }
-                                    break 'eject Some(StorageFeedbackKind::Error {
-                                        object_path: Some(vol.object_path.clone()),
-                                        target_name,
-                                        message: format_udisks_error(&err),
-                                    });
-                                }
-                            }
-
-                            for vol in snapshot_volumes.iter().filter(|v| {
-                                v.drive_path == drive_path
-                                    && v.kind == VolumeKind::Encrypted
-                                    && !v.locked
-                            }) {
-                                if let Err(err) = conn
-                                    .call_method(
-                                        Some(UDISKS_DEST),
-                                        vol.object_path.as_str(),
-                                        Some(IFACE_ENCRYPTED),
-                                        "Lock",
-                                        &(empty_options(),),
-                                    )
-                                    .await
-                                {
-                                    if is_auth_dismissed_udisks_error(&err) {
-                                        break 'eject None;
-                                    }
-                                    break 'eject Some(classify_lock_error(
-                                        vol.object_path.clone(),
-                                        vol.display_label(Some(&drive_name)),
-                                        &err,
-                                    ));
-                                }
-                            }
-
-                            let power_method = if drive.is_some_and(|d| d.can_power_off) {
-                                Some("PowerOff")
-                            } else if drive.is_some_and(|d| d.ejectable) {
-                                Some("Eject")
-                            } else {
-                                None
-                            };
-
-                            if let Some(method) = power_method {
-                                if let Err(err) = conn
-                                    .call_method(
-                                        Some(UDISKS_DEST),
-                                        drive_path.as_str(),
-                                        Some(IFACE_DRIVE),
-                                        method,
-                                        &(empty_options(),),
-                                    )
-                                    .await
-                                {
-                                    if is_auth_dismissed_udisks_error(&err) {
-                                        break 'eject None;
-                                    }
-                                    if is_busy_udisks_error(&err) {
-                                        break 'eject Some(StorageFeedbackKind::Busy {
-                                            target_name: drive_name,
-                                            message: format_udisks_error(&err),
-                                        });
-                                    }
-                                    break 'eject Some(StorageFeedbackKind::Error {
-                                        object_path: Some(drive_path),
-                                        target_name: drive_name,
-                                        message: format_udisks_error(&err),
-                                    });
-                                }
-                            }
-
-                            Some(StorageFeedbackKind::Ejected { drive_path, drive_name })
-                        };
-                        feedback_event(feedback)
-                    }
-                    StorageCommand::Unlock { object_path, passphrase, mount_after, open_after } => {
-                        let (drive_path, label) =
-                            volume_context(&object_path, &snapshot_drives, &snapshot_volumes);
-                        let unlock_res = conn
-                            .call_method(
-                                Some(UDISKS_DEST),
-                                object_path.as_str(),
-                                Some(IFACE_ENCRYPTED),
-                                "Unlock",
-                                &(passphrase.as_str(), empty_options()),
-                            )
-                            .await;
-                        drop(passphrase);
-
-                        let unlock_err_message = |err: &zbus::Error| {
-                            if is_auth_dismissed_udisks_error(err) {
-                                "Authentication canceled".to_string()
-                            } else {
-                                format_udisks_error(err)
-                            }
-                        };
-
-                        let feedback = match unlock_res {
-                            Ok(reply) => match reply.body().deserialize::<OwnedObjectPath>() {
-                                Ok(cleartext_obj) => {
-                                    let cleartext_path = cleartext_obj.as_str().to_string();
-                                    if mount_after {
-                                        match call_udisks_mount(&conn, &cleartext_path).await {
-                                            Ok(mount_point) => StorageFeedbackKind::Mounted {
-                                                object_path: cleartext_path,
-                                                crypto_backing_path: Some(object_path),
-                                                drive_path,
-                                                label,
-                                                mount_point,
-                                                open_after,
-                                            },
-                                            Err(err) => StorageFeedbackKind::Error {
-                                                object_path: Some(object_path),
-                                                target_name: label,
-                                                message: unlock_err_message(&err),
-                                            },
-                                        }
-                                    } else {
-                                        StorageFeedbackKind::Unlocked {
-                                            object_path,
-                                            cleartext_path,
-                                            label,
-                                        }
-                                    }
-                                }
-                                Err(err) => StorageFeedbackKind::Error {
+                } else {
+                    self.refresh_in_flight = false;
+                }
+            }
+            StorageAction::MountReply { object_path, drive_path, label, open_after, result } => {
+                let feedback = match result {
+                    Ok(reply) => match bus::decode_string_reply(&reply.msg) {
+                        Ok(mount_point) => Some(StorageFeedbackKind::Mounted {
+                            object_path,
+                            crypto_backing_path: None,
+                            drive_path,
+                            label,
+                            mount_point,
+                            open_after,
+                        }),
+                        Err(err) => Some(StorageFeedbackKind::Error {
+                            object_path: Some(object_path),
+                            target_name: label,
+                            message: DbusError::Wire(err).to_string(),
+                        }),
+                    },
+                    Err(err) if is_auth_dismissed_udisks_error(&err) => None,
+                    Err(err) => Some(StorageFeedbackKind::Error {
+                        object_path: Some(object_path),
+                        target_name: label,
+                        message: format_udisks_error(&err),
+                    }),
+                };
+                self.finish_op(state, conn_id, dispatcher, feedback);
+            }
+            StorageAction::UnmountReply { object_path, label, result } => {
+                let feedback = match result {
+                    Ok(_) => Some(StorageFeedbackKind::Unmounted { object_path, label }),
+                    Err(err) if is_auth_dismissed_udisks_error(&err) => None,
+                    Err(err) if is_busy_udisks_error(&err) => Some(StorageFeedbackKind::Busy {
+                        target_name: label,
+                        message: format_udisks_error(&err),
+                    }),
+                    Err(err) => Some(StorageFeedbackKind::Error {
+                        object_path: Some(object_path),
+                        target_name: label,
+                        message: format_udisks_error(&err),
+                    }),
+                };
+                self.finish_op(state, conn_id, dispatcher, feedback);
+            }
+            StorageAction::UnlockReply {
+                object_path,
+                drive_path,
+                label,
+                mount_after,
+                open_after,
+                result,
+            } => match result {
+                Ok(reply) => match decode_object_path_reply(&reply.msg) {
+                    Ok(cleartext_path) if mount_after => {
+                        let Some(cid) = conn_id else {
+                            self.finish_op(
+                                state,
+                                None,
+                                dispatcher,
+                                Some(StorageFeedbackKind::Error {
                                     object_path: Some(object_path),
                                     target_name: label,
-                                    message: format_udisks_error(&err),
-                                },
+                                    message: "System D-Bus unavailable".to_string(),
+                                }),
+                            );
+                            return;
+                        };
+                        let msg = Message::method_call(
+                            UDISKS_DEST,
+                            cleartext_path.as_str(),
+                            IFACE_FILESYSTEM,
+                            "Mount",
+                        )
+                        .arg(empty_options());
+                        dispatcher.dispatch_to(
+                            cid,
+                            DbusAction::Call {
+                                msg,
+                                fds: Vec::new(),
+                                timeout: DBUS_INTERACTIVE_TIMEOUT,
+                                dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |res| {
+                                    SessionWorkerAction::Storage(StorageAction::UnlockMountReply {
+                                        object_path: object_path.clone(),
+                                        cleartext_path: cleartext_path.clone(),
+                                        drive_path: drive_path.clone(),
+                                        label: label.clone(),
+                                        open_after,
+                                        result: res,
+                                    })
+                                }),
                             },
-                            Err(err) => StorageFeedbackKind::Error {
+                        );
+                    }
+                    Ok(cleartext_path) => {
+                        self.finish_op(
+                            state,
+                            conn_id,
+                            dispatcher,
+                            Some(StorageFeedbackKind::Unlocked {
+                                object_path,
+                                cleartext_path,
+                                label,
+                            }),
+                        );
+                    }
+                    Err(err) => {
+                        self.finish_op(
+                            state,
+                            conn_id,
+                            dispatcher,
+                            Some(StorageFeedbackKind::Error {
                                 object_path: Some(object_path),
                                 target_name: label,
-                                message: unlock_err_message(&err),
-                            },
-                        };
-                        StorageLoopEvent::OpFinished(feedback)
+                                message: format_udisks_error(&err),
+                            }),
+                        );
                     }
+                },
+                Err(err) => {
+                    self.finish_op(
+                        state,
+                        conn_id,
+                        dispatcher,
+                        Some(StorageFeedbackKind::Error {
+                            object_path: Some(object_path),
+                            target_name: label,
+                            message: unlock_err_message(&err),
+                        }),
+                    );
+                }
+            },
+            StorageAction::UnlockMountReply {
+                object_path,
+                cleartext_path,
+                drive_path,
+                label,
+                open_after,
+                result,
+            } => {
+                let feedback = match result {
+                    Ok(reply) => match bus::decode_string_reply(&reply.msg) {
+                        Ok(mount_point) => StorageFeedbackKind::Mounted {
+                            object_path: cleartext_path,
+                            crypto_backing_path: Some(object_path),
+                            drive_path,
+                            label,
+                            mount_point,
+                            open_after,
+                        },
+                        Err(err) => StorageFeedbackKind::Error {
+                            object_path: Some(object_path),
+                            target_name: label,
+                            message: format_udisks_error(&DbusError::Wire(err)),
+                        },
+                    },
+                    Err(err) => StorageFeedbackKind::Error {
+                        object_path: Some(object_path),
+                        target_name: label,
+                        message: unlock_err_message(&err),
+                    },
                 };
-
-                let _ = tx.send(event).await;
-            });
-        })
-    {
-        log::warn!("failed to spawn tema-udisks-op thread: {err}");
-        if let Some((err_obj, err_name)) = spawn_err_target {
-            let _ =
-                tx_err.send_blocking(StorageLoopEvent::OpFinished(StorageFeedbackKind::Error {
-                    object_path: err_obj,
-                    target_name: err_name,
-                    message: format!("Failed to start storage worker: {err}"),
-                }));
+                self.finish_op(state, conn_id, dispatcher, Some(feedback));
+            }
+            StorageAction::PowerOffUnmountReply { vol_path, target_name, chain, result } => {
+                match result {
+                    Ok(_) => self.advance_power_off_chain(state, conn_id, dispatcher, chain),
+                    Err(err) if is_not_mounted_udisks_error(&err) => {
+                        self.advance_power_off_chain(state, conn_id, dispatcher, chain)
+                    }
+                    Err(err) if is_auth_dismissed_udisks_error(&err) => {
+                        self.finish_op(state, conn_id, dispatcher, None);
+                    }
+                    Err(err) if is_busy_udisks_error(&err) => {
+                        self.finish_op(
+                            state,
+                            conn_id,
+                            dispatcher,
+                            Some(StorageFeedbackKind::Busy {
+                                target_name,
+                                message: format_udisks_error(&err),
+                            }),
+                        );
+                    }
+                    Err(err) => {
+                        self.finish_op(
+                            state,
+                            conn_id,
+                            dispatcher,
+                            Some(StorageFeedbackKind::Error {
+                                object_path: Some(vol_path),
+                                target_name,
+                                message: format_udisks_error(&err),
+                            }),
+                        );
+                    }
+                }
+            }
+            StorageAction::PowerOffLockReply { vol_path, target_name, chain, result } => {
+                match result {
+                    Ok(_) => self.advance_power_off_chain(state, conn_id, dispatcher, chain),
+                    Err(err) if is_auth_dismissed_udisks_error(&err) => {
+                        self.finish_op(state, conn_id, dispatcher, None);
+                    }
+                    Err(err) => {
+                        self.finish_op(
+                            state,
+                            conn_id,
+                            dispatcher,
+                            Some(classify_lock_error(vol_path, target_name, &err)),
+                        );
+                    }
+                }
+            }
+            StorageAction::PowerOffDriveReply { chain, result } => {
+                let feedback = match result {
+                    Ok(_) => Some(StorageFeedbackKind::Ejected {
+                        drive_path: chain.drive_path,
+                        drive_name: chain.drive_name,
+                    }),
+                    Err(err) if is_auth_dismissed_udisks_error(&err) => None,
+                    Err(err) if is_busy_udisks_error(&err) => Some(StorageFeedbackKind::Busy {
+                        target_name: chain.drive_name,
+                        message: format_udisks_error(&err),
+                    }),
+                    Err(err) => Some(StorageFeedbackKind::Error {
+                        object_path: Some(chain.drive_path),
+                        target_name: chain.drive_name,
+                        message: format_udisks_error(&err),
+                    }),
+                };
+                self.finish_op(state, conn_id, dispatcher, feedback);
+            }
         }
+    }
+
+    fn advance_power_off_chain(
+        &mut self,
+        state: &SessionState,
+        conn_id: Option<DbusConnectionId<SessionState>>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        mut chain: PowerOffChain,
+    ) {
+        if let Some((vol_path, target_name)) = chain.unmount_targets.pop_front() {
+            let Some(cid) = conn_id else {
+                self.finish_op(
+                    state,
+                    None,
+                    dispatcher,
+                    Some(StorageFeedbackKind::Error {
+                        object_path: Some(vol_path),
+                        target_name,
+                        message: "System D-Bus unavailable".to_string(),
+                    }),
+                );
+                return;
+            };
+            let msg =
+                Message::method_call(UDISKS_DEST, vol_path.as_str(), IFACE_FILESYSTEM, "Unmount")
+                    .arg(empty_options());
+            dispatcher.dispatch_to(
+                cid,
+                DbusAction::Call {
+                    msg,
+                    fds: Vec::new(),
+                    timeout: DBUS_INTERACTIVE_TIMEOUT,
+                    dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
+                        SessionWorkerAction::Storage(StorageAction::PowerOffUnmountReply {
+                            vol_path: vol_path.clone(),
+                            target_name: target_name.clone(),
+                            chain: chain.clone(),
+                            result,
+                        })
+                    }),
+                },
+            );
+            return;
+        }
+
+        if let Some((vol_path, target_name)) = chain.lock_targets.pop_front() {
+            let Some(cid) = conn_id else {
+                self.finish_op(
+                    state,
+                    None,
+                    dispatcher,
+                    Some(StorageFeedbackKind::Error {
+                        object_path: Some(vol_path),
+                        target_name,
+                        message: "System D-Bus unavailable".to_string(),
+                    }),
+                );
+                return;
+            };
+            let msg = Message::method_call(UDISKS_DEST, vol_path.as_str(), IFACE_ENCRYPTED, "Lock")
+                .arg(empty_options());
+            dispatcher.dispatch_to(
+                cid,
+                DbusAction::Call {
+                    msg,
+                    fds: Vec::new(),
+                    timeout: DBUS_INTERACTIVE_TIMEOUT,
+                    dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
+                        SessionWorkerAction::Storage(StorageAction::PowerOffLockReply {
+                            vol_path: vol_path.clone(),
+                            target_name: target_name.clone(),
+                            chain: chain.clone(),
+                            result,
+                        })
+                    }),
+                },
+            );
+            return;
+        }
+
+        if let Some(method) = chain.power_method.take() {
+            let Some(cid) = conn_id else {
+                self.finish_op(
+                    state,
+                    None,
+                    dispatcher,
+                    Some(StorageFeedbackKind::Error {
+                        object_path: Some(chain.drive_path),
+                        target_name: chain.drive_name,
+                        message: "System D-Bus unavailable".to_string(),
+                    }),
+                );
+                return;
+            };
+            let msg =
+                Message::method_call(UDISKS_DEST, chain.drive_path.as_str(), IFACE_DRIVE, method)
+                    .arg(empty_options());
+            dispatcher.dispatch_to(
+                cid,
+                DbusAction::Call {
+                    msg,
+                    fds: Vec::new(),
+                    timeout: DBUS_INTERACTIVE_TIMEOUT,
+                    dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
+                        SessionWorkerAction::Storage(StorageAction::PowerOffDriveReply {
+                            chain: chain.clone(),
+                            result,
+                        })
+                    }),
+                },
+            );
+            return;
+        }
+
+        self.finish_op(
+            state,
+            conn_id,
+            dispatcher,
+            Some(StorageFeedbackKind::Ejected {
+                drive_path: chain.drive_path,
+                drive_name: chain.drive_name,
+            }),
+        );
+    }
+
+    fn finish_op(
+        &mut self,
+        state: &SessionState,
+        conn_id: Option<DbusConnectionId<SessionState>>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        feedback: Option<StorageFeedbackKind>,
+    ) {
+        if let Some(cid) = conn_id {
+            self.request_refresh(cid, dispatcher, feedback);
+            return;
+        }
+        if let Some(kind) = feedback {
+            self.publish_refresh_and_feedback(state, None, vec![kind]);
+        }
+    }
+
+    fn request_refresh(
+        &mut self,
+        conn_id: DbusConnectionId<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        feedback: Option<StorageFeedbackKind>,
+    ) {
+        if self.refresh_in_flight {
+            self.refresh_queued = true;
+            if let Some(fb) = feedback {
+                self.queued_feedback.push(fb);
+            }
+            return;
+        }
+        if let Some(fb) = feedback {
+            self.in_flight_feedback.push(fb);
+        }
+        self.dispatch_get_managed_objects(conn_id, dispatcher);
+    }
+
+    fn dispatch_get_managed_objects(
+        &mut self,
+        conn_id: DbusConnectionId<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) {
+        self.refresh_in_flight = true;
+        dispatcher.dispatch_to(
+            conn_id,
+            DbusAction::Call {
+                msg: bus::get_managed_objects(UDISKS_DEST, UDISKS_ROOT_PATH),
+                fds: Vec::new(),
+                timeout: DBUS_CALL_TIMEOUT,
+                dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
+                    SessionWorkerAction::Storage(StorageAction::GetManagedObjectsReply(result))
+                }),
+            },
+        );
+    }
+
+    fn publish_refresh_and_feedback(
+        &mut self,
+        state: &SessionState,
+        refreshed: Option<(Vec<RemovableDrive>, Vec<RemovableVolume>)>,
+        feedbacks: Vec<StorageFeedbackKind>,
+    ) {
+        let sequenced: Vec<StorageOpFeedback> = feedbacks
+            .into_iter()
+            .map(|kind| {
+                self.feedback_seq += 1;
+                StorageOpFeedback { seq: self.feedback_seq, kind }
+            })
+            .collect();
+
+        update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+            let mut changed = false;
+            if !snap.storage.initial_sync_done {
+                snap.storage.initial_sync_done = true;
+                changed = true;
+            }
+            if let Some((drives, volumes)) = refreshed {
+                if snap.storage.drives != drives || snap.storage.volumes != volumes {
+                    snap.storage.drives = drives;
+                    snap.storage.volumes = volumes;
+                    changed = true;
+                }
+            }
+            for fb in sequenced {
+                snap.storage.push_feedback(fb);
+                changed = true;
+            }
+            changed
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use zbus::names::OwnedErrorName;
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
-    use super::*;
+    use tema_dbus::ReceivedMessage;
+
+    use {
+        super::{
+            super::{session_worker::SYSTEM_CONN_ID, DbusSnapshot},
+            *,
+        },
+        crate::storage::ZeroizePassphrase,
+    };
+
+    fn test_state() -> SessionState {
+        SessionState {
+            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
+            wakeup_write_fd: None,
+        }
+    }
+
+    fn take_calls(dispatcher: &mut Dispatcher<SessionState>) -> Vec<(Message, Duration)> {
+        dispatcher
+            .test_take_actions_for::<DbusAction, _>(SYSTEM_CONN_ID)
+            .into_iter()
+            .map(|action| match action {
+                DbusAction::Call { msg, timeout, .. } => (msg, timeout),
+                other => panic!("unexpected DbusAction: {:?}", std::mem::discriminant(&other)),
+            })
+            .collect()
+    }
+
+    fn empty_managed_objects_reply(serial: u32) -> CallResult {
+        Ok(ReceivedMessage {
+            msg: Message::method_return(serial, None)
+                .arg(Value::Array { elem_sig: "{oa{sa{sv}}}".to_string(), items: Vec::new() }),
+            fds: Vec::new(),
+        })
+    }
 
     #[test]
     fn extract_byte_array_vec_decodes_udisks_aay_mount_points() {
         let raw: Vec<Vec<u8>> =
             vec![b"/run/media/alice/USB\0".to_vec(), b"/mnt/backup\0\0".to_vec(), b"\0".to_vec()];
-        let variant = Variant::from(raw);
-        let extracted = extract_byte_array_vec(&variant);
+        let val = Value::Array {
+            elem_sig: "ay".to_string(),
+            items: raw
+                .into_iter()
+                .map(|bytes| Value::Array {
+                    elem_sig: "y".to_string(),
+                    items: bytes.into_iter().map(Value::Byte).collect(),
+                })
+                .collect(),
+        };
+        let extracted = extract_byte_array_vec(&val);
         assert_eq!(
             decode_udisks_mount_points(&extracted),
             vec!["/run/media/alice/USB".to_string(), "/mnt/backup".to_string()]
@@ -693,46 +1199,31 @@ mod tests {
 
     #[test]
     fn is_busy_udisks_error_recognizes_device_busy() {
-        let dummy_msg = zbus::Message::method_call("/org/freedesktop/UDisks2", "Unmount")
-            .build(&())
-            .expect("valid dummy message");
-
-        let busy_name = OwnedErrorName::try_from("org.freedesktop.UDisks2.Error.DeviceBusy")
-            .expect("valid error name");
-        let busy_err = zbus::Error::MethodError(
-            busy_name,
-            Some("Device is busy".to_string()),
-            dummy_msg.clone(),
-        );
+        let busy_err = DbusError::RemoteError {
+            name: "org.freedesktop.UDisks2.Error.DeviceBusy".to_string(),
+            message: "Device is busy".to_string(),
+        };
         assert!(is_busy_udisks_error(&busy_err));
 
-        let other_name =
-            OwnedErrorName::try_from("org.freedesktop.UDisks2.Error.Failed").expect("valid name");
-        let target_busy_err = zbus::Error::MethodError(
-            other_name.clone(),
-            Some("Error unmounting /dev/sdb1: target is busy".to_string()),
-            dummy_msg.clone(),
-        );
+        let target_busy_err = DbusError::RemoteError {
+            name: "org.freedesktop.UDisks2.Error.Failed".to_string(),
+            message: "Error unmounting /dev/sdb1: target is busy".to_string(),
+        };
         assert!(is_busy_udisks_error(&target_busy_err));
 
-        let unrelated_err =
-            zbus::Error::MethodError(other_name, Some("Permission denied".to_string()), dummy_msg);
+        let unrelated_err = DbusError::RemoteError {
+            name: "org.freedesktop.UDisks2.Error.Failed".to_string(),
+            message: "Permission denied".to_string(),
+        };
         assert!(!is_busy_udisks_error(&unrelated_err));
     }
 
     #[test]
     fn classify_lock_error_distinguishes_busy_from_hard_error() {
-        let dummy_msg = zbus::Message::method_call("/org/freedesktop/UDisks2", "Lock")
-            .build(&())
-            .expect("valid dummy message");
-
-        let busy_name = OwnedErrorName::try_from("org.freedesktop.UDisks2.Error.DeviceBusy")
-            .expect("valid error name");
-        let busy_err = zbus::Error::MethodError(
-            busy_name,
-            Some("Cleartext device is still in use".to_string()),
-            dummy_msg.clone(),
-        );
+        let busy_err = DbusError::RemoteError {
+            name: "org.freedesktop.UDisks2.Error.DeviceBusy".to_string(),
+            message: "Cleartext device is still in use".to_string(),
+        };
         assert_eq!(
             classify_lock_error(
                 "/org/freedesktop/UDisks2/block_devices/sdb1".to_string(),
@@ -745,13 +1236,10 @@ mod tests {
             }
         );
 
-        let failed_name =
-            OwnedErrorName::try_from("org.freedesktop.UDisks2.Error.Failed").expect("valid name");
-        let hard_err = zbus::Error::MethodError(
-            failed_name,
-            Some("Not authorized to perform operation".to_string()),
-            dummy_msg,
-        );
+        let hard_err = DbusError::RemoteError {
+            name: "org.freedesktop.UDisks2.Error.Failed".to_string(),
+            message: "Not authorized to perform operation".to_string(),
+        };
         assert_eq!(
             classify_lock_error(
                 "/org/freedesktop/UDisks2/block_devices/sdb1".to_string(),
@@ -768,17 +1256,11 @@ mod tests {
 
     #[test]
     fn is_busy_udisks_error_recognizes_lock_and_poweroff_failed_messages() {
-        let dummy_msg = zbus::Message::method_call("/org/freedesktop/UDisks2", "Lock")
-            .build(&())
-            .expect("valid dummy message");
-        let failed_name =
-            OwnedErrorName::try_from("org.freedesktop.UDisks2.Error.Failed").expect("valid name");
-
-        let still_in_use = zbus::Error::MethodError(
-            failed_name.clone(),
-            Some("Error locking /dev/sdb1: Cleartext device /dev/dm-0 is Still In Use".to_string()),
-            dummy_msg.clone(),
-        );
+        let still_in_use = DbusError::RemoteError {
+            name: "org.freedesktop.UDisks2.Error.Failed".to_string(),
+            message: "Error locking /dev/sdb1: Cleartext device /dev/dm-0 is Still In Use"
+                .to_string(),
+        };
         assert!(is_busy_udisks_error(&still_in_use));
         assert_eq!(
             classify_lock_error(
@@ -793,55 +1275,384 @@ mod tests {
             }
         );
 
-        let resource_busy = zbus::Error::MethodError(
-            failed_name.clone(),
-            Some(
-                "Error powering off /dev/sdb: Error opening /dev/sdb: Device or resource busy"
-                    .to_string(),
-            ),
-            dummy_msg.clone(),
-        );
+        let resource_busy = DbusError::RemoteError {
+            name: "org.freedesktop.UDisks2.Error.Failed".to_string(),
+            message: "Error powering off /dev/sdb: Error opening /dev/sdb: Device or resource busy"
+                .to_string(),
+        };
         assert!(is_busy_udisks_error(&resource_busy));
 
-        let unrelated = zbus::Error::MethodError(
-            failed_name,
-            Some("Input/output error".to_string()),
-            dummy_msg,
-        );
+        let unrelated = DbusError::RemoteError {
+            name: "org.freedesktop.UDisks2.Error.Failed".to_string(),
+            message: "Input/output error".to_string(),
+        };
         assert!(!is_busy_udisks_error(&unrelated));
     }
 
     #[test]
     fn is_not_mounted_and_auth_dismissed_udisks_errors() {
-        let dummy_msg = zbus::Message::method_call("/org/freedesktop/UDisks2", "Unmount")
-            .build(&())
-            .expect("valid dummy message");
-
-        let not_mounted = zbus::Error::MethodError(
-            OwnedErrorName::try_from("org.freedesktop.UDisks2.Error.NotMounted")
-                .expect("valid name"),
-            Some("Device /dev/sdb1 is not mounted".to_string()),
-            dummy_msg.clone(),
-        );
+        let not_mounted = DbusError::RemoteError {
+            name: "org.freedesktop.UDisks2.Error.NotMounted".to_string(),
+            message: "Device /dev/sdb1 is not mounted".to_string(),
+        };
         assert!(is_not_mounted_udisks_error(&not_mounted));
         assert!(!is_auth_dismissed_udisks_error(&not_mounted));
 
-        let dismissed = zbus::Error::MethodError(
-            OwnedErrorName::try_from("org.freedesktop.UDisks2.Error.NotAuthorizedDismissed")
-                .expect("valid name"),
-            Some("The authentication dialog was dismissed".to_string()),
-            dummy_msg.clone(),
-        );
+        let dismissed = DbusError::RemoteError {
+            name: "org.freedesktop.UDisks2.Error.NotAuthorizedDismissed".to_string(),
+            message: "The authentication dialog was dismissed".to_string(),
+        };
         assert!(is_auth_dismissed_udisks_error(&dismissed));
         assert!(!is_not_mounted_udisks_error(&dismissed));
 
-        let not_auth = zbus::Error::MethodError(
-            OwnedErrorName::try_from("org.freedesktop.UDisks2.Error.NotAuthorized")
-                .expect("valid name"),
-            Some("Not authorized".to_string()),
-            dummy_msg,
-        );
+        let not_auth = DbusError::RemoteError {
+            name: "org.freedesktop.UDisks2.Error.NotAuthorized".to_string(),
+            message: "Not authorized".to_string(),
+        };
         assert!(!is_not_mounted_udisks_error(&not_auth));
         assert!(!is_auth_dismissed_udisks_error(&not_auth));
+    }
+
+    #[test]
+    fn setup_and_signal_coalescing_sync_storage_state() {
+        // Without connection: marks initial_sync_done immediately.
+        let state_none = test_state();
+        let mut mgr_none = StorageManager::default();
+        let mut dispatcher_none = Dispatcher::default();
+        mgr_none.setup(&state_none, None, &mut dispatcher_none);
+        assert!(
+            state_none
+                .snapshot
+                .lock()
+                .unwrap()
+                .storage
+                .initial_sync_done
+        );
+        assert!(take_calls(&mut dispatcher_none).is_empty());
+
+        // With connection: installs 3 match rules and dispatches 5s GetManagedObjects.
+        let state = test_state();
+        let mut mgr = StorageManager::default();
+        let mut dispatcher = Dispatcher::default();
+        mgr.setup(&state, Some(SYSTEM_CONN_ID), &mut dispatcher);
+
+        let calls = take_calls(&mut dispatcher);
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].0.member(), Some("AddMatch"));
+        assert_eq!(calls[1].0.member(), Some("AddMatch"));
+        assert_eq!(calls[2].0.member(), Some("AddMatch"));
+        assert_eq!(calls[3].0.member(), Some("GetManagedObjects"));
+        assert_eq!(calls[3].1, DBUS_CALL_TIMEOUT);
+        assert!(!state.snapshot.lock().unwrap().storage.initial_sync_done);
+
+        // Multiple UDisks2 signals while refresh is in flight coalesce to one follow-up refresh.
+        let sig1 = Message::signal(
+            "/org/freedesktop/UDisks2",
+            bus::OBJECT_MANAGER_INTERFACE,
+            "InterfacesAdded",
+        );
+        let sig2 = Message::signal(
+            "/org/freedesktop/UDisks2/block_devices/sdb1",
+            PROPERTIES_IFACE,
+            "PropertiesChanged",
+        );
+        let unrelated =
+            Message::signal("/org/freedesktop/UPower", PROPERTIES_IFACE, "PropertiesChanged");
+        mgr.handle_signal(SYSTEM_CONN_ID, &mut dispatcher, &unrelated);
+        mgr.handle_signal(SYSTEM_CONN_ID, &mut dispatcher, &sig1);
+        mgr.handle_signal(SYSTEM_CONN_ID, &mut dispatcher, &sig2);
+        assert!(take_calls(&mut dispatcher).is_empty());
+
+        mgr.handle_action(
+            &state,
+            Some(SYSTEM_CONN_ID),
+            &mut dispatcher,
+            StorageAction::GetManagedObjectsReply(empty_managed_objects_reply(1)),
+        );
+        assert!(state.snapshot.lock().unwrap().storage.initial_sync_done);
+        let followup = take_calls(&mut dispatcher);
+        assert_eq!(followup.len(), 1);
+        assert_eq!(followup[0].0.member(), Some("GetManagedObjects"));
+
+        mgr.handle_action(
+            &state,
+            Some(SYSTEM_CONN_ID),
+            &mut dispatcher,
+            StorageAction::GetManagedObjectsReply(Err(DbusError::TimedOut)),
+        );
+        assert!(take_calls(&mut dispatcher).is_empty());
+        assert!(!mgr.refresh_in_flight);
+    }
+
+    #[test]
+    fn unavailable_system_bus_records_feedback_for_mutating_commands_only() {
+        let state = test_state();
+        let mut mgr = StorageManager::default();
+        let mut dispatcher = Dispatcher::default();
+
+        mgr.handle_command(&state, None, &mut dispatcher, StorageCommand::Refresh);
+        assert!(state
+            .snapshot
+            .lock()
+            .unwrap()
+            .storage
+            .recent_feedback
+            .is_empty());
+
+        mgr.handle_command(
+            &state,
+            None,
+            &mut dispatcher,
+            StorageCommand::Mount {
+                object_path: "/org/freedesktop/UDisks2/block_devices/sdb1".to_string(),
+                open_after: true,
+            },
+        );
+        let snap = state.snapshot.lock().unwrap();
+        assert_eq!(snap.storage.recent_feedback.len(), 1);
+        assert_eq!(
+            snap.storage.recent_feedback[0].kind,
+            StorageFeedbackKind::Error {
+                object_path: Some("/org/freedesktop/UDisks2/block_devices/sdb1".to_string()),
+                target_name: "sdb1".to_string(),
+                message: "System D-Bus unavailable".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn unlock_and_poweroff_chains_execute_and_preserve_error_nuances() {
+        let state = test_state();
+        {
+            let mut snap = state.snapshot.lock().unwrap();
+            snap.storage.drives.push(RemovableDrive {
+                object_path: "/org/freedesktop/UDisks2/drives/USB".to_string(),
+                vendor: "Acme".to_string(),
+                model: "Vault".to_string(),
+                connection_bus: "usb".to_string(),
+                removable: true,
+                media_removable: true,
+                ejectable: true,
+                can_power_off: true,
+                optical: false,
+                size_bytes: 1024,
+            });
+            snap.storage.volumes.push(RemovableVolume {
+                object_path: "/org/freedesktop/UDisks2/block_devices/sdb1".to_string(),
+                drive_path: "/org/freedesktop/UDisks2/drives/USB".to_string(),
+                crypto_backing_path: None,
+                cleartext_path: None,
+                device_path: "/dev/sdb1".to_string(),
+                label: "Secret".to_string(),
+                uuid: "1234".to_string(),
+                fs_type: "crypto_LUKS".to_string(),
+                size_bytes: 1024,
+                kind: VolumeKind::Encrypted,
+                mount_points: vec!["/run/media/u/Secret".to_string()],
+                locked: false,
+            });
+        }
+        let mut mgr = StorageManager::default();
+        let mut dispatcher = Dispatcher::default();
+
+        // Unlock with NotAuthorizedDismissed preserves "Authentication canceled" feedback.
+        mgr.handle_command(
+            &state,
+            Some(SYSTEM_CONN_ID),
+            &mut dispatcher,
+            StorageCommand::Unlock {
+                object_path: "/org/freedesktop/UDisks2/block_devices/sdb1".to_string(),
+                passphrase: ZeroizePassphrase::new("pw".to_string()),
+                mount_after: true,
+                open_after: false,
+            },
+        );
+        let calls = take_calls(&mut dispatcher);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0.member(), Some("Unlock"));
+        assert_eq!(calls[0].1, DBUS_INTERACTIVE_TIMEOUT);
+
+        mgr.handle_action(
+            &state,
+            Some(SYSTEM_CONN_ID),
+            &mut dispatcher,
+            StorageAction::UnlockReply {
+                object_path: "/org/freedesktop/UDisks2/block_devices/sdb1".to_string(),
+                drive_path: "/org/freedesktop/UDisks2/drives/USB".to_string(),
+                label: "Secret".to_string(),
+                mount_after: true,
+                open_after: false,
+                result: Err(DbusError::RemoteError {
+                    name: "org.freedesktop.UDisks2.Error.NotAuthorizedDismissed".to_string(),
+                    message: "dismissed".to_string(),
+                }),
+            },
+        );
+        let refresh_calls = take_calls(&mut dispatcher);
+        assert_eq!(refresh_calls.len(), 1);
+        assert_eq!(refresh_calls[0].0.member(), Some("GetManagedObjects"));
+        mgr.handle_action(
+            &state,
+            Some(SYSTEM_CONN_ID),
+            &mut dispatcher,
+            StorageAction::GetManagedObjectsReply(empty_managed_objects_reply(2)),
+        );
+        assert_eq!(
+            state
+                .snapshot
+                .lock()
+                .unwrap()
+                .storage
+                .recent_feedback
+                .last()
+                .unwrap()
+                .kind,
+            StorageFeedbackKind::Error {
+                object_path: Some("/org/freedesktop/UDisks2/block_devices/sdb1".to_string()),
+                target_name: "Secret".to_string(),
+                message: "Authentication canceled".to_string(),
+            }
+        );
+
+        // Unlock with mount_after: true chains Mount on cleartext path and records Mounted.
+        mgr.handle_action(
+            &state,
+            Some(SYSTEM_CONN_ID),
+            &mut dispatcher,
+            StorageAction::UnlockReply {
+                object_path: "/org/freedesktop/UDisks2/block_devices/sdb1".to_string(),
+                drive_path: "/org/freedesktop/UDisks2/drives/USB".to_string(),
+                label: "Secret".to_string(),
+                mount_after: true,
+                open_after: true,
+                result: Ok(ReceivedMessage {
+                    msg: Message::method_return(3, None).arg(Value::ObjectPath(
+                        "/org/freedesktop/UDisks2/block_devices/dm_2d0".to_string(),
+                    )),
+                    fds: Vec::new(),
+                }),
+            },
+        );
+        let calls = take_calls(&mut dispatcher);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0.path(), Some("/org/freedesktop/UDisks2/block_devices/dm_2d0"));
+        assert_eq!(calls[0].0.member(), Some("Mount"));
+        assert_eq!(calls[0].1, DBUS_INTERACTIVE_TIMEOUT);
+
+        mgr.handle_action(
+            &state,
+            Some(SYSTEM_CONN_ID),
+            &mut dispatcher,
+            StorageAction::UnlockMountReply {
+                object_path: "/org/freedesktop/UDisks2/block_devices/sdb1".to_string(),
+                cleartext_path: "/org/freedesktop/UDisks2/block_devices/dm_2d0".to_string(),
+                drive_path: "/org/freedesktop/UDisks2/drives/USB".to_string(),
+                label: "Secret".to_string(),
+                open_after: true,
+                result: Ok(ReceivedMessage {
+                    msg: Message::method_return(4, None).arg("/run/media/u/Secret"),
+                    fds: Vec::new(),
+                }),
+            },
+        );
+        assert_eq!(take_calls(&mut dispatcher).len(), 1);
+        mgr.handle_action(
+            &state,
+            Some(SYSTEM_CONN_ID),
+            &mut dispatcher,
+            StorageAction::GetManagedObjectsReply(empty_managed_objects_reply(5)),
+        );
+        assert_eq!(
+            state
+                .snapshot
+                .lock()
+                .unwrap()
+                .storage
+                .recent_feedback
+                .last()
+                .unwrap()
+                .kind,
+            StorageFeedbackKind::Mounted {
+                object_path: "/org/freedesktop/UDisks2/block_devices/dm_2d0".to_string(),
+                crypto_backing_path: Some(
+                    "/org/freedesktop/UDisks2/block_devices/sdb1".to_string()
+                ),
+                drive_path: "/org/freedesktop/UDisks2/drives/USB".to_string(),
+                label: "Secret".to_string(),
+                mount_point: "/run/media/u/Secret".to_string(),
+                open_after: true,
+            }
+        );
+
+        // PowerOffDrive chains Unmount -> Lock -> PowerOff -> GetManagedObjects.
+        {
+            let mut snap = state.snapshot.lock().unwrap();
+            snap.storage.drives.push(RemovableDrive {
+                object_path: "/org/freedesktop/UDisks2/drives/USB".to_string(),
+                vendor: "Acme".to_string(),
+                model: "Vault".to_string(),
+                connection_bus: "usb".to_string(),
+                removable: true,
+                media_removable: true,
+                ejectable: true,
+                can_power_off: true,
+                optical: false,
+                size_bytes: 1024,
+            });
+            snap.storage.volumes.push(RemovableVolume {
+                object_path: "/org/freedesktop/UDisks2/block_devices/sdb1".to_string(),
+                drive_path: "/org/freedesktop/UDisks2/drives/USB".to_string(),
+                crypto_backing_path: None,
+                cleartext_path: None,
+                device_path: "/dev/sdb1".to_string(),
+                label: "Secret".to_string(),
+                uuid: "1234".to_string(),
+                fs_type: "crypto_LUKS".to_string(),
+                size_bytes: 1024,
+                kind: VolumeKind::Encrypted,
+                mount_points: vec!["/run/media/u/Secret".to_string()],
+                locked: false,
+            });
+        }
+        mgr.handle_command(
+            &state,
+            Some(SYSTEM_CONN_ID),
+            &mut dispatcher,
+            StorageCommand::PowerOffDrive {
+                drive_path: "/org/freedesktop/UDisks2/drives/USB".to_string(),
+            },
+        );
+        let calls = take_calls(&mut dispatcher);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0.member(), Some("Unmount"));
+        assert_eq!(calls[0].1, DBUS_INTERACTIVE_TIMEOUT);
+
+        let chain = PowerOffChain {
+            drive_path: "/org/freedesktop/UDisks2/drives/USB".to_string(),
+            drive_name: "Acme Vault".to_string(),
+            unmount_targets: VecDeque::new(),
+            lock_targets: VecDeque::from([(
+                "/org/freedesktop/UDisks2/block_devices/sdb1".to_string(),
+                "Secret".to_string(),
+            )]),
+            power_method: Some("PowerOff"),
+        };
+        mgr.handle_action(
+            &state,
+            Some(SYSTEM_CONN_ID),
+            &mut dispatcher,
+            StorageAction::PowerOffUnmountReply {
+                vol_path: "/org/freedesktop/UDisks2/block_devices/sdb1".to_string(),
+                target_name: "Secret".to_string(),
+                chain,
+                result: Err(DbusError::RemoteError {
+                    name: "org.freedesktop.UDisks2.Error.NotMounted".to_string(),
+                    message: "not mounted".to_string(),
+                }),
+            },
+        );
+        let calls = take_calls(&mut dispatcher);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0.member(), Some("Lock"));
     }
 }

@@ -27,7 +27,7 @@ use crate::{
     },
     polkit::{PolkitCommand, PolkitState},
     printers::{PrinterCommand, PrintersState},
-    storage::{StorageCommand, StorageFeedbackKind, StorageOpFeedback, StorageState},
+    storage::{StorageCommand, StorageState},
     system::{BrightnessState, DateTimeState, PowerAction, PowerProfileState, SystemCommand},
     tray::{TrayCommand, TrayState},
     vpn::{VpnCommand, VpnServicesState},
@@ -125,7 +125,6 @@ pub struct DbusSnapshot {
 enum RuntimeCommand {
     Network(NetworkCommand),
     Bluetooth(BluetoothCommand),
-    Storage(StorageCommand),
     Printers(PrinterCommand),
     Vpn(VpnCommand),
     Locale(LocaleCommand),
@@ -151,7 +150,6 @@ enum LoopEvent {
     SystemNameOwner(Option<zbus::fdo::NameOwnerChanged>),
     BtCoalesceTick(Result<(), async_channel::RecvError>),
     Fwupd(Option<zbus::fdo::PropertiesChanged>),
-    Storage(Option<storage::StorageLoopEvent>),
     FprintEnroll(Option<Result<zbus::Message, zbus::Error>>),
     PermissionChanged(Option<Result<zbus::Message, zbus::Error>>),
 }
@@ -483,9 +481,11 @@ impl DbusRuntime {
         let _ = self.cmd_tx.try_send(RuntimeCommand::Bluetooth(cmd));
     }
 
-    /// Queue a UDisks2 removable storage command for execution on a background worker thread.
+    /// Queue a UDisks2 removable storage command for execution on the D-Bus worker.
     pub fn send_storage(&self, cmd: StorageCommand) {
-        let _ = self.cmd_tx.try_send(RuntimeCommand::Storage(cmd));
+        if let Some(worker) = self.session_worker.as_ref() {
+            worker.send(session_worker::SessionCommand::Storage(cmd));
+        }
     }
 
     /// Queue a CUPS / `cups-pk-helper` printer command (handled in `SettingsClient` mode).
@@ -592,13 +592,6 @@ where
 {
     match stream.as_mut() {
         Some(s) => s.next().await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn recv_opt<T>(rx: &Option<async_channel::Receiver<T>>) -> Option<T> {
-    match rx.as_ref() {
-        Some(rx) => rx.recv().await.ok(),
         None => std::future::pending().await,
     }
 }
@@ -780,39 +773,6 @@ async fn run_dbus_loop(
     )
     .await;
 
-    let (storage_tx, mut storage_rx) = if daemon {
-        if let Some(sys) = system_conn.as_ref() {
-            let (tx, rx) = async_channel::unbounded::<storage::StorageLoopEvent>();
-            match storage::refresh_storage(sys).await {
-                Ok((drives, volumes)) => {
-                    update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-                        snap.storage.drives = drives;
-                        snap.storage.volumes = volumes;
-                        snap.storage.initial_sync_done = true;
-                        true
-                    });
-                }
-                Err(err) => {
-                    log::debug!("udisks2 initial refresh failed: {err}");
-                    update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-                        if !snap.storage.initial_sync_done {
-                            snap.storage.initial_sync_done = true;
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                }
-            }
-            storage::spawn_storage_watcher(sys.clone(), tx.clone());
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        }
-    } else {
-        (None, None)
-    };
-    let mut storage_feedback_seq: u64 = 0;
     let mut fprint_actor = fprintd::FprintSettingsActor::new();
     let mut permission_stream: Option<zbus::MessageStream> = None;
     let mut fwupd_stream: Option<PropertiesChangedStream> = None;
@@ -850,17 +810,6 @@ async fn run_dbus_loop(
                         &pending_pairing_replies,
                         &bt_op_state,
                         bt_cmd,
-                    );
-                }
-                RuntimeCommand::Storage(storage_cmd) => {
-                    dispatch_storage_command(
-                        daemon,
-                        system_interactive_conn.as_ref(),
-                        storage_tx.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                        &mut storage_feedback_seq,
-                        storage_cmd,
                     );
                 }
                 RuntimeCommand::Printers(printer_cmd) => {
@@ -996,14 +945,9 @@ async fn run_dbus_loop(
                                         },
                                     ),
                                     future::or(
-                                        future::or(
-                                            async {
-                                                LoopEvent::Fwupd(next_opt(&mut fwupd_stream).await)
-                                            },
-                                            async {
-                                                LoopEvent::Storage(recv_opt(&storage_rx).await)
-                                            },
-                                        ),
+                                        async {
+                                            LoopEvent::Fwupd(next_opt(&mut fwupd_stream).await)
+                                        },
                                         future::or(
                                             async {
                                                 LoopEvent::FprintEnroll(
@@ -1057,17 +1001,6 @@ async fn run_dbus_loop(
                     &pending_pairing_replies,
                     &bt_op_state,
                     bt_cmd,
-                );
-            }
-            LoopEvent::Cmd(Ok(RuntimeCommand::Storage(storage_cmd))) => {
-                dispatch_storage_command(
-                    daemon,
-                    system_interactive_conn.as_ref(),
-                    storage_tx.as_ref(),
-                    &snapshot,
-                    wakeup_write_fd.as_deref(),
-                    &mut storage_feedback_seq,
-                    storage_cmd,
                 );
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::Printers(printer_cmd))) => {
@@ -1494,52 +1427,6 @@ async fn run_dbus_loop(
                     }
                 }
             }
-            LoopEvent::Storage(None) => {
-                storage_rx = None;
-            }
-            LoopEvent::Storage(Some(storage::StorageLoopEvent::ObjectsChanged)) => {
-                if let Some(sys) = system_conn.as_ref() {
-                    match storage::refresh_storage(sys).await {
-                        Ok((drives, volumes)) => {
-                            update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-                                if snap.storage.drives != drives || snap.storage.volumes != volumes
-                                {
-                                    snap.storage.drives = drives;
-                                    snap.storage.volumes = volumes;
-                                    true
-                                } else {
-                                    false
-                                }
-                            });
-                        }
-                        Err(err) => {
-                            log::debug!("udisks2 refresh failed: {err}");
-                        }
-                    }
-                }
-            }
-            LoopEvent::Storage(Some(storage::StorageLoopEvent::OpFinished(kind))) => {
-                let refreshed = match system_conn.as_ref() {
-                    Some(sys) => match storage::refresh_storage(sys).await {
-                        Ok(res) => Some(res),
-                        Err(err) => {
-                            log::debug!("udisks2 post-op refresh failed: {err}");
-                            None
-                        }
-                    },
-                    None => None,
-                };
-                storage_feedback_seq += 1;
-                let seq = storage_feedback_seq;
-                update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-                    if let Some((drives, volumes)) = refreshed {
-                        snap.storage.drives = drives;
-                        snap.storage.volumes = volumes;
-                    }
-                    snap.storage.push_feedback(StorageOpFeedback { seq, kind });
-                    true
-                });
-            }
         }
     }
 
@@ -1618,55 +1505,6 @@ async fn sync_wifi_device_streams(
     } else {
         *wired_dev_stream = None;
     }
-}
-
-fn dispatch_storage_command(
-    daemon: bool,
-    system_conn: Option<&Connection>,
-    storage_tx: Option<&async_channel::Sender<storage::StorageLoopEvent>>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    storage_feedback_seq: &mut u64,
-    cmd: StorageCommand,
-) {
-    if !daemon {
-        log::debug!("ignoring storage command in settings-client mode");
-        return;
-    }
-    let (Some(sys), Some(tx)) = (system_conn, storage_tx) else {
-        if matches!(cmd, StorageCommand::Refresh) {
-            return;
-        }
-        *storage_feedback_seq += 1;
-        let seq = *storage_feedback_seq;
-        update_snapshot(snapshot, wakeup_write_fd, |snap| {
-            let Some((err_obj, err_name)) = storage::storage_command_error_target(
-                &cmd,
-                &snap.storage.drives,
-                &snap.storage.volumes,
-            ) else {
-                return false;
-            };
-            snap.storage.push_feedback(StorageOpFeedback {
-                seq,
-                kind: StorageFeedbackKind::Error {
-                    object_path: err_obj,
-                    target_name: err_name,
-                    message: "System D-Bus unavailable".to_string(),
-                },
-            });
-            true
-        });
-        return;
-    };
-    let (drives, volumes) = snapshot
-        .lock()
-        .map(|s| (s.storage.drives.clone(), s.storage.volumes.clone()))
-        .unwrap_or_else(|poisoned| {
-            let guard = poisoned.into_inner();
-            (guard.storage.drives.clone(), guard.storage.volumes.clone())
-        });
-    storage::spawn_storage_command(sys.clone(), cmd, drives, volumes, tx.clone());
 }
 
 fn dispatch_locale_command(
