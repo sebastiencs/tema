@@ -610,7 +610,7 @@ mod tests {
         let mut controller = LockAuthController::new("log\0in".into(), "alice".into());
         assert_eq!(controller.on_session_locked(), LockAuthOutcome::None);
 
-        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         controller.attach_fprint_for_test(
             FprintVerifySession::from_channels_for_test(cmd_tx, event_rx),
@@ -633,7 +633,7 @@ mod tests {
     #[test]
     fn fprint_match_before_locked_defers_until_on_session_locked() {
         let mut controller = LockAuthController::new("log\0in".into(), "alice".into());
-        let (cmd_tx, _cmd_rx) = async_channel::unbounded();
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         controller.attach_fprint_for_test(
             FprintVerifySession::from_channels_for_test(cmd_tx, event_rx),
@@ -649,7 +649,7 @@ mod tests {
     #[test]
     fn password_submit_waits_for_fprint_release_before_starting_pam() {
         let mut controller = LockAuthController::new("log\0in".into(), "alice".into());
-        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         controller.attach_fprint_for_test(
             FprintVerifySession::from_channels_for_test(cmd_tx, event_rx),
@@ -681,7 +681,7 @@ mod tests {
     #[test]
     fn fprint_unavailable_unblocks_pending_pam_submit() {
         let mut controller = LockAuthController::new("log\0in".into(), "alice".into());
-        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         controller.attach_fprint_for_test(
             FprintVerifySession::from_channels_for_test(cmd_tx, event_rx),
@@ -704,7 +704,7 @@ mod tests {
     #[test]
     fn fprint_disconnected_unblocks_pending_pam_submit() {
         let mut controller = LockAuthController::new("log\0in".into(), "alice".into());
-        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         controller.attach_fprint_for_test(
             FprintVerifySession::from_channels_for_test(cmd_tx, event_rx),
@@ -727,7 +727,7 @@ mod tests {
     #[test]
     fn escape_cancels_pending_pam_submit_and_rearms_on_release() {
         let mut controller = LockAuthController::new("log\0in".into(), "alice".into());
-        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         controller.attach_fprint_for_test(
             FprintVerifySession::from_channels_for_test(cmd_tx, event_rx),
@@ -758,7 +758,7 @@ mod tests {
     #[test]
     fn pam_failure_rearms_fprint_session() {
         let mut controller = LockAuthController::new("log\0in".into(), "alice".into());
-        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
         let (fp_event_tx, fp_event_rx) = mpsc::channel();
         controller.attach_fprint_for_test(
             FprintVerifySession::from_channels_for_test(cmd_tx, fp_event_rx),

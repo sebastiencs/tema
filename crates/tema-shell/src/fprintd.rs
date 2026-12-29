@@ -1,12 +1,16 @@
 use std::{
     ffi::c_void,
+    ops::ControlFlow,
     os::fd::{AsRawFd, OwnedFd},
-    sync::mpsc,
+    sync::mpsc::{self, TryRecvError},
+    time::Duration,
 };
 
-use {
-    futures_lite::{future, stream::StreamExt},
-    zbus::{Connection, MatchRule, OwnedObjectPath},
+use tema_dbus::{
+    blocking::BlockingClient,
+    bus,
+    wire::{Message, Value, WireError},
+    DbusError, ReceivedMessage,
 };
 
 pub const FPRINT_DEST: &str = "net.reactivated.Fprint";
@@ -131,9 +135,12 @@ pub enum FprintVerifyCommand {
     Stop,
 }
 
+const FPRINT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+const FPRINT_STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Standalone system-bus `net.reactivated.Fprint` verification worker for `tema-lock`.
 pub struct FprintVerifySession {
-    cmd_tx: async_channel::Sender<FprintVerifyCommand>,
+    cmd_tx: mpsc::Sender<FprintVerifyCommand>,
     event_rx: mpsc::Receiver<FprintVerifyEvent>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -164,122 +171,122 @@ fn send_event(
     }
 }
 
-async fn get_default_device(conn: &Connection) -> Result<OwnedObjectPath, zbus::Error> {
-    let reply = conn
-        .call_method(
-            Some(FPRINT_DEST),
+fn get_default_device(client: &mut BlockingClient) -> Result<String, DbusError> {
+    let reply = client.call(
+        Message::method_call(
+            FPRINT_DEST,
             FPRINT_MANAGER_PATH,
-            Some(FPRINT_MANAGER_IFACE),
+            FPRINT_MANAGER_IFACE,
             "GetDefaultDevice",
-            &(),
-        )
-        .await?;
-    reply.body().deserialize::<OwnedObjectPath>()
+        ),
+        &[],
+        FPRINT_CALL_TIMEOUT,
+    )?;
+    match reply.msg.body.as_slice() {
+        [Value::ObjectPath(path)] => Ok(path.clone()),
+        _ => Err(DbusError::Wire(WireError::InvalidSignature(
+            "expected single object path (o)".to_string(),
+        ))),
+    }
 }
 
-async fn list_enrolled_fingers(
-    conn: &Connection,
-    device_path: &OwnedObjectPath,
+fn list_enrolled_fingers(
+    client: &mut BlockingClient,
+    device_path: &str,
     username: &str,
-) -> Result<Vec<String>, zbus::Error> {
-    let reply = conn
-        .call_method(
-            Some(FPRINT_DEST),
-            device_path.as_ref(),
-            Some(FPRINT_DEVICE_IFACE),
-            "ListEnrolledFingers",
-            &(username,),
-        )
-        .await?;
-    reply.body().deserialize::<Vec<String>>()
+) -> Result<Vec<String>, DbusError> {
+    let reply = client.call(
+        Message::method_call(FPRINT_DEST, device_path, FPRINT_DEVICE_IFACE, "ListEnrolledFingers")
+            .arg(username),
+        &[],
+        FPRINT_CALL_TIMEOUT,
+    )?;
+    Ok(bus::decode_string_array_reply(&reply.msg)?)
 }
 
-async fn claim_device(
-    conn: &Connection,
-    device_path: &OwnedObjectPath,
+fn claim_device(
+    client: &mut BlockingClient,
+    device_path: &str,
     username: &str,
-) -> Result<(), zbus::Error> {
-    conn.call_method(
-        Some(FPRINT_DEST),
-        device_path.as_ref(),
-        Some(FPRINT_DEVICE_IFACE),
-        "Claim",
-        &(username,),
-    )
-    .await?;
+) -> Result<(), DbusError> {
+    client.call(
+        Message::method_call(FPRINT_DEST, device_path, FPRINT_DEVICE_IFACE, "Claim").arg(username),
+        &[],
+        FPRINT_CALL_TIMEOUT,
+    )?;
     Ok(())
 }
 
-async fn verify_start(conn: &Connection, device_path: &OwnedObjectPath) -> Result<(), zbus::Error> {
-    conn.call_method(
-        Some(FPRINT_DEST),
-        device_path.as_ref(),
-        Some(FPRINT_DEVICE_IFACE),
-        "VerifyStart",
-        &("any",),
-    )
-    .await?;
+fn verify_start(client: &mut BlockingClient, device_path: &str) -> Result<(), DbusError> {
+    client.call(
+        Message::method_call(FPRINT_DEST, device_path, FPRINT_DEVICE_IFACE, "VerifyStart")
+            .arg("any"),
+        &[],
+        FPRINT_CALL_TIMEOUT,
+    )?;
     Ok(())
 }
 
-async fn verify_stop(conn: &Connection, device_path: &OwnedObjectPath) -> Result<(), zbus::Error> {
-    conn.call_method(
-        Some(FPRINT_DEST),
-        device_path.as_ref(),
-        Some(FPRINT_DEVICE_IFACE),
-        "VerifyStop",
-        &(),
-    )
-    .await?;
+fn verify_stop(client: &mut BlockingClient, device_path: &str) -> Result<(), DbusError> {
+    client.call(
+        Message::method_call(FPRINT_DEST, device_path, FPRINT_DEVICE_IFACE, "VerifyStop"),
+        &[],
+        FPRINT_STOP_TIMEOUT,
+    )?;
     Ok(())
 }
 
-async fn release_device(
-    conn: &Connection,
-    device_path: &OwnedObjectPath,
-) -> Result<(), zbus::Error> {
-    conn.call_method(
-        Some(FPRINT_DEST),
-        device_path.as_ref(),
-        Some(FPRINT_DEVICE_IFACE),
-        "Release",
-        &(),
-    )
-    .await?;
+fn release_device(client: &mut BlockingClient, device_path: &str) -> Result<(), DbusError> {
+    client.call(
+        Message::method_call(FPRINT_DEST, device_path, FPRINT_DEVICE_IFACE, "Release"),
+        &[],
+        FPRINT_STOP_TIMEOUT,
+    )?;
     Ok(())
 }
 
-async fn claim_and_start_verify(
-    conn: &Connection,
-    device_path: &OwnedObjectPath,
+fn claim_and_start_verify(
+    client: &mut BlockingClient,
+    device_path: &str,
     username: &str,
-) -> Result<(), zbus::Error> {
-    claim_device(conn, device_path, username).await?;
-    if let Err(err) = verify_start(conn, device_path).await {
-        let _ = release_device(conn, device_path).await;
+) -> Result<(), DbusError> {
+    claim_device(client, device_path, username)?;
+    if let Err(err) = verify_start(client, device_path) {
+        let _ = release_device(client, device_path);
         return Err(err);
     }
     Ok(())
 }
 
-async fn stop_and_release(conn: &Connection, device_path: &OwnedObjectPath) {
-    let _ = verify_stop(conn, device_path).await;
-    let _ = release_device(conn, device_path).await;
+fn stop_and_release(client: &mut BlockingClient, device_path: &str) {
+    let _ = verify_stop(client, device_path);
+    let _ = release_device(client, device_path);
 }
 
-enum WorkerLoopEvent {
-    Cmd(Result<FprintVerifyCommand, async_channel::RecvError>),
-    Signal(Option<Result<zbus::Message, zbus::Error>>),
+fn restart_verify_after_done(
+    client: &mut BlockingClient,
+    device_path: &str,
+    event_tx: &mpsc::Sender<FprintVerifyEvent>,
+    wakeup_fd: Option<&OwnedFd>,
+) -> bool {
+    let _ = verify_stop(client, device_path);
+    if let Err(err) = verify_start(client, device_path) {
+        log::debug!("fprintd verify: VerifyStart restart failed: {err}");
+        let _ = release_device(client, device_path);
+        send_event(event_tx, wakeup_fd, FprintVerifyEvent::Unavailable);
+        return false;
+    }
+    true
 }
 
-async fn run_verify_worker(
+fn run_verify_worker(
     username: String,
     wakeup_fd: Option<OwnedFd>,
-    cmd_rx: async_channel::Receiver<FprintVerifyCommand>,
+    cmd_rx: mpsc::Receiver<FprintVerifyCommand>,
     event_tx: mpsc::Sender<FprintVerifyEvent>,
 ) {
-    let conn = match Connection::system().await {
-        Ok(conn) => conn,
+    let mut client = match BlockingClient::connect_system(FPRINT_CALL_TIMEOUT) {
+        Ok(client) => client,
         Err(err) => {
             log::debug!("fprintd verify: system D-Bus unavailable: {err}");
             send_event(&event_tx, wakeup_fd.as_ref(), FprintVerifyEvent::Unavailable);
@@ -287,7 +294,7 @@ async fn run_verify_worker(
         }
     };
 
-    let device_path = match get_default_device(&conn).await {
+    let device_path = match get_default_device(&mut client) {
         Ok(path) => path,
         Err(err) => {
             log::debug!("fprintd verify: GetDefaultDevice failed: {err}");
@@ -296,7 +303,7 @@ async fn run_verify_worker(
         }
     };
 
-    match list_enrolled_fingers(&conn, &device_path, &username).await {
+    match list_enrolled_fingers(&mut client, &device_path, &username) {
         Ok(fingers) if !fingers.is_empty() => {}
         Ok(_) => {
             log::debug!("fprintd verify: no enrolled fingers for {username}");
@@ -310,50 +317,40 @@ async fn run_verify_worker(
         }
     }
 
-    let rule = match MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .sender(FPRINT_DEST)
-        .path(device_path.as_ref())
-        .interface(FPRINT_DEVICE_IFACE)
-        .member("VerifyStatus")
-        .build()
-    {
-        Ok(rule) => rule,
-        Err(err) => {
-            log::debug!("fprintd verify: VerifyStatus match rule failed: {err}");
-            send_event(&event_tx, wakeup_fd.as_ref(), FprintVerifyEvent::Unavailable);
-            return;
-        }
-    };
+    let match_rule = format!(
+        "type='signal',sender='{FPRINT_DEST}',path='{device_path}',interface='{FPRINT_DEVICE_IFACE}',member='VerifyStatus'"
+    );
+    if let Err(err) = client.add_match(&match_rule, FPRINT_CALL_TIMEOUT) {
+        log::debug!("fprintd verify: VerifyStatus add_match failed: {err}");
+        send_event(&event_tx, wakeup_fd.as_ref(), FprintVerifyEvent::Unavailable);
+        return;
+    }
 
-    let mut verify_stream = match zbus::MessageStream::for_match_rule(rule, &conn, None).await {
-        Ok(stream) => stream,
-        Err(err) => {
-            log::debug!("fprintd verify: MessageStream::for_match_rule failed: {err}");
-            send_event(&event_tx, wakeup_fd.as_ref(), FprintVerifyEvent::Unavailable);
-            return;
-        }
+    let is_verify_status = |rm: &ReceivedMessage| {
+        rm.msg.path() == Some(device_path.as_str())
+            && rm.msg.interface() == Some(FPRINT_DEVICE_IFACE)
+            && rm.msg.member() == Some("VerifyStatus")
     };
 
     // Drain queued commands before claiming so an early SuspendForPam or Stop never races Claim().
     let mut suspended = false;
     loop {
         match cmd_rx.try_recv() {
-            Ok(FprintVerifyCommand::Stop) | Err(async_channel::TryRecvError::Closed) => return,
+            Ok(FprintVerifyCommand::Stop) | Err(TryRecvError::Disconnected) => return,
             Ok(FprintVerifyCommand::SuspendForPam) => {
                 suspended = true;
             }
             Ok(FprintVerifyCommand::Resume) => {
                 suspended = false;
             }
-            Err(async_channel::TryRecvError::Empty) => break,
+            Err(TryRecvError::Empty) => break,
         }
     }
 
     if suspended {
         send_event(&event_tx, wakeup_fd.as_ref(), FprintVerifyEvent::ReleasedForPam);
     } else {
-        if let Err(err) = claim_and_start_verify(&conn, &device_path, &username).await {
+        if let Err(err) = claim_and_start_verify(&mut client, &device_path, &username) {
             log::debug!("fprintd verify: initial Claim/VerifyStart failed: {err}");
             send_event(&event_tx, wakeup_fd.as_ref(), FprintVerifyEvent::Unavailable);
             return;
@@ -361,34 +358,96 @@ async fn run_verify_worker(
         send_event(&event_tx, wakeup_fd.as_ref(), FprintVerifyEvent::Ready);
     }
 
-    loop {
-        let ev = future::or(async { WorkerLoopEvent::Cmd(cmd_rx.recv().await) }, async {
-            WorkerLoopEvent::Signal(verify_stream.next().await)
-        })
-        .await;
-
-        match ev {
-            WorkerLoopEvent::Signal(None) => {
-                if !suspended {
-                    stop_and_release(&conn, &device_path).await;
+    let handle_cmd = |cmd: Option<FprintVerifyCommand>,
+                      client: &mut BlockingClient,
+                      suspended: &mut bool|
+     -> ControlFlow<()> {
+        match cmd {
+            None | Some(FprintVerifyCommand::Stop) => {
+                if !*suspended {
+                    stop_and_release(client, &device_path);
                 }
+                ControlFlow::Break(())
+            }
+            Some(FprintVerifyCommand::SuspendForPam) => {
+                if !*suspended {
+                    stop_and_release(client, &device_path);
+                    *suspended = true;
+                }
+                send_event(&event_tx, wakeup_fd.as_ref(), FprintVerifyEvent::ReleasedForPam);
+                ControlFlow::Continue(())
+            }
+            Some(FprintVerifyCommand::Resume) => {
+                if *suspended {
+                    // Discard any buffered VerifyStatus broadcasts emitted while PAM owned the device.
+                    while let Ok(Some(_)) =
+                        client.wait_for_signal(is_verify_status, Some(Duration::ZERO))
+                    {
+                    }
+                    match claim_and_start_verify(client, &device_path, &username) {
+                        Ok(()) => {
+                            *suspended = false;
+                            send_event(&event_tx, wakeup_fd.as_ref(), FprintVerifyEvent::Ready);
+                            ControlFlow::Continue(())
+                        }
+                        Err(err) => {
+                            log::debug!("fprintd verify: Resume Claim/VerifyStart failed: {err}");
+                            send_event(
+                                &event_tx,
+                                wakeup_fd.as_ref(),
+                                FprintVerifyEvent::Unavailable,
+                            );
+                            ControlFlow::Break(())
+                        }
+                    }
+                } else {
+                    ControlFlow::Continue(())
+                }
+            }
+        }
+    };
+
+    'outer: loop {
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(cmd) => {
+                    if handle_cmd(Some(cmd), &mut client, &mut suspended).is_break() {
+                        break 'outer;
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    let _ = handle_cmd(None, &mut client, &mut suspended);
+                    break 'outer;
+                }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+
+        if suspended {
+            let flow = match cmd_rx.recv() {
+                Ok(cmd) => handle_cmd(Some(cmd), &mut client, &mut suspended),
+                Err(_) => handle_cmd(None, &mut client, &mut suspended),
+            };
+            if flow.is_break() {
+                break;
+            }
+            continue;
+        }
+
+        match client.wait_for_signal(is_verify_status, Some(Duration::from_millis(25))) {
+            Ok(None) => continue,
+            Err(_) => {
+                stop_and_release(&mut client, &device_path);
                 send_event(&event_tx, wakeup_fd.as_ref(), FprintVerifyEvent::Unavailable);
                 break;
             }
-            WorkerLoopEvent::Signal(Some(msg_res)) => {
-                if suspended {
-                    // Drain stale or concurrent pam_fprintd broadcasts without acting on them.
-                    continue;
-                }
-                let Ok(msg) = msg_res else {
+            Ok(Some(rm)) => {
+                let [Value::String(result), Value::Boolean(done)] = rm.msg.body() else {
                     continue;
                 };
-                let Ok((result, done)) = msg.body().deserialize::<(String, bool)>() else {
-                    continue;
-                };
-                match parse_verify_status(&result) {
+                match parse_verify_status(result) {
                     VerifySignal::Match => {
-                        stop_and_release(&conn, &device_path).await;
+                        stop_and_release(&mut client, &device_path);
                         send_event(&event_tx, wakeup_fd.as_ref(), FprintVerifyEvent::Matched);
                         break;
                     }
@@ -400,76 +459,36 @@ async fn run_verify_worker(
                                 "Fingerprint did not match — try again".to_string(),
                             ),
                         );
-                        if done {
-                            let _ = verify_stop(&conn, &device_path).await;
-                            if let Err(err) = verify_start(&conn, &device_path).await {
-                                log::debug!("fprintd verify: VerifyStart restart failed: {err}");
-                                let _ = release_device(&conn, &device_path).await;
-                                send_event(
-                                    &event_tx,
-                                    wakeup_fd.as_ref(),
-                                    FprintVerifyEvent::Unavailable,
-                                );
-                                break;
-                            }
+                        if *done
+                            && !restart_verify_after_done(
+                                &mut client,
+                                &device_path,
+                                &event_tx,
+                                wakeup_fd.as_ref(),
+                            )
+                        {
+                            break;
                         }
                     }
                     VerifySignal::Retry(hint) => {
                         send_event(&event_tx, wakeup_fd.as_ref(), FprintVerifyEvent::Status(hint));
-                        if done {
-                            let _ = verify_stop(&conn, &device_path).await;
-                            if let Err(err) = verify_start(&conn, &device_path).await {
-                                log::debug!("fprintd verify: VerifyStart restart failed: {err}");
-                                let _ = release_device(&conn, &device_path).await;
-                                send_event(
-                                    &event_tx,
-                                    wakeup_fd.as_ref(),
-                                    FprintVerifyEvent::Unavailable,
-                                );
-                                break;
-                            }
+                        if *done
+                            && !restart_verify_after_done(
+                                &mut client,
+                                &device_path,
+                                &event_tx,
+                                wakeup_fd.as_ref(),
+                            )
+                        {
+                            break;
                         }
                     }
                     VerifySignal::Disconnected | VerifySignal::UnknownError(_) => {
-                        stop_and_release(&conn, &device_path).await;
+                        stop_and_release(&mut client, &device_path);
                         send_event(&event_tx, wakeup_fd.as_ref(), FprintVerifyEvent::Unavailable);
                         break;
                     }
                 }
-            }
-            WorkerLoopEvent::Cmd(Ok(FprintVerifyCommand::SuspendForPam)) => {
-                if !suspended {
-                    stop_and_release(&conn, &device_path).await;
-                    suspended = true;
-                }
-                send_event(&event_tx, wakeup_fd.as_ref(), FprintVerifyEvent::ReleasedForPam);
-            }
-            WorkerLoopEvent::Cmd(Ok(FprintVerifyCommand::Resume)) => {
-                if suspended {
-                    // Discard any buffered VerifyStatus broadcasts emitted while PAM owned the device.
-                    while let Some(Some(_)) = future::poll_once(verify_stream.next()).await {}
-                    match claim_and_start_verify(&conn, &device_path, &username).await {
-                        Ok(()) => {
-                            suspended = false;
-                            send_event(&event_tx, wakeup_fd.as_ref(), FprintVerifyEvent::Ready);
-                        }
-                        Err(err) => {
-                            log::debug!("fprintd verify: Resume Claim/VerifyStart failed: {err}");
-                            send_event(
-                                &event_tx,
-                                wakeup_fd.as_ref(),
-                                FprintVerifyEvent::Unavailable,
-                            );
-                            break;
-                        }
-                    }
-                }
-            }
-            WorkerLoopEvent::Cmd(Ok(FprintVerifyCommand::Stop)) | WorkerLoopEvent::Cmd(Err(_)) => {
-                if !suspended {
-                    stop_and_release(&conn, &device_path).await;
-                }
-                break;
             }
         }
     }
@@ -478,13 +497,13 @@ async fn run_verify_worker(
 impl FprintVerifySession {
     /// Spawns the background system-bus verification worker for `username`.
     pub fn start(username: String, wakeup_fd: Option<OwnedFd>) -> Self {
-        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         let event_tx_worker = event_tx.clone();
         let worker = std::thread::Builder::new()
             .name("tema-fprintd-verify".to_string())
             .spawn(move || {
-                future::block_on(run_verify_worker(username, wakeup_fd, cmd_rx, event_tx_worker));
+                run_verify_worker(username, wakeup_fd, cmd_rx, event_tx_worker);
             })
             .ok();
         if worker.is_none() {
@@ -500,17 +519,17 @@ impl FprintVerifySession {
 
     /// Requests `VerifyStop` + `Release` so PAM can safely claim the fingerprint reader.
     pub fn suspend_for_pam(&self) {
-        let _ = self.cmd_tx.try_send(FprintVerifyCommand::SuspendForPam);
+        let _ = self.cmd_tx.send(FprintVerifyCommand::SuspendForPam);
     }
 
     /// Re-claims the fingerprint reader and restarts verification after PAM fails or cancels.
     pub fn resume(&self) {
-        let _ = self.cmd_tx.try_send(FprintVerifyCommand::Resume);
+        let _ = self.cmd_tx.send(FprintVerifyCommand::Resume);
     }
 
     /// Stops verification, releases the device, and joins the worker thread.
     pub fn stop(&mut self) {
-        let _ = self.cmd_tx.try_send(FprintVerifyCommand::Stop);
+        let _ = self.cmd_tx.send(FprintVerifyCommand::Stop);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -518,7 +537,7 @@ impl FprintVerifySession {
 
     #[cfg(test)]
     pub fn from_channels_for_test(
-        cmd_tx: async_channel::Sender<FprintVerifyCommand>,
+        cmd_tx: mpsc::Sender<FprintVerifyCommand>,
         event_rx: mpsc::Receiver<FprintVerifyEvent>,
     ) -> Self {
         Self { cmd_tx, event_rx, worker: None }
@@ -606,7 +625,7 @@ mod tests {
 
     #[test]
     fn session_from_channels_sends_commands_and_drops_cleanly() {
-        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         let mut session = FprintVerifySession::from_channels_for_test(cmd_tx, event_rx);
 
