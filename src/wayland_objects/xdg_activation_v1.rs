@@ -160,14 +160,17 @@ mod tests {
     use {
         super::{XdgActivationV1, XdgActivationV1Global},
         crate::{
-            clients::{Client, ClientId, ClientManagerAction, RawEvent},
+            clients::{Client, ClientAction, ClientId, ClientManagerAction, RawEvent},
             object::RequestResult,
             protocol_generated::{
                 ext_workspace_handle_v1, Constants, ExtWorkspaceManagerV1Id, WlSeatId, WlSurfaceId,
                 XdgActivationTokenV1Id, XdgActivationV1Id,
             },
             runner::Dispatcher,
-            seat::{handle_keyboard_key, set_keyboard_focus_from_surface},
+            seat::{
+                handle_keyboard_key, handle_pointer_button, handle_pointer_motion_absolute,
+                set_keyboard_focus_from_surface, SeatClientEvent,
+            },
             state::{BackendOutputRef, DrmId, ObjectId, State, WorkspaceId},
             test_support::{
                 focus_for_surface, state_for_tests, test_client_and_dispatcher,
@@ -289,16 +292,16 @@ mod tests {
         state.seats.seat0.last_keyboard_trigger_serial().unwrap()
     }
 
-    fn issue_token(
+    fn issue_token_requests(
         state: &mut State,
         client: &mut Client,
         dispatcher: &mut Dispatcher,
         manager_id: XdgActivationV1Id,
         token_id: XdgActivationTokenV1Id,
         seat_id: WlSeatId,
-        requester: WlSurfaceId,
+        requester: Option<WlSurfaceId>,
         serial: u32,
-    ) -> String {
+    ) {
         {
             let mut client_dispatcher = client.test_dispatcher(dispatcher);
             client
@@ -310,16 +313,45 @@ mod tests {
                 )
                 .unwrap();
         }
-        for request in [
-            set_surface_request(token_id, requester),
-            set_serial_request(token_id, serial, seat_id),
-            commit_request(token_id),
-        ] {
+        if let Some(requester) = requester {
+            let mut client_dispatcher = client.test_dispatcher(dispatcher);
+            client
+                .dispatch_request_for_tests(
+                    token_id,
+                    state,
+                    set_surface_request(token_id, requester),
+                    &mut client_dispatcher,
+                )
+                .unwrap();
+        }
+        for request in [set_serial_request(token_id, serial, seat_id), commit_request(token_id)] {
             let mut client_dispatcher = client.test_dispatcher(dispatcher);
             client
                 .dispatch_request_for_tests(token_id, state, request, &mut client_dispatcher)
                 .unwrap();
         }
+    }
+
+    fn issue_token(
+        state: &mut State,
+        client: &mut Client,
+        dispatcher: &mut Dispatcher,
+        manager_id: XdgActivationV1Id,
+        token_id: XdgActivationTokenV1Id,
+        seat_id: WlSeatId,
+        requester: WlSurfaceId,
+        serial: u32,
+    ) -> String {
+        issue_token_requests(
+            state,
+            client,
+            dispatcher,
+            manager_id,
+            token_id,
+            seat_id,
+            Some(requester),
+            serial,
+        );
         state.activation_tokens.first_token().unwrap()
     }
 
@@ -1125,5 +1157,342 @@ mod tests {
             state.seats.seat0.keyboard_focus(),
             Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id))
         );
+    }
+
+    #[test]
+    fn mouse_click_release_token_switches_workspace_and_focuses() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(11);
+        let (active, inactive) = output_workspaces(&mut state);
+        let requester_surface_id = WlSurfaceId::from(110u32);
+        let target_surface_id = WlSurfaceId::from(111u32);
+        let requester_object_id =
+            insert_mapped_surface(&mut state, &mut client, requester_surface_id, 1100);
+        let target_object_id =
+            insert_mapped_surface(&mut state, &mut client, target_surface_id, 1101);
+        let requester = client.resolve(requester_surface_id, &state).unwrap();
+        let _requester_window = crate::test_support::insert_window(&mut state, requester);
+        crate::test_support::attach_test_xdg_toplevel(&mut state, requester);
+        assert_eq!(state.root_surface_workspace(requester), Some(active));
+        state.managed_window_mut(requester).unwrap().mapped = true;
+
+        let target = client.resolve(target_surface_id, &state).unwrap();
+        let target_window = crate::test_support::insert_window(&mut state, target);
+        assert!(state.assign_window_to_workspace(target_window, inactive));
+
+        let manager_id = XdgActivationV1Id::from(112u32);
+        let release_token_id = XdgActivationTokenV1Id::from(113u32);
+        let press_token_id = XdgActivationTokenV1Id::from(114u32);
+        let seat_id = WlSeatId::from(115u32);
+        insert_manager(&mut state, &mut client, manager_id);
+        insert_seat(&mut state, &mut client, seat_id);
+
+        state.seats.seat0.pointer_pos = (10.0, 10.0);
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            set_keyboard_focus_from_surface(
+                &mut state,
+                &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
+                Some(focus_for_surface(
+                    client.client_id(),
+                    requester_surface_id,
+                    requester_object_id,
+                )),
+            );
+            handle_pointer_button(
+                &mut state,
+                &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
+                0x110,
+                1,
+                100,
+            );
+            handle_pointer_button(
+                &mut state,
+                &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
+                0x110,
+                0,
+                110,
+            );
+        }
+        assert_eq!(state.seats.seat0.pointer_button_count(), 0);
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .pointer_focus
+                .map(|focus| focus.target.surface),
+            Some(requester)
+        );
+
+        let mut press_serial = None;
+        let mut release_serial = None;
+        dispatcher.test_for_each_queued_action::<ClientAction>(|action| {
+            if let ClientAction::SeatEvent {
+                seat: _,
+                event: SeatClientEvent::PointerButton { serial, state: button_state, .. },
+            } = action
+            {
+                if *button_state == 1 {
+                    press_serial = Some(*serial);
+                } else if *button_state == 0 {
+                    release_serial = Some(*serial);
+                }
+            }
+        });
+        let press_serial = press_serial.unwrap();
+        let release_serial = release_serial.unwrap();
+        assert_ne!(press_serial, release_serial);
+
+        let release_token = issue_token(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            manager_id,
+            release_token_id,
+            seat_id,
+            requester_surface_id,
+            release_serial,
+        );
+        assert_eq!(state.activation_tokens.tracked_count(), 1);
+
+        issue_token_requests(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            manager_id,
+            press_token_id,
+            seat_id,
+            Some(requester_surface_id),
+            press_serial,
+        );
+        assert_eq!(state.activation_tokens.tracked_count(), 2);
+
+        activate(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            manager_id,
+            &release_token,
+            target_surface_id,
+        );
+
+        assert!(state.workspace_is_active(inactive));
+        assert!(!state.workspace_is_active(active));
+        assert_eq!(
+            state.seats.seat0.keyboard_focus(),
+            Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id))
+        );
+        assert_eq!(state.activation_tokens.tracked_count(), 1);
+    }
+
+    #[test]
+    fn token_without_set_surface_switches_workspace_when_focused() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(12);
+        let (active, inactive) = output_workspaces(&mut state);
+        let requester_surface_id = WlSurfaceId::from(120u32);
+        let target_surface_id = WlSurfaceId::from(121u32);
+        let requester_object_id =
+            insert_mapped_surface(&mut state, &mut client, requester_surface_id, 1200);
+        let target_object_id =
+            insert_mapped_surface(&mut state, &mut client, target_surface_id, 1201);
+        let target = client.resolve(target_surface_id, &state).unwrap();
+        let window = crate::test_support::insert_window(&mut state, target);
+        assert!(state.assign_window_to_workspace(window, inactive));
+        let manager_id = XdgActivationV1Id::from(122u32);
+        let token_id = XdgActivationTokenV1Id::from(123u32);
+        let seat_id = WlSeatId::from(124u32);
+        insert_manager(&mut state, &mut client, manager_id);
+        insert_seat(&mut state, &mut client, seat_id);
+
+        let serial = press_for_serial(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            requester_surface_id,
+            requester_object_id,
+        );
+        issue_token_requests(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            manager_id,
+            token_id,
+            seat_id,
+            None,
+            serial,
+        );
+        assert_eq!(state.activation_tokens.tracked_count(), 1);
+        let token = state.activation_tokens.first_token().unwrap();
+
+        activate(&mut state, &mut client, &mut dispatcher, manager_id, &token, target_surface_id);
+
+        assert!(state.workspace_is_active(inactive));
+        assert!(!state.workspace_is_active(active));
+        assert_eq!(
+            state.seats.seat0.keyboard_focus(),
+            Some(focus_for_surface(client.client_id(), target_surface_id, target_object_id))
+        );
+    }
+
+    #[test]
+    fn unfocused_client_cannot_commit_tracked_token_even_with_prior_serial() {
+        let mut state = state_for_tests();
+        let (mut client_a, mut dispatcher_a) = test_client_and_dispatcher(13);
+        let (mut client_b, mut dispatcher_b) = test_client_and_dispatcher(14);
+        let (active, inactive) = output_workspaces(&mut state);
+        let requester_a_id = WlSurfaceId::from(130u32);
+        let target_surface_id = WlSurfaceId::from(131u32);
+        let surface_b_id = WlSurfaceId::from(140u32);
+
+        let (requester_a, _) = client_a
+            .insert_object(&mut state, WlSurface::new(requester_a_id, client_a.client_id(), 6));
+        state.register_root_surface(requester_a);
+        requester_a
+            .ref_mut(&mut state)
+            .test_map(ObjectId::from(1300usize), 0, 0, 50, 50);
+        let _window_a = crate::test_support::insert_window(&mut state, requester_a);
+        crate::test_support::attach_test_xdg_toplevel(&mut state, requester_a);
+        assert_eq!(state.root_surface_workspace(requester_a), Some(active));
+        state.managed_window_mut(requester_a).unwrap().mapped = true;
+
+        insert_mapped_surface(&mut state, &mut client_a, target_surface_id, 1301);
+        let target = client_a.resolve(target_surface_id, &state).unwrap();
+        let target_window = crate::test_support::insert_window(&mut state, target);
+        assert!(state.assign_window_to_workspace(target_window, inactive));
+
+        let (surface_b, _) = client_b
+            .insert_object(&mut state, WlSurface::new(surface_b_id, client_b.client_id(), 6));
+        let surface_b_object_id = surface_b.object_id();
+        state.register_root_surface(surface_b);
+        surface_b
+            .ref_mut(&mut state)
+            .test_map(ObjectId::from(1400usize), 50, 0, 50, 50);
+        let _window_b = crate::test_support::insert_window(&mut state, surface_b);
+        crate::test_support::attach_test_xdg_toplevel(&mut state, surface_b);
+        assert_eq!(state.root_surface_workspace(surface_b), Some(active));
+        state.managed_window_mut(surface_b).unwrap().mapped = true;
+
+        let manager_a_id = XdgActivationV1Id::from(132u32);
+        let token_a_id = XdgActivationTokenV1Id::from(133u32);
+        let seat_a_id = WlSeatId::from(134u32);
+        insert_manager(&mut state, &mut client_a, manager_a_id);
+        insert_seat(&mut state, &mut client_a, seat_a_id);
+
+        state.seats.seat0.pointer_pos = (10.0, 10.0);
+        let serial_a = press_for_serial(
+            &mut state,
+            &mut client_a,
+            &mut dispatcher_a,
+            requester_a_id,
+            requester_a.object_id(),
+        );
+        {
+            let mut client_dispatcher = client_a.test_dispatcher(&mut dispatcher_a);
+            handle_pointer_button(
+                &mut state,
+                &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
+                0x110,
+                1,
+                100,
+            );
+            handle_pointer_button(
+                &mut state,
+                &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
+                0x110,
+                0,
+                110,
+            );
+        }
+
+        // Move both keyboard and pointer focus away from client A to client B.
+        let focus_b = focus_for_surface(client_b.client_id(), surface_b_id, surface_b_object_id);
+        {
+            let mut client_dispatcher = client_b.test_dispatcher(&mut dispatcher_b);
+            handle_pointer_motion_absolute(
+                &mut state,
+                &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
+                60.0,
+                10.0,
+                120,
+            );
+            set_keyboard_focus_from_surface(
+                &mut state,
+                &mut client_dispatcher,
+                crate::seats::SeatId::SEAT0,
+                Some(focus_b),
+            );
+        }
+        assert_eq!(state.seats.seat0.keyboard_focus(), Some(focus_b));
+        assert_eq!(
+            state
+                .seats
+                .seat0
+                .pointer_focus
+                .map(|focus| focus.target.client_id()),
+            Some(client_b.client_id())
+        );
+
+        issue_token_requests(
+            &mut state,
+            &mut client_a,
+            &mut dispatcher_a,
+            manager_a_id,
+            token_a_id,
+            seat_a_id,
+            Some(requester_a_id),
+            serial_a,
+        );
+        assert_eq!(state.activation_tokens.tracked_count(), 0);
+
+        let mut sent_token = None;
+        let token_object = u32::from(token_a_id);
+        dispatcher_a.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
+            let mut offset = 0;
+            while offset + 8 <= buffer.len() {
+                let id = u32::from_ne_bytes(buffer[offset..offset + 4].try_into().unwrap());
+                let header = u32::from_ne_bytes(buffer[offset + 4..offset + 8].try_into().unwrap());
+                let size = (header >> 16) as usize;
+                let opcode = header as u16;
+                if size < 8 || offset + size > buffer.len() {
+                    break;
+                }
+                if id == token_object && opcode == 0 && offset + 12 <= offset + size {
+                    let str_len =
+                        u32::from_ne_bytes(buffer[offset + 8..offset + 12].try_into().unwrap())
+                            as usize;
+                    if str_len > 0 && offset + 12 + str_len <= offset + size {
+                        sent_token = Some(
+                            String::from_utf8(
+                                buffer[offset + 12..offset + 12 + str_len - 1].to_vec(),
+                            )
+                            .unwrap(),
+                        );
+                    }
+                }
+                offset += size;
+            }
+        });
+        let untracked_token = sent_token.unwrap();
+
+        activate(
+            &mut state,
+            &mut client_a,
+            &mut dispatcher_a,
+            manager_a_id,
+            &untracked_token,
+            target_surface_id,
+        );
+
+        assert!(!state.workspace_is_active(inactive));
+        assert!(state.workspace_is_active(active));
+        assert_eq!(state.seats.seat0.keyboard_focus(), Some(focus_b));
     }
 }

@@ -1533,19 +1533,37 @@ impl SeatState {
 
     pub(crate) fn record_client_serial(&mut self, client_id: ClientId, serial: u32) {
         let serials = self.client_serials.entry(client_id).or_default();
-        if let Some(back) = serials.back_mut() {
-            if serial == back.hi {
+        let mut idx = serials.len();
+        while idx > 0 && (serial.wrapping_sub(serials[idx - 1].hi) as i32) <= 0 {
+            if (serial.wrapping_sub(serials[idx - 1].lo) as i32) >= 0 {
                 return;
             }
-            if back.hi.wrapping_add(1) == serial {
-                back.hi = serial;
-                return;
+            idx -= 1;
+        }
+        let merge_left = idx > 0 && serials[idx - 1].hi.wrapping_add(1) == serial;
+        let merge_right = idx < serials.len() && serial.wrapping_add(1) == serials[idx].lo;
+        match (merge_left, merge_right) {
+            (true, true) => {
+                serials[idx - 1].hi = serials[idx].hi;
+                serials.remove(idx);
+            }
+            (true, false) => {
+                serials[idx - 1].hi = serial;
+            }
+            (false, true) => {
+                serials[idx].lo = serial;
+            }
+            (false, false) => {
+                if serials.len() == MAX_TRACKED_SERIAL_RANGES {
+                    if idx == 0 {
+                        return;
+                    }
+                    serials.pop_front();
+                    idx -= 1;
+                }
+                serials.insert(idx, SerialRange { lo: serial, hi: serial });
             }
         }
-        if serials.len() == MAX_TRACKED_SERIAL_RANGES {
-            serials.pop_front();
-        }
-        serials.push_back(SerialRange { lo: serial, hi: serial });
     }
 
     pub(crate) fn record_pointer_enter(&mut self, client_id: ClientId, serial: u32) {
@@ -2217,6 +2235,7 @@ fn dispatch_pointer_button(
         button_state == 1,
         serial,
     );
+    state.seats[seat].record_client_serial(pointer_focus.target.client_id(), serial);
     dispatch_client_event(
         dispatcher,
         seat,
@@ -2677,6 +2696,7 @@ pub fn handle_keyboard_key_at(
     let serial = state.seats[seat].next_serial();
     state.seats[seat].record_keyboard_trigger(serial, focus);
     state.seats[seat].record_popup_trigger(focus.client_id(), true, key_state == 1, serial);
+    state.seats[seat].record_client_serial(focus.client_id(), serial);
     log::debug!(
         "seat dispatch keyboard key client={:?} serial={} key={} state={}",
         focus.client_id(),
@@ -2722,7 +2742,7 @@ pub fn validate_activation_serial(
     state: &State,
     client: &Client,
     seat: Resolved<WlSeatId>,
-    surface: Resolved<WlSurfaceId>,
+    surface: Option<Resolved<WlSurfaceId>>,
     serial: u32,
 ) -> bool {
     crate::input::validate_activation_serial(state, client, seat, surface, serial)
@@ -11642,5 +11662,65 @@ mod implicit_pointer_grab_tests {
 
         super::center_unpositioned_pointers(&mut state, &[output_id]);
         assert_eq!(state.seats.seat0.pointer_position(), (12.0, 34.0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::MAX_TRACKED_SERIAL_RANGES,
+        crate::{clients::ClientId, test_support::state_for_tests},
+    };
+
+    #[test]
+    fn record_client_serial_preserves_order_and_merges_out_of_order_serials() {
+        let mut state = state_for_tests();
+        let seat = &mut state.seats.seat0;
+        let client = ClientId::from_raw(1);
+
+        // Out-of-order consecutive insert: N+1 then N.
+        seat.record_client_serial(client, 101);
+        seat.record_client_serial(client, 100);
+        assert!(seat.validate_client_serial(client, 100));
+        assert!(seat.validate_client_serial(client, 101));
+
+        // Disjoint older gap filled out of order: N-5, N-3, then N-4.
+        seat.record_client_serial(client, 95);
+        seat.record_client_serial(client, 97);
+        seat.record_client_serial(client, 96);
+        for s in [95, 96, 97, 100, 101] {
+            assert!(seat.validate_client_serial(client, s));
+        }
+        assert!(!seat.validate_client_serial(client, 98));
+        assert!(!seat.validate_client_serial(client, 99));
+
+        // Wrap-around across u32::MAX -> 0.
+        let wrap_client = ClientId::from_raw(2);
+        seat.record_client_serial(wrap_client, 1);
+        seat.record_client_serial(wrap_client, u32::MAX - 1);
+        seat.record_client_serial(wrap_client, 0);
+        seat.record_client_serial(wrap_client, u32::MAX);
+        for s in [u32::MAX - 1, u32::MAX, 0, 1] {
+            assert!(seat.validate_client_serial(wrap_client, s));
+        }
+        assert!(!seat.validate_client_serial(wrap_client, u32::MAX - 2));
+        assert!(!seat.validate_client_serial(wrap_client, 2));
+
+        // Full-buffer (MAX_TRACKED_SERIAL_RANGES) eviction:
+        // An even-older serial is ignored without evicting retained ranges;
+        // a newer serial evicts only the oldest range.
+        let evict_client = ClientId::from_raw(3);
+        for i in 0..MAX_TRACKED_SERIAL_RANGES {
+            seat.record_client_serial(evict_client, 100 + (i as u32) * 2);
+        }
+        seat.record_client_serial(evict_client, 50);
+        assert!(!seat.validate_client_serial(evict_client, 50));
+        assert!(seat.validate_client_serial(evict_client, 100));
+
+        let newest = 100 + (MAX_TRACKED_SERIAL_RANGES as u32) * 2;
+        seat.record_client_serial(evict_client, newest);
+        assert!(!seat.validate_client_serial(evict_client, 100));
+        assert!(seat.validate_client_serial(evict_client, 102));
+        assert!(seat.validate_client_serial(evict_client, newest));
     }
 }

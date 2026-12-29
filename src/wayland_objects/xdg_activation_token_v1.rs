@@ -99,8 +99,8 @@ impl WaylandObject for XdgActivationTokenV1 {
                     let token = this.rref(state);
                     (token.seat, token.serial, token.surface, token.app_id.clone())
                 };
-                let tracked = match (seat, serial, surface) {
-                    (Some(seat), Some(serial), Some(surface)) => {
+                let tracked = match (seat, serial) {
+                    (Some(seat), Some(serial)) => {
                         validate_activation_serial(state, client, seat, surface, serial)
                     }
                     _ => false,

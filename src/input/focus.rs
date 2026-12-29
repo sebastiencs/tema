@@ -228,16 +228,42 @@ pub(crate) fn validate_activation_serial(
     state: &State,
     client: &Client,
     seat: Resolved<WlSeatId>,
-    surface: Resolved<WlSurfaceId>,
+    surface: Option<Resolved<WlSurfaceId>>,
     serial: u32,
 ) -> bool {
     let Some(seat_id) = crate::seats::seat_of_wl_seat(state, seat) else {
         return false;
     };
-    client.object_is(seat.wayland_id(), state)
-        && seat.client_id() == client.client_id()
-        && surface.client_id() == client.client_id()
-        && state.seats[seat_id].validate_implicit_grab_serial(client.client_id(), surface, serial)
+    if !client.object_is(seat.wayland_id(), state) || seat.client_id() != client.client_id() {
+        return false;
+    }
+    let seat_state = &state.seats[seat_id];
+    if !seat_state.validate_client_serial(client.client_id(), serial) {
+        return false;
+    }
+    let root = |s| state.root_surface_for_surface(s).unwrap_or(s);
+    match surface {
+        Some(surface) => {
+            if surface.client_id() != client.client_id() {
+                return false;
+            }
+            let target_root = root(surface);
+            seat_state
+                .keyboard_focus
+                .is_some_and(|f| f.surface == surface || root(f.surface) == target_root)
+                || seat_state.pointer_focus.is_some_and(|f| {
+                    f.target.surface == surface || root(f.target.surface) == target_root
+                })
+        }
+        None => {
+            seat_state
+                .keyboard_focus
+                .is_some_and(|f| f.client_id() == client.client_id())
+                || seat_state
+                    .pointer_focus
+                    .is_some_and(|f| f.target.client_id() == client.client_id())
+        }
+    }
 }
 
 pub(crate) fn refresh_keyboard_focus(
