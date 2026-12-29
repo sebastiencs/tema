@@ -472,13 +472,13 @@ fn write_wakeup_byte(write_fd: &OwnedFd) {
 
 #[derive(Clone)]
 struct EventEmitter {
-    event_tx: async_channel::Sender<PwStreamEvent>,
+    event_tx: mpsc::Sender<PwStreamEvent>,
     wakeup_fd: Arc<OwnedFd>,
 }
 
 impl EventEmitter {
     fn emit(&self, event: PwStreamEvent) {
-        let _ = self.event_tx.try_send(event);
+        let _ = self.event_tx.send(event);
         write_wakeup_byte(&self.wakeup_fd);
     }
 }
@@ -1177,7 +1177,7 @@ fn run_pipewire_thread(
 
 /// Lazy handle to the `"portal-pipewire"` video streaming thread.
 pub struct PipeWireStreamHandle {
-    event_tx: async_channel::Sender<PwStreamEvent>,
+    event_tx: mpsc::Sender<PwStreamEvent>,
     wakeup_fd: Arc<OwnedFd>,
     tx: Option<pipewire::channel::Sender<PwStreamCommand>>,
     thread: Option<JoinHandle<()>>,
@@ -1186,7 +1186,7 @@ pub struct PipeWireStreamHandle {
 impl PipeWireStreamHandle {
     /// Creates an idle handle; no PipeWire thread or connection is created until the first
     /// [`PwStreamCommand::CreateStream`] command is sent.
-    pub fn new(event_tx: async_channel::Sender<PwStreamEvent>, wakeup_fd: Arc<OwnedFd>) -> Self {
+    pub fn new(event_tx: mpsc::Sender<PwStreamEvent>, wakeup_fd: Arc<OwnedFd>) -> Self {
         Self { event_tx, wakeup_fd, tx: None, thread: None }
     }
 
@@ -1548,7 +1548,7 @@ mod tests {
 
     #[test]
     fn handle_clears_dead_thread_when_send_fails() {
-        let (event_tx, _event_rx) = async_channel::unbounded();
+        let (event_tx, _event_rx) = mpsc::channel();
         let mut fds = [-1 as libc::c_int; 2];
         assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
         let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
@@ -1574,7 +1574,7 @@ mod tests {
 
     #[test]
     fn lazy_handle_does_not_spawn_thread_for_shutdown_or_destroy() {
-        let (event_tx, _event_rx) = async_channel::unbounded();
+        let (event_tx, _event_rx) = mpsc::channel();
         let mut fds = [-1 as libc::c_int; 2];
         assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
         let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };

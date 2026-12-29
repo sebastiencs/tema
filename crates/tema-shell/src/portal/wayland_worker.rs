@@ -90,8 +90,8 @@ pub struct PortalWaylandHandle {
     pub consent_tx: async_channel::Sender<ConsentWork>,
     pub session_closed_rx: async_channel::Receiver<zbus::OwnedObjectPath>,
     pub wakeup_fd: Arc<OwnedFd>,
-    config_tx: async_channel::Sender<ShellConfig>,
-    shutdown_tx: async_channel::Sender<()>,
+    config_tx: mpsc::Sender<ShellConfig>,
+    shutdown_tx: mpsc::Sender<()>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -107,8 +107,8 @@ impl PortalWaylandHandle {
         let (inhibit_tx, inhibit_rx) = async_channel::unbounded();
         let (consent_tx, consent_rx) = async_channel::unbounded();
         let (session_closed_tx, session_closed_rx) = async_channel::unbounded();
-        let (config_tx, config_rx) = async_channel::unbounded();
-        let (shutdown_tx, shutdown_rx) = async_channel::bounded(1);
+        let (config_tx, config_rx) = mpsc::channel();
+        let (shutdown_tx, shutdown_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
         let thread = thread::Builder::new()
@@ -166,14 +166,14 @@ impl PortalWaylandHandle {
 
     /// Push an updated [`ShellConfig`] to the worker thread.
     pub fn update_config(&self, config: ShellConfig) {
-        let _ = self.config_tx.try_send(config);
+        let _ = self.config_tx.send(config);
         write_wakeup_byte(&self.wakeup_fd);
     }
 
     /// Signal the worker thread to exit and wait for it to join cleanly.
     pub fn shutdown(&mut self) {
         if let Some(handle) = self.thread.take() {
-            let _ = self.shutdown_tx.try_send(());
+            let _ = self.shutdown_tx.send(());
             write_wakeup_byte(&self.wakeup_fd);
             let _ = handle.join();
         }
@@ -1138,7 +1138,7 @@ struct ScreenCastManager {
 
 impl ScreenCastManager {
     fn new(
-        pw_event_tx: async_channel::Sender<PwStreamEvent>,
+        pw_event_tx: mpsc::Sender<PwStreamEvent>,
         wakeup_fd: Arc<OwnedFd>,
         session_closed_tx: async_channel::Sender<zbus::OwnedObjectPath>,
     ) -> Self {
@@ -4173,15 +4173,15 @@ fn run_worker_loop(
     inhibit_rx: async_channel::Receiver<InhibitWork>,
     consent_rx: async_channel::Receiver<ConsentWork>,
     session_closed_tx: async_channel::Sender<zbus::OwnedObjectPath>,
-    config_rx: async_channel::Receiver<ShellConfig>,
-    shutdown_rx: async_channel::Receiver<()>,
+    config_rx: mpsc::Receiver<ShellConfig>,
+    shutdown_rx: mpsc::Receiver<()>,
 ) {
     let mut gbm_cache: Option<Rc<GbmAllocator>> = None;
     let mut gpu: Option<PortalGpuState> = None;
     let mut active: Option<ActiveRequest> = None;
     let mut active_modal: Option<ActiveModal> = None;
     let mut modal_queue: VecDeque<QueuedModal> = VecDeque::new();
-    let (pw_event_tx, pw_event_rx) = async_channel::unbounded();
+    let (pw_event_tx, pw_event_rx) = mpsc::channel();
     let mut screencast = ScreenCastManager::new(pw_event_tx, wakeup_write_fd, session_closed_tx);
     let mut idle_inhibit = IdleInhibitManager::default();
 
