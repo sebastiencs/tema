@@ -2,6 +2,7 @@
 
 pub mod address;
 pub mod blocking;
+pub mod bus;
 pub mod connection;
 pub mod handshake;
 pub(crate) mod io;
