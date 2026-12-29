@@ -22,8 +22,7 @@ use {
             MATCH_NM_ROOT_PROPS, MATCH_NM_VPN_STATE, NM_VPN_CONN_IFACE,
         },
         session_worker::{
-            SessionCommand, SessionState, SessionWorkerAction, SessionWorkerModel,
-            DBUS_CALL_TIMEOUT, DBUS_INTERACTIVE_TIMEOUT,
+            SessionCommand, SessionState, DBUS_CALL_TIMEOUT, DBUS_INTERACTIVE_TIMEOUT,
         },
         update_snapshot, DbusSnapshot,
     },
@@ -39,12 +38,11 @@ use {
         NM_WIRELESS_IFACE,
     },
     tema_dbus::{
-        bridge::CommandSender,
         bus,
         connection::{CallResult, DbusAction, DbusConnectionId},
         wire::{Message, MessageType},
     },
-    tema_runner::{Dispatcher, Redispatcher},
+    tema_runner::{Dispatcher, Model, ModelAction, ModelFailure, Redispatcher},
 };
 
 const VPN_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -90,10 +88,12 @@ fn first_non_empty(primary: String, secondary: String, fallback: &str) -> String
 
 fn spawn_nmcli_vpn_op(
     state: &SessionState,
-    cmd_tx: &CommandSender<SessionCommand>,
     fallback_err: &'static str,
     op: impl FnOnce() -> Result<(bool, String, String), String> + Send + 'static,
 ) {
+    let Some(cmd_tx) = state.cmd_tx.as_ref() else {
+        return;
+    };
     let tx = cmd_tx.clone();
     if let Err(err) = std::thread::Builder::new()
         .name("tema-nmcli-vpn".to_string())
@@ -117,6 +117,13 @@ fn spawn_nmcli_vpn_op(
 }
 #[derive(Debug)]
 pub(super) enum NetworkAction {
+    Start,
+    Command(NetworkCommand),
+    NmcliFinished {
+        err_msg: Option<String>,
+    },
+    Signal(Arc<Message>),
+    Disconnected,
     MatchRuleReply {
         label: &'static str,
         result: CallResult,
@@ -286,7 +293,10 @@ pub(super) enum NetworkAction {
         conn_path: String,
         result: CallResult,
     },
+    Stop,
 }
+
+impl ModelAction for NetworkAction {}
 
 #[derive(Default)]
 struct NetworkTracker {
@@ -390,7 +400,7 @@ struct ForgetSsidOp {
 }
 
 #[derive(Default)]
-pub(super) struct NetworkManager {
+pub(super) struct NetworkModel {
     tracker: NetworkTracker,
     subscribed_wifi_device: Option<String>,
     subscribed_wired_device: Option<String>,
@@ -402,6 +412,45 @@ pub(super) struct NetworkManager {
     next_op_id: u64,
     active_wifi_op: Option<WifiConnectOp>,
     forget_ops: HashMap<u64, ForgetSsidOp>,
+}
+
+impl Model for NetworkModel {
+    type State = SessionState;
+    type Action = NetworkAction;
+    const START: Option<Self::Action> = Some(NetworkAction::Start);
+    const STOP: Option<Self::Action> = Some(NetworkAction::Stop);
+
+    fn process(
+        &mut self,
+        state: &mut SessionState,
+        action: Self::Action,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) -> Result<(), ModelFailure> {
+        match action {
+            NetworkAction::Start => {
+                self.setup(state, state.system_conn_id(), dispatcher);
+            }
+            NetworkAction::Command(cmd) => {
+                self.handle_command(state, state.system_conn_id(), dispatcher, cmd);
+            }
+            NetworkAction::NmcliFinished { err_msg } => {
+                self.handle_nmcli_finished(state, state.system_conn_id(), dispatcher, err_msg);
+            }
+            NetworkAction::Signal(msg) => {
+                if let Some(conn_id) = state.system_conn_id() {
+                    self.handle_signal(state, conn_id, dispatcher, &msg);
+                }
+            }
+            NetworkAction::Disconnected => {
+                self.handle_disconnect();
+            }
+            NetworkAction::Stop => {}
+            other => {
+                self.handle_action(state, state.system_conn_id(), dispatcher, other);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn dispatch_nm_call_with_timeout<F>(
@@ -419,9 +468,7 @@ fn dispatch_nm_call_with_timeout<F>(
             msg,
             fds: Vec::new(),
             timeout,
-            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                SessionWorkerAction::Network(map(result))
-            }),
+            dispatch_to: Redispatcher::to::<NetworkModel>(map),
         },
     );
 }
@@ -739,7 +786,7 @@ fn insert_active_vpn(
     }
 }
 
-impl NetworkManager {
+impl NetworkModel {
     pub(super) fn setup(
         &mut self,
         state: &SessionState,
@@ -787,7 +834,6 @@ impl NetworkManager {
         &mut self,
         state: &SessionState,
         conn_id: Option<DbusConnectionId<SessionState>>,
-        cmd_tx: &CommandSender<SessionCommand>,
         dispatcher: &mut Dispatcher<SessionState>,
         cmd: NetworkCommand,
     ) {
@@ -1205,7 +1251,7 @@ impl NetworkManager {
                 });
             }
             NetworkCommand::ImportVpn { path, kind } => {
-                spawn_nmcli_vpn_op(state, cmd_tx, "nmcli import failed", move || {
+                spawn_nmcli_vpn_op(state, "nmcli import failed", move || {
                     run_command_with_timeout(
                         "nmcli",
                         &["connection", "import", "type", kind.nmcli_type(), "file", &path],
@@ -1214,7 +1260,7 @@ impl NetworkManager {
                 });
             }
             NetworkCommand::SetVpnAutoconnect { uuid, autoconnect } => {
-                spawn_nmcli_vpn_op(state, cmd_tx, "nmcli connection modify failed", move || {
+                spawn_nmcli_vpn_op(state, "nmcli connection modify failed", move || {
                     let val = if autoconnect { "yes" } else { "no" };
                     run_command_with_timeout(
                         "nmcli",
@@ -1599,6 +1645,12 @@ impl NetworkManager {
         action: NetworkAction,
     ) {
         match action {
+            NetworkAction::Start
+            | NetworkAction::Command(_)
+            | NetworkAction::NmcliFinished { .. }
+            | NetworkAction::Signal(_)
+            | NetworkAction::Disconnected
+            | NetworkAction::Stop => {}
             NetworkAction::MatchRuleReply { label, result } => {
                 if let Err(err) = result {
                     log::debug!("networkmanager match rule ({label}) failed: {err}");
@@ -3672,10 +3724,7 @@ mod tests {
     }
 
     fn nm_test_state() -> SessionState {
-        SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: None,
-        }
+        SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None)
     }
 
     fn take_nm_calls(dispatcher: &mut Dispatcher<SessionState>) -> Vec<(Message, Duration)> {
@@ -3776,7 +3825,7 @@ mod tests {
         use {super::super::session_worker::SYSTEM_CONN_ID, tema_dbus::wire::Value};
 
         let state = nm_test_state();
-        let mut mgr = NetworkManager::default();
+        let mut mgr = NetworkModel::default();
         let mut dispatcher = Dispatcher::default();
 
         mgr.setup(&state, Some(SYSTEM_CONN_ID), &mut dispatcher);
@@ -4331,7 +4380,7 @@ mod tests {
         use {super::super::session_worker::SYSTEM_CONN_ID, tema_dbus::wire::Value};
 
         let state = nm_test_state();
-        let mut mgr = NetworkManager::default();
+        let mut mgr = NetworkModel::default();
         let mut dispatcher = Dispatcher::default();
 
         mgr.subscribed_wifi_device = Some("/dev/wifi0".to_string());
@@ -4465,7 +4514,7 @@ mod tests {
         use {super::super::session_worker::SYSTEM_CONN_ID, tema_dbus::wire::Value};
 
         let state = nm_test_state();
-        let mut mgr = NetworkManager::default();
+        let mut mgr = NetworkModel::default();
         let mut dispatcher = Dispatcher::default();
 
         // Initial check: State=70, Connectivity=4 -> online=true, reconnect_seq stays 0.
@@ -4584,7 +4633,7 @@ mod tests {
             snap.wifi.busy_vpn = Some(("/vpn/1".to_string(), VpnBusyOp::Connecting));
         }
 
-        let mut mgr = NetworkManager::default();
+        let mut mgr = NetworkModel::default();
         mgr.subscribed_wifi_device = Some("/dev/wifi0".to_string());
         let mut dispatcher = Dispatcher::default();
 
@@ -4676,11 +4725,7 @@ mod tests {
 
     #[test]
     fn connect_with_password_deletes_stale_and_tracks_new_profile() {
-        use {
-            super::super::session_worker::SYSTEM_CONN_ID,
-            tema_dbus::{bridge::command_bridge, wire::Value},
-            tema_runner::Redispatcher,
-        };
+        use {super::super::session_worker::SYSTEM_CONN_ID, tema_dbus::wire::Value};
 
         let state = nm_test_state();
         let wifi_dev = "/org/freedesktop/NetworkManager/Devices/2";
@@ -4701,18 +4746,12 @@ mod tests {
             }];
         }
 
-        let (cmd_tx, _bridge) =
-            command_bridge::<SessionState, SessionCommand>(Redispatcher::to::<SessionWorkerModel>(
-                SessionWorkerAction::Command,
-            ))
-            .unwrap();
-        let mut mgr = NetworkManager::default();
+        let mut mgr = NetworkModel::default();
         let mut dispatcher = Dispatcher::default();
 
         mgr.handle_command(
             &state,
             Some(SYSTEM_CONN_ID),
-            &cmd_tx,
             &mut dispatcher,
             NetworkCommand::ConnectWithPassword {
                 ssid: "HomeNet".to_string(),
@@ -4824,11 +4863,7 @@ mod tests {
 
     #[test]
     fn connect_vpn_uses_interactive_timeout_and_updates_active_path() {
-        use {
-            super::super::session_worker::SYSTEM_CONN_ID,
-            tema_dbus::{bridge::command_bridge, wire::Value},
-            tema_runner::Redispatcher,
-        };
+        use {super::super::session_worker::SYSTEM_CONN_ID, tema_dbus::wire::Value};
 
         let state = nm_test_state();
         let vpn_conn = "/org/freedesktop/NetworkManager/Settings/5";
@@ -4841,18 +4876,12 @@ mod tests {
             }];
         }
 
-        let (cmd_tx, _bridge) =
-            command_bridge::<SessionState, SessionCommand>(Redispatcher::to::<SessionWorkerModel>(
-                SessionWorkerAction::Command,
-            ))
-            .unwrap();
-        let mut mgr = NetworkManager::default();
+        let mut mgr = NetworkModel::default();
         let mut dispatcher = Dispatcher::default();
 
         mgr.handle_command(
             &state,
             Some(SYSTEM_CONN_ID),
-            &cmd_tx,
             &mut dispatcher,
             NetworkCommand::ConnectVpn(vpn_conn.to_string()),
         );
@@ -4889,7 +4918,7 @@ mod tests {
     #[test]
     fn nmcli_finished_sets_error_when_disconnected() {
         let state = nm_test_state();
-        let mut mgr = NetworkManager::default();
+        let mut mgr = NetworkModel::default();
         let mut dispatcher = Dispatcher::default();
 
         mgr.handle_nmcli_finished(&state, None, &mut dispatcher, None);

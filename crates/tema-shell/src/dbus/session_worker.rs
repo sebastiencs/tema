@@ -11,12 +11,13 @@ use {
         bridge::{command_bridge, CommandBridgeAction, CommandBridgeModel, CommandSender},
         bus,
         connection::{CallResult, DbusAction, DbusCallbacks, DbusConnection, DbusConnectionId},
-        server::ObjectServer,
+        server::{ObjectServer, SignalEmitter},
         DbusError, ReceivedMessage,
     },
     tema_runner::{
-        io_uring::model::IoUringState, DefaultShutdown, Dispatcher, Model, ModelAction,
-        ModelFailure, Redispatcher, Runner, RunnerState, ShutdownReason,
+        io_uring::model::{IoUringAction, IoUringState},
+        Dispatcher, Model, ModelAction, ModelFailure, Redispatcher, Runner, RunnerState,
+        ShutdownDriver, ShutdownReason,
     },
 };
 
@@ -45,12 +46,141 @@ const NAME_OWNER_CHANGED_MATCH: &str =
     "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
 
 pub(super) struct SessionState {
+    pub(super) mode: DbusMode,
     pub(super) snapshot: Arc<Mutex<DbusSnapshot>>,
     pub(super) wakeup_write_fd: Option<Arc<OwnedFd>>,
+    pub(super) session_connected: bool,
+    pub(super) system_connected: bool,
+    pub(super) cmd_tx: Option<CommandSender<SessionCommand>>,
+    pub(super) session_server: Option<ObjectServer<SessionState>>,
+    pub(super) system_server: Option<ObjectServer<SessionState>>,
+}
+
+impl SessionState {
+    pub(super) fn session_conn_id(&self) -> Option<DbusConnectionId<Self>> {
+        self.session_connected.then_some(SESSION_CONN_ID)
+    }
+
+    pub(super) fn system_conn_id(&self) -> Option<DbusConnectionId<Self>> {
+        self.system_connected.then_some(SYSTEM_CONN_ID)
+    }
+
+    pub(super) fn session_signal_emitter(&self) -> Option<SignalEmitter<Self>> {
+        self.session_connected
+            .then(|| SignalEmitter::new(SESSION_CONN_ID))
+    }
+
+    pub(super) fn with_session_server(&mut self, f: impl FnOnce(&mut ObjectServer<Self>)) {
+        if let Some(server) = self.session_server.as_mut() {
+            f(server);
+        }
+    }
+
+    pub(super) fn with_session_server_and_state<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self, &mut ObjectServer<Self>) -> R,
+    ) -> Option<R> {
+        let mut server = self.session_server.take()?;
+        let out = f(self, &mut server);
+        self.session_server = Some(server);
+        Some(out)
+    }
+
+    pub(super) fn with_system_server_and_state<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self, &mut ObjectServer<Self>) -> R,
+    ) -> Option<R> {
+        let mut server = self.system_server.take()?;
+        let out = f(self, &mut server);
+        self.system_server = Some(server);
+        Some(out)
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test(
+        snapshot: Arc<Mutex<DbusSnapshot>>,
+        wakeup_write_fd: Option<Arc<OwnedFd>>,
+    ) -> Self {
+        Self {
+            mode: DbusMode::Daemon,
+            snapshot,
+            wakeup_write_fd,
+            session_connected: false,
+            system_connected: false,
+            cmd_tx: None,
+            session_server: None,
+            system_server: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) enum SessionShutdown {
+    #[default]
+    StopSubsystems,
+    StopTransports,
+    DrainIoUring,
+}
+
+impl ShutdownDriver<SessionState> for SessionShutdown {
+    fn step(
+        self,
+        runner: &mut Runner<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) -> Option<Self> {
+        match self {
+            Self::StopSubsystems => {
+                runner.stop_loaded_singleton::<notifications::NotificationsModel>(dispatcher);
+                runner.stop_loaded_singleton::<mpris::MprisModel>(dispatcher);
+                runner.stop_loaded_singleton::<tray::TrayModel>(dispatcher);
+                runner.stop_loaded_singleton::<polkit::PolkitModel>(dispatcher);
+                runner.stop_loaded_singleton::<system::SystemModel>(dispatcher);
+                runner.stop_loaded_singleton::<storage::StorageModel>(dispatcher);
+                runner.stop_loaded_singleton::<network::NetworkModel>(dispatcher);
+                runner.stop_loaded_singleton::<bluetooth::BluetoothModel>(dispatcher);
+                runner.stop_loaded_singleton::<permissions::PermissionsModel>(dispatcher);
+                runner.stop_loaded_singleton::<fprintd::FprintModel>(dispatcher);
+                runner.stop_loaded_singleton::<fwupd::FwupdModel>(dispatcher);
+                runner.maybe_remove_models(dispatcher);
+                Some(Self::StopTransports)
+            }
+            Self::StopTransports => {
+                runner.stop_loaded_singleton::<SessionWorkerModel>(dispatcher);
+                runner.maybe_remove_models(dispatcher);
+                Some(Self::DrainIoUring)
+            }
+            Self::DrainIoUring => {
+                runner.dispatch_loaded::<IoUringState<SessionState>>(
+                    dispatcher,
+                    IoUringAction::Drain,
+                );
+                None
+            }
+        }
+    }
 }
 
 impl RunnerState for SessionState {
-    type Shutdown = DefaultShutdown;
+    type Shutdown = SessionShutdown;
+}
+
+pub(super) fn log_request_name_reply(name: &str, result: CallResult) {
+    match result {
+        Ok(reply) => match bus::decode_u32_reply(&reply.msg) {
+            Ok(code)
+                if code == bus::REQUEST_NAME_REPLY_PRIMARY_OWNER
+                    || code == bus::REQUEST_NAME_REPLY_ALREADY_OWNER => {}
+            Ok(code) => {
+                log::warn!("D-Bus RequestName({name}) returned unexpected reply code {code}");
+            }
+            Err(err) => {
+                log::warn!("D-Bus RequestName({name}) reply decode failed: {err}");
+            }
+        },
+        Err(err) => {
+            log::warn!("D-Bus RequestName({name}) failed: {err}");
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -81,17 +211,6 @@ pub(super) enum SessionWorkerAction {
     SystemInboundMethodCall(ReceivedMessage),
     SystemInboundSignal(ReceivedMessage),
     SystemDisconnected(DbusError),
-    RequestNameReply { name: &'static str, result: CallResult },
-    Mpris(mpris::MprisAction),
-    Tray(tray::TrayAction),
-    Polkit(polkit::PolkitAction),
-    System(system::SystemAction),
-    Storage(storage::StorageAction),
-    Network(network::NetworkAction),
-    Bluetooth(bluetooth::BluetoothAction),
-    Permissions(permissions::PermissionsAction),
-    Fprint(fprintd::FprintAction),
-    FwupdMatchReply(CallResult),
     Stop,
 }
 
@@ -121,54 +240,12 @@ impl SessionWorkerHandle {
 }
 
 pub(super) struct SessionWorkerModel {
-    mode: DbusMode,
-    server: ObjectServer<SessionState>,
-    system_server: ObjectServer<SessionState>,
-    mpris: mpris::MprisManager,
-    tray: tray::TrayManager,
-    polkit: polkit::PolkitManager,
-    system: system::SystemManager,
-    storage: storage::StorageManager,
-    network: network::NetworkManager,
-    bluetooth: bluetooth::BluetoothManager,
-    permissions: permissions::PermissionsManager,
-    fprint: fprintd::FprintManager,
-    fwupd: fwupd::FwupdManager,
-    conn_id: DbusConnectionId<SessionState>,
-    connected: bool,
-    system_connected: bool,
-    cmd_tx: CommandSender<SessionCommand>,
     stopped: bool,
 }
 
 impl SessionWorkerModel {
-    fn new(
-        mode: DbusMode,
-        conn_id: DbusConnectionId<SessionState>,
-        connected: bool,
-        system_connected: bool,
-        cmd_tx: CommandSender<SessionCommand>,
-    ) -> Self {
-        Self {
-            mode,
-            server: ObjectServer::new(conn_id),
-            system_server: ObjectServer::new(SYSTEM_CONN_ID),
-            mpris: mpris::MprisManager::default(),
-            tray: tray::TrayManager::default(),
-            polkit: polkit::PolkitManager::default(),
-            system: system::SystemManager::default(),
-            storage: storage::StorageManager::default(),
-            network: network::NetworkManager::default(),
-            bluetooth: bluetooth::BluetoothManager::default(),
-            permissions: permissions::PermissionsManager::default(),
-            fprint: fprintd::FprintManager::new(),
-            fwupd: fwupd::FwupdManager::default(),
-            conn_id,
-            connected,
-            system_connected,
-            cmd_tx,
-            stopped: false,
-        }
+    fn new() -> Self {
+        Self { stopped: false }
     }
 }
 
@@ -189,114 +266,54 @@ impl Model for SessionWorkerModel {
                 if self.stopped {
                     return Ok(());
                 }
-                if self.mode.owns_daemon_services() && self.connected {
-                    notifications::setup_notifications(&mut self.server, self.conn_id, dispatcher);
+                if state.mode.owns_daemon_services() && state.session_connected {
                     dispatcher.dispatch_to(
-                        self.conn_id,
+                        SESSION_CONN_ID,
                         DbusAction::Call {
                             msg: bus::add_match(NAME_OWNER_CHANGED_MATCH),
                             fds: Vec::new(),
                             timeout: DBUS_CALL_TIMEOUT,
-                            dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
-                                SessionWorkerAction::Mpris(mpris::MprisAction::MatchRuleReply(
-                                    result,
-                                ))
-                            }),
+                            dispatch_to: Redispatcher::to::<mpris::MprisModel>(
+                                mpris::MprisAction::MatchRuleReply,
+                            ),
                         },
                     );
-                    self.mpris.start(self.conn_id, dispatcher);
-                    self.tray.setup(&mut self.server, self.conn_id, dispatcher);
                 }
-                if self.mode.owns_daemon_services() {
-                    if self.system_connected {
-                        self.polkit
-                            .setup(&mut self.system_server, SYSTEM_CONN_ID, dispatcher);
-                    }
-                    self.storage.setup(
-                        state,
-                        self.system_connected.then_some(SYSTEM_CONN_ID),
-                        dispatcher,
-                    );
-                }
-                self.system.setup(
-                    state,
-                    self.mode,
-                    self.system_connected.then_some(SYSTEM_CONN_ID),
-                    dispatcher,
-                );
-                self.network.setup(
-                    state,
-                    self.system_connected.then_some(SYSTEM_CONN_ID),
-                    dispatcher,
-                );
-                self.bluetooth.setup(
-                    state,
-                    self.mode,
-                    self.system_connected.then_some(SYSTEM_CONN_ID),
-                    &mut self.system_server,
-                    dispatcher,
-                );
             }
             SessionWorkerAction::Command(SessionCommand::Shutdown) => {
                 self.stopped = true;
-                self.system.shutdown();
-                self.bluetooth.shutdown(
-                    state,
-                    self.system_connected.then_some(SYSTEM_CONN_ID),
-                    &mut self.system_server,
-                    dispatcher,
-                );
-                self.fprint
-                    .shutdown(self.system_connected.then_some(SYSTEM_CONN_ID), dispatcher);
-                if self.mode.owns_daemon_services() {
-                    self.polkit
-                        .shutdown(state, &mut self.system_server, dispatcher);
-                }
-                if self.connected {
-                    dispatcher.dispatch_to(self.conn_id, DbusAction::Stop);
-                }
-                if self.system_connected {
-                    dispatcher.dispatch_to(SYSTEM_CONN_ID, DbusAction::Stop);
-                }
-                dispatcher.dispatch(CommandBridgeAction::<SessionCommand>::Stop);
                 dispatcher.request_shutdown(ShutdownReason::Quit);
             }
             SessionWorkerAction::Command(SessionCommand::Notifications(cmd)) => {
-                if !self.mode.owns_daemon_services() {
+                if !state.mode.owns_daemon_services() {
                     return Ok(());
                 }
-                let emitter = self.connected.then(|| self.server.signal_emitter());
-                notifications::handle_notification_command(state, emitter, dispatcher, cmd);
+                if !self.stopped {
+                    dispatcher.dispatch(notifications::NotificationsAction::Command(cmd));
+                }
             }
             SessionWorkerAction::Command(SessionCommand::Media(cmd)) => {
-                if !self.mode.owns_daemon_services() {
+                if !state.mode.owns_daemon_services() {
                     return Ok(());
                 }
-                if !self.stopped && self.connected {
-                    self.mpris
-                        .handle_command(state, self.conn_id, dispatcher, cmd);
+                if !self.stopped && state.session_connected {
+                    dispatcher.dispatch(mpris::MprisAction::Command(cmd));
                 }
             }
             SessionWorkerAction::Command(SessionCommand::Tray(cmd)) => {
-                if !self.mode.owns_daemon_services() {
+                if !state.mode.owns_daemon_services() {
                     return Ok(());
                 }
                 if !self.stopped {
-                    self.tray.handle_command(
-                        state,
-                        self.connected.then_some(self.conn_id),
-                        dispatcher,
-                        cmd,
-                    );
+                    dispatcher.dispatch(tray::TrayAction::Command(cmd));
                 }
             }
             SessionWorkerAction::Command(SessionCommand::Polkit(cmd)) => {
-                if !self.mode.owns_daemon_services() {
+                if !state.mode.owns_daemon_services() {
                     return Ok(());
                 }
                 if !self.stopped {
-                    self.polkit
-                        .handle_command(state, &self.cmd_tx, dispatcher, cmd);
+                    dispatcher.dispatch(polkit::PolkitAction::Command(cmd));
                 }
             }
             SessionWorkerAction::Command(SessionCommand::PolkitHelper(
@@ -304,350 +321,156 @@ impl Model for SessionWorkerModel {
                 session_id,
                 event,
             )) => {
-                if !self.mode.owns_daemon_services() {
+                if !state.mode.owns_daemon_services() {
                     return Ok(());
                 }
                 if !self.stopped {
-                    self.polkit.handle_helper_event(
-                        state,
-                        &self.cmd_tx,
-                        dispatcher,
+                    dispatcher.dispatch(polkit::PolkitAction::HelperEvent {
                         cookie,
-                        Some(session_id),
+                        session_id,
                         event,
-                    );
+                    });
                 }
             }
             SessionWorkerAction::Command(SessionCommand::System(cmd)) => {
                 if !self.stopped {
-                    self.system.handle_command(
-                        state,
-                        self.mode,
-                        self.system_connected.then_some(SYSTEM_CONN_ID),
-                        dispatcher,
-                        cmd,
-                    );
+                    dispatcher.dispatch(system::SystemAction::Command(cmd));
                 }
             }
             SessionWorkerAction::Command(SessionCommand::Bluetooth(cmd)) => {
                 if !self.stopped {
-                    self.bluetooth.handle_command(
-                        state,
-                        self.system_connected.then_some(SYSTEM_CONN_ID),
-                        dispatcher,
-                        cmd,
-                    );
+                    dispatcher.dispatch(bluetooth::BluetoothAction::Command(cmd));
                 }
             }
             SessionWorkerAction::Command(SessionCommand::Permission(cmd)) => {
-                if !self.mode.supports_permissions() {
+                if !state.mode.supports_permissions() {
                     log::debug!("ignoring permission command in daemon mode");
                     return Ok(());
                 }
                 if !self.stopped {
-                    self.permissions.handle_command(
-                        state,
-                        self.connected.then_some(self.conn_id),
-                        dispatcher,
-                        cmd,
-                    );
+                    dispatcher.dispatch(permissions::PermissionsAction::Command(cmd));
                 }
             }
             SessionWorkerAction::Command(SessionCommand::Fingerprint(cmd)) => {
-                if !self.mode.supports_fingerprint() {
+                if !state.mode.supports_fingerprint() {
                     log::debug!("ignoring fingerprint command in daemon mode");
                     return Ok(());
                 }
                 if !self.stopped {
-                    self.fprint.handle_command(
-                        state,
-                        self.system_connected.then_some(SYSTEM_CONN_ID),
-                        dispatcher,
-                        cmd,
-                    );
+                    dispatcher.dispatch(fprintd::FprintAction::Command(cmd));
                 }
             }
             SessionWorkerAction::Command(SessionCommand::Firmware(cmd)) => {
-                if !self.mode.supports_firmware() {
+                if !state.mode.supports_firmware() {
                     log::debug!("ignoring firmware command in daemon mode");
                     return Ok(());
                 }
                 if !self.stopped {
-                    self.fwupd.handle_command(
-                        state,
-                        self.system_connected.then_some(SYSTEM_CONN_ID),
-                        dispatcher,
-                        cmd,
-                    );
+                    dispatcher.dispatch(fwupd::FwupdAction::Command(cmd));
                 }
             }
             SessionWorkerAction::Command(SessionCommand::Storage(cmd)) => {
-                if !self.mode.owns_daemon_services() {
+                if !state.mode.owns_daemon_services() {
                     log::debug!("ignoring storage command in settings-client mode");
                     return Ok(());
                 }
                 if !self.stopped {
-                    self.storage.handle_command(
-                        state,
-                        self.system_connected.then_some(SYSTEM_CONN_ID),
-                        dispatcher,
-                        cmd,
-                    );
+                    dispatcher.dispatch(storage::StorageAction::Command(cmd));
                 }
             }
             SessionWorkerAction::Command(SessionCommand::Network(cmd)) => {
                 if !self.stopped {
-                    self.network.handle_command(
-                        state,
-                        self.system_connected.then_some(SYSTEM_CONN_ID),
-                        &self.cmd_tx,
-                        dispatcher,
-                        cmd,
-                    );
+                    dispatcher.dispatch(network::NetworkAction::Command(cmd));
                 }
             }
             SessionWorkerAction::Command(SessionCommand::NetworkNmcliFinished { err_msg }) => {
                 if !self.stopped {
-                    self.network.handle_nmcli_finished(
-                        state,
-                        self.system_connected.then_some(SYSTEM_CONN_ID),
-                        dispatcher,
-                        err_msg,
-                    );
+                    dispatcher.dispatch(network::NetworkAction::NmcliFinished { err_msg });
                 }
             }
             SessionWorkerAction::InboundMethodCall(received) => {
-                if !self.stopped && self.connected {
-                    self.server
-                        .dispatch_method_call(state, received, dispatcher);
+                if !self.stopped && state.session_connected {
+                    state.with_session_server_and_state(|state, srv| {
+                        srv.dispatch_method_call(state, received, dispatcher);
+                    });
                 }
             }
             SessionWorkerAction::InboundSignal(received) => {
-                if !self.stopped && self.connected {
-                    if self.mode.owns_daemon_services() {
-                        if let Some(noc) = bus::decode_name_owner_changed(&received.msg) {
-                            self.mpris
-                                .handle_name_owner_changed(self.conn_id, dispatcher, &noc);
-                            let emitter = self.server.signal_emitter();
-                            self.tray
-                                .handle_name_owner_changed(state, emitter, dispatcher, &noc);
-                        } else if received.msg.interface()
-                            == Some("org.freedesktop.DBus.Properties")
-                            && received.msg.member() == Some("PropertiesChanged")
+                if !self.stopped && state.session_connected {
+                    let msg = Arc::new(received.msg);
+                    if state.mode.supports_permissions() {
+                        dispatcher
+                            .dispatch(permissions::PermissionsAction::Signal(Arc::clone(&msg)));
+                    }
+                    if state.mode.owns_daemon_services() {
+                        if let Some(noc) = bus::decode_name_owner_changed(&msg) {
+                            dispatcher.dispatch(mpris::MprisAction::NameOwnerChanged(noc.clone()));
+                            dispatcher.dispatch(tray::TrayAction::NameOwnerChanged(noc));
+                        } else if msg.interface() == Some("org.freedesktop.DBus.Properties")
+                            && msg.member() == Some("PropertiesChanged")
                         {
-                            self.mpris.handle_properties_changed(
-                                state,
-                                self.conn_id,
-                                dispatcher,
-                                &received.msg,
-                            );
-                        } else if received.msg.interface() == Some(tray::SNI_IFACE) {
-                            self.tray.handle_sni_signal(
-                                state,
-                                self.conn_id,
-                                dispatcher,
-                                &received.msg,
-                            );
-                        } else if received.msg.interface() == Some(tray::DBUSMENU_IFACE) {
-                            self.tray.handle_dbusmenu_signal(
-                                state,
-                                self.conn_id,
-                                dispatcher,
-                                &received.msg,
-                            );
+                            dispatcher
+                                .dispatch(mpris::MprisAction::PropertiesChanged(Arc::clone(&msg)));
+                        } else if msg.interface() == Some(tray::SNI_IFACE) {
+                            dispatcher.dispatch(tray::TrayAction::SniSignal(Arc::clone(&msg)));
+                        } else if msg.interface() == Some(tray::DBUSMENU_IFACE) {
+                            dispatcher.dispatch(tray::TrayAction::DbusMenuSignal(Arc::clone(&msg)));
                         }
                     }
-                    if self.mode.supports_permissions() {
-                        self.permissions.handle_signal(state, &received.msg);
-                    }
-                }
-            }
-            SessionWorkerAction::Mpris(action) => {
-                if !self.stopped && self.connected {
-                    self.mpris
-                        .handle_action(state, self.conn_id, dispatcher, action);
-                }
-            }
-            SessionWorkerAction::Tray(action) => {
-                if !self.stopped && self.connected {
-                    let emitter = self.server.signal_emitter();
-                    self.tray
-                        .handle_action(state, self.conn_id, emitter, dispatcher, action);
-                }
-            }
-            SessionWorkerAction::Polkit(action) => {
-                if !self.stopped && self.mode.owns_daemon_services() {
-                    self.polkit.handle_action(
-                        state,
-                        &self.cmd_tx,
-                        &mut self.system_server,
-                        dispatcher,
-                        action,
-                    );
-                }
-            }
-            SessionWorkerAction::System(action) => {
-                if !self.stopped {
-                    self.system.handle_action(
-                        state,
-                        self.system_connected.then_some(SYSTEM_CONN_ID),
-                        dispatcher,
-                        action,
-                    );
-                }
-            }
-            SessionWorkerAction::Storage(action) => {
-                if !self.stopped && self.mode.owns_daemon_services() {
-                    self.storage.handle_action(
-                        state,
-                        self.system_connected.then_some(SYSTEM_CONN_ID),
-                        dispatcher,
-                        action,
-                    );
-                }
-            }
-            SessionWorkerAction::Network(action) => {
-                if !self.stopped {
-                    self.network.handle_action(
-                        state,
-                        self.system_connected.then_some(SYSTEM_CONN_ID),
-                        dispatcher,
-                        action,
-                    );
-                }
-            }
-            SessionWorkerAction::Bluetooth(action) => {
-                if !self.stopped {
-                    self.bluetooth.handle_action(
-                        state,
-                        self.system_connected.then_some(SYSTEM_CONN_ID),
-                        &mut self.system_server,
-                        dispatcher,
-                        action,
-                    );
-                }
-            }
-            SessionWorkerAction::Permissions(action) => {
-                if !self.stopped && self.mode.supports_permissions() {
-                    self.permissions.handle_action(
-                        state,
-                        self.connected.then_some(self.conn_id),
-                        dispatcher,
-                        action,
-                    );
-                }
-            }
-            SessionWorkerAction::Fprint(action) => {
-                if !self.stopped && self.mode.supports_fingerprint() {
-                    self.fprint.handle_action(
-                        state,
-                        self.system_connected.then_some(SYSTEM_CONN_ID),
-                        dispatcher,
-                        action,
-                    );
-                }
-            }
-            SessionWorkerAction::FwupdMatchReply(result) => {
-                if !self.stopped && self.mode.supports_firmware() {
-                    self.fwupd.handle_match_reply(result);
                 }
             }
             SessionWorkerAction::Disconnected(err) => {
                 log::warn!("session D-Bus disconnected: {err}");
-                self.connected = false;
-                self.permissions.handle_disconnect(state);
+                state.session_connected = false;
+                if state.mode.supports_permissions() {
+                    dispatcher.dispatch(permissions::PermissionsAction::Disconnected);
+                }
             }
             SessionWorkerAction::SystemInboundMethodCall(received) => {
-                if !self.stopped && self.system_connected {
-                    self.system_server
-                        .dispatch_method_call(state, received, dispatcher);
+                if !self.stopped && state.system_connected {
+                    state.with_system_server_and_state(|state, srv| {
+                        srv.dispatch_method_call(state, received, dispatcher);
+                    });
                 }
             }
             SessionWorkerAction::SystemInboundSignal(received) => {
-                if !self.stopped && self.system_connected {
-                    self.system.handle_signal(
-                        state,
-                        self.mode,
-                        Some(SYSTEM_CONN_ID),
-                        dispatcher,
-                        &received.msg,
-                    );
-                    if self.mode.owns_daemon_services() {
-                        self.storage
-                            .handle_signal(SYSTEM_CONN_ID, dispatcher, &received.msg);
+                if !self.stopped && state.system_connected {
+                    let msg = Arc::new(received.msg);
+                    dispatcher.dispatch(system::SystemAction::Signal(Arc::clone(&msg)));
+                    if state.mode.owns_daemon_services() {
+                        dispatcher.dispatch(storage::StorageAction::Signal(Arc::clone(&msg)));
                     }
-                    self.network
-                        .handle_signal(state, SYSTEM_CONN_ID, dispatcher, &received.msg);
-                    if self.bluetooth.handle_signal(
-                        state,
-                        self.mode,
-                        SYSTEM_CONN_ID,
-                        &mut self.system_server,
-                        dispatcher,
-                        &received.msg,
-                    ) {
-                        self.system
-                            .refresh_gaming_batteries(SYSTEM_CONN_ID, dispatcher);
+                    dispatcher.dispatch(network::NetworkAction::Signal(Arc::clone(&msg)));
+                    dispatcher.dispatch(bluetooth::BluetoothAction::Signal(Arc::clone(&msg)));
+                    if state.mode.supports_fingerprint() {
+                        dispatcher.dispatch(fprintd::FprintAction::Signal(Arc::clone(&msg)));
                     }
-                    if self.mode.supports_fingerprint() {
-                        self.fprint.handle_signal(
-                            state,
-                            Some(SYSTEM_CONN_ID),
-                            dispatcher,
-                            &received.msg,
-                        );
-                    }
-                    if self.mode.supports_firmware() {
-                        self.fwupd.handle_signal(state, &received.msg);
+                    if state.mode.supports_firmware() {
+                        dispatcher.dispatch(fwupd::FwupdAction::Signal(msg));
                     }
                 }
             }
             SessionWorkerAction::SystemDisconnected(err) => {
                 log::warn!("system D-Bus disconnected: {err}");
-                self.system_connected = false;
-                self.network.handle_disconnect();
-                self.bluetooth
-                    .handle_disconnect(state, &mut self.system_server, dispatcher);
-                if self.mode.supports_fingerprint() {
-                    self.fprint.handle_disconnect(state);
+                state.system_connected = false;
+                dispatcher.dispatch(network::NetworkAction::Disconnected);
+                dispatcher.dispatch(bluetooth::BluetoothAction::Disconnected);
+                if state.mode.supports_fingerprint() {
+                    dispatcher.dispatch(fprintd::FprintAction::Disconnected);
                 }
-                if self.mode.supports_firmware() {
-                    self.fwupd.handle_disconnect();
+                if state.mode.supports_firmware() {
+                    dispatcher.dispatch(fwupd::FwupdAction::Disconnected);
                 }
             }
-            SessionWorkerAction::RequestNameReply { name, result } => match result {
-                Ok(reply) => match bus::decode_u32_reply(&reply.msg) {
-                    Ok(code)
-                        if code == bus::REQUEST_NAME_REPLY_PRIMARY_OWNER
-                            || code == bus::REQUEST_NAME_REPLY_ALREADY_OWNER => {}
-                    Ok(code) => {
-                        log::warn!(
-                            "D-Bus RequestName({name}) returned unexpected reply code {code}"
-                        );
-                    }
-                    Err(err) => {
-                        log::warn!("D-Bus RequestName({name}) reply decode failed: {err}");
-                    }
-                },
-                Err(err) => {
-                    log::warn!("D-Bus RequestName({name}) failed: {err}");
-                }
-            },
             SessionWorkerAction::Stop => {
                 self.stopped = true;
-                self.system.shutdown();
-                self.bluetooth.shutdown(
-                    state,
-                    self.system_connected.then_some(SYSTEM_CONN_ID),
-                    &mut self.system_server,
-                    dispatcher,
-                );
-                self.fprint
-                    .shutdown(self.system_connected.then_some(SYSTEM_CONN_ID), dispatcher);
-                if self.mode.owns_daemon_services() {
-                    self.polkit
-                        .shutdown(state, &mut self.system_server, dispatcher);
+                if state.session_connected {
+                    dispatcher.dispatch_to(SESSION_CONN_ID, DbusAction::Stop);
                 }
+                if state.system_connected {
+                    dispatcher.dispatch_to(SYSTEM_CONN_ID, DbusAction::Stop);
+                }
+                dispatcher.dispatch(CommandBridgeAction::<SessionCommand>::Stop);
             }
         }
         Ok(())
@@ -772,17 +595,39 @@ fn run_session_worker_with_conn(
         }
     };
 
-    let connected = conn.is_some();
+    let session_connected = conn.is_some();
     let system_connected = sys_conn.is_some();
-    let mut runner = Runner::with_state(SessionState { snapshot, wakeup_write_fd });
-    runner.add_model(Box::new(ring));
-    runner.add_model(Box::new(SessionWorkerModel::new(
+    let mut runner = Runner::with_state(SessionState {
         mode,
-        SESSION_CONN_ID,
-        connected,
+        snapshot,
+        wakeup_write_fd,
+        session_connected,
         system_connected,
-        cmd_tx,
-    )));
+        cmd_tx: Some(cmd_tx),
+        session_server: Some(ObjectServer::new(SESSION_CONN_ID)),
+        system_server: Some(ObjectServer::new(SYSTEM_CONN_ID)),
+    });
+    runner.add_model(Box::new(ring));
+    runner.add_model(Box::new(SessionWorkerModel::new()));
+    runner.add_model(Box::new(system::SystemModel::default()));
+    runner.add_model(Box::new(network::NetworkModel::default()));
+    runner.add_model(Box::new(bluetooth::BluetoothModel::default()));
+    if mode.owns_daemon_services() {
+        runner.add_model(Box::new(notifications::NotificationsModel));
+        runner.add_model(Box::new(mpris::MprisModel::default()));
+        runner.add_model(Box::new(tray::TrayModel::default()));
+        runner.add_model(Box::new(polkit::PolkitModel::default()));
+        runner.add_model(Box::new(storage::StorageModel::default()));
+    }
+    if mode.supports_permissions() {
+        runner.add_model(Box::new(permissions::PermissionsModel::default()));
+    }
+    if mode.supports_fingerprint() {
+        runner.add_model(Box::new(fprintd::FprintModel::new()));
+    }
+    if mode.supports_firmware() {
+        runner.add_model(Box::new(fwupd::FwupdModel::default()));
+    }
     runner.add_model(Box::new(bridge_model));
     if let Some(c) = conn {
         runner.add_instance(SESSION_CONN_ID, c);
@@ -793,8 +638,18 @@ fn run_session_worker_with_conn(
 
     let mut dispatcher = Dispatcher::default();
     dispatcher.dispatch(SessionWorkerAction::Start);
+    dispatcher.dispatch(system::SystemAction::Start);
+    dispatcher.dispatch(network::NetworkAction::Start);
+    dispatcher.dispatch(bluetooth::BluetoothAction::Start);
+    if mode.owns_daemon_services() {
+        dispatcher.dispatch(notifications::NotificationsAction::Start);
+        dispatcher.dispatch(mpris::MprisAction::Start);
+        dispatcher.dispatch(tray::TrayAction::Start);
+        dispatcher.dispatch(polkit::PolkitAction::Start);
+        dispatcher.dispatch(storage::StorageAction::Start);
+    }
     dispatcher.dispatch(CommandBridgeAction::<SessionCommand>::Start);
-    if connected {
+    if session_connected {
         dispatcher.dispatch_to(SESSION_CONN_ID, DbusAction::Start);
     }
     if system_connected {

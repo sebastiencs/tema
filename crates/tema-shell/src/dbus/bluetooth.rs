@@ -19,7 +19,7 @@ use {
             model::IoUringAction,
             ring::{ReadWriteCompleted, RingId},
         },
-        Dispatcher, Redispatcher,
+        Dispatcher, Model, ModelAction, ModelFailure, Redispatcher,
     },
 };
 
@@ -33,10 +33,8 @@ use {
             BLUEZ_ERR_REJECTED, MATCH_BLUEZ_INTERFACES_ADDED, MATCH_BLUEZ_INTERFACES_REMOVED,
             MATCH_BLUEZ_NAME_OWNER, MATCH_BLUEZ_PROPS_CHANGED,
         },
-        session_worker::{
-            SessionState, SessionWorkerAction, SessionWorkerModel, DBUS_CALL_TIMEOUT,
-            DBUS_INTERACTIVE_TIMEOUT,
-        },
+        session_worker::{SessionState, DBUS_CALL_TIMEOUT, DBUS_INTERACTIVE_TIMEOUT},
+        system::SystemAction,
         update_snapshot, DbusMode, DbusSnapshot,
     },
     crate::bluetooth::{
@@ -81,6 +79,10 @@ const BLUEZ_AGENT_INTROSPECTION_XML: &str = "\
 
 #[derive(Debug)]
 pub(super) enum BluetoothAction {
+    Start,
+    Command(BluetoothCommand),
+    Signal(Arc<Message>),
+    Disconnected,
     MatchRuleReply {
         label: &'static str,
         result: CallResult,
@@ -162,7 +164,10 @@ pub(super) enum BluetoothAction {
         is_connecting: bool,
         result: CallResult,
     },
+    Stop,
 }
+
+impl ModelAction for BluetoothAction {}
 
 fn invalid_args(message: impl Into<String>) -> CallOutcome {
     CallOutcome::Error { name: ERR_INVALID_ARGS.to_owned(), message: message.into() }
@@ -180,11 +185,7 @@ fn defer_agent_prompt(
         };
     };
     ctx.dispatcher()
-        .dispatch(SessionWorkerAction::Bluetooth(BluetoothAction::AgentPrompt {
-            device_path,
-            kind,
-            reply,
-        }));
+        .dispatch(BluetoothAction::AgentPrompt { device_path, kind, reply });
     CallOutcome::Deferred
 }
 
@@ -208,16 +209,14 @@ impl InterfaceHandler<SessionState> for BluezAgentHandler {
                 if !args.is_empty() {
                     return invalid_args("Release expects ()");
                 }
-                ctx.dispatcher()
-                    .dispatch(SessionWorkerAction::Bluetooth(BluetoothAction::AgentRelease));
+                ctx.dispatcher().dispatch(BluetoothAction::AgentRelease);
                 CallOutcome::Reply(Vec::new())
             }
             "Cancel" => {
                 if !args.is_empty() {
                     return invalid_args("Cancel expects ()");
                 }
-                ctx.dispatcher()
-                    .dispatch(SessionWorkerAction::Bluetooth(BluetoothAction::AgentCancel));
+                ctx.dispatcher().dispatch(BluetoothAction::AgentCancel);
                 CallOutcome::Reply(Vec::new())
             }
             "DisplayPasskey" => {
@@ -227,9 +226,12 @@ impl InterfaceHandler<SessionState> for BluezAgentHandler {
                 else {
                     return invalid_args("DisplayPasskey expects (o, u, q)");
                 };
-                ctx.dispatcher().dispatch(SessionWorkerAction::Bluetooth(
-                    BluetoothAction::AgentDisplayPasskey { device_path, passkey, entered },
-                ));
+                ctx.dispatcher()
+                    .dispatch(BluetoothAction::AgentDisplayPasskey {
+                        device_path,
+                        passkey,
+                        entered,
+                    });
                 CallOutcome::Reply(Vec::new())
             }
             "DisplayPinCode" => {
@@ -238,9 +240,8 @@ impl InterfaceHandler<SessionState> for BluezAgentHandler {
                 else {
                     return invalid_args("DisplayPinCode expects (o, s)");
                 };
-                ctx.dispatcher().dispatch(SessionWorkerAction::Bluetooth(
-                    BluetoothAction::AgentDisplayPinCode { device_path, pincode },
-                ));
+                ctx.dispatcher()
+                    .dispatch(BluetoothAction::AgentDisplayPinCode { device_path, pincode });
                 CallOutcome::Reply(Vec::new())
             }
             "RequestConfirmation" => {
@@ -293,7 +294,7 @@ struct PendingAgentReply {
     reply: ReplyHandle<SessionState>,
 }
 
-pub(super) struct BluetoothManager {
+pub(super) struct BluetoothModel {
     pending_agent_replies: HashMap<u64, PendingAgentReply>,
     next_request_id: u64,
     agent_registered: bool,
@@ -309,7 +310,7 @@ pub(super) struct BluetoothManager {
     discovery_starting: bool,
 }
 
-impl Default for BluetoothManager {
+impl Default for BluetoothModel {
     fn default() -> Self {
         Self {
             pending_agent_replies: HashMap::new(),
@@ -363,8 +364,8 @@ fn dispatch_bt_match(
             msg: bus::add_match(rule),
             fds: Vec::new(),
             timeout: DBUS_CALL_TIMEOUT,
-            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                SessionWorkerAction::Bluetooth(BluetoothAction::MatchRuleReply { label, result })
+            dispatch_to: Redispatcher::to::<BluetoothModel>(move |result| {
+                BluetoothAction::MatchRuleReply { label, result }
             }),
         },
     );
@@ -381,7 +382,63 @@ fn validate_bluez_pin_str(pin: Option<&str>) -> Result<String, &'static str> {
     Ok(trimmed.to_string())
 }
 
-impl BluetoothManager {
+impl Model for BluetoothModel {
+    type State = SessionState;
+    type Action = BluetoothAction;
+    const START: Option<Self::Action> = Some(BluetoothAction::Start);
+    const STOP: Option<Self::Action> = Some(BluetoothAction::Stop);
+
+    fn process(
+        &mut self,
+        state: &mut SessionState,
+        action: Self::Action,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) -> Result<(), ModelFailure> {
+        match action {
+            BluetoothAction::Start => {
+                let mode = state.mode;
+                let conn_id = state.system_conn_id();
+                state.with_system_server_and_state(|state, srv| {
+                    self.setup(state, mode, conn_id, srv, dispatcher);
+                });
+            }
+            BluetoothAction::Command(cmd) => {
+                self.handle_command(state, state.system_conn_id(), dispatcher, cmd);
+            }
+            BluetoothAction::Signal(msg) => {
+                if let Some(conn_id) = state.system_conn_id() {
+                    let mode = state.mode;
+                    if state.with_system_server_and_state(|state, srv| {
+                        self.handle_signal(state, mode, conn_id, srv, dispatcher, &msg)
+                    }) == Some(true)
+                    {
+                        dispatcher.dispatch(SystemAction::RefreshGamingBatteries);
+                    }
+                }
+            }
+            BluetoothAction::Disconnected => {
+                state.with_system_server_and_state(|state, srv| {
+                    self.handle_disconnect(state, srv, dispatcher);
+                });
+            }
+            BluetoothAction::Stop => {
+                let conn_id = state.system_conn_id();
+                state.with_system_server_and_state(|state, srv| {
+                    self.shutdown(state, conn_id, srv, dispatcher);
+                });
+            }
+            other => {
+                let conn_id = state.system_conn_id();
+                state.with_system_server_and_state(|state, srv| {
+                    self.handle_action(state, conn_id, srv, dispatcher, other);
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl BluetoothModel {
     pub(super) fn setup(
         &mut self,
         state: &SessionState,
@@ -428,6 +485,11 @@ impl BluetoothManager {
         action: BluetoothAction,
     ) {
         match action {
+            BluetoothAction::Start
+            | BluetoothAction::Command(_)
+            | BluetoothAction::Signal(_)
+            | BluetoothAction::Disconnected
+            | BluetoothAction::Stop => {}
             BluetoothAction::MatchRuleReply { label, result } => {
                 if let Err(err) = result {
                     log::debug!("bluez match rule '{label}' failed: {err}");
@@ -443,11 +505,9 @@ impl BluetoothManager {
                                 msg: msg_request_default_agent(),
                                 fds: Vec::new(),
                                 timeout: DBUS_CALL_TIMEOUT,
-                                dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
-                                    SessionWorkerAction::Bluetooth(
-                                        BluetoothAction::RequestDefaultAgentReply(result),
-                                    )
-                                }),
+                                dispatch_to: Redispatcher::to::<BluetoothModel>(
+                                    BluetoothAction::RequestDefaultAgentReply,
+                                ),
                             },
                         );
                     }
@@ -717,15 +777,11 @@ impl BluetoothManager {
                                     ),
                                     fds: Vec::new(),
                                     timeout: DBUS_INTERACTIVE_TIMEOUT,
-                                    dispatch_to: Redispatcher::to::<SessionWorkerModel>(
-                                        move |result| {
-                                            SessionWorkerAction::Bluetooth(
-                                                BluetoothAction::PairTrustedReply {
-                                                    seq,
-                                                    dev_path: dev_path.clone(),
-                                                    result,
-                                                },
-                                            )
+                                    dispatch_to: Redispatcher::to::<BluetoothModel>(
+                                        move |result| BluetoothAction::PairTrustedReply {
+                                            seq,
+                                            dev_path: dev_path.clone(),
+                                            result,
                                         },
                                     ),
                                 },
@@ -794,12 +850,12 @@ impl BluetoothManager {
                             msg: msg_device_method(&dev_path, "Connect"),
                             fds: Vec::new(),
                             timeout: DBUS_INTERACTIVE_TIMEOUT,
-                            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                                SessionWorkerAction::Bluetooth(BluetoothAction::PairConnectReply {
+                            dispatch_to: Redispatcher::to::<BluetoothModel>(move |result| {
+                                BluetoothAction::PairConnectReply {
                                     seq,
                                     dev_path: dev_path.clone(),
                                     result,
-                                })
+                                }
                             }),
                         },
                     );
@@ -960,12 +1016,8 @@ impl BluetoothManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_INTERACTIVE_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                            SessionWorkerAction::Bluetooth(BluetoothAction::SetPoweredReply {
-                                path: path.clone(),
-                                powered,
-                                result,
-                            })
+                        dispatch_to: Redispatcher::to::<BluetoothModel>(move |result| {
+                            BluetoothAction::SetPoweredReply { path: path.clone(), powered, result }
                         }),
                     },
                 );
@@ -1040,11 +1092,8 @@ impl BluetoothManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_CALL_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                            SessionWorkerAction::Bluetooth(BluetoothAction::StartDiscoveryReply {
-                                path: path.clone(),
-                                result,
-                            })
+                        dispatch_to: Redispatcher::to::<BluetoothModel>(move |result| {
+                            BluetoothAction::StartDiscoveryReply { path: path.clone(), result }
                         }),
                     },
                 );
@@ -1078,11 +1127,8 @@ impl BluetoothManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_CALL_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                            SessionWorkerAction::Bluetooth(BluetoothAction::StopDiscoveryReply {
-                                path: path.clone(),
-                                result,
-                            })
+                        dispatch_to: Redispatcher::to::<BluetoothModel>(move |result| {
+                            BluetoothAction::StopDiscoveryReply { path: path.clone(), result }
                         }),
                     },
                 );
@@ -1113,13 +1159,13 @@ impl BluetoothManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_CALL_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                            SessionWorkerAction::Bluetooth(BluetoothAction::SetPropertyReply {
+                        dispatch_to: Redispatcher::to::<BluetoothModel>(move |result| {
+                            BluetoothAction::SetPropertyReply {
                                 path: path.clone(),
                                 prop: "Discoverable",
                                 action: "Discoverable",
                                 result,
-                            })
+                            }
                         }),
                     },
                 );
@@ -1158,14 +1204,14 @@ impl BluetoothManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_INTERACTIVE_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                            SessionWorkerAction::Bluetooth(BluetoothAction::DeviceOpReply {
+                        dispatch_to: Redispatcher::to::<BluetoothModel>(move |result| {
+                            BluetoothAction::DeviceOpReply {
                                 seq,
                                 op_name: "Connect",
                                 action: "Connect",
                                 dev_path: dev_path.clone(),
                                 result,
-                            })
+                            }
                         }),
                     },
                 );
@@ -1204,14 +1250,14 @@ impl BluetoothManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_INTERACTIVE_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                            SessionWorkerAction::Bluetooth(BluetoothAction::DeviceOpReply {
+                        dispatch_to: Redispatcher::to::<BluetoothModel>(move |result| {
+                            BluetoothAction::DeviceOpReply {
                                 seq,
                                 op_name: "Disconnect",
                                 action: "Disconnect",
                                 dev_path: dev_path.clone(),
                                 result,
-                            })
+                            }
                         }),
                     },
                 );
@@ -1250,12 +1296,8 @@ impl BluetoothManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_INTERACTIVE_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                            SessionWorkerAction::Bluetooth(BluetoothAction::PairReply {
-                                seq,
-                                dev_path: dev_path.clone(),
-                                result,
-                            })
+                        dispatch_to: Redispatcher::to::<BluetoothModel>(move |result| {
+                            BluetoothAction::PairReply { seq, dev_path: dev_path.clone(), result }
                         }),
                     },
                 );
@@ -1309,13 +1351,13 @@ impl BluetoothManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_INTERACTIVE_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                            SessionWorkerAction::Bluetooth(BluetoothAction::RemoveDeviceReply {
+                        dispatch_to: Redispatcher::to::<BluetoothModel>(move |result| {
+                            BluetoothAction::RemoveDeviceReply {
                                 seq,
                                 adapter: adapter.clone(),
                                 dev_path: dev_path.clone(),
                                 result,
-                            })
+                            }
                         }),
                     },
                 );
@@ -1387,13 +1429,13 @@ impl BluetoothManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_CALL_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                            SessionWorkerAction::Bluetooth(BluetoothAction::CancelOpReply {
+                        dispatch_to: Redispatcher::to::<BluetoothModel>(move |result| {
+                            BluetoothAction::CancelOpReply {
                                 dev_path: dev_path.clone(),
                                 method,
                                 is_connecting,
                                 result,
-                            })
+                            }
                         }),
                     },
                 );
@@ -1421,13 +1463,13 @@ impl BluetoothManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_CALL_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                            SessionWorkerAction::Bluetooth(BluetoothAction::SetPropertyReply {
+                        dispatch_to: Redispatcher::to::<BluetoothModel>(move |result| {
+                            BluetoothAction::SetPropertyReply {
                                 path: path.clone(),
                                 prop: "Trusted",
                                 action: "Trust device",
                                 result,
-                            })
+                            }
                         }),
                     },
                 );
@@ -1455,13 +1497,13 @@ impl BluetoothManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_CALL_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                            SessionWorkerAction::Bluetooth(BluetoothAction::SetPropertyReply {
+                        dispatch_to: Redispatcher::to::<BluetoothModel>(move |result| {
+                            BluetoothAction::SetPropertyReply {
                                 path: path.clone(),
                                 prop: "Blocked",
                                 action: "Block device",
                                 result,
-                            })
+                            }
                         }),
                     },
                 );
@@ -1660,11 +1702,9 @@ impl BluetoothManager {
                         msg: msg_unregister_agent(),
                         fds: Vec::new(),
                         timeout: DBUS_CALL_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
-                            SessionWorkerAction::Bluetooth(BluetoothAction::UnregisterAgentReply(
-                                result,
-                            ))
-                        }),
+                        dispatch_to: Redispatcher::to::<BluetoothModel>(
+                            BluetoothAction::UnregisterAgentReply,
+                        ),
                     },
                 );
             }
@@ -1690,9 +1730,9 @@ impl BluetoothManager {
                 msg: msg_register_agent(),
                 fds: Vec::new(),
                 timeout: DBUS_CALL_TIMEOUT,
-                dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
-                    SessionWorkerAction::Bluetooth(BluetoothAction::RegisterAgentReply(result))
-                }),
+                dispatch_to: Redispatcher::to::<BluetoothModel>(
+                    BluetoothAction::RegisterAgentReply,
+                ),
             },
         );
     }
@@ -1723,11 +1763,8 @@ impl BluetoothManager {
                 msg: msg_get_managed_objects(),
                 fds: Vec::new(),
                 timeout: DBUS_CALL_TIMEOUT,
-                dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                    SessionWorkerAction::Bluetooth(BluetoothAction::ManagedObjectsReply {
-                        gen,
-                        result,
-                    })
+                dispatch_to: Redispatcher::to::<BluetoothModel>(move |result| {
+                    BluetoothAction::ManagedObjectsReply { gen, result }
                 }),
             },
         );
@@ -1888,8 +1925,8 @@ impl BluetoothManager {
             fd,
             offset: 0,
             length: 8,
-            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |res| {
-                SessionWorkerAction::Bluetooth(BluetoothAction::CoalesceTimerFired(ring_id, res))
+            dispatch_to: Redispatcher::to::<BluetoothModel>(move |res| {
+                BluetoothAction::CoalesceTimerFired(ring_id, res)
             }),
         });
     }
@@ -1997,10 +2034,7 @@ mod tests {
     };
 
     fn test_state() -> SessionState {
-        SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: None,
-        }
+        SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None)
     }
 
     fn received_agent_call(serial: u32, member: &str, body: Vec<Value>) -> ReceivedMessage {
@@ -2141,27 +2175,24 @@ mod tests {
             assert_eq!(msg.reply_serial, Some((idx + 1) as u32));
             assert!(msg.body.is_empty());
         }
-        let actions = dispatcher.test_take_queued_actions::<SessionWorkerAction>();
+        let actions = dispatcher.test_take_queued_actions::<BluetoothAction>();
         assert_eq!(actions.len(), 4);
-        assert!(matches!(
-            actions[0],
-            SessionWorkerAction::Bluetooth(BluetoothAction::AgentRelease)
-        ));
-        assert!(matches!(actions[1], SessionWorkerAction::Bluetooth(BluetoothAction::AgentCancel)));
+        assert!(matches!(actions[0], BluetoothAction::AgentRelease));
+        assert!(matches!(actions[1], BluetoothAction::AgentCancel));
         assert!(matches!(
             &actions[2],
-            SessionWorkerAction::Bluetooth(BluetoothAction::AgentDisplayPasskey {
+            BluetoothAction::AgentDisplayPasskey {
                 device_path,
                 passkey: 123456,
                 entered: 2,
-            }) if device_path == dev
+            } if device_path == dev
         ));
         assert!(matches!(
             &actions[3],
-            SessionWorkerAction::Bluetooth(BluetoothAction::AgentDisplayPinCode {
+            BluetoothAction::AgentDisplayPinCode {
                 device_path,
                 pincode,
-            }) if device_path == dev && pincode == "9876"
+            } if device_path == dev && pincode == "9876"
         ));
 
         // 5 deferred prompt methods: no immediate reply sent; AgentPrompt queued.
@@ -2199,43 +2230,34 @@ mod tests {
             &mut dispatcher,
         );
         assert!(take_system_sends(&mut dispatcher).is_empty());
-        let prompt_actions = dispatcher.test_take_queued_actions::<SessionWorkerAction>();
+        let prompt_actions = dispatcher.test_take_queued_actions::<BluetoothAction>();
         assert_eq!(prompt_actions.len(), 5);
         assert!(matches!(
             &prompt_actions[0],
-            SessionWorkerAction::Bluetooth(BluetoothAction::AgentPrompt {
+            BluetoothAction::AgentPrompt {
                 device_path,
                 kind: BluetoothPairingKind::ConfirmPasskey(654321),
                 ..
-            }) if device_path == dev
+            } if device_path == dev
         ));
         assert!(matches!(
             &prompt_actions[1],
-            SessionWorkerAction::Bluetooth(BluetoothAction::AgentPrompt {
-                kind: BluetoothPairingKind::RequestPinCode,
-                ..
-            })
+            BluetoothAction::AgentPrompt { kind: BluetoothPairingKind::RequestPinCode, .. }
         ));
         assert!(matches!(
             &prompt_actions[2],
-            SessionWorkerAction::Bluetooth(BluetoothAction::AgentPrompt {
-                kind: BluetoothPairingKind::RequestPasskey,
-                ..
-            })
+            BluetoothAction::AgentPrompt { kind: BluetoothPairingKind::RequestPasskey, .. }
         ));
         assert!(matches!(
             &prompt_actions[3],
-            SessionWorkerAction::Bluetooth(BluetoothAction::AgentPrompt {
-                kind: BluetoothPairingKind::Authorize,
-                ..
-            })
+            BluetoothAction::AgentPrompt { kind: BluetoothPairingKind::Authorize, .. }
         ));
         assert!(matches!(
             &prompt_actions[4],
-            SessionWorkerAction::Bluetooth(BluetoothAction::AgentPrompt {
+            BluetoothAction::AgentPrompt {
                 kind: BluetoothPairingKind::AuthorizeService { uuid },
                 ..
-            }) if uuid == "0000110b"
+            } if uuid == "0000110b"
         ));
 
         // Malformed args -> ERR_INVALID_ARGS; unknown method -> ERR_UNKNOWN_METHOD.
@@ -2263,10 +2285,10 @@ mod tests {
         server.at(BLUEZ_AGENT_PATH, BLUEZ_AGENT_IFACE, BluezAgentHandler);
         let mut state = test_state();
         let mut dispatcher = Dispatcher::<SessionState>::default();
-        let mut mgr = BluetoothManager::default();
+        let mut mgr = BluetoothModel::default();
         let dev = "/org/bluez/hci0/dev_AA_BB";
 
-        let prompt_and_take_id = |mgr: &mut BluetoothManager,
+        let prompt_and_take_id = |mgr: &mut BluetoothModel,
                                   server: &mut ObjectServer<SessionState>,
                                   state: &mut SessionState,
                                   dispatcher: &mut Dispatcher<SessionState>,
@@ -2279,11 +2301,9 @@ mod tests {
                 received_agent_call(serial, member, args),
                 dispatcher,
             );
-            let queued = dispatcher.test_take_queued_actions::<SessionWorkerAction>();
+            let queued = dispatcher.test_take_queued_actions::<BluetoothAction>();
             assert_eq!(queued.len(), 1);
-            let SessionWorkerAction::Bluetooth(action) = queued.into_iter().next().unwrap() else {
-                panic!("expected BluetoothAction");
-            };
+            let action = queued.into_iter().next().unwrap();
             mgr.handle_action(state, Some(SYSTEM_CONN_ID), server, dispatcher, action);
             state
                 .snapshot
@@ -2412,7 +2432,7 @@ mod tests {
         let mut server = ObjectServer::new(SYSTEM_CONN_ID);
         let mut state = test_state();
         let mut dispatcher = Dispatcher::<SessionState>::default();
-        let mut mgr = BluetoothManager::default();
+        let mut mgr = BluetoothModel::default();
 
         mgr.setup(
             &state,
@@ -2492,14 +2512,11 @@ mod tests {
             ),
             &mut dispatcher,
         );
-        let SessionWorkerAction::Bluetooth(prompt_action) = dispatcher
-            .test_take_queued_actions::<SessionWorkerAction>()
+        let prompt_action = dispatcher
+            .test_take_queued_actions::<BluetoothAction>()
             .into_iter()
             .next()
-            .unwrap()
-        else {
-            panic!("expected AgentPrompt");
-        };
+            .unwrap();
         mgr.handle_action(
             &state,
             Some(SYSTEM_CONN_ID),
@@ -2649,7 +2666,7 @@ mod tests {
         let mut server = ObjectServer::new(SYSTEM_CONN_ID);
         let state = test_state();
         let mut dispatcher = Dispatcher::<SessionState>::default();
-        let mut mgr = BluetoothManager::default();
+        let mut mgr = BluetoothModel::default();
 
         // First signal refreshes immediately; second arms timerfd; CoalesceTimerFired triggers refresh.
         let non_critical_sig =
@@ -3020,13 +3037,13 @@ mod tests {
         use super::super::create_wakeup_pipe;
 
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
-        let state = SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: Some(Arc::new(write_fd)),
-        };
+        let state = SessionState::new_for_test(
+            Arc::new(Mutex::new(DbusSnapshot::default())),
+            Some(Arc::new(write_fd)),
+        );
         state.snapshot.lock().unwrap().bluetooth.last_error = Some("Old error".to_string());
         state.snapshot.lock().unwrap().bluetooth.discovering = true;
-        let mut mgr = BluetoothManager::default();
+        let mut mgr = BluetoothModel::default();
         let mut dispatcher = Dispatcher::<SessionState>::default();
 
         // ClearError clears last_error and wakes UI pipe.
@@ -3068,7 +3085,7 @@ mod tests {
         server.at(BLUEZ_AGENT_PATH, BLUEZ_AGENT_IFACE, BluezAgentHandler);
         let mut state = test_state();
         let mut dispatcher = Dispatcher::<SessionState>::default();
-        let mut mgr = BluetoothManager::default();
+        let mut mgr = BluetoothModel::default();
         let dev_path = "/org/bluez/hci0/dev_11_22".to_string();
 
         mgr.op_seq = 5;
@@ -3084,14 +3101,11 @@ mod tests {
             ),
             &mut dispatcher,
         );
-        let SessionWorkerAction::Bluetooth(prompt_action) = dispatcher
-            .test_take_queued_actions::<SessionWorkerAction>()
+        let prompt_action = dispatcher
+            .test_take_queued_actions::<BluetoothAction>()
             .into_iter()
             .next()
-            .unwrap()
-        else {
-            panic!("expected AgentPrompt");
-        };
+            .unwrap();
         mgr.handle_action(
             &state,
             Some(SYSTEM_CONN_ID),
@@ -3183,7 +3197,7 @@ mod tests {
         let mut server = ObjectServer::new(SYSTEM_CONN_ID);
         let state = test_state();
         let mut dispatcher = Dispatcher::<SessionState>::default();
-        let mut mgr = BluetoothManager::default();
+        let mut mgr = BluetoothModel::default();
         let dev = "/org/bluez/hci0/dev_AA_BB".to_string();
 
         // 1. Pair -> sets busy_device=Pairing, dispatches Device1.Pair.
@@ -3329,7 +3343,7 @@ mod tests {
         let mut server = ObjectServer::new(SYSTEM_CONN_ID);
         let state = test_state();
         let mut dispatcher = Dispatcher::<SessionState>::default();
-        let mut mgr = BluetoothManager::default();
+        let mut mgr = BluetoothModel::default();
         let adapter = "/org/bluez/hci0".to_string();
         let dev = "/org/bluez/hci0/dev_AA_BB".to_string();
 
@@ -3561,7 +3575,7 @@ mod tests {
         let mut server = ObjectServer::new(SYSTEM_CONN_ID);
         let state = test_state();
         let mut dispatcher = Dispatcher::<SessionState>::default();
-        let mut mgr = BluetoothManager::default();
+        let mut mgr = BluetoothModel::default();
         let dev = "/org/bluez/hci0/dev_AA_BB".to_string();
 
         mgr.handle_action(

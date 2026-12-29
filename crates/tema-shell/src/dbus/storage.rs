@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use {
     tema_dbus::{
@@ -7,15 +7,12 @@ use {
         wire::{Message, MessageType, Value, WireError},
         DbusError,
     },
-    tema_runner::{Dispatcher, Redispatcher},
+    tema_runner::{Dispatcher, Model, ModelAction, ModelFailure, Redispatcher},
 };
 
 use {
     super::{
-        session_worker::{
-            SessionState, SessionWorkerAction, SessionWorkerModel, DBUS_CALL_TIMEOUT,
-            DBUS_INTERACTIVE_TIMEOUT,
-        },
+        session_worker::{SessionState, DBUS_CALL_TIMEOUT, DBUS_INTERACTIVE_TIMEOUT},
         update_snapshot,
     },
     crate::storage::{
@@ -49,6 +46,9 @@ pub(super) struct PowerOffChain {
 
 #[derive(Debug)]
 pub(super) enum StorageAction {
+    Start,
+    Command(StorageCommand),
+    Signal(Arc<Message>),
     MatchRuleReply(CallResult),
     GetManagedObjectsReply(CallResult),
     MountReply {
@@ -95,7 +95,10 @@ pub(super) enum StorageAction {
         chain: PowerOffChain,
         result: CallResult,
     },
+    Stop,
 }
+
+impl ModelAction for StorageAction {}
 
 fn unwrap_variant(mut v: &Value) -> &Value {
     while let Value::Variant(inner) = v {
@@ -426,15 +429,13 @@ fn dispatch_add_match(
             msg: bus::add_match(rule),
             fds: Vec::new(),
             timeout: DBUS_CALL_TIMEOUT,
-            dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
-                SessionWorkerAction::Storage(StorageAction::MatchRuleReply(result))
-            }),
+            dispatch_to: Redispatcher::to::<StorageModel>(StorageAction::MatchRuleReply),
         },
     );
 }
 
 #[derive(Default)]
-pub(super) struct StorageManager {
+pub(super) struct StorageModel {
     refresh_in_flight: bool,
     refresh_queued: bool,
     in_flight_feedback: Vec<StorageFeedbackKind>,
@@ -442,7 +443,40 @@ pub(super) struct StorageManager {
     feedback_seq: u64,
 }
 
-impl StorageManager {
+impl Model for StorageModel {
+    type State = SessionState;
+    type Action = StorageAction;
+    const START: Option<Self::Action> = Some(StorageAction::Start);
+    const STOP: Option<Self::Action> = Some(StorageAction::Stop);
+
+    fn process(
+        &mut self,
+        state: &mut SessionState,
+        action: Self::Action,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) -> Result<(), ModelFailure> {
+        match action {
+            StorageAction::Start => {
+                self.setup(state, state.system_conn_id(), dispatcher);
+            }
+            StorageAction::Command(cmd) => {
+                self.handle_command(state, state.system_conn_id(), dispatcher, cmd);
+            }
+            StorageAction::Signal(msg) => {
+                if let Some(conn_id) = state.system_conn_id() {
+                    self.handle_signal(conn_id, dispatcher, &msg);
+                }
+            }
+            StorageAction::Stop => {}
+            other => {
+                self.handle_action(state, state.system_conn_id(), dispatcher, other);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl StorageModel {
     pub(super) fn setup(
         &mut self,
         state: &SessionState,
@@ -537,14 +571,14 @@ impl StorageManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_INTERACTIVE_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                            SessionWorkerAction::Storage(StorageAction::MountReply {
+                        dispatch_to: Redispatcher::to::<StorageModel>(move |result| {
+                            StorageAction::MountReply {
                                 object_path: object_path.clone(),
                                 drive_path: drive_path.clone(),
                                 label: label.clone(),
                                 open_after,
                                 result,
-                            })
+                            }
                         }),
                     },
                 );
@@ -564,12 +598,12 @@ impl StorageManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_INTERACTIVE_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                            SessionWorkerAction::Storage(StorageAction::UnmountReply {
+                        dispatch_to: Redispatcher::to::<StorageModel>(move |result| {
+                            StorageAction::UnmountReply {
                                 object_path: object_path.clone(),
                                 label: label.clone(),
                                 result,
-                            })
+                            }
                         }),
                     },
                 );
@@ -591,15 +625,15 @@ impl StorageManager {
                         msg,
                         fds: Vec::new(),
                         timeout: DBUS_INTERACTIVE_TIMEOUT,
-                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                            SessionWorkerAction::Storage(StorageAction::UnlockReply {
+                        dispatch_to: Redispatcher::to::<StorageModel>(move |result| {
+                            StorageAction::UnlockReply {
                                 object_path: object_path.clone(),
                                 drive_path: drive_path.clone(),
                                 label: label.clone(),
                                 mount_after,
                                 open_after,
                                 result,
-                            })
+                            }
                         }),
                     },
                 );
@@ -650,6 +684,10 @@ impl StorageManager {
         action: StorageAction,
     ) {
         match action {
+            StorageAction::Start
+            | StorageAction::Command(_)
+            | StorageAction::Signal(_)
+            | StorageAction::Stop => {}
             StorageAction::MatchRuleReply(result) => {
                 if let Err(err) = result {
                     log::debug!("udisks2 match rule failed: {err}");
@@ -765,15 +803,15 @@ impl StorageManager {
                                 msg,
                                 fds: Vec::new(),
                                 timeout: DBUS_INTERACTIVE_TIMEOUT,
-                                dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |res| {
-                                    SessionWorkerAction::Storage(StorageAction::UnlockMountReply {
+                                dispatch_to: Redispatcher::to::<StorageModel>(move |res| {
+                                    StorageAction::UnlockMountReply {
                                         object_path: object_path.clone(),
                                         cleartext_path: cleartext_path.clone(),
                                         drive_path: drive_path.clone(),
                                         label: label.clone(),
                                         open_after,
                                         result: res,
-                                    })
+                                    }
                                 }),
                             },
                         );
@@ -950,13 +988,13 @@ impl StorageManager {
                     msg,
                     fds: Vec::new(),
                     timeout: DBUS_INTERACTIVE_TIMEOUT,
-                    dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                        SessionWorkerAction::Storage(StorageAction::PowerOffUnmountReply {
+                    dispatch_to: Redispatcher::to::<StorageModel>(move |result| {
+                        StorageAction::PowerOffUnmountReply {
                             vol_path: vol_path.clone(),
                             target_name: target_name.clone(),
                             chain: chain.clone(),
                             result,
-                        })
+                        }
                     }),
                 },
             );
@@ -985,13 +1023,13 @@ impl StorageManager {
                     msg,
                     fds: Vec::new(),
                     timeout: DBUS_INTERACTIVE_TIMEOUT,
-                    dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                        SessionWorkerAction::Storage(StorageAction::PowerOffLockReply {
+                    dispatch_to: Redispatcher::to::<StorageModel>(move |result| {
+                        StorageAction::PowerOffLockReply {
                             vol_path: vol_path.clone(),
                             target_name: target_name.clone(),
                             chain: chain.clone(),
                             result,
-                        })
+                        }
                     }),
                 },
             );
@@ -1021,11 +1059,8 @@ impl StorageManager {
                     msg,
                     fds: Vec::new(),
                     timeout: DBUS_INTERACTIVE_TIMEOUT,
-                    dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                        SessionWorkerAction::Storage(StorageAction::PowerOffDriveReply {
-                            chain: chain.clone(),
-                            result,
-                        })
+                    dispatch_to: Redispatcher::to::<StorageModel>(move |result| {
+                        StorageAction::PowerOffDriveReply { chain: chain.clone(), result }
                     }),
                 },
             );
@@ -1090,9 +1125,9 @@ impl StorageManager {
                 msg: bus::get_managed_objects(UDISKS_DEST, UDISKS_ROOT_PATH),
                 fds: Vec::new(),
                 timeout: DBUS_CALL_TIMEOUT,
-                dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
-                    SessionWorkerAction::Storage(StorageAction::GetManagedObjectsReply(result))
-                }),
+                dispatch_to: Redispatcher::to::<StorageModel>(
+                    StorageAction::GetManagedObjectsReply,
+                ),
             },
         );
     }
@@ -1151,10 +1186,7 @@ mod tests {
     };
 
     fn test_state() -> SessionState {
-        SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: None,
-        }
+        SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None)
     }
 
     fn take_calls(dispatcher: &mut Dispatcher<SessionState>) -> Vec<(Message, Duration)> {
@@ -1317,7 +1349,7 @@ mod tests {
     fn setup_and_signal_coalescing_sync_storage_state() {
         // Without connection: marks initial_sync_done immediately.
         let state_none = test_state();
-        let mut mgr_none = StorageManager::default();
+        let mut mgr_none = StorageModel::default();
         let mut dispatcher_none = Dispatcher::default();
         mgr_none.setup(&state_none, None, &mut dispatcher_none);
         assert!(
@@ -1332,7 +1364,7 @@ mod tests {
 
         // With connection: installs 3 match rules and dispatches 5s GetManagedObjects.
         let state = test_state();
-        let mut mgr = StorageManager::default();
+        let mut mgr = StorageModel::default();
         let mut dispatcher = Dispatcher::default();
         mgr.setup(&state, Some(SYSTEM_CONN_ID), &mut dispatcher);
 
@@ -1387,7 +1419,7 @@ mod tests {
     #[test]
     fn unavailable_system_bus_records_feedback_for_mutating_commands_only() {
         let state = test_state();
-        let mut mgr = StorageManager::default();
+        let mut mgr = StorageModel::default();
         let mut dispatcher = Dispatcher::default();
 
         mgr.handle_command(&state, None, &mut dispatcher, StorageCommand::Refresh);
@@ -1452,7 +1484,7 @@ mod tests {
                 locked: false,
             });
         }
-        let mut mgr = StorageManager::default();
+        let mut mgr = StorageModel::default();
         let mut dispatcher = Dispatcher::default();
 
         // Unlock with NotAuthorizedDismissed preserves "Authentication canceled" feedback.

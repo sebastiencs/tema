@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use {
     tema_dbus::{
@@ -7,11 +7,11 @@ use {
         wire::{Message, MessageType, Value, WireError},
         DbusError,
     },
-    tema_runner::{Dispatcher, Redispatcher},
+    tema_runner::{Dispatcher, Model, ModelAction, ModelFailure, Redispatcher},
 };
 
 use super::{
-    session_worker::{SessionState, SessionWorkerAction, SessionWorkerModel, DBUS_CALL_TIMEOUT},
+    session_worker::{SessionState, DBUS_CALL_TIMEOUT},
     update_snapshot,
 };
 
@@ -118,6 +118,10 @@ pub enum PermissionCommand {
 
 #[derive(Debug)]
 pub(super) enum PermissionsAction {
+    Command(PermissionCommand),
+    Signal(Arc<Message>),
+    Disconnected,
+    Stop,
     MatchRuleReply(CallResult),
     RefreshLookupReply {
         gen: u64,
@@ -165,6 +169,8 @@ pub(super) enum PermissionsAction {
     },
 }
 
+impl ModelAction for PermissionsAction {}
+
 struct RefreshInFlight {
     gen: u64,
     pending_calls: usize,
@@ -178,13 +184,44 @@ struct RevokeInFlight {
 }
 
 #[derive(Default)]
-pub(super) struct PermissionsManager {
+pub(super) struct PermissionsModel {
     subscribed: bool,
     refresh_gen: u64,
     refresh: Option<RefreshInFlight>,
     op_gen: u64,
     mutation_active: bool,
     revoke: Option<RevokeInFlight>,
+}
+
+impl Model for PermissionsModel {
+    type State = SessionState;
+    type Action = PermissionsAction;
+    const START: Option<Self::Action> = None;
+    const STOP: Option<Self::Action> = Some(PermissionsAction::Stop);
+
+    fn process(
+        &mut self,
+        state: &mut SessionState,
+        action: Self::Action,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) -> Result<(), ModelFailure> {
+        match action {
+            PermissionsAction::Command(cmd) => {
+                self.handle_command(state, state.session_conn_id(), dispatcher, cmd);
+            }
+            PermissionsAction::Signal(msg) => {
+                self.handle_signal(state, &msg);
+            }
+            PermissionsAction::Disconnected => {
+                self.handle_disconnect(state);
+            }
+            PermissionsAction::Stop => {}
+            other => {
+                self.handle_action(state, state.session_conn_id(), dispatcher, other);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Decodes a PermissionStore `as` permission array into a [`PermissionDecision`].
@@ -416,9 +453,7 @@ fn dispatch_call(
             msg,
             fds: Vec::new(),
             timeout: DBUS_CALL_TIMEOUT,
-            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
-                SessionWorkerAction::Permissions(map_fn(result))
-            }),
+            dispatch_to: Redispatcher::to::<PermissionsModel>(map_fn),
         },
     );
 }
@@ -478,7 +513,7 @@ fn apply_changed_entry(
     *state != prev
 }
 
-impl PermissionsManager {
+impl PermissionsModel {
     fn reset_pending(&mut self) {
         self.refresh = None;
         self.refresh_gen = self.refresh_gen.wrapping_add(1);
@@ -943,6 +978,10 @@ impl PermissionsManager {
                     true
                 });
             }
+            PermissionsAction::Command(_)
+            | PermissionsAction::Signal(_)
+            | PermissionsAction::Disconnected
+            | PermissionsAction::Stop => {}
         }
     }
 
@@ -1004,10 +1043,10 @@ mod tests {
 
     fn make_state() -> SessionState {
         let (_read_fd, write_fd) = create_wakeup_pipe().unwrap();
-        SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: Some(Arc::new(write_fd)),
-        }
+        SessionState::new_for_test(
+            Arc::new(Mutex::new(DbusSnapshot::default())),
+            Some(Arc::new(write_fd)),
+        )
     }
 
     fn take_calls(
@@ -1024,15 +1063,13 @@ mod tests {
     }
 
     fn drain_actions(
-        mgr: &mut PermissionsManager,
+        mgr: &mut PermissionsModel,
         state: &SessionState,
         conn_id: Option<DbusConnectionId<SessionState>>,
         dispatcher: &mut Dispatcher<SessionState>,
     ) {
-        for action in dispatcher.test_take_queued_actions::<SessionWorkerAction>() {
-            if let SessionWorkerAction::Permissions(perm_action) = action {
-                mgr.handle_action(state, conn_id, dispatcher, perm_action);
-            }
+        for perm_action in dispatcher.test_take_queued_actions::<PermissionsAction>() {
+            mgr.handle_action(state, conn_id, dispatcher, perm_action);
         }
     }
 
@@ -1205,7 +1242,7 @@ mod tests {
     fn refresh_fans_out_8_calls_installs_match_and_updates_snapshot() {
         let state = make_state();
         let mut dispatcher = Dispatcher::default();
-        let mut mgr = PermissionsManager::default();
+        let mut mgr = PermissionsModel::default();
 
         mgr.handle_command(&state, Some(TEST_CONN_ID), &mut dispatcher, PermissionCommand::Refresh);
         let calls = take_calls(&mut dispatcher);
@@ -1286,7 +1323,7 @@ mod tests {
             snap.permissions.screencast_token_ids = vec!["tok".to_string()];
         }
         let mut dispatcher = Dispatcher::default();
-        let mut mgr = PermissionsManager::default();
+        let mut mgr = PermissionsModel::default();
 
         mgr.handle_command(&state, Some(TEST_CONN_ID), &mut dispatcher, PermissionCommand::Refresh);
         let calls = take_calls(&mut dispatcher);
@@ -1333,7 +1370,7 @@ mod tests {
     fn set_app_permission_location_ask_uses_delete_permission_and_others_use_set_permission() {
         let state = make_state();
         let mut dispatcher = Dispatcher::default();
-        let mut mgr = PermissionsManager::default();
+        let mut mgr = PermissionsModel::default();
         mgr.subscribed = true;
 
         // (Location, Ask) -> DeletePermission(sss)
@@ -1458,7 +1495,7 @@ mod tests {
     fn set_portal_camera_denied_and_revoke_screencast_tokens_behaviors() {
         let state = make_state();
         let mut dispatcher = Dispatcher::default();
-        let mut mgr = PermissionsManager::default();
+        let mut mgr = PermissionsModel::default();
         mgr.subscribed = true;
 
         mgr.handle_command(
@@ -1548,7 +1585,7 @@ mod tests {
     fn handle_signal_decodes_changed_and_disconnect_clears_busy() {
         let state = make_state();
         let mut dispatcher = Dispatcher::default();
-        let mut mgr = PermissionsManager::default();
+        let mut mgr = PermissionsModel::default();
 
         // Wrong path/interface ignored.
         let wrong = Message::signal("/wrong", PERMISSION_STORE_IFACE, "Changed")

@@ -3,21 +3,16 @@ use std::{collections::HashMap, time::Instant};
 use {
     tema_dbus::{
         bus,
-        connection::{DbusAction, DbusConnectionId},
-        server::{
-            CallContext, CallOutcome, InterfaceHandler, ObjectServer, SignalEmitter,
-            ERR_INVALID_ARGS,
-        },
+        connection::{CallResult, DbusAction},
+        server::{CallContext, CallOutcome, InterfaceHandler, SignalEmitter, ERR_INVALID_ARGS},
         wire::Value,
     },
-    tema_runner::{Dispatcher, Redispatcher},
+    tema_runner::{Dispatcher, Model, ModelAction, ModelFailure, Redispatcher},
 };
 
 use {
     super::{
-        session_worker::{
-            SessionState, SessionWorkerAction, SessionWorkerModel, DBUS_CALL_TIMEOUT,
-        },
+        session_worker::{log_request_name_reply, SessionState, DBUS_CALL_TIMEOUT},
         update_snapshot,
     },
     crate::notifications::{
@@ -222,26 +217,63 @@ impl InterfaceHandler<SessionState> for NotificationsHandler {
     }
 }
 
-pub(super) fn setup_notifications(
-    server: &mut ObjectServer<SessionState>,
-    conn_id: DbusConnectionId<SessionState>,
-    dispatcher: &mut Dispatcher<SessionState>,
-) {
-    server.at(NOTIFICATIONS_PATH, NOTIFICATIONS_IFACE, NotificationsHandler);
-    dispatcher.dispatch_to(
-        conn_id,
-        DbusAction::Call {
-            msg: bus::request_name(
-                NOTIFICATIONS_IFACE,
-                bus::NAME_FLAG_ALLOW_REPLACEMENT | bus::NAME_FLAG_DO_NOT_QUEUE,
-            ),
-            fds: Vec::new(),
-            timeout: DBUS_CALL_TIMEOUT,
-            dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
-                SessionWorkerAction::RequestNameReply { name: NOTIFICATIONS_IFACE, result }
-            }),
-        },
-    );
+#[derive(Default)]
+pub(super) struct NotificationsModel;
+
+#[derive(Debug)]
+pub(super) enum NotificationsAction {
+    Start,
+    Command(NotificationCommand),
+    RequestNameReply(CallResult),
+    Stop,
+}
+
+impl ModelAction for NotificationsAction {}
+
+impl Model for NotificationsModel {
+    type State = SessionState;
+    type Action = NotificationsAction;
+    const START: Option<Self::Action> = Some(NotificationsAction::Start);
+    const STOP: Option<Self::Action> = Some(NotificationsAction::Stop);
+
+    fn process(
+        &mut self,
+        state: &mut SessionState,
+        action: Self::Action,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) -> Result<(), ModelFailure> {
+        match action {
+            NotificationsAction::Start => {
+                if let Some(conn_id) = state.session_conn_id() {
+                    state.with_session_server(|srv| {
+                        srv.at(NOTIFICATIONS_PATH, NOTIFICATIONS_IFACE, NotificationsHandler);
+                    });
+                    dispatcher.dispatch_to(
+                        conn_id,
+                        DbusAction::Call {
+                            msg: bus::request_name(
+                                NOTIFICATIONS_IFACE,
+                                bus::NAME_FLAG_ALLOW_REPLACEMENT | bus::NAME_FLAG_DO_NOT_QUEUE,
+                            ),
+                            fds: Vec::new(),
+                            timeout: DBUS_CALL_TIMEOUT,
+                            dispatch_to: Redispatcher::to::<NotificationsModel>(
+                                NotificationsAction::RequestNameReply,
+                            ),
+                        },
+                    );
+                }
+            }
+            NotificationsAction::Command(cmd) => {
+                handle_notification_command(state, state.session_signal_emitter(), dispatcher, cmd);
+            }
+            NotificationsAction::RequestNameReply(result) => {
+                log_request_name_reply(NOTIFICATIONS_IFACE, result);
+            }
+            NotificationsAction::Stop => {}
+        }
+        Ok(())
+    }
 }
 
 fn emit_notification_closed(
@@ -397,7 +429,8 @@ mod tests {
     };
 
     use tema_dbus::{
-        server::ERR_UNKNOWN_METHOD,
+        connection::DbusConnectionId,
+        server::{ObjectServer, ERR_UNKNOWN_METHOD},
         wire::{Message, MessageType},
         ReceivedMessage,
     };
@@ -444,10 +477,10 @@ mod tests {
         server.at(NOTIFICATIONS_PATH, NOTIFICATIONS_IFACE, NotificationsHandler);
 
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
-        let mut state = SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: Some(Arc::new(write_fd)),
-        };
+        let mut state = SessionState::new_for_test(
+            Arc::new(Mutex::new(DbusSnapshot::default())),
+            Some(Arc::new(write_fd)),
+        );
         let mut dispatcher = Dispatcher::<SessionState>::default();
 
         // GetCapabilities
@@ -611,10 +644,7 @@ mod tests {
     fn handle_notification_command_invoke_action_and_dnd_emit_signals() {
         let conn_id = DbusConnectionId::<SessionState>::new(1);
         let emitter = Some(SignalEmitter::new(conn_id));
-        let state = SessionState {
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
-            wakeup_write_fd: None,
-        };
+        let state = SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None);
         let mut dispatcher = Dispatcher::<SessionState>::default();
 
         let (id_transient, id_resident, id_internal) = {
