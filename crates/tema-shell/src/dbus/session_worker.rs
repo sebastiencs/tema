@@ -21,7 +21,10 @@ use {
 };
 
 use {
-    super::{mpris, network, notifications, polkit, storage, system, tray, DbusMode, DbusSnapshot},
+    super::{
+        bluetooth, mpris, network, notifications, polkit, storage, system, tray, DbusMode,
+        DbusSnapshot,
+    },
     crate::{
         mpris::MediaCommand,
         network::NetworkCommand,
@@ -81,6 +84,7 @@ pub(super) enum SessionWorkerAction {
     System(system::SystemAction),
     Storage(storage::StorageAction),
     Network(network::NetworkAction),
+    Bluetooth(#[allow(dead_code)] bluetooth::BluetoothAction),
     Stop,
 }
 
@@ -430,6 +434,7 @@ impl Model for SessionWorkerModel {
                     );
                 }
             }
+            SessionWorkerAction::Bluetooth(_) => {}
             SessionWorkerAction::Disconnected(err) => {
                 log::warn!("session D-Bus disconnected: {err}");
                 self.connected = false;
