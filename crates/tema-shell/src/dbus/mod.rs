@@ -40,6 +40,8 @@ pub mod fwupd;
 pub mod locale;
 mod mpris;
 mod network;
+#[allow(dead_code)]
+mod network_wire;
 mod notifications;
 pub mod permissions;
 mod polkit;
