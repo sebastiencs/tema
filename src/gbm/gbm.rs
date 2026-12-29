@@ -121,7 +121,7 @@ impl GbmDevice {
                     return Ok(device);
                 }
                 Err(error) => {
-                    log::warn!("GBM allocator candidate {origin:?} failed: {error}");
+                    log::debug!("GBM allocator candidate {origin:?} failed: {error}");
                     failures.push(format!("{origin:?}: {error}"));
                 }
             }

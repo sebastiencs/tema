@@ -8,6 +8,6 @@ Before=graphical-session.target
 Type=simple
 Slice=session.slice
 SyslogIdentifier=tema
-Environment=RUST_LOG=warn
+Environment=RUST_LOG=info
 SuccessExitStatus=129 130 143
 ExecStart=/usr/local/bin/tema

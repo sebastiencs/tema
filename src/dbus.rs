@@ -615,7 +615,13 @@ impl Dbus {
                 } else {
                     match pending {
                         Some(Pending::TakeDevice { devnum }) => {
-                            log::warn!("TakeDevice failed for {devnum}: {error_name:?}");
+                            if error_name.as_deref() == Some("System.Error.ENODEV") {
+                                log::debug!(
+                                    "TakeDevice skipped for vanished device {devnum}: ENODEV"
+                                );
+                            } else {
+                                log::warn!("TakeDevice failed for {devnum}: {error_name:?}");
+                            }
                             dispatcher
                                 .dispatch(crate::udev::UdevAction::DeviceTakeFailed { devnum });
                         }
@@ -916,7 +922,7 @@ impl Dbus {
         };
         let route = {
             let Some(lease) = self.devices.get_mut(&devnum) else {
-                log::warn!("PauseDevice for an untracked device {devnum}");
+                log::debug!("PauseDevice for an untracked device {devnum}");
                 return;
             };
             if kind == DevicePauseKind::Gone {

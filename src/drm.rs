@@ -4220,7 +4220,10 @@ impl Drm {
         {
             Ok(()) => log::info!("Enabled DRM client capability: CursorPlaneHotspot"),
             Err(error) => {
-                log::warn!("Failed to enable DRM client capability CursorPlaneHotspot: {:?}", error)
+                log::debug!(
+                    "Failed to enable DRM client capability CursorPlaneHotspot: {:?}",
+                    error
+                )
             }
         }
         match drm
@@ -5989,13 +5992,13 @@ impl Drm {
 
     fn cursor_plane_format(&self, drm_crtc_id: u32) -> Option<PlaneFormat> {
         let Some(plane) = self.output(drm_crtc_id)?.in_use.cursor_plane() else {
-            log::warn!("Disabling hardware cursor: output has no ARGB8888 cursor plane");
+            log::debug!("Disabling hardware cursor: output has no ARGB8888 cursor plane");
             return None;
         };
         let plane_format = plane.formats.get(&DrmFourcc::Argb8888)?.clone();
         let render_modifiers = argb8888_render_modifiers(self.renderer.capabilities());
         if cursor_buffer_allocations(&plane_format.modifiers, render_modifiers).is_empty() {
-            log::warn!(
+            log::debug!(
                 "Disabling hardware cursor: no shared renderable linear or implicit ARGB8888 modifier; plane={:?} render={render_modifiers:?}",
                 plane_format.modifiers
             );

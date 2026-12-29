@@ -1167,7 +1167,7 @@ impl Udev {
             return Ok(());
         }
 
-        eprintln!("DRM TAKEN {:?}", device.devnode());
+        log::debug!("DRM device taken: {:?}", device.devnode());
 
         let renderer = state.config.general.renderer;
         let drm =
