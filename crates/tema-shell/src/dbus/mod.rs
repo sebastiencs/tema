@@ -47,6 +47,8 @@ mod notifications;
 pub mod permissions;
 mod polkit;
 mod printers;
+#[allow(dead_code)]
+mod session_worker;
 pub mod sharing;
 mod storage;
 mod system;

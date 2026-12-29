@@ -23,10 +23,15 @@ serde_json = "1"
 skrifa = "0.50.0"
 swash = "0.2.11"
 taffy = { version = "0.17.0", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid"] }
+tema-dbus = { path = "../tema-dbus" }
 tema-ipc = { path = "../tema-ipc" }
+tema-runner = { path = "../tema-runner" }
 thiserror = "1.0"
 tiny-skia = "0.12.0"
 udev = "0.8"
 ureq = "3.6.0"
 xkbcommon = { version = "0.7", default-features = false }
 zbus = "6.8.0"
+
+[dev-dependencies]
+tema-runner = { path = "../tema-runner", features = ["test-support"] }
