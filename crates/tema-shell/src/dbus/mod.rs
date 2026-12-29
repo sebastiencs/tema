@@ -131,7 +131,6 @@ enum RuntimeCommand {
     Fingerprint(FingerprintCommand),
     Permissions(PermissionCommand),
     Firmware(FirmwareCommand),
-    Firewall(FirewallCommand),
     Sharing(SharingCommand),
     Shutdown,
 }
@@ -209,6 +208,7 @@ impl DbusMode {
 
 /// Shared single-thread `zbus` async D-Bus runtime with a non-blocking `poll()` wakeup pipe.
 pub struct DbusRuntime {
+    mode: DbusMode,
     snapshot: Arc<Mutex<DbusSnapshot>>,
     wakeup_read_fd: Option<OwnedFd>,
     wakeup_write_fd: Option<std::sync::Weak<OwnedFd>>,
@@ -290,6 +290,7 @@ impl DbusRuntime {
         let wakeup_closed = AtomicBool::new(thread.is_none() && session_worker.is_none());
 
         Self {
+            mode,
             snapshot,
             wakeup_read_fd,
             wakeup_write_fd: wakeup_write_weak,
@@ -312,6 +313,12 @@ impl DbusRuntime {
     /// Return a lightweight handle for waking the `poll()` loop from background threads.
     pub fn wakeup_handle(&self) -> DbusWakeupHandle {
         DbusWakeupHandle { write_fd: self.wakeup_write_fd.clone() }
+    }
+
+    fn wakeup_write_fd(&self) -> Option<Arc<OwnedFd>> {
+        self.wakeup_write_fd
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
     }
 
     /// Drain any pending wakeup bytes, returning `true` if at least one byte was read.
@@ -516,7 +523,15 @@ impl DbusRuntime {
 
     /// Queue a lazy `firewalld` command (handled in `SettingsClient` mode).
     pub fn send_firewall(&self, cmd: FirewallCommand) {
-        let _ = self.cmd_tx.try_send(RuntimeCommand::Firewall(cmd));
+        if !self.mode.supports_firewall() {
+            log::debug!("ignoring firewall command in daemon mode");
+        } else {
+            firewall::spawn_firewall_command(
+                Arc::clone(&self.snapshot),
+                self.wakeup_write_fd(),
+                cmd,
+            );
+        }
     }
 
     /// Queue a lazy systemd screen or file sharing command (handled in `SettingsClient` mode).
@@ -810,15 +825,6 @@ async fn run_dbus_loop(
                     )
                     .await;
                 }
-                RuntimeCommand::Firewall(firewall_cmd) => {
-                    dispatch_firewall_command(
-                        mode,
-                        system_interactive_conn.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_ref(),
-                        firewall_cmd,
-                    );
-                }
                 RuntimeCommand::Sharing(sharing_cmd) => {
                     dispatch_sharing_command(
                         mode,
@@ -972,15 +978,6 @@ async fn run_dbus_loop(
                     fw_cmd,
                 )
                 .await;
-            }
-            LoopEvent::Cmd(Ok(RuntimeCommand::Firewall(firewall_cmd))) => {
-                dispatch_firewall_command(
-                    mode,
-                    system_interactive_conn.as_ref(),
-                    &snapshot,
-                    wakeup_write_fd.as_ref(),
-                    firewall_cmd,
-                );
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::Sharing(sharing_cmd))) => {
                 dispatch_sharing_command(
@@ -1312,25 +1309,6 @@ async fn dispatch_firmware_command(
     );
 }
 
-fn dispatch_firewall_command(
-    mode: DbusMode,
-    system_conn: Option<&Connection>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&Arc<OwnedFd>>,
-    cmd: FirewallCommand,
-) {
-    if !mode.supports_firewall() {
-        log::debug!("ignoring firewall command in daemon mode");
-    } else {
-        firewall::spawn_firewall_command(
-            system_conn.cloned(),
-            Arc::clone(snapshot),
-            wakeup_write_fd.cloned(),
-            cmd,
-        );
-    }
-}
-
 fn dispatch_sharing_command(
     mode: DbusMode,
     system_conn: Option<&Connection>,
@@ -1452,6 +1430,7 @@ mod tests {
     fn wakeup_pipe_notifies_and_drains() {
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let runtime_stub = DbusRuntime {
+            mode: DbusMode::Daemon,
             snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: None,
@@ -1472,6 +1451,7 @@ mod tests {
     fn wakeup_pipe_eof_disables_wakeup_fd_without_spinning() {
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let runtime_stub = DbusRuntime {
+            mode: DbusMode::Daemon,
             snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: None,
@@ -1494,6 +1474,7 @@ mod tests {
     fn wakeup_pipe_immediate_eof_disables_wakeup_fd() {
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let runtime_stub = DbusRuntime {
+            mode: DbusMode::Daemon,
             snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: None,
@@ -1657,6 +1638,7 @@ mod tests {
         let replies = bluetooth::PendingPairingReplies::new();
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let runtime_stub = DbusRuntime {
+            mode: DbusMode::Daemon,
             snapshot: Arc::clone(&snapshot),
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: Some(Arc::downgrade(&write_arc)),
@@ -1722,6 +1704,7 @@ mod tests {
         let write_arc = Arc::new(write_fd);
         let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
         let runtime_stub = DbusRuntime {
+            mode: DbusMode::Daemon,
             snapshot: Arc::clone(&snapshot),
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: Some(Arc::downgrade(&write_arc)),
@@ -1827,6 +1810,7 @@ mod tests {
             session_worker::SessionState { snapshot: Arc::clone(&snapshot), wakeup_write_fd: None };
         let mut dispatcher = Dispatcher::default();
         let runtime_stub = DbusRuntime {
+            mode: DbusMode::Daemon,
             snapshot: Arc::clone(&snapshot),
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: Some(Arc::downgrade(&write_arc)),

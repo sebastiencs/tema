@@ -1,13 +1,21 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     os::fd::OwnedFd,
     sync::{Arc, Mutex},
     thread,
+    time::Duration,
 };
 
-use zbus::OwnedObjectPath;
+use tema_dbus::{
+    blocking::BlockingClient,
+    bus::{decode_string_array_reply, decode_string_reply},
+    wire::{Message, Value, WireError},
+    DbusError,
+};
 
 use super::{update_snapshot, DbusSnapshot};
+
+const FIREWALL_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub const FIREWALLD_DEST: &str = "org.fedoraproject.FirewallD1";
 pub const FIREWALLD_PATH: &str = "/org/fedoraproject/FirewallD1";
@@ -125,24 +133,23 @@ fn parse_ports_response(raw_ports: Vec<Vec<String>>) -> Vec<FirewallPort> {
     ports
 }
 
-fn is_ignorable_firewall_error(err: &zbus::Error) -> bool {
-    if let zbus::Error::MethodError(name, detail, _) = err {
-        if name.as_str().contains("ALREADY_ENABLED") || name.as_str().contains("NOT_ENABLED") {
+fn is_ignorable_firewall_error(err: &DbusError) -> bool {
+    if let DbusError::RemoteError { name, message } = err {
+        if name.contains("ALREADY_ENABLED")
+            || name.contains("NOT_ENABLED")
+            || message.contains("ALREADY_ENABLED")
+            || message.contains("NOT_ENABLED")
+        {
             return true;
-        }
-        if let Some(msg) = detail.as_deref() {
-            if msg.contains("ALREADY_ENABLED") || msg.contains("NOT_ENABLED") {
-                return true;
-            }
         }
     }
     let text = err.to_string();
     text.contains("ALREADY_ENABLED") || text.contains("NOT_ENABLED")
 }
 
-fn format_dbus_error(err: &zbus::Error) -> String {
-    if let zbus::Error::MethodError(_, Some(detail), _) = err {
-        let trimmed = detail.trim();
+fn format_dbus_error(err: &DbusError) -> String {
+    if let DbusError::RemoteError { message, .. } = err {
+        let trimmed = message.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
@@ -190,78 +197,160 @@ fn apply_refresh_error(
     });
 }
 
-async fn get_zone_config_path(
-    conn: &zbus::Connection,
-    zone: &str,
-) -> Result<OwnedObjectPath, zbus::Error> {
-    let reply = conn
-        .call_method(
-            Some(FIREWALLD_DEST),
-            FIREWALLD_CONFIG_PATH,
-            Some(FIREWALLD_CONFIG_IFACE),
-            "getZoneByName",
-            &(zone,),
-        )
-        .await?;
-    reply.body().deserialize::<OwnedObjectPath>()
-}
-
-async fn call_ignorable_method<
-    B: serde::ser::Serialize + zbus::zvariant::DynamicType,
-    R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
->(
-    conn: &zbus::Connection,
+fn firewalld_call(
+    client: &mut BlockingClient,
     path: &str,
     iface: &str,
     method: &str,
-    body: &B,
-) -> Result<(), zbus::Error> {
-    let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(conn)
-        .destination(FIREWALLD_DEST)
-        .path(path)
-        .interface(iface)
-        .cache_properties(zbus::proxy::CacheProperties::No)
-        .build()
-        .await?;
-    match proxy
-        .call_with_flags::<_, _, R>(method, zbus::proxy::MethodFlags::ALLOW_INTERACTIVE_AUTH, body)
-        .await
-    {
+    args: Vec<Value>,
+    interactive: bool,
+) -> Result<Message, DbusError> {
+    let mut msg = Message::method_call(FIREWALLD_DEST, path, iface, method);
+    if interactive {
+        msg = msg.allow_interactive_auth();
+    }
+    for val in args {
+        msg.add_value(val);
+    }
+    client.call(msg, &[], FIREWALL_CALL_TIMEOUT).map(|r| r.msg)
+}
+
+fn decode_bool_reply(msg: &Message) -> Result<bool, DbusError> {
+    match msg.body() {
+        [Value::Boolean(b)] => Ok(*b),
+        _ => Err(DbusError::Wire(WireError::InvalidSignature(
+            "expected single boolean reply (b)".to_string(),
+        ))),
+    }
+}
+
+fn decode_object_path_reply(msg: &Message) -> Result<String, DbusError> {
+    match msg.body() {
+        [Value::ObjectPath(path)] => Ok(path.clone()),
+        _ => Err(DbusError::Wire(WireError::InvalidSignature(
+            "expected single object path reply (o)".to_string(),
+        ))),
+    }
+}
+
+fn decode_string_array_value(val: &Value) -> Result<Vec<String>, DbusError> {
+    let Value::Array { items, .. } = val else {
+        return Err(DbusError::Wire(WireError::InvalidSignature(
+            "expected string array (as)".to_string(),
+        )));
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            Value::String(s) => Ok(s.clone()),
+            _ => Err(DbusError::Wire(WireError::InvalidSignature(
+                "expected String element in string array".to_string(),
+            ))),
+        })
+        .collect()
+}
+
+fn decode_active_zones(msg: &Message) -> Result<BTreeMap<String, Vec<String>>, DbusError> {
+    let [Value::Array { items, .. }] = msg.body() else {
+        return Err(DbusError::Wire(WireError::InvalidSignature(
+            "expected active zones dictionary (a{sa{sas}})".to_string(),
+        )));
+    };
+    let mut zones = BTreeMap::new();
+    for item in items {
+        let Value::DictEntry(zone_key, props_val) = item else {
+            return Err(DbusError::Wire(WireError::InvalidSignature(
+                "expected DictEntry in a{sa{sas}}".to_string(),
+            )));
+        };
+        let Value::String(zone_name) = zone_key.as_ref() else {
+            return Err(DbusError::Wire(WireError::InvalidSignature(
+                "expected String zone key in a{sa{sas}}".to_string(),
+            )));
+        };
+        let Value::Array { items: prop_items, .. } = props_val.as_ref() else {
+            return Err(DbusError::Wire(WireError::InvalidSignature(
+                "expected zone properties dictionary (a{sas})".to_string(),
+            )));
+        };
+        let mut interfaces = Vec::new();
+        for prop_item in prop_items {
+            let Value::DictEntry(prop_key, prop_vals) = prop_item else {
+                return Err(DbusError::Wire(WireError::InvalidSignature(
+                    "expected DictEntry in a{sas}".to_string(),
+                )));
+            };
+            let Value::String(key) = prop_key.as_ref() else {
+                return Err(DbusError::Wire(WireError::InvalidSignature(
+                    "expected String key in a{sas}".to_string(),
+                )));
+            };
+            if key == "interfaces" {
+                interfaces = decode_string_array_value(prop_vals.as_ref())?;
+            }
+        }
+        zones.insert(zone_name.clone(), interfaces);
+    }
+    Ok(zones)
+}
+
+fn decode_ports_reply(msg: &Message) -> Result<Vec<Vec<String>>, DbusError> {
+    let [Value::Array { items, .. }] = msg.body() else {
+        return Err(DbusError::Wire(WireError::InvalidSignature(
+            "expected ports array (aas)".to_string(),
+        )));
+    };
+    items.iter().map(decode_string_array_value).collect()
+}
+
+fn get_zone_config_path(client: &mut BlockingClient, zone: &str) -> Result<String, DbusError> {
+    let reply = firewalld_call(
+        client,
+        FIREWALLD_CONFIG_PATH,
+        FIREWALLD_CONFIG_IFACE,
+        "getZoneByName",
+        vec![Value::String(zone.to_string())],
+        false,
+    )?;
+    decode_object_path_reply(&reply)
+}
+
+fn call_ignorable_method(
+    client: &mut BlockingClient,
+    path: &str,
+    iface: &str,
+    method: &str,
+    args: Vec<Value>,
+) -> Result<(), DbusError> {
+    match firewalld_call(client, path, iface, method, args, true) {
         Ok(_) => Ok(()),
-        Err(err) if is_ignorable_firewall_error(&err) => Ok(()),
+        Err(ref err) if is_ignorable_firewall_error(err) => Ok(()),
         Err(err) => Err(err),
     }
 }
 
-async fn refresh_firewall(
-    conn: Option<&zbus::Connection>,
+fn refresh_firewall(
+    client: Option<&mut BlockingClient>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
     preserved_error: Option<String>,
 ) {
-    let Some(conn) = conn else {
+    let Some(client) = client else {
         apply_unavailable(snapshot, wakeup_write_fd);
         return;
     };
 
-    let default_zone = match conn
-        .call_method(
-            Some(FIREWALLD_DEST),
-            FIREWALLD_PATH,
-            Some(FIREWALLD_IFACE),
-            "getDefaultZone",
-            &(),
-        )
-        .await
+    let default_zone = match firewalld_call(
+        client,
+        FIREWALLD_PATH,
+        FIREWALLD_IFACE,
+        "getDefaultZone",
+        vec![],
+        false,
+    )
+    .and_then(|msg| decode_string_reply(&msg).map_err(DbusError::Wire))
     {
-        Ok(reply) => match reply.body().deserialize::<String>() {
-            Ok(zone) => zone,
-            Err(err) => {
-                log::debug!("firewalld getDefaultZone deserialize failed: {err}");
-                apply_unavailable(snapshot, wakeup_write_fd);
-                return;
-            }
-        },
+        Ok(zone) => zone,
         Err(err) => {
             log::debug!("firewalld getDefaultZone failed (treating as unavailable): {err}");
             apply_unavailable(snapshot, wakeup_write_fd);
@@ -269,27 +358,17 @@ async fn refresh_firewall(
         }
     };
 
-    let panic_mode = match conn
-        .call_method(
-            Some(FIREWALLD_DEST),
-            FIREWALLD_PATH,
-            Some(FIREWALLD_IFACE),
-            "queryPanicMode",
-            &(),
-        )
-        .await
+    let panic_mode = match firewalld_call(
+        client,
+        FIREWALLD_PATH,
+        FIREWALLD_IFACE,
+        "queryPanicMode",
+        vec![],
+        false,
+    )
+    .and_then(|msg| decode_bool_reply(&msg))
     {
-        Ok(reply) => match reply.body().deserialize::<bool>() {
-            Ok(enabled) => enabled,
-            Err(err) => {
-                apply_refresh_error(
-                    snapshot,
-                    wakeup_write_fd,
-                    preserved_error.unwrap_or_else(|| format_dbus_error(&err)),
-                );
-                return;
-            }
-        },
+        Ok(enabled) => enabled,
         Err(err) => {
             apply_refresh_error(
                 snapshot,
@@ -300,30 +379,17 @@ async fn refresh_firewall(
         }
     };
 
-    let active_zones = match conn
-        .call_method(
-            Some(FIREWALLD_DEST),
-            FIREWALLD_PATH,
-            Some(FIREWALLD_ZONE_IFACE),
-            "getActiveZones",
-            &(),
-        )
-        .await
+    let mut zone_interfaces = match firewalld_call(
+        client,
+        FIREWALLD_PATH,
+        FIREWALLD_ZONE_IFACE,
+        "getActiveZones",
+        vec![],
+        false,
+    )
+    .and_then(|msg| decode_active_zones(&msg))
     {
-        Ok(reply) => match reply
-            .body()
-            .deserialize::<HashMap<String, HashMap<String, Vec<String>>>>()
-        {
-            Ok(map) => map,
-            Err(err) => {
-                apply_refresh_error(
-                    snapshot,
-                    wakeup_write_fd,
-                    preserved_error.unwrap_or_else(|| format_dbus_error(&err)),
-                );
-                return;
-            }
-        },
+        Ok(map) => map,
         Err(err) => {
             apply_refresh_error(
                 snapshot,
@@ -334,11 +400,6 @@ async fn refresh_firewall(
         }
     };
 
-    let mut zone_interfaces: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (zone_name, props) in active_zones {
-        let interfaces = props.get("interfaces").cloned().unwrap_or_default();
-        zone_interfaces.insert(zone_name, interfaces);
-    }
     if !default_zone.is_empty() {
         zone_interfaces.entry(default_zone.clone()).or_default();
     }
@@ -353,27 +414,17 @@ async fn refresh_firewall(
     let mut zones = Vec::with_capacity(ordered_names.len());
     for name in ordered_names {
         let interfaces = zone_interfaces.remove(&name).unwrap_or_default();
-        let services = match conn
-            .call_method(
-                Some(FIREWALLD_DEST),
-                FIREWALLD_PATH,
-                Some(FIREWALLD_ZONE_IFACE),
-                "getServices",
-                &(name.as_str(),),
-            )
-            .await
+        let services = match firewalld_call(
+            client,
+            FIREWALLD_PATH,
+            FIREWALLD_ZONE_IFACE,
+            "getServices",
+            vec![Value::String(name.clone())],
+            false,
+        )
+        .and_then(|msg| decode_string_array_reply(&msg).map_err(DbusError::Wire))
         {
-            Ok(reply) => match reply.body().deserialize::<Vec<String>>() {
-                Ok(list) => list,
-                Err(err) => {
-                    apply_refresh_error(
-                        snapshot,
-                        wakeup_write_fd,
-                        preserved_error.unwrap_or_else(|| format_dbus_error(&err)),
-                    );
-                    return;
-                }
-            },
+            Ok(list) => list,
             Err(err) => {
                 apply_refresh_error(
                     snapshot,
@@ -384,27 +435,17 @@ async fn refresh_firewall(
             }
         };
 
-        let raw_ports = match conn
-            .call_method(
-                Some(FIREWALLD_DEST),
-                FIREWALLD_PATH,
-                Some(FIREWALLD_ZONE_IFACE),
-                "getPorts",
-                &(name.as_str(),),
-            )
-            .await
+        let raw_ports = match firewalld_call(
+            client,
+            FIREWALLD_PATH,
+            FIREWALLD_ZONE_IFACE,
+            "getPorts",
+            vec![Value::String(name.clone())],
+            false,
+        )
+        .and_then(|msg| decode_ports_reply(&msg))
         {
-            Ok(reply) => match reply.body().deserialize::<Vec<Vec<String>>>() {
-                Ok(list) => list,
-                Err(err) => {
-                    apply_refresh_error(
-                        snapshot,
-                        wakeup_write_fd,
-                        preserved_error.unwrap_or_else(|| format_dbus_error(&err)),
-                    );
-                    return;
-                }
-            },
+            Ok(list) => list,
             Err(err) => {
                 apply_refresh_error(
                     snapshot,
@@ -437,102 +478,104 @@ async fn refresh_firewall(
     });
 }
 
-async fn run_mutation(conn: &zbus::Connection, cmd: FirewallCommand) -> Result<(), String> {
+fn run_mutation(client: &mut BlockingClient, cmd: FirewallCommand) -> Result<(), String> {
     match cmd {
         FirewallCommand::Refresh => Ok(()),
         FirewallCommand::SetPanicMode(enable) => {
             let method = if enable { "enablePanicMode" } else { "disablePanicMode" };
-            call_ignorable_method::<_, ()>(conn, FIREWALLD_PATH, FIREWALLD_IFACE, method, &())
-                .await
+            call_ignorable_method(client, FIREWALLD_PATH, FIREWALLD_IFACE, method, vec![])
                 .map_err(|err| format_dbus_error(&err))
         }
         FirewallCommand::SetServiceAllowed { zone, service, allowed } => {
             if allowed {
-                call_ignorable_method::<_, String>(
-                    conn,
+                call_ignorable_method(
+                    client,
                     FIREWALLD_PATH,
                     FIREWALLD_ZONE_IFACE,
                     "addService",
-                    &(zone.as_str(), service.as_str(), 0i32),
+                    vec![
+                        Value::String(zone.clone()),
+                        Value::String(service.clone()),
+                        Value::Int32(0),
+                    ],
                 )
-                .await
                 .map_err(|err| format_dbus_error(&err))?;
             } else {
-                call_ignorable_method::<_, String>(
-                    conn,
+                call_ignorable_method(
+                    client,
                     FIREWALLD_PATH,
                     FIREWALLD_ZONE_IFACE,
                     "removeService",
-                    &(zone.as_str(), service.as_str()),
+                    vec![Value::String(zone.clone()), Value::String(service.clone())],
                 )
-                .await
                 .map_err(|err| format_dbus_error(&err))?;
             }
 
-            let zone_path = get_zone_config_path(conn, &zone)
-                .await
-                .map_err(|err| format_dbus_error(&err))?;
+            let zone_path =
+                get_zone_config_path(client, &zone).map_err(|err| format_dbus_error(&err))?;
             let config_method = if allowed { "addService" } else { "removeService" };
-            call_ignorable_method::<_, ()>(
-                conn,
-                zone_path.as_str(),
+            call_ignorable_method(
+                client,
+                &zone_path,
                 FIREWALLD_CONFIG_ZONE_IFACE,
                 config_method,
-                &(service.as_str(),),
+                vec![Value::String(service)],
             )
-            .await
             .map_err(|err| format_dbus_error(&err))
         }
         FirewallCommand::AddPort { zone, port, protocol } => {
             let valid_port = validate_firewall_port(&port)?;
             let proto = protocol.as_str();
-            call_ignorable_method::<_, String>(
-                conn,
+            call_ignorable_method(
+                client,
                 FIREWALLD_PATH,
                 FIREWALLD_ZONE_IFACE,
                 "addPort",
-                &(zone.as_str(), valid_port.as_str(), proto, 0i32),
+                vec![
+                    Value::String(zone.clone()),
+                    Value::String(valid_port.clone()),
+                    Value::String(proto.to_string()),
+                    Value::Int32(0),
+                ],
             )
-            .await
             .map_err(|err| format_dbus_error(&err))?;
 
-            let zone_path = get_zone_config_path(conn, &zone)
-                .await
-                .map_err(|err| format_dbus_error(&err))?;
-            call_ignorable_method::<_, ()>(
-                conn,
-                zone_path.as_str(),
+            let zone_path =
+                get_zone_config_path(client, &zone).map_err(|err| format_dbus_error(&err))?;
+            call_ignorable_method(
+                client,
+                &zone_path,
                 FIREWALLD_CONFIG_ZONE_IFACE,
                 "addPort",
-                &(valid_port.as_str(), proto),
+                vec![Value::String(valid_port), Value::String(proto.to_string())],
             )
-            .await
             .map_err(|err| format_dbus_error(&err))
         }
         FirewallCommand::RemovePort { zone, port, protocol } => {
             let valid_port = validate_firewall_port(&port)?;
             let proto = protocol.as_str();
-            call_ignorable_method::<_, String>(
-                conn,
+            call_ignorable_method(
+                client,
                 FIREWALLD_PATH,
                 FIREWALLD_ZONE_IFACE,
                 "removePort",
-                &(zone.as_str(), valid_port.as_str(), proto),
+                vec![
+                    Value::String(zone.clone()),
+                    Value::String(valid_port.clone()),
+                    Value::String(proto.to_string()),
+                ],
             )
-            .await
             .map_err(|err| format_dbus_error(&err))?;
 
-            let zone_path = get_zone_config_path(conn, &zone)
-                .await
-                .map_err(|err| format_dbus_error(&err))?;
-            call_ignorable_method::<_, ()>(
-                conn,
-                zone_path.as_str(),
+            let zone_path =
+                get_zone_config_path(client, &zone).map_err(|err| format_dbus_error(&err))?;
+            call_ignorable_method(
+                client,
+                &zone_path,
                 FIREWALLD_CONFIG_ZONE_IFACE,
                 "removePort",
-                &(valid_port.as_str(), proto),
+                vec![Value::String(valid_port), Value::String(proto.to_string())],
             )
-            .await
             .map_err(|err| format_dbus_error(&err))
         }
     }
@@ -541,13 +584,12 @@ async fn run_mutation(conn: &zbus::Connection, cmd: FirewallCommand) -> Result<(
 /// Spawns a detached worker thread (`"tema-firewall-op"`) to execute a `firewalld` command
 /// without blocking the D-Bus runtime loop or `DbusRuntime::drop()`.
 pub(super) fn spawn_firewall_command(
-    conn: Option<zbus::Connection>,
     snapshot: Arc<Mutex<DbusSnapshot>>,
-    wakeup_fd: Option<Arc<OwnedFd>>,
+    wakeup_write_fd: Option<Arc<OwnedFd>>,
     cmd: FirewallCommand,
 ) {
     let mut should_spawn = false;
-    update_snapshot(&snapshot, wakeup_fd.as_deref(), |snap| {
+    update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
         if snap.firewall.busy {
             false
         } else {
@@ -563,42 +605,43 @@ pub(super) fn spawn_firewall_command(
     }
 
     let snap_bg = Arc::clone(&snapshot);
-    let wakeup_bg = wakeup_fd.clone();
+    let wakeup_bg = wakeup_write_fd.clone();
     if let Err(err) = thread::Builder::new()
         .name("tema-firewall-op".to_string())
         .spawn(move || {
-            zbus::block_on(execute_firewall_command(conn, &snap_bg, wakeup_bg.as_deref(), cmd));
+            let mut client = BlockingClient::connect_system(FIREWALL_CALL_TIMEOUT).ok();
+            execute_firewall_command(client.as_mut(), &snap_bg, wakeup_bg.as_deref(), cmd);
         })
     {
         log::warn!("failed to spawn tema-firewall-op thread: {err}");
         apply_error(
             &snapshot,
-            wakeup_fd.as_deref(),
+            wakeup_write_fd.as_deref(),
             format!("Failed to start firewall worker: {err}"),
         );
     }
 }
 
-pub(super) async fn execute_firewall_command(
-    conn: Option<zbus::Connection>,
+fn execute_firewall_command(
+    client: Option<&mut BlockingClient>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_fd: Option<&OwnedFd>,
+    wakeup_write_fd: Option<&OwnedFd>,
     cmd: FirewallCommand,
 ) {
     match cmd {
         FirewallCommand::Refresh => {
-            refresh_firewall(conn.as_ref(), snapshot, wakeup_fd, None).await;
+            refresh_firewall(client, snapshot, wakeup_write_fd, None);
         }
         mutation => {
-            let Some(system_conn) = conn.as_ref() else {
-                apply_error(snapshot, wakeup_fd, "System D-Bus unavailable".to_string());
+            let Some(system_client) = client else {
+                apply_error(snapshot, wakeup_write_fd, "System D-Bus unavailable".to_string());
                 return;
             };
-            match run_mutation(system_conn, mutation).await {
-                Ok(()) => refresh_firewall(Some(system_conn), snapshot, wakeup_fd, None).await,
+            match run_mutation(system_client, mutation) {
+                Ok(()) => refresh_firewall(Some(system_client), snapshot, wakeup_write_fd, None),
                 Err(err_msg) => {
                     log::warn!("firewalld operation failed: {err_msg}");
-                    refresh_firewall(Some(system_conn), snapshot, wakeup_fd, Some(err_msg)).await;
+                    refresh_firewall(Some(system_client), snapshot, wakeup_write_fd, Some(err_msg));
                 }
             }
         }
@@ -608,8 +651,17 @@ pub(super) async fn execute_firewall_command(
 #[cfg(test)]
 mod tests {
     use {
-        super::*, crate::dbus::create_wakeup_pipe, std::os::fd::AsRawFd,
-        zbus::names::OwnedErrorName,
+        super::*,
+        crate::dbus::create_wakeup_pipe,
+        std::{
+            collections::VecDeque,
+            io::{Read, Write},
+            os::{fd::AsRawFd, unix::net::UnixStream},
+        },
+        tema_dbus::{
+            handshake::HandshakeResult,
+            wire::{MessageType, FLAG_ALLOW_INTERACTIVE_AUTHORIZATION},
+        },
     };
 
     fn drain_fd(read_fd: &OwnedFd) -> usize {
@@ -624,6 +676,18 @@ mod tests {
             }
         }
         total
+    }
+
+    fn read_frame(stream: &mut UnixStream) -> Message {
+        let mut hdr = [0u8; 16];
+        stream.read_exact(&mut hdr).unwrap();
+        let frame_len = Message::peek_frame_len(&hdr).unwrap().unwrap();
+        let mut full = vec![0u8; frame_len];
+        full[..16].copy_from_slice(&hdr);
+        stream.read_exact(&mut full[16..]).unwrap();
+        let (msg, consumed) = Message::decode(&full).unwrap();
+        assert_eq!(consumed, frame_len);
+        msg
     }
 
     #[test]
@@ -663,12 +727,7 @@ mod tests {
         }
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
-        zbus::block_on(execute_firewall_command(
-            None,
-            &snapshot,
-            Some(&write_fd),
-            FirewallCommand::Refresh,
-        ));
+        execute_firewall_command(None, &snapshot, Some(&write_fd), FirewallCommand::Refresh);
 
         let snap = snapshot.lock().unwrap();
         assert!(snap.firewall.initialized);
@@ -693,12 +752,12 @@ mod tests {
         }
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
-        zbus::block_on(execute_firewall_command(
+        execute_firewall_command(
             None,
             &snapshot,
             Some(&write_fd),
             FirewallCommand::SetPanicMode(true),
-        ));
+        );
 
         let snap = snapshot.lock().unwrap();
         assert!(snap.firewall.initialized);
@@ -729,25 +788,18 @@ mod tests {
 
     #[test]
     fn ignorable_firewall_errors_recognize_already_and_not_enabled() {
-        let dummy_msg = zbus::Message::method_call(FIREWALLD_PATH, "addService")
-            .build(&())
-            .expect("valid dummy message");
-        let name = OwnedErrorName::try_from("org.fedoraproject.FirewallD1.Exception").unwrap();
-        let already = zbus::Error::MethodError(
-            name.clone(),
-            Some("ALREADY_ENABLED: 'ssh' already in 'public'".to_string()),
-            dummy_msg.clone(),
-        );
-        let not_enabled = zbus::Error::MethodError(
-            name.clone(),
-            Some("NOT_ENABLED: '8080/tcp' not in 'public'".to_string()),
-            dummy_msg.clone(),
-        );
-        let denied = zbus::Error::MethodError(
-            name,
-            Some("ACCESS_DENIED: Polkit authorization failed".to_string()),
-            dummy_msg,
-        );
+        let already = DbusError::RemoteError {
+            name: "org.fedoraproject.FirewallD1.Exception".to_string(),
+            message: "ALREADY_ENABLED: 'ssh' already in 'public'".to_string(),
+        };
+        let not_enabled = DbusError::RemoteError {
+            name: "org.fedoraproject.FirewallD1.Exception".to_string(),
+            message: "NOT_ENABLED: '8080/tcp' not in 'public'".to_string(),
+        };
+        let denied = DbusError::RemoteError {
+            name: "org.fedoraproject.FirewallD1.Exception".to_string(),
+            message: "ACCESS_DENIED: Polkit authorization failed".to_string(),
+        };
 
         assert!(is_ignorable_firewall_error(&already));
         assert!(is_ignorable_firewall_error(&not_enabled));
@@ -756,182 +808,91 @@ mod tests {
 
     #[test]
     fn call_ignorable_method_sets_allow_interactive_auth_and_handles_unit_and_string_replies() {
-        use {
-            std::{collections::VecDeque, io, os::fd::BorrowedFd},
-            zbus::connection::socket::{ReadHalf, Socket, Split, WriteHalf},
-        };
-
-        #[derive(Debug)]
-        struct MockReadHalf {
-            rx: async_channel::Receiver<Vec<u8>>,
-            pending: VecDeque<u8>,
-        }
-
-        #[zbus::export::async_trait::async_trait]
-        impl ReadHalf for MockReadHalf {
-            async fn recvmsg(&mut self, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
-                if self.pending.is_empty() {
-                    let bytes = self
-                        .rx
-                        .recv()
-                        .await
-                        .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "closed"))?;
-                    self.pending.extend(bytes);
-                }
-                let n = buf.len().min(self.pending.len());
-                for slot in &mut buf[..n] {
-                    *slot = self.pending.pop_front().unwrap();
-                }
-                Ok((n, Vec::new()))
-            }
-        }
-
-        #[derive(Debug)]
-        struct MockWriteHalf {
-            tx: async_channel::Sender<zbus::Message>,
-        }
-
-        #[zbus::export::async_trait::async_trait]
-        impl WriteHalf for MockWriteHalf {
-            async fn send_message(&mut self, msg: &zbus::Message) -> zbus::Result<()> {
-                self.tx.send(msg.clone()).await.map_err(|e| {
-                    zbus::Error::InputOutput(io::Error::new(io::ErrorKind::BrokenPipe, e).into())
-                })
-            }
-
-            async fn sendmsg(
-                &mut self,
-                _buffer: &[u8],
-                _fds: &[BorrowedFd<'_>],
-            ) -> io::Result<usize> {
-                unreachable!("send_message is overridden")
-            }
-
-            async fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-
-            async fn close(&mut self) -> io::Result<()> {
-                self.tx.close();
-                Ok(())
-            }
-        }
-
-        struct MockSocket {
-            read: MockReadHalf,
-            write: MockWriteHalf,
-        }
-
-        impl Socket for MockSocket {
-            type ReadHalf = MockReadHalf;
-            type WriteHalf = MockWriteHalf;
-
-            fn split(self) -> Split<Self::ReadHalf, Self::WriteHalf> {
-                Split::new(self.read, self.write)
-            }
-        }
-
-        zbus::block_on(async {
-            let (client_out_tx, server_in_rx) = async_channel::unbounded::<zbus::Message>();
-            let (server_out_tx, client_in_rx) = async_channel::unbounded::<Vec<u8>>();
-            let socket = MockSocket {
-                read: MockReadHalf { rx: client_in_rx, pending: VecDeque::new() },
-                write: MockWriteHalf { tx: client_out_tx },
-            };
-            let guid = zbus::Guid::from_static_str("0123456789abcdef0123456789abcdef").unwrap();
-
-            let client = zbus::connection::Builder::authenticated_socket(socket, guid)
-                .build()
-                .await
-                .expect("client build");
-
-            let client_fut = async {
-                call_ignorable_method::<_, ()>(
-                    &client,
-                    FIREWALLD_PATH,
-                    FIREWALLD_IFACE,
-                    "enablePanicMode",
-                    &(),
-                )
-                .await?;
-                call_ignorable_method::<_, String>(
-                    &client,
-                    FIREWALLD_PATH,
-                    FIREWALLD_ZONE_IFACE,
-                    "addService",
-                    &("public", "ssh", 0i32),
-                )
-                .await?;
-                call_ignorable_method::<_, String>(
-                    &client,
-                    FIREWALLD_PATH,
-                    FIREWALLD_ZONE_IFACE,
-                    "addService",
-                    &("public", "ssh", 0i32),
-                )
-                .await?;
-                let denied = call_ignorable_method::<_, ()>(
-                    &client,
-                    FIREWALLD_PATH,
-                    FIREWALLD_IFACE,
-                    "disablePanicMode",
-                    &(),
-                )
-                .await;
-                assert!(denied.is_err());
-                Ok::<(), zbus::Error>(())
-            };
-
-            let server_fut = async {
-                let mut seen_methods = Vec::new();
-                for idx in 0..4 {
-                    let msg = server_in_rx.recv().await.expect("incoming dbus call");
-                    let header = msg.header();
-                    assert_eq!(header.message_type(), zbus::message::Type::MethodCall);
-                    assert!(
-                        header
-                            .primary()
-                            .flags()
-                            .contains(zbus::message::Flags::ALLOW_INTERACTIVE_AUTH),
-                        "ALLOW_INTERACTIVE_AUTH must be set on mutating firewalld calls",
-                    );
-                    assert_ne!(
-                        header.interface().map(|i| i.as_str()),
-                        Some("org.freedesktop.DBus.Properties"),
-                        "proxy must not query Properties.GetAll",
-                    );
-                    let member = header.member().expect("member name").as_str().to_string();
-                    seen_methods.push(member);
-
-                    let reply = match idx {
-                        0 => zbus::Message::method_return(&header).build(&())?,
-                        1 => zbus::Message::method_return(&header).build(&"public")?,
-                        2 => {
-                            zbus::Message::error(&header, "org.fedoraproject.FirewallD1.Exception")
-                                .build(&"ALREADY_ENABLED: 'ssh' already in 'public'")?
-                        }
-                        3 => {
-                            zbus::Message::error(&header, "org.fedoraproject.FirewallD1.Exception")
-                                .build(&"ACCESS_DENIED: Polkit authorization failed")?
-                        }
-                        _ => unreachable!(),
-                    };
-                    server_out_tx
-                        .send(reply.data().to_vec())
-                        .await
-                        .expect("send reply");
-                }
-                assert_eq!(
-                    seen_methods,
-                    vec!["enablePanicMode", "addService", "addService", "disablePanicMode"]
-                );
-                Ok::<(), zbus::Error>(())
-            };
-
-            futures_lite::future::try_zip(client_fut, server_fut)
-                .await
-                .expect("client and server firewall calls");
+        let (client_stream, mut server) = UnixStream::pair().unwrap();
+        let mut client = BlockingClient::from_handshake(HandshakeResult {
+            stream: client_stream,
+            unique_name: ":1.99".to_string(),
+            unix_fds_supported: false,
+            buffered_bytes: Vec::new(),
+            buffered_fds: VecDeque::new(),
         });
+
+        let server_thread = thread::spawn(move || {
+            let mut seen_methods = Vec::new();
+            for idx in 0..4 {
+                let req = read_frame(&mut server);
+                assert_eq!(req.kind, MessageType::MethodCall);
+                assert_ne!(
+                    req.flags & FLAG_ALLOW_INTERACTIVE_AUTHORIZATION,
+                    0,
+                    "FLAG_ALLOW_INTERACTIVE_AUTHORIZATION must be set on mutating firewalld calls",
+                );
+                assert_ne!(
+                    req.interface(),
+                    Some("org.freedesktop.DBus.Properties"),
+                    "must not query Properties.GetAll",
+                );
+                seen_methods.push(req.member().expect("member name").to_string());
+
+                let reply = match idx {
+                    0 => Message::method_return(req.serial(), Some(":1.99".into())),
+                    1 => Message::method_return(req.serial(), Some(":1.99".into())).arg("public"),
+                    2 => Message::error(
+                        req.serial(),
+                        "org.fedoraproject.FirewallD1.Exception",
+                        Some(":1.99".into()),
+                    )
+                    .arg("ALREADY_ENABLED: 'ssh' already in 'public'"),
+                    3 => Message::error(
+                        req.serial(),
+                        "org.fedoraproject.FirewallD1.Exception",
+                        Some(":1.99".into()),
+                    )
+                    .arg("ACCESS_DENIED: Polkit authorization failed"),
+                    _ => unreachable!(),
+                };
+                server.write_all(&reply.encode().unwrap()).unwrap();
+            }
+            assert_eq!(
+                seen_methods,
+                vec!["enablePanicMode", "addService", "addService", "disablePanicMode"]
+            );
+        });
+
+        call_ignorable_method(
+            &mut client,
+            FIREWALLD_PATH,
+            FIREWALLD_IFACE,
+            "enablePanicMode",
+            vec![],
+        )
+        .expect("unit reply succeeds");
+        call_ignorable_method(
+            &mut client,
+            FIREWALLD_PATH,
+            FIREWALLD_ZONE_IFACE,
+            "addService",
+            vec![Value::from("public"), Value::from("ssh"), Value::Int32(0)],
+        )
+        .expect("string reply succeeds");
+        call_ignorable_method(
+            &mut client,
+            FIREWALLD_PATH,
+            FIREWALLD_ZONE_IFACE,
+            "addService",
+            vec![Value::from("public"), Value::from("ssh"), Value::Int32(0)],
+        )
+        .expect("ALREADY_ENABLED is ignored");
+        let denied = call_ignorable_method(
+            &mut client,
+            FIREWALLD_PATH,
+            FIREWALLD_IFACE,
+            "disablePanicMode",
+            vec![],
+        );
+        assert!(denied.is_err());
+
+        server_thread.join().unwrap();
     }
 
     #[test]

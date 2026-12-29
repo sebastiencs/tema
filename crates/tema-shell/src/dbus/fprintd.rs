@@ -688,7 +688,7 @@ async fn query_device_properties(
 mod tests {
     use {
         super::*,
-        crate::dbus::{create_wakeup_pipe, DbusRuntime},
+        crate::dbus::{create_wakeup_pipe, DbusMode, DbusRuntime},
         std::sync::atomic::AtomicBool,
     };
 
@@ -697,6 +697,7 @@ mod tests {
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
         let runtime_stub = DbusRuntime {
+            mode: DbusMode::SettingsClient,
             snapshot: Arc::clone(&snapshot),
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: None,
@@ -856,6 +857,7 @@ mod tests {
             ..Default::default()
         }));
         let runtime_stub = DbusRuntime {
+            mode: DbusMode::SettingsClient,
             snapshot: Arc::clone(&snapshot),
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: None,
