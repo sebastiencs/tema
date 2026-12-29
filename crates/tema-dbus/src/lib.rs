@@ -2,6 +2,9 @@
 
 pub mod address;
 pub mod blocking;
+pub mod connection;
 pub mod handshake;
 pub(crate) mod io;
 pub mod wire;
+
+pub use blocking::{DbusError, ReceivedMessage};

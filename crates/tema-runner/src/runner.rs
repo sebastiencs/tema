@@ -754,6 +754,15 @@ impl<S: RunnerState> Runner<S> {
             .insert(ActionId::of::<M::Action>(), model.into_vtable());
     }
 
+    pub fn add_instance<I>(&mut self, id: I, model: I::Model)
+    where
+        I: ModelInstanceId,
+        I::Model: Model<State = S>,
+    {
+        self.models
+            .insert(ActionId::of_model::<I>(id), Box::new(model).into_vtable());
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_has_model<M: Model<State = S>>(&self) -> bool {
         self.models.contains_key(&ActionId::of::<M::Action>())
@@ -765,6 +774,7 @@ impl<S: RunnerState> Runner<S> {
     }
 
     pub fn run(&mut self, mut dispatcher: Dispatcher<S>) -> ExitOutcome {
+        self.maybe_add_models(&mut dispatcher);
         let mut shutdown = Some(S::Shutdown::default());
         loop {
             while let Some(action) = dispatcher.pop_next() {
@@ -1203,6 +1213,120 @@ mod shutdown_tests {
         assert!(dispatcher
             .test_take_queued_actions::<NumAction>()
             .is_empty());
+    }
+
+    #[test]
+    fn start_model_before_run_delivers_start_to_instanced_model() {
+        use std::cell::Cell;
+
+        #[derive(Clone, Copy)]
+        struct PreStartId(u64);
+
+        impl ModelInstanceId for PreStartId {
+            type Model = PreStartModel;
+
+            fn into_raw(self) -> u64 {
+                self.0
+            }
+        }
+
+        enum PreStartAction {
+            Start,
+        }
+
+        impl ModelAction for PreStartAction {}
+
+        struct PreStartModel {
+            started: Rc<Cell<bool>>,
+        }
+
+        impl Model for PreStartModel {
+            type State = DummyState;
+            type Action = PreStartAction;
+            const START: Option<Self::Action> = Some(PreStartAction::Start);
+
+            fn process(
+                &mut self,
+                _state: &mut DummyState,
+                action: Self::Action,
+                dispatcher: &mut Dispatcher<DummyState>,
+            ) -> Result<(), ModelFailure> {
+                match action {
+                    PreStartAction::Start => {
+                        self.started.set(true);
+                        dispatcher.request_shutdown(ShutdownReason::Quit);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let started = Rc::new(Cell::new(false));
+        let mut runner = Runner::with_state(DummyState);
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.start_model(PreStartId(1), PreStartModel { started: started.clone() });
+
+        let outcome = runner.run(dispatcher);
+        assert_eq!(outcome.code, 0);
+        assert!(started.get());
+    }
+
+    #[test]
+    fn add_instance_registers_instanced_model() {
+        use std::cell::Cell;
+
+        #[derive(Clone, Copy)]
+        struct InstId(u64);
+
+        impl ModelInstanceId for InstId {
+            type Model = InstModel;
+
+            fn into_raw(self) -> u64 {
+                self.0
+            }
+        }
+
+        enum InstAction {
+            Ping,
+        }
+
+        impl ModelAction for InstAction {}
+
+        struct InstModel {
+            pinged: Rc<Cell<bool>>,
+        }
+
+        impl Model for InstModel {
+            type State = DummyState;
+            type Action = InstAction;
+
+            fn process(
+                &mut self,
+                _state: &mut DummyState,
+                action: Self::Action,
+                dispatcher: &mut Dispatcher<DummyState>,
+            ) -> Result<(), ModelFailure> {
+                match action {
+                    InstAction::Ping => {
+                        self.pinged.set(true);
+                        dispatcher.request_shutdown(ShutdownReason::Quit);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let pinged = Rc::new(Cell::new(false));
+        let id = InstId(42);
+        let mut runner = Runner::with_state(DummyState);
+        runner.add_instance(id, InstModel { pinged: pinged.clone() });
+        assert!(runner.test_has_instance(id));
+
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.dispatch_to(id, InstAction::Ping);
+        let outcome = runner.run(dispatcher);
+        assert_eq!(outcome.code, 0);
+        assert!(pinged.get());
     }
 }
 

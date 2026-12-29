@@ -5,5 +5,7 @@ edition = "2021"
 license = "BSD-3-Clause"
 
 [dependencies]
-rustix = { version = "1.1", features = ["event", "net", "process"] }
+log = "0.4"
+rustix = { version = "1.1", features = ["event", "net", "process", "time"] }
+tema-runner = { path = "../tema-runner" }
 thiserror = "1.0"

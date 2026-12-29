@@ -1967,7 +1967,9 @@ dependencies = [
 name = "tema-dbus"
 version = "0.1.0"
 dependencies = [
+ "log",
  "rustix",
+ "tema-runner",
  "thiserror",
 ]
 
