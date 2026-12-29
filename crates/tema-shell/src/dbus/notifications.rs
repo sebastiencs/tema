@@ -1,18 +1,25 @@
-use std::{
-    collections::HashMap,
-    os::fd::OwnedFd,
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use std::{collections::HashMap, time::Instant};
 
-use zbus::{
-    fdo::{RequestNameFlags, RequestNameReply},
-    object_server::{InterfaceRef, SignalEmitter},
-    Connection, OwnedVariant,
+use {
+    tema_dbus::{
+        bus,
+        connection::{DbusAction, DbusConnectionId},
+        server::{
+            CallContext, CallOutcome, InterfaceHandler, ObjectServer, SignalEmitter,
+            ERR_INVALID_ARGS,
+        },
+        wire::Value,
+    },
+    tema_runner::{Dispatcher, Redispatcher},
 };
 
 use {
-    super::{update_snapshot, DbusSnapshot},
+    super::{
+        session_worker::{
+            SessionState, SessionWorkerAction, SessionWorkerModel, DBUS_CALL_TIMEOUT,
+        },
+        update_snapshot,
+    },
     crate::notifications::{
         extract_hints, parse_action_pairs, NotificationCommand, CLOSE_REASON_CLOSED,
         CLOSE_REASON_DISMISSED,
@@ -22,165 +29,263 @@ use {
 const NOTIFICATIONS_IFACE: &str = "org.freedesktop.Notifications";
 const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
 
-struct NotificationsServer {
-    snapshot: Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<Arc<OwnedFd>>,
+const NOTIFICATIONS_INTROSPECTION_XML: &str = "\
+    <method name=\"GetCapabilities\">\n\
+      <arg type=\"as\" name=\"capabilities\" direction=\"out\"/>\n\
+    </method>\n\
+    <method name=\"GetServerInformation\">\n\
+      <arg type=\"s\" name=\"name\" direction=\"out\"/>\n\
+      <arg type=\"s\" name=\"vendor\" direction=\"out\"/>\n\
+      <arg type=\"s\" name=\"version\" direction=\"out\"/>\n\
+      <arg type=\"s\" name=\"spec_version\" direction=\"out\"/>\n\
+    </method>\n\
+    <method name=\"Notify\">\n\
+      <arg type=\"s\" name=\"app_name\" direction=\"in\"/>\n\
+      <arg type=\"u\" name=\"replaces_id\" direction=\"in\"/>\n\
+      <arg type=\"s\" name=\"app_icon\" direction=\"in\"/>\n\
+      <arg type=\"s\" name=\"summary\" direction=\"in\"/>\n\
+      <arg type=\"s\" name=\"body\" direction=\"in\"/>\n\
+      <arg type=\"as\" name=\"actions\" direction=\"in\"/>\n\
+      <arg type=\"a{sv}\" name=\"hints\" direction=\"in\"/>\n\
+      <arg type=\"i\" name=\"expire_timeout\" direction=\"in\"/>\n\
+      <arg type=\"u\" name=\"id\" direction=\"out\"/>\n\
+    </method>\n\
+    <method name=\"CloseNotification\">\n\
+      <arg type=\"u\" name=\"id\" direction=\"in\"/>\n\
+    </method>\n\
+    <signal name=\"NotificationClosed\">\n\
+      <arg type=\"u\" name=\"id\"/>\n\
+      <arg type=\"u\" name=\"reason\"/>\n\
+    </signal>\n\
+    <signal name=\"ActionInvoked\">\n\
+      <arg type=\"u\" name=\"id\"/>\n\
+      <arg type=\"s\" name=\"action_key\"/>\n\
+    </signal>";
+
+pub(super) struct NotificationsHandler;
+
+fn invalid_args(message: impl Into<String>) -> CallOutcome {
+    CallOutcome::Error { name: ERR_INVALID_ARGS.to_owned(), message: message.into() }
 }
 
-#[zbus::interface(name = "org.freedesktop.Notifications")]
-impl NotificationsServer {
-    fn get_capabilities(&self) -> Vec<String> {
-        vec![
-            "body".to_string(),
-            "actions".to_string(),
-            "icon-static".to_string(),
-            "persistence".to_string(),
-        ]
+fn decode_actions(val: Value) -> Option<Vec<String>> {
+    let Value::Array { elem_sig, items } = val else {
+        return None;
+    };
+    if elem_sig != "s" {
+        return None;
+    }
+    items
+        .into_iter()
+        .map(|item| match item {
+            Value::String(s) => Some(s),
+            _ => None,
+        })
+        .collect()
+}
+
+fn decode_hints(val: Value) -> Option<HashMap<String, Value>> {
+    let Value::Array { elem_sig, items } = val else {
+        return None;
+    };
+    if elem_sig != "{sv}" {
+        return None;
+    }
+    let mut hints = HashMap::with_capacity(items.len());
+    for item in items {
+        let Value::DictEntry(key, val) = item else {
+            return None;
+        };
+        let Value::String(k) = *key else {
+            return None;
+        };
+        let v = match *val {
+            Value::Variant(inner) => *inner,
+            other => other,
+        };
+        hints.insert(k, v);
+    }
+    Some(hints)
+}
+
+impl InterfaceHandler<SessionState> for NotificationsHandler {
+    fn introspection_xml(&self) -> Option<&str> {
+        Some(NOTIFICATIONS_INTROSPECTION_XML)
     }
 
-    fn get_server_information(&self) -> (String, String, String, String) {
-        ("tema-shell".to_string(), "tema".to_string(), "0.1.0".to_string(), "1.2".to_string())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn notify(
-        &self,
-        app_name: String,
-        replaces_id: u32,
-        app_icon: String,
-        summary: String,
-        body: String,
-        actions: Vec<String>,
-        hints: HashMap<String, OwnedVariant>,
-        expire_timeout: i32,
-    ) -> u32 {
-        let (urgency, resident, suppress_sound, icon_rgba) = extract_hints(&hints, &app_icon);
-        let parsed_actions = parse_action_pairs(&actions);
-        let now = Instant::now();
-        let mut assigned_id = 0;
-        update_snapshot(&self.snapshot, self.wakeup_write_fd.as_deref(), |snap| {
-            assigned_id = snap.notifications.push_or_replace_with_sound(
-                replaces_id,
-                app_name,
-                summary,
-                body,
-                urgency,
-                resident,
-                parsed_actions,
-                icon_rgba,
-                expire_timeout,
-                suppress_sound,
-                now,
-            );
-            true
-        });
-        assigned_id
-    }
-
-    async fn close_notification(
-        &self,
-        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-        id: u32,
-    ) {
-        let mut removed = false;
-        update_snapshot(&self.snapshot, self.wakeup_write_fd.as_deref(), |snap| {
-            removed = snap.notifications.dismiss_external(id);
-            removed
-        });
-        if removed {
-            if let Err(err) = Self::notification_closed(&emitter, id, CLOSE_REASON_CLOSED).await {
-                log::debug!("failed to emit NotificationClosed({id}): {err}");
+    fn call(
+        &mut self,
+        state: &mut SessionState,
+        ctx: &mut CallContext<'_, SessionState>,
+        member: &str,
+        args: Vec<Value>,
+        _fds: Vec<std::os::fd::OwnedFd>,
+    ) -> CallOutcome {
+        match member {
+            "GetCapabilities" => {
+                if !args.is_empty() {
+                    return invalid_args("GetCapabilities expects no arguments");
+                }
+                CallOutcome::Reply(vec![Value::string_array(vec![
+                    "body".into(),
+                    "actions".into(),
+                    "icon-static".into(),
+                    "persistence".into(),
+                ])])
             }
+            "GetServerInformation" => {
+                if !args.is_empty() {
+                    return invalid_args("GetServerInformation expects no arguments");
+                }
+                CallOutcome::Reply(vec![
+                    Value::String("tema-shell".into()),
+                    Value::String("tema".into()),
+                    Value::String("0.1.0".into()),
+                    Value::String("1.2".into()),
+                ])
+            }
+            "Notify" => {
+                let Ok(
+                    [app_name, replaces_id, app_icon, summary, body, actions, hints, expire_timeout],
+                ): Result<[Value; 8], _> = args.try_into()
+                else {
+                    return invalid_args("Notify expects (s, u, s, s, s, as, a{sv}, i)");
+                };
+                let (
+                    Value::String(app_name),
+                    Value::Uint32(replaces_id),
+                    Value::String(app_icon),
+                    Value::String(summary),
+                    Value::String(body),
+                    Some(actions),
+                    Some(hints),
+                    Value::Int32(expire_timeout),
+                ) = (
+                    app_name,
+                    replaces_id,
+                    app_icon,
+                    summary,
+                    body,
+                    decode_actions(actions),
+                    decode_hints(hints),
+                    expire_timeout,
+                )
+                else {
+                    return invalid_args("Notify expects (s, u, s, s, s, as, a{sv}, i)");
+                };
+
+                let (urgency, resident, suppress_sound, icon_rgba) =
+                    extract_hints(&hints, &app_icon);
+                let parsed_actions = parse_action_pairs(&actions);
+                let now = Instant::now();
+                let mut assigned_id = 0;
+                update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                    assigned_id = snap.notifications.push_or_replace_with_sound(
+                        replaces_id,
+                        app_name,
+                        summary,
+                        body,
+                        urgency,
+                        resident,
+                        parsed_actions,
+                        icon_rgba,
+                        expire_timeout,
+                        suppress_sound,
+                        now,
+                    );
+                    true
+                });
+                CallOutcome::Reply(vec![Value::Uint32(assigned_id)])
+            }
+            "CloseNotification" => {
+                let Ok([Value::Uint32(id)]) = <[Value; 1]>::try_from(args) else {
+                    return invalid_args("CloseNotification expects (uint32 id)");
+                };
+                let mut removed = false;
+                update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                    removed = snap.notifications.dismiss_external(id);
+                    removed
+                });
+                if removed {
+                    ctx.signal_emitter().emit(
+                        ctx.dispatcher(),
+                        NOTIFICATIONS_PATH,
+                        NOTIFICATIONS_IFACE,
+                        "NotificationClosed",
+                        vec![Value::Uint32(id), Value::Uint32(CLOSE_REASON_CLOSED)],
+                    );
+                }
+                CallOutcome::Reply(Vec::new())
+            }
+            _ => CallOutcome::UnknownMethod,
         }
     }
-
-    #[zbus(signal)]
-    async fn notification_closed(
-        emitter: &SignalEmitter<'_>,
-        id: u32,
-        reason: u32,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    async fn action_invoked(
-        emitter: &SignalEmitter<'_>,
-        id: u32,
-        action_key: &str,
-    ) -> zbus::Result<()>;
 }
 
-pub(super) async fn setup_notifications(
-    conn: &Connection,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<Arc<OwnedFd>>,
+pub(super) fn setup_notifications(
+    server: &mut ObjectServer<SessionState>,
+    conn_id: DbusConnectionId<SessionState>,
+    dispatcher: &mut Dispatcher<SessionState>,
 ) {
-    let server = NotificationsServer { snapshot: Arc::clone(snapshot), wakeup_write_fd };
-    if let Err(err) = conn.object_server().at(NOTIFICATIONS_PATH, server).await {
-        log::warn!("failed to export {NOTIFICATIONS_PATH}: {err}");
-        return;
-    }
-    match conn
-        .request_name_with_flags(
+    server.at(NOTIFICATIONS_PATH, NOTIFICATIONS_IFACE, NotificationsHandler);
+    dispatcher.dispatch_to(
+        conn_id,
+        DbusAction::Call {
+            msg: bus::request_name(
+                NOTIFICATIONS_IFACE,
+                bus::NAME_FLAG_ALLOW_REPLACEMENT | bus::NAME_FLAG_DO_NOT_QUEUE,
+            ),
+            fds: Vec::new(),
+            timeout: DBUS_CALL_TIMEOUT,
+            dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
+                SessionWorkerAction::RequestNameReply { name: NOTIFICATIONS_IFACE, result }
+            }),
+        },
+    );
+}
+
+fn emit_notification_closed(
+    emitter: Option<SignalEmitter<SessionState>>,
+    dispatcher: &mut Dispatcher<SessionState>,
+    id: u32,
+    reason: u32,
+) {
+    if let Some(emitter) = emitter {
+        emitter.emit(
+            dispatcher,
+            NOTIFICATIONS_PATH,
             NOTIFICATIONS_IFACE,
-            RequestNameFlags::ALLOW_REPLACEMENT | RequestNameFlags::DO_NOT_QUEUE,
-        )
-        .await
-    {
-        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {}
-        Ok(reply) => {
-            log::warn!("did not acquire {NOTIFICATIONS_IFACE}: {reply:?}");
-        }
-        Err(err) => {
-            log::warn!("failed to acquire {NOTIFICATIONS_IFACE}: {err}");
-        }
+            "NotificationClosed",
+            vec![Value::Uint32(id), Value::Uint32(reason)],
+        );
     }
 }
 
-async fn notifications_iface_ref(
-    session_conn: Option<&Connection>,
-) -> Option<InterfaceRef<NotificationsServer>> {
-    let conn = session_conn?;
-    match conn
-        .object_server()
-        .interface::<_, NotificationsServer>(NOTIFICATIONS_PATH)
-        .await
-    {
-        Ok(iface_ref) => Some(iface_ref),
-        Err(err) => {
-            log::debug!("notifications interface lookup failed: {err}");
-            None
-        }
+fn emit_action_invoked(
+    emitter: Option<SignalEmitter<SessionState>>,
+    dispatcher: &mut Dispatcher<SessionState>,
+    id: u32,
+    action_key: &str,
+) {
+    if let Some(emitter) = emitter {
+        emitter.emit(
+            dispatcher,
+            NOTIFICATIONS_PATH,
+            NOTIFICATIONS_IFACE,
+            "ActionInvoked",
+            vec![Value::Uint32(id), Value::String(action_key.to_owned())],
+        );
     }
 }
 
-async fn emit_notification_closed(session_conn: Option<&Connection>, id: u32, reason: u32) {
-    let Some(iface_ref) = notifications_iface_ref(session_conn).await else {
-        return;
-    };
-    if let Err(err) =
-        NotificationsServer::notification_closed(iface_ref.signal_emitter(), id, reason).await
-    {
-        log::debug!("failed to emit NotificationClosed({id}, {reason}): {err}");
-    }
-}
-
-async fn emit_action_invoked(session_conn: Option<&Connection>, id: u32, action_key: &str) {
-    let Some(iface_ref) = notifications_iface_ref(session_conn).await else {
-        return;
-    };
-    if let Err(err) =
-        NotificationsServer::action_invoked(iface_ref.signal_emitter(), id, action_key).await
-    {
-        log::debug!("failed to emit ActionInvoked({id}, {action_key}): {err}");
-    }
-}
-
-pub(super) async fn handle_notification_command(
-    session_conn: Option<&Connection>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
+pub(super) fn handle_notification_command(
+    state: &SessionState,
+    emitter: Option<SignalEmitter<SessionState>>,
+    dispatcher: &mut Dispatcher<SessionState>,
     cmd: NotificationCommand,
 ) {
+    let snapshot = &state.snapshot;
+    let wakeup_write_fd = state.wakeup_write_fd.as_deref();
     match cmd {
         NotificationCommand::Dismiss { id, reason } => {
             let mut removed = false;
@@ -191,11 +296,11 @@ pub(super) async fn handle_notification_command(
                 removed
             });
             if removed && !was_internal {
-                emit_notification_closed(session_conn, id, reason).await;
+                emit_notification_closed(emitter, dispatcher, id, reason);
             }
         }
         NotificationCommand::EmitClosed { id, reason } => {
-            emit_notification_closed(session_conn, id, reason).await;
+            emit_notification_closed(emitter, dispatcher, id, reason);
         }
         NotificationCommand::InvokeAction { id, action_key } => {
             let mut matched = false;
@@ -214,10 +319,10 @@ pub(super) async fn handle_notification_command(
                 }
             });
             if matched && !was_internal {
-                emit_action_invoked(session_conn, id, &action_key).await;
+                emit_action_invoked(emitter, dispatcher, id, &action_key);
             }
             if should_dismiss && !was_internal {
-                emit_notification_closed(session_conn, id, CLOSE_REASON_DISMISSED).await;
+                emit_notification_closed(emitter, dispatcher, id, CLOSE_REASON_DISMISSED);
             }
         }
         NotificationCommand::SetDnd(dnd) => {
@@ -228,7 +333,7 @@ pub(super) async fn handle_notification_command(
                 changed
             });
             for id in pruned_ids {
-                emit_notification_closed(session_conn, id, CLOSE_REASON_CLOSED).await;
+                emit_notification_closed(emitter, dispatcher, id, CLOSE_REASON_CLOSED);
             }
         }
         NotificationCommand::ToggleDnd => {
@@ -240,7 +345,7 @@ pub(super) async fn handle_notification_command(
                 changed
             });
             for id in pruned_ids {
-                emit_notification_closed(session_conn, id, CLOSE_REASON_CLOSED).await;
+                emit_notification_closed(emitter, dispatcher, id, CLOSE_REASON_CLOSED);
             }
         }
         NotificationCommand::ClearHistory => {
@@ -261,7 +366,7 @@ pub(super) async fn handle_notification_command(
                 changed
             });
             for id in pruned_ids {
-                emit_notification_closed(session_conn, id, CLOSE_REASON_CLOSED).await;
+                emit_notification_closed(emitter, dispatcher, id, CLOSE_REASON_CLOSED);
             }
         }
         NotificationCommand::SetFullscreen(fullscreen) => {
@@ -272,7 +377,7 @@ pub(super) async fn handle_notification_command(
                 changed
             });
             for id in pruned_ids {
-                emit_notification_closed(session_conn, id, CLOSE_REASON_CLOSED).await;
+                emit_notification_closed(emitter, dispatcher, id, CLOSE_REASON_CLOSED);
             }
         }
         NotificationCommand::SendTest => {
@@ -281,5 +386,365 @@ pub(super) async fn handle_notification_command(
                 true
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::Read,
+        sync::{Arc, Mutex},
+    };
+
+    use tema_dbus::{
+        server::ERR_UNKNOWN_METHOD,
+        wire::{Message, MessageType},
+        ReceivedMessage,
+    };
+
+    use {
+        super::*,
+        crate::{
+            dbus::{create_wakeup_pipe, DbusSnapshot},
+            notifications::{InternalNotificationSpec, NotificationAction, Urgency},
+        },
+    };
+
+    fn received_call(serial: u32, member: &str, body: Vec<Value>) -> ReceivedMessage {
+        let mut msg = Message::method_call(
+            NOTIFICATIONS_IFACE,
+            NOTIFICATIONS_PATH,
+            NOTIFICATIONS_IFACE,
+            member,
+        );
+        msg.serial = serial;
+        msg.sender = Some(":1.42".to_owned());
+        msg.body = body;
+        ReceivedMessage { msg, fds: Vec::new() }
+    }
+
+    fn take_sends(
+        dispatcher: &mut Dispatcher<SessionState>,
+        conn_id: DbusConnectionId<SessionState>,
+    ) -> Vec<Message> {
+        dispatcher
+            .test_take_actions_for::<DbusAction, _>(conn_id)
+            .into_iter()
+            .map(|action| match action {
+                DbusAction::Send { msg, .. } => msg,
+                other => panic!("unexpected DbusAction: {:?}", std::mem::discriminant(&other)),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn notify_close_capabilities_and_server_info_round_trip() {
+        let conn_id = DbusConnectionId::<SessionState>::new(1);
+        let mut server = ObjectServer::new(conn_id);
+        server.at(NOTIFICATIONS_PATH, NOTIFICATIONS_IFACE, NotificationsHandler);
+
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let mut state = SessionState {
+            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
+            wakeup_write_fd: Some(Arc::new(write_fd)),
+        };
+        let mut dispatcher = Dispatcher::<SessionState>::default();
+
+        // GetCapabilities
+        server.dispatch_method_call(
+            &mut state,
+            received_call(1, "GetCapabilities", Vec::new()),
+            &mut dispatcher,
+        );
+        let sent = take_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].kind, MessageType::MethodReturn);
+        assert_eq!(sent[0].reply_serial, Some(1));
+        assert_eq!(
+            sent[0].body,
+            vec![Value::string_array(vec![
+                "body".into(),
+                "actions".into(),
+                "icon-static".into(),
+                "persistence".into(),
+            ])]
+        );
+
+        // GetServerInformation returns 4 separate strings matching (ssss).
+        server.dispatch_method_call(
+            &mut state,
+            received_call(2, "GetServerInformation", Vec::new()),
+            &mut dispatcher,
+        );
+        let sent = take_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].kind, MessageType::MethodReturn);
+        assert_eq!(sent[0].reply_serial, Some(2));
+        assert_eq!(
+            sent[0].body,
+            vec![
+                Value::String("tema-shell".into()),
+                Value::String("tema".into()),
+                Value::String("0.1.0".into()),
+                Value::String("1.2".into()),
+            ]
+        );
+
+        // Notify inserts into snapshot, wakes pipe, and returns assigned ID.
+        let hints = Value::dict_sv(vec![
+            ("urgency".to_owned(), Value::Byte(2)),
+            ("resident".to_owned(), Value::Boolean(true)),
+            ("suppress-sound".to_owned(), Value::Boolean(true)),
+        ]);
+        let actions = Value::string_array(vec![
+            "reply".into(),
+            "Reply".into(),
+            "default".into(),
+            "Default".into(),
+        ]);
+        server.dispatch_method_call(
+            &mut state,
+            received_call(
+                3,
+                "Notify",
+                vec![
+                    Value::String("chat-app".into()),
+                    Value::Uint32(0),
+                    Value::String(String::new()),
+                    Value::String("Hello".into()),
+                    Value::String("World".into()),
+                    actions,
+                    hints,
+                    Value::Int32(5000),
+                ],
+            ),
+            &mut dispatcher,
+        );
+        let sent = take_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].kind, MessageType::MethodReturn);
+        assert_eq!(sent[0].reply_serial, Some(3));
+        let [Value::Uint32(assigned_id)] = sent[0].body.as_slice() else {
+            panic!("expected uint32 id, got {:?}", sent[0].body);
+        };
+        let assigned_id = *assigned_id;
+        assert!(assigned_id > 0);
+
+        {
+            let snap = state.snapshot.lock().unwrap();
+            assert_eq!(snap.notifications.active.len(), 1);
+            let notif = &snap.notifications.active[0];
+            assert_eq!(notif.id, assigned_id);
+            assert_eq!(notif.app_name, "chat-app");
+            assert_eq!(notif.summary, "Hello");
+            assert_eq!(notif.body, "World");
+            assert_eq!(notif.urgency, Urgency::Critical);
+            assert!(notif.resident);
+            assert_eq!(snap.notifications.sound_seq, 0);
+            assert_eq!(
+                notif.actions,
+                vec![NotificationAction { key: "reply".into(), label: "Reply".into() }]
+            );
+        }
+        let mut buf = [0u8; 8];
+        let mut read_file = std::fs::File::from(read_fd);
+        assert!(read_file.read(&mut buf).unwrap() > 0);
+
+        // CloseNotification removes the notification and emits NotificationClosed.
+        server.dispatch_method_call(
+            &mut state,
+            received_call(4, "CloseNotification", vec![Value::Uint32(assigned_id)]),
+            &mut dispatcher,
+        );
+        let sent = take_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].kind, MessageType::Signal);
+        assert_eq!(sent[0].path.as_deref(), Some(NOTIFICATIONS_PATH));
+        assert_eq!(sent[0].interface.as_deref(), Some(NOTIFICATIONS_IFACE));
+        assert_eq!(sent[0].member.as_deref(), Some("NotificationClosed"));
+        assert_eq!(
+            sent[0].body,
+            vec![Value::Uint32(assigned_id), Value::Uint32(CLOSE_REASON_CLOSED)]
+        );
+        assert_eq!(sent[1].kind, MessageType::MethodReturn);
+        assert_eq!(sent[1].reply_serial, Some(4));
+        assert!(sent[1].body.is_empty());
+        assert!(state
+            .snapshot
+            .lock()
+            .unwrap()
+            .notifications
+            .active
+            .is_empty());
+
+        // Closing an already-closed ID returns MethodReturn without emitting a signal.
+        server.dispatch_method_call(
+            &mut state,
+            received_call(5, "CloseNotification", vec![Value::Uint32(assigned_id)]),
+            &mut dispatcher,
+        );
+        let sent = take_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].kind, MessageType::MethodReturn);
+        assert_eq!(sent[0].reply_serial, Some(5));
+
+        // Invalid args & unknown methods return D-Bus errors.
+        server.dispatch_method_call(
+            &mut state,
+            received_call(6, "Notify", vec![Value::Uint32(1)]),
+            &mut dispatcher,
+        );
+        server.dispatch_method_call(
+            &mut state,
+            received_call(7, "DoesNotExist", Vec::new()),
+            &mut dispatcher,
+        );
+        let sent = take_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].kind, MessageType::Error);
+        assert_eq!(sent[0].error_name.as_deref(), Some(ERR_INVALID_ARGS));
+        assert_eq!(sent[1].kind, MessageType::Error);
+        assert_eq!(sent[1].error_name.as_deref(), Some(ERR_UNKNOWN_METHOD));
+    }
+
+    #[test]
+    fn handle_notification_command_invoke_action_and_dnd_emit_signals() {
+        let conn_id = DbusConnectionId::<SessionState>::new(1);
+        let emitter = Some(SignalEmitter::new(conn_id));
+        let state = SessionState {
+            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
+            wakeup_write_fd: None,
+        };
+        let mut dispatcher = Dispatcher::<SessionState>::default();
+
+        let (id_transient, id_resident, id_internal) = {
+            let mut snap = state.snapshot.lock().unwrap();
+            let now = Instant::now();
+            let id_transient = snap.notifications.push_or_replace(
+                0,
+                "app1".into(),
+                "Transient".into(),
+                String::new(),
+                Urgency::Normal,
+                false,
+                vec![],
+                None,
+                -1,
+                now,
+            );
+            let id_resident = snap.notifications.push_or_replace(
+                0,
+                "app2".into(),
+                "Resident".into(),
+                String::new(),
+                Urgency::Normal,
+                true,
+                vec![],
+                None,
+                -1,
+                now,
+            );
+            let id_internal = snap
+                .notifications
+                .push_internal(
+                    InternalNotificationSpec {
+                        replaces_id: 0,
+                        app_name: "tema-shell".into(),
+                        summary: "Internal".into(),
+                        body: String::new(),
+                        urgency: Urgency::Normal,
+                        resident: false,
+                        actions: vec![],
+                        expire_timeout_ms: -1,
+                        suppress_when_locked: false,
+                    },
+                    false,
+                    now,
+                )
+                .unwrap();
+            (id_transient, id_resident, id_internal)
+        };
+
+        // Resident notification emits ActionInvoked without dismissing or emitting Closed.
+        handle_notification_command(
+            &state,
+            emitter,
+            &mut dispatcher,
+            NotificationCommand::InvokeAction { id: id_resident, action_key: "open".into() },
+        );
+        let sent = take_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].member.as_deref(), Some("ActionInvoked"));
+        assert_eq!(sent[0].body, vec![Value::Uint32(id_resident), Value::String("open".into())]);
+        assert!(state
+            .snapshot
+            .lock()
+            .unwrap()
+            .notifications
+            .active
+            .iter()
+            .any(|n| n.id == id_resident));
+
+        // Non-resident external notification emits ActionInvoked + NotificationClosed(DISMISSED).
+        handle_notification_command(
+            &state,
+            emitter,
+            &mut dispatcher,
+            NotificationCommand::InvokeAction { id: id_transient, action_key: "reply".into() },
+        );
+        let sent = take_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].member.as_deref(), Some("ActionInvoked"));
+        assert_eq!(sent[0].body, vec![Value::Uint32(id_transient), Value::String("reply".into())]);
+        assert_eq!(sent[1].member.as_deref(), Some("NotificationClosed"));
+        assert_eq!(
+            sent[1].body,
+            vec![Value::Uint32(id_transient), Value::Uint32(CLOSE_REASON_DISMISSED)]
+        );
+        assert!(!state
+            .snapshot
+            .lock()
+            .unwrap()
+            .notifications
+            .active
+            .iter()
+            .any(|n| n.id == id_transient));
+
+        // Internal notification dismisses without emitting any D-Bus signal.
+        handle_notification_command(
+            &state,
+            emitter,
+            &mut dispatcher,
+            NotificationCommand::InvokeAction { id: id_internal, action_key: "act".into() },
+        );
+        assert!(take_sends(&mut dispatcher, conn_id).is_empty());
+
+        // Enabling DND prunes the remaining Normal notification and emits NotificationClosed(CLOSED).
+        handle_notification_command(
+            &state,
+            emitter,
+            &mut dispatcher,
+            NotificationCommand::SetDnd(true),
+        );
+        let sent = take_sends(&mut dispatcher, conn_id);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].member.as_deref(), Some("NotificationClosed"));
+        assert_eq!(
+            sent[0].body,
+            vec![Value::Uint32(id_resident), Value::Uint32(CLOSE_REASON_CLOSED)]
+        );
+        assert!(state.snapshot.lock().unwrap().notifications.dnd);
+        assert!(state
+            .snapshot
+            .lock()
+            .unwrap()
+            .notifications
+            .active
+            .is_empty());
+
+        // ToggleDnd turns DND back off without error even with emitter = None.
+        handle_notification_command(&state, None, &mut dispatcher, NotificationCommand::ToggleDnd);
+        assert!(!state.snapshot.lock().unwrap().notifications.dnd);
+        assert!(take_sends(&mut dispatcher, conn_id).is_empty());
     }
 }

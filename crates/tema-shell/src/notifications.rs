@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zbus::{OwnedVariant, Variant};
+use tema_dbus::wire::Value;
 
 use crate::config::{NotificationAppMode, NotificationAppRule, NotificationSoundPreset};
 
@@ -698,39 +698,50 @@ pub fn decode_image_data_hint(
     Some((width as u32, height as u32, rgba))
 }
 
-fn unwrap_variant<'a, 'b>(mut v: &'a Variant<'b>) -> &'a Variant<'b> {
-    while let Variant::Variant(inner) = v {
+fn unwrap_value(mut v: &Value) -> &Value {
+    while let Value::Variant(inner) = v {
         v = inner.as_ref();
     }
     v
 }
 
-fn decode_image_data_variant(v: &OwnedVariant) -> Option<(u32, u32, Vec<u8>)> {
-    let Variant::Structure(structure) = unwrap_variant(v) else {
+fn decode_image_data_value(v: &Value) -> Option<(u32, u32, Vec<u8>)> {
+    let Value::Struct(fields) = unwrap_value(v) else {
         return None;
     };
-    let fields = structure.fields();
     if fields.len() < 7 {
         return None;
     }
 
-    let width = i32::try_from(unwrap_variant(&fields[0])).ok()?;
-    let height = i32::try_from(unwrap_variant(&fields[1])).ok()?;
-    let rowstride = i32::try_from(unwrap_variant(&fields[2])).ok()?;
-    let has_alpha = bool::try_from(unwrap_variant(&fields[3])).ok()?;
-    let bits_per_sample = i32::try_from(unwrap_variant(&fields[4])).ok()?;
-    let channels = i32::try_from(unwrap_variant(&fields[5])).ok()?;
-
-    let data: Vec<u8> = match unwrap_variant(&fields[6]) {
-        Variant::Array(arr) => arr
-            .iter()
-            .map(|elem| u8::try_from(unwrap_variant(elem)).ok())
-            .collect::<Option<Vec<u8>>>()?,
-        other => other
-            .try_to_owned()
-            .ok()
-            .and_then(|ov| Vec::<u8>::try_from(ov).ok())?,
+    let Value::Int32(width) = *unwrap_value(&fields[0]) else {
+        return None;
     };
+    let Value::Int32(height) = *unwrap_value(&fields[1]) else {
+        return None;
+    };
+    let Value::Int32(rowstride) = *unwrap_value(&fields[2]) else {
+        return None;
+    };
+    let Value::Boolean(has_alpha) = *unwrap_value(&fields[3]) else {
+        return None;
+    };
+    let Value::Int32(bits_per_sample) = *unwrap_value(&fields[4]) else {
+        return None;
+    };
+    let Value::Int32(channels) = *unwrap_value(&fields[5]) else {
+        return None;
+    };
+
+    let Value::Array { items, .. } = unwrap_value(&fields[6]) else {
+        return None;
+    };
+    let data = items
+        .iter()
+        .map(|elem| match *unwrap_value(elem) {
+            Value::Byte(b) => Some(b),
+            _ => None,
+        })
+        .collect::<Option<Vec<u8>>>()?;
 
     decode_image_data_hint(width, height, rowstride, has_alpha, bits_per_sample, channels, &data)
 }
@@ -810,42 +821,50 @@ pub fn synthesize_notification_chime(preset: NotificationSoundPreset, volume_pct
 ///
 /// Resolves icon precedence per spec: `image-data` > `image-path` > `app_icon` > `icon_data`.
 pub fn extract_hints(
-    hints: &HashMap<String, OwnedVariant>,
+    hints: &HashMap<String, Value>,
     app_icon: &str,
 ) -> (Urgency, bool, bool, Option<(u32, u32, Vec<u8>)>) {
     let urgency = hints
         .get("urgency")
-        .and_then(|v| {
-            let inner = unwrap_variant(v);
-            u8::try_from(inner)
-                .ok()
-                .or_else(|| u32::try_from(inner).ok().and_then(|n| u8::try_from(n).ok()))
-                .or_else(|| i32::try_from(inner).ok().and_then(|n| u8::try_from(n).ok()))
+        .and_then(|v| match *unwrap_value(v) {
+            Value::Byte(b) => Some(b),
+            Value::Uint32(n) => u8::try_from(n).ok(),
+            Value::Int32(n) => u8::try_from(n).ok(),
+            _ => None,
         })
         .map(Urgency::from_u8)
         .unwrap_or_default();
 
     let resident = hints
         .get("resident")
-        .and_then(|v| bool::try_from(unwrap_variant(v)).ok())
+        .and_then(|v| match *unwrap_value(v) {
+            Value::Boolean(b) => Some(b),
+            _ => None,
+        })
         .unwrap_or(false);
 
     let suppress_sound = hints
         .get("suppress-sound")
-        .and_then(|v| bool::try_from(unwrap_variant(v)).ok())
+        .and_then(|v| match *unwrap_value(v) {
+            Value::Boolean(b) => Some(b),
+            _ => None,
+        })
         .unwrap_or(false);
 
     let icon_rgba = hints
         .get("image-data")
-        .and_then(decode_image_data_variant)
+        .and_then(decode_image_data_value)
         .or_else(|| {
             hints
                 .get("image-path")
-                .and_then(|v| <&str>::try_from(unwrap_variant(v)).ok())
+                .and_then(|v| match unwrap_value(v) {
+                    Value::String(s) => Some(s.as_str()),
+                    _ => None,
+                })
                 .and_then(load_icon_hint)
         })
         .or_else(|| load_icon_hint(app_icon))
-        .or_else(|| hints.get("icon_data").and_then(decode_image_data_variant));
+        .or_else(|| hints.get("icon_data").and_then(decode_image_data_value));
 
     (urgency, resident, suppress_sound, icon_rgba)
 }
@@ -868,10 +887,7 @@ pub fn parse_action_pairs(raw: &[String]) -> Vec<NotificationAction> {
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use {
-        image::{ImageBuffer, Rgba},
-        zbus::wire::{Array, Signature, Structure},
-    };
+    use image::{ImageBuffer, Rgba};
 
     use super::*;
 
@@ -883,22 +899,17 @@ mod tests {
         bits_per_sample: i32,
         channels: i32,
         bytes: &[u8],
-    ) -> OwnedVariant {
-        let mut arr = Array::new(&Signature::U8);
-        for &b in bytes {
-            arr.append(Variant::U8(b)).unwrap();
-        }
-        let s = Structure::builder()
-            .add_field(width)
-            .add_field(height)
-            .add_field(rowstride)
-            .add_field(has_alpha)
-            .add_field(bits_per_sample)
-            .add_field(channels)
-            .append_field(Variant::Array(arr))
-            .build()
-            .unwrap();
-        Variant::Structure(s).try_to_owned().unwrap()
+    ) -> Value {
+        let items = bytes.iter().copied().map(Value::Byte).collect();
+        Value::Struct(vec![
+            Value::Int32(width),
+            Value::Int32(height),
+            Value::Int32(rowstride),
+            Value::Boolean(has_alpha),
+            Value::Int32(bits_per_sample),
+            Value::Int32(channels),
+            Value::Array { elem_sig: "y".into(), items },
+        ])
     }
 
     #[test]
@@ -1112,14 +1123,11 @@ mod tests {
         let path_uri = format!("file://{}", path_png.display());
 
         let mut hints = HashMap::new();
-        hints.insert("urgency".to_string(), Variant::U8(2).try_to_owned().unwrap());
-        hints.insert("resident".to_string(), Variant::Bool(true).try_to_owned().unwrap());
-        hints.insert("suppress-sound".to_string(), Variant::Bool(true).try_to_owned().unwrap());
+        hints.insert("urgency".to_string(), Value::Byte(2));
+        hints.insert("resident".to_string(), Value::Boolean(true));
+        hints.insert("suppress-sound".to_string(), Value::Boolean(true));
         hints.insert("image-data".to_string(), img_data_var);
-        hints.insert(
-            "image-path".to_string(),
-            Variant::from(path_uri.as_str()).try_to_owned().unwrap(),
-        );
+        hints.insert("image-path".to_string(), Value::String(path_uri));
         hints.insert("icon_data".to_string(), icon_data_var);
 
         let (urg, res, suppress_sound, icon) = extract_hints(&hints, app_png.to_str().unwrap());

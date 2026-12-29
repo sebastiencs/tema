@@ -20,7 +20,10 @@ use {
     },
 };
 
-use {super::DbusSnapshot, crate::notifications::NotificationCommand};
+use {
+    super::{notifications, DbusSnapshot},
+    crate::notifications::NotificationCommand,
+};
 
 pub(super) const SESSION_CONN_ID: DbusConnectionId<SessionState> = DbusConnectionId::new(1);
 pub(super) const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -111,6 +114,9 @@ impl Model for SessionWorkerModel {
                 if self.stopped {
                     return Ok(());
                 }
+                if self.connected {
+                    notifications::setup_notifications(&mut self.server, self.conn_id, dispatcher);
+                }
             }
             SessionWorkerAction::Command(SessionCommand::Shutdown) => {
                 self.stopped = true;
@@ -120,7 +126,10 @@ impl Model for SessionWorkerModel {
                 dispatcher.dispatch(CommandBridgeAction::<SessionCommand>::Stop);
                 dispatcher.request_shutdown(ShutdownReason::Quit);
             }
-            SessionWorkerAction::Command(SessionCommand::Notifications(_)) => {}
+            SessionWorkerAction::Command(SessionCommand::Notifications(cmd)) => {
+                let emitter = self.connected.then(|| self.server.signal_emitter());
+                notifications::handle_notification_command(state, emitter, dispatcher, cmd);
+            }
             SessionWorkerAction::InboundMethodCall(received) => {
                 if !self.stopped && self.connected {
                     self.server
@@ -271,7 +280,6 @@ mod tests {
 
     use tema_dbus::{
         handshake::HandshakeResult,
-        server::ERR_UNKNOWN_OBJECT,
         wire::{Message, MessageType},
     };
 
@@ -326,16 +334,22 @@ mod tests {
         });
         let cmd_tx = rx.recv().unwrap();
 
+        let req = read_frame(&mut peer_stream);
+        assert_eq!(req.kind, MessageType::MethodCall);
+        assert_eq!(req.member.as_deref(), Some("RequestName"));
+        let req_reply = Message::method_return(req.serial, req.sender)
+            .arg(bus::REQUEST_NAME_REPLY_PRIMARY_OWNER);
+        peer_stream.write_all(&req_reply.encode().unwrap()).unwrap();
+
         let ping = Message::method_call(":1.50", "/", "org.freedesktop.DBus.Peer", "Ping")
             .with_serial(10)
             .with_sender(":1.99");
         peer_stream.write_all(&ping.encode().unwrap()).unwrap();
 
         let reply = read_frame(&mut peer_stream);
-        assert_eq!(reply.kind, MessageType::Error);
+        assert_eq!(reply.kind, MessageType::MethodReturn);
         assert_eq!(reply.reply_serial, Some(10));
         assert_eq!(reply.destination.as_deref(), Some(":1.99"));
-        assert_eq!(reply.error_name.as_deref(), Some(ERR_UNKNOWN_OBJECT));
 
         let shutdown_start = Instant::now();
         cmd_tx.send(SessionCommand::Shutdown).unwrap();

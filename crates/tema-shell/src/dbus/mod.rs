@@ -47,7 +47,6 @@ mod notifications;
 pub mod permissions;
 mod polkit;
 mod printers;
-#[allow(dead_code)]
 mod session_worker;
 pub mod sharing;
 mod storage;
@@ -129,7 +128,6 @@ pub struct DbusSnapshot {
 enum RuntimeCommand {
     Media(MediaCommand),
     Tray(TrayCommand),
-    Notifications(NotificationCommand),
     Polkit(PolkitCommand),
     System(SystemCommand),
     Network(NetworkCommand),
@@ -242,6 +240,7 @@ pub struct DbusRuntime {
     wakeup_closed: AtomicBool,
     cmd_tx: async_channel::Sender<RuntimeCommand>,
     pending_pairing_replies: bluetooth::PendingPairingReplies,
+    session_worker: Option<session_worker::SessionWorkerHandle>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -280,6 +279,12 @@ impl DbusRuntime {
         let pending_pairing_replies = bluetooth::PendingPairingReplies::new();
         let replies_bg = pending_pairing_replies.clone();
 
+        let session_worker = if mode == DbusMode::Daemon {
+            session_worker::start_session_worker(Arc::clone(&snapshot), wakeup_write_fd.clone())
+        } else {
+            None
+        };
+
         let thread_name = match mode {
             DbusMode::Daemon => "tema-dbus",
             DbusMode::SettingsClient => "tema-settings-dbus",
@@ -297,7 +302,7 @@ impl DbusRuntime {
             }
         };
 
-        let wakeup_closed = AtomicBool::new(thread.is_none());
+        let wakeup_closed = AtomicBool::new(thread.is_none() && session_worker.is_none());
 
         Self {
             snapshot,
@@ -306,6 +311,7 @@ impl DbusRuntime {
             wakeup_closed,
             cmd_tx,
             pending_pairing_replies,
+            session_worker,
             thread,
         }
     }
@@ -390,14 +396,18 @@ impl DbusRuntime {
             if removed {
                 self.wakeup_handle().wake();
                 if !was_internal {
-                    let _ = self.cmd_tx.try_send(RuntimeCommand::Notifications(
-                        NotificationCommand::EmitClosed { id, reason },
-                    ));
+                    if let Some(worker) = self.session_worker.as_ref() {
+                        worker.send(session_worker::SessionCommand::Notifications(
+                            NotificationCommand::EmitClosed { id, reason },
+                        ));
+                    }
                 }
             }
             return;
         }
-        let _ = self.cmd_tx.try_send(RuntimeCommand::Notifications(cmd));
+        if let Some(worker) = self.session_worker.as_ref() {
+            worker.send(session_worker::SessionCommand::Notifications(cmd));
+        }
     }
 
     /// Synchronously post or replace an internal shell notification toast, waking the UI loop.
@@ -522,6 +532,9 @@ impl Drop for DbusRuntime {
     fn drop(&mut self) {
         self.pending_pairing_replies
             .cancel_all(&self.snapshot, None);
+        if let Some(mut worker) = self.session_worker.take() {
+            worker.shutdown_and_join();
+        }
         let _ = self.cmd_tx.try_send(RuntimeCommand::Shutdown);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -743,12 +756,6 @@ async fn run_dbus_loop(
     } else {
         None
     };
-
-    if daemon {
-        if let Some(conn) = session_conn.as_ref() {
-            notifications::setup_notifications(conn, &snapshot, wakeup_write_fd.clone()).await;
-        }
-    }
 
     let polkit_pending: polkit::PendingPolkitMap = Arc::new(Mutex::new(HashMap::new()));
     let polkit_helpers: polkit::ActivePolkitHelpers = Arc::new(Mutex::new(HashMap::new()));
@@ -1035,19 +1042,6 @@ async fn run_dbus_loop(
                             &snapshot,
                             wakeup_write_fd.as_deref(),
                             tray_cmd,
-                        )
-                        .await;
-                    }
-                }
-                RuntimeCommand::Notifications(notif_cmd) => {
-                    if !daemon {
-                        log::debug!("ignoring notification command in settings-client mode");
-                    } else {
-                        notifications::handle_notification_command(
-                            session_conn.as_ref(),
-                            &snapshot,
-                            wakeup_write_fd.as_deref(),
-                            notif_cmd,
                         )
                         .await;
                     }
@@ -1498,19 +1492,6 @@ async fn run_dbus_loop(
                         )
                         .await;
                     }
-                }
-            }
-            LoopEvent::Cmd(Ok(RuntimeCommand::Notifications(notif_cmd))) => {
-                if !daemon {
-                    log::debug!("ignoring notification command in settings-client mode");
-                } else {
-                    notifications::handle_notification_command(
-                        session_conn.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                        notif_cmd,
-                    )
-                    .await;
                 }
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::Polkit(mut polkit_cmd))) => {
@@ -2940,6 +2921,7 @@ mod tests {
             wakeup_closed: AtomicBool::new(false),
             cmd_tx: async_channel::unbounded().0,
             pending_pairing_replies: bluetooth::PendingPairingReplies::new(),
+            session_worker: None,
             thread: None,
         };
         assert!(!runtime_stub.drain_wakeup());
@@ -2959,6 +2941,7 @@ mod tests {
             wakeup_closed: AtomicBool::new(false),
             cmd_tx: async_channel::unbounded().0,
             pending_pairing_replies: bluetooth::PendingPairingReplies::new(),
+            session_worker: None,
             thread: None,
         };
         assert!(runtime_stub.wakeup_fd().is_some());
@@ -2980,6 +2963,7 @@ mod tests {
             wakeup_closed: AtomicBool::new(false),
             cmd_tx: async_channel::unbounded().0,
             pending_pairing_replies: bluetooth::PendingPairingReplies::new(),
+            session_worker: None,
             thread: None,
         };
         assert!(runtime_stub.wakeup_fd().is_some());
@@ -3142,6 +3126,7 @@ mod tests {
             wakeup_closed: AtomicBool::new(false),
             cmd_tx,
             pending_pairing_replies: replies.clone(),
+            session_worker: None,
             thread: None,
         };
 
@@ -3206,6 +3191,7 @@ mod tests {
             wakeup_closed: AtomicBool::new(false),
             cmd_tx: async_channel::unbounded().0,
             pending_pairing_replies: bluetooth::PendingPairingReplies::new(),
+            session_worker: None,
             thread: None,
         };
 
@@ -3283,19 +3269,34 @@ mod tests {
 
     #[test]
     fn send_notification_dismiss_updates_snapshot_synchronously_and_queues_emit_closed() {
+        use {
+            tema_dbus::bridge::{command_bridge, CommandBridgeAction},
+            tema_runner::{io_uring::ring::PollCompleted, Dispatcher, Model, Redispatcher},
+        };
+
         use crate::notifications::{Urgency, CLOSE_REASON_DISMISSED, CLOSE_REASON_EXPIRED};
 
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let write_arc = Arc::new(write_fd);
         let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (session_tx, mut bridge) =
+            command_bridge::<session_worker::SessionState, session_worker::SessionCommand>(
+                Redispatcher::to::<session_worker::SessionWorkerModel>(
+                    session_worker::SessionWorkerAction::Command,
+                ),
+            )
+            .unwrap();
+        let mut state =
+            session_worker::SessionState { snapshot: Arc::clone(&snapshot), wakeup_write_fd: None };
+        let mut dispatcher = Dispatcher::default();
         let runtime_stub = DbusRuntime {
             snapshot: Arc::clone(&snapshot),
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: Some(Arc::downgrade(&write_arc)),
             wakeup_closed: AtomicBool::new(false),
-            cmd_tx,
+            cmd_tx: async_channel::unbounded().0,
             pending_pairing_replies: bluetooth::PendingPairingReplies::new(),
+            session_worker: Some(session_worker::SessionWorkerHandle::new_for_test(session_tx)),
             thread: None,
         };
 
@@ -3318,12 +3319,19 @@ mod tests {
         });
         assert!(runtime_stub.snapshot().notifications.active.is_empty());
         assert!(runtime_stub.drain_wakeup());
+        bridge
+            .process(&mut state, CommandBridgeAction::Start, &mut dispatcher)
+            .unwrap();
+        let queued = dispatcher.test_take_queued_actions::<session_worker::SessionWorkerAction>();
+        assert_eq!(queued.len(), 1);
         assert!(matches!(
-            cmd_rx.try_recv(),
-            Ok(RuntimeCommand::Notifications(NotificationCommand::EmitClosed {
-                id,
-                reason: CLOSE_REASON_EXPIRED,
-            })) if id == ext_id
+            &queued[0],
+            session_worker::SessionWorkerAction::Command(
+                session_worker::SessionCommand::Notifications(NotificationCommand::EmitClosed {
+                    id,
+                    reason: CLOSE_REASON_EXPIRED,
+                })
+            ) if *id == ext_id
         ));
 
         // Second Dismiss for the same ID is a no-op (no wakeup, no duplicate EmitClosed).
@@ -3332,7 +3340,12 @@ mod tests {
             reason: CLOSE_REASON_DISMISSED,
         });
         assert!(!runtime_stub.drain_wakeup());
-        assert!(cmd_rx.try_recv().is_err());
+        bridge
+            .process(&mut state, CommandBridgeAction::Wake(Ok(PollCompleted {})), &mut dispatcher)
+            .unwrap();
+        assert!(dispatcher
+            .test_take_queued_actions::<session_worker::SessionWorkerAction>()
+            .is_empty());
 
         // Internal notification: Dismiss removes it synchronously and wakes UI without EmitClosed.
         let int_id = runtime_stub
@@ -3359,7 +3372,12 @@ mod tests {
         });
         assert!(runtime_stub.snapshot().notifications.active.is_empty());
         assert!(runtime_stub.drain_wakeup());
-        assert!(cmd_rx.try_recv().is_err());
+        bridge
+            .process(&mut state, CommandBridgeAction::Wake(Ok(PollCompleted {})), &mut dispatcher)
+            .unwrap();
+        assert!(dispatcher
+            .test_take_queued_actions::<session_worker::SessionWorkerAction>()
+            .is_empty());
     }
 
     #[test]
