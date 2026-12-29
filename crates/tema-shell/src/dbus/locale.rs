@@ -7,18 +7,22 @@ use std::{
         Arc, Mutex,
     },
     thread,
+    time::Duration,
 };
 
-use zbus::{fdo::PropertiesProxy, names::InterfaceName};
+use tema_dbus::{
+    blocking::BlockingClient,
+    wire::{Message, Value},
+};
 
-use super::{unwrap_variant, update_snapshot, DbusSnapshot};
+use super::{update_snapshot, DbusSnapshot};
 
 pub const LOCALE1_DEST: &str = "org.freedesktop.locale1";
 pub const LOCALE1_PATH: &str = "/org/freedesktop/locale1";
 pub const LOCALE1_IFACE: &str = "org.freedesktop.locale1";
 
-const LOCALE1_IFACE_NAME: InterfaceName<'static> =
-    InterfaceName::from_static_str_unchecked(LOCALE1_IFACE);
+const LOCALE_SYSTEM_TIMEOUT: Duration = Duration::from_secs(120);
+const LOCALE_SESSION_TIMEOUT: Duration = Duration::from_secs(5);
 const FCITX5_DEST: &str = "org.fcitx.Fcitx5";
 const IBUS_DEST: &str = "org.freedesktop.IBus";
 
@@ -266,24 +270,19 @@ fn has_live_ibus_bus_socket() -> bool {
     false
 }
 
-async fn bus_name_has_owner(dbus: &zbus::fdo::DBusProxy<'_>, name: &str) -> bool {
-    let Ok(bus_name) = zbus::names::BusName::try_from(name) else {
+fn bus_name_has_owner(client: &mut BlockingClient, name: &str) -> bool {
+    let msg = tema_dbus::bus::name_has_owner(name);
+    let Ok(reply) = client.call(msg, &[], LOCALE_SESSION_TIMEOUT) else {
         return false;
     };
-    matches!(dbus.name_has_owner(bus_name).await, Ok(true))
+    matches!(tema_dbus::bus::decode_bool_reply(&reply.msg), Ok(true))
 }
 
 /// Detects active Fcitx5 or IBus input method frameworks and their configurator tools in `PATH`.
-pub async fn detect_ime(session_conn: Option<&zbus::Connection>) -> ImeStatus {
-    let dbus = match session_conn {
-        Some(conn) => zbus::fdo::DBusProxy::new(conn).await.ok(),
-        None => None,
-    };
-
-    let fcitx5_owned = match dbus.as_ref() {
-        Some(proxy) => bus_name_has_owner(proxy, FCITX5_DEST).await,
-        None => false,
-    };
+pub fn detect_ime(mut session_client: Option<&mut BlockingClient>) -> ImeStatus {
+    let fcitx5_owned = session_client
+        .as_deref_mut()
+        .is_some_and(|client| bus_name_has_owner(client, FCITX5_DEST));
     if fcitx5_owned {
         let path_env = std::env::var_os("PATH");
         let config_tool = find_in_path("fcitx5-configtool", path_env.as_deref())
@@ -291,10 +290,9 @@ pub async fn detect_ime(session_conn: Option<&zbus::Connection>) -> ImeStatus {
         return ImeStatus { active: ImeFramework::Fcitx5, config_tool };
     }
 
-    let ibus_owned = match dbus.as_ref() {
-        Some(proxy) => bus_name_has_owner(proxy, IBUS_DEST).await,
-        None => false,
-    };
+    let ibus_owned = session_client
+        .as_deref_mut()
+        .is_some_and(|client| bus_name_has_owner(client, IBUS_DEST));
     if ibus_owned || has_live_ibus_bus_socket() {
         let path_env = std::env::var_os("PATH");
         let config_tool =
@@ -305,22 +303,32 @@ pub async fn detect_ime(session_conn: Option<&zbus::Connection>) -> ImeStatus {
     ImeStatus { active: ImeFramework::None, config_tool: None }
 }
 
-async fn fetch_locale_entries(conn: &zbus::Connection) -> Result<Vec<String>, String> {
-    let proxy = PropertiesProxy::builder(conn)
-        .destination(LOCALE1_DEST)
-        .path(LOCALE1_PATH)
-        .build()
-        .await
+fn fetch_locale_entries(client: &mut BlockingClient) -> Result<Vec<String>, String> {
+    let msg = Message::property_get(LOCALE1_DEST, LOCALE1_PATH, LOCALE1_IFACE, "Locale");
+    let reply = client
+        .call(msg, &[], LOCALE_SYSTEM_TIMEOUT)
         .map_err(|err| err.to_string())?;
-    let val = proxy
-        .get(LOCALE1_IFACE_NAME, "Locale")
-        .await
-        .map_err(|err| err.to_string())?;
-    unwrap_variant(&val)
-        .try_to_owned()
-        .ok()
-        .and_then(|ov| Vec::<String>::try_from(ov).ok())
-        .ok_or_else(|| "invalid Locale property type".to_string())
+    let [first] = reply.msg.body() else {
+        return Err("invalid Locale property type".to_string());
+    };
+    let mut val = first;
+    while let Value::Variant(inner) = val {
+        val = inner.as_ref();
+    }
+    let Value::Array { elem_sig, items } = val else {
+        return Err("invalid Locale property type".to_string());
+    };
+    if elem_sig != "s" {
+        return Err("invalid Locale property type".to_string());
+    }
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::String(s) = item else {
+            return Err("invalid Locale property type".to_string());
+        };
+        entries.push(s.clone());
+    }
+    Ok(entries)
 }
 
 fn apply_locale_refresh(
@@ -402,7 +410,6 @@ fn apply_set_locale_error(
 /// Spawns a detached worker thread (`"tema-locale-op"`) to execute a locale/IME command
 /// without blocking the D-Bus runtime loop or `DbusRuntime::drop()`.
 pub(super) fn spawn_locale_command(
-    system_conn: Option<zbus::Connection>,
     snapshot: Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
     cmd: LocaleCommand,
@@ -420,12 +427,8 @@ pub(super) fn spawn_locale_command(
             if LOCALE_GEN.load(Ordering::Acquire) != expected_gen {
                 return;
             }
-            zbus::block_on(execute_locale_command(
-                system_conn,
-                &snapshot,
-                wakeup_write_fd.as_deref(),
-                cmd,
-            ));
+            let mut sys = BlockingClient::connect_system(LOCALE_SYSTEM_TIMEOUT).ok();
+            execute_locale_command(sys.as_mut(), &snapshot, wakeup_write_fd.as_deref(), cmd);
         })
     {
         log::warn!("failed to spawn tema-locale-op thread: {err}");
@@ -437,8 +440,8 @@ pub(super) fn spawn_locale_command(
     }
 }
 
-pub(super) async fn execute_locale_command(
-    system_conn: Option<zbus::Connection>,
+fn execute_locale_command(
+    system_client: Option<&mut BlockingClient>,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
     cmd: LocaleCommand,
@@ -446,12 +449,10 @@ pub(super) async fn execute_locale_command(
     match cmd {
         LocaleCommand::Refresh => {
             let available_locales = discover_installed_locales();
-            let session_conn = zbus::Connection::session().await.ok();
-            let ime = detect_ime(session_conn.as_ref()).await;
-            let fetched_entries = match system_conn.as_ref() {
-                Some(conn) => fetch_locale_entries(conn).await.ok(),
-                None => None,
-            };
+            let mut session_client = BlockingClient::connect_session(LOCALE_SESSION_TIMEOUT).ok();
+            let ime = detect_ime(session_client.as_mut());
+            let fetched_entries =
+                system_client.and_then(|client| fetch_locale_entries(client).ok());
             apply_locale_refresh(
                 snapshot,
                 wakeup_write_fd,
@@ -461,7 +462,7 @@ pub(super) async fn execute_locale_command(
             );
         }
         LocaleCommand::SetLocale { lang, lc_time, lc_numeric, lc_monetary, lc_measurement } => {
-            let Some(conn) = system_conn.as_ref() else {
+            let Some(client) = system_client else {
                 apply_set_locale_error(
                     snapshot,
                     wakeup_write_fd,
@@ -476,20 +477,15 @@ pub(super) async fn execute_locale_command(
                 lc_monetary.as_deref(),
                 lc_measurement.as_deref(),
             );
-            let existing = fetch_locale_entries(conn).await.unwrap_or_default();
+            let existing = fetch_locale_entries(client).unwrap_or_default();
             let entries = merge_locale_entries(&existing, entries);
-            match conn
-                .call_method(
-                    Some(LOCALE1_DEST),
-                    LOCALE1_PATH,
-                    Some(LOCALE1_IFACE),
-                    "SetLocale",
-                    &(entries, true),
-                )
-                .await
-            {
+            let msg = Message::method_call(LOCALE1_DEST, LOCALE1_PATH, LOCALE1_IFACE, "SetLocale")
+                .allow_interactive_auth()
+                .arg(Value::string_array(entries))
+                .arg(Value::Boolean(true));
+            match client.call(msg, &[], LOCALE_SYSTEM_TIMEOUT) {
                 Ok(_) => {
-                    let refetched = fetch_locale_entries(conn).await.ok();
+                    let refetched = fetch_locale_entries(client).ok();
                     apply_set_locale_success(
                         snapshot,
                         wakeup_write_fd,
@@ -633,7 +629,7 @@ fr_FR@euro ISO-8859-15
         let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
-        zbus::block_on(execute_locale_command(
+        execute_locale_command(
             None,
             &snapshot,
             Some(&write_fd),
@@ -644,7 +640,7 @@ fr_FR@euro ISO-8859-15
                 lc_monetary: None,
                 lc_measurement: None,
             },
-        ));
+        );
 
         let snap = snapshot.lock().unwrap();
         assert_eq!(snap.locale.last_error.as_deref(), Some("System D-Bus unavailable"));
@@ -763,5 +759,138 @@ fr_FR@euro ISO-8859-15
                 "LC_IDENTIFICATION=fr_FR.UTF-8",
             ]
         );
+    }
+
+    fn read_frame(stream: &mut std::os::unix::net::UnixStream) -> Message {
+        use std::io::Read;
+        let mut hdr = [0u8; 16];
+        stream.read_exact(&mut hdr).unwrap();
+        let frame_len = Message::peek_frame_len(&hdr).unwrap().unwrap();
+        let mut full = vec![0u8; frame_len];
+        full[..16].copy_from_slice(&hdr);
+        stream.read_exact(&mut full[16..]).unwrap();
+        let (msg, consumed) = Message::decode(&full).unwrap();
+        assert_eq!(consumed, frame_len);
+        msg
+    }
+
+    fn mock_client() -> (BlockingClient, std::os::unix::net::UnixStream) {
+        use std::{collections::VecDeque, os::unix::net::UnixStream};
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let client = BlockingClient::from_handshake(tema_dbus::handshake::HandshakeResult {
+            stream: client_stream,
+            unique_name: ":1.99".to_string(),
+            unix_fds_supported: false,
+            buffered_bytes: Vec::new(),
+            buffered_fds: VecDeque::new(),
+        });
+        (client, server_stream)
+    }
+
+    #[test]
+    fn detect_ime_queries_name_has_owner_and_decodes_bool_reply() {
+        use std::io::Write;
+        let (mut client, mut server) = mock_client();
+        let server_thread = thread::spawn(move || {
+            let req1 = read_frame(&mut server);
+            assert_eq!(req1.member(), Some("NameHasOwner"));
+            assert_eq!(req1.body(), &[Value::String(FCITX5_DEST.to_string())]);
+            let reply1 = Message::method_return(req1.serial(), Some(":1.99".into())).arg(false);
+            server.write_all(&reply1.encode().unwrap()).unwrap();
+
+            let req2 = read_frame(&mut server);
+            assert_eq!(req2.member(), Some("NameHasOwner"));
+            assert_eq!(req2.body(), &[Value::String(IBUS_DEST.to_string())]);
+            let reply2 = Message::method_return(req2.serial(), Some(":1.99".into())).arg(true);
+            server.write_all(&reply2.encode().unwrap()).unwrap();
+        });
+
+        let status = detect_ime(Some(&mut client));
+        assert_eq!(status.active, ImeFramework::IBus);
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn set_locale_via_blocking_client_sets_interactive_auth_and_merges_entries() {
+        use {
+            std::io::Write,
+            tema_dbus::wire::{MessageType, FLAG_ALLOW_INTERACTIVE_AUTHORIZATION},
+        };
+
+        let (mut client, mut server) = mock_client();
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+
+        let server_thread = thread::spawn(move || {
+            // 1. Initial fetch of Locale property
+            let get1 = read_frame(&mut server);
+            assert_eq!(get1.kind, MessageType::MethodCall);
+            assert_eq!(get1.interface(), Some("org.freedesktop.DBus.Properties"));
+            assert_eq!(get1.member(), Some("Get"));
+            assert_eq!(
+                get1.body(),
+                &[Value::String(LOCALE1_IFACE.to_string()), Value::String("Locale".to_string())]
+            );
+            let reply1 = Message::method_return(get1.serial(), Some(":1.99".into())).arg(
+                Value::Variant(Box::new(Value::string_array(vec![
+                    "LANG=en_US.UTF-8".to_string(),
+                    "LC_PAPER=de_DE.UTF-8".to_string(),
+                ]))),
+            );
+            server.write_all(&reply1.encode().unwrap()).unwrap();
+
+            // 2. SetLocale with ALLOW_INTERACTIVE_AUTHORIZATION
+            let set_req = read_frame(&mut server);
+            assert_eq!(set_req.kind, MessageType::MethodCall);
+            assert_eq!(set_req.interface(), Some(LOCALE1_IFACE));
+            assert_eq!(set_req.member(), Some("SetLocale"));
+            assert_ne!(set_req.flags & FLAG_ALLOW_INTERACTIVE_AUTHORIZATION, 0);
+            assert_eq!(
+                set_req.body(),
+                &[
+                    Value::string_array(vec![
+                        "LANG=fr_FR.UTF-8".to_string(),
+                        "LC_TIME=de_DE.UTF-8".to_string(),
+                        "LC_PAPER=de_DE.UTF-8".to_string(),
+                    ]),
+                    Value::Boolean(true),
+                ]
+            );
+            let reply2 = Message::method_return(set_req.serial(), Some(":1.99".into()));
+            server.write_all(&reply2.encode().unwrap()).unwrap();
+
+            // 3. Refetch Locale property
+            let get2 = read_frame(&mut server);
+            assert_eq!(get2.member(), Some("Get"));
+            let reply3 = Message::method_return(get2.serial(), Some(":1.99".into())).arg(
+                Value::Variant(Box::new(Value::string_array(vec![
+                    "LANG=fr_FR.UTF-8".to_string(),
+                    "LC_TIME=de_DE.UTF-8".to_string(),
+                    "LC_PAPER=de_DE.UTF-8".to_string(),
+                ]))),
+            );
+            server.write_all(&reply3.encode().unwrap()).unwrap();
+        });
+
+        execute_locale_command(
+            Some(&mut client),
+            &snapshot,
+            Some(&write_fd),
+            LocaleCommand::SetLocale {
+                lang: "fr_FR.UTF-8".to_string(),
+                lc_time: Some("de_DE.UTF-8".to_string()),
+                lc_numeric: None,
+                lc_monetary: None,
+                lc_measurement: None,
+            },
+        );
+
+        server_thread.join().unwrap();
+        let snap = snapshot.lock().unwrap();
+        assert!(snap.locale.pending_relogin);
+        assert_eq!(snap.locale.last_error, None);
+        assert_eq!(snap.locale.lang, "fr_FR.UTF-8");
+        assert_eq!(snap.locale.lc_time.as_deref(), Some("de_DE.UTF-8"));
+        assert!(drain_fd(&read_fd) > 0);
     }
 }

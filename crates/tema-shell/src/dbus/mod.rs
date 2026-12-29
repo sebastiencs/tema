@@ -127,7 +127,6 @@ enum RuntimeCommand {
     Bluetooth(BluetoothCommand),
     Printers(PrinterCommand),
     Vpn(VpnCommand),
-    Locale(LocaleCommand),
     Fingerprint(FingerprintCommand),
     Permissions(PermissionCommand),
     Firmware(FirmwareCommand),
@@ -503,7 +502,11 @@ impl DbusRuntime {
 
     /// Queue a lazy locale / IME command (handled in `SettingsClient` mode).
     pub fn send_locale(&self, cmd: LocaleCommand) {
-        let _ = self.cmd_tx.try_send(RuntimeCommand::Locale(cmd));
+        if !self.mode.supports_locale() {
+            log::debug!("ignoring locale command in daemon mode");
+        } else {
+            locale::spawn_locale_command(Arc::clone(&self.snapshot), self.wakeup_write_fd(), cmd);
+        }
     }
 
     /// Queue a `fprintd` fingerprint enrollment or management command (handled in `SettingsClient` mode).
@@ -782,15 +785,6 @@ async fn run_dbus_loop(
                         );
                     }
                 }
-                RuntimeCommand::Locale(locale_cmd) => {
-                    dispatch_locale_command(
-                        mode,
-                        system_interactive_conn.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_ref(),
-                        locale_cmd,
-                    );
-                }
                 RuntimeCommand::Fingerprint(fprint_cmd) => {
                     dispatch_fingerprint_command(
                         mode,
@@ -907,15 +901,6 @@ async fn run_dbus_loop(
                 } else {
                     vpn::spawn_vpn_command(Arc::clone(&snapshot), wakeup_write_fd.clone(), vpn_cmd);
                 }
-            }
-            LoopEvent::Cmd(Ok(RuntimeCommand::Locale(locale_cmd))) => {
-                dispatch_locale_command(
-                    mode,
-                    system_interactive_conn.as_ref(),
-                    &snapshot,
-                    wakeup_write_fd.as_ref(),
-                    locale_cmd,
-                );
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::Fingerprint(fprint_cmd))) => {
                 dispatch_fingerprint_command(
@@ -1207,25 +1192,6 @@ async fn run_dbus_loop(
         .await;
     } else {
         pending_pairing_replies.cancel_all(&snapshot, wakeup_write_fd.as_deref());
-    }
-}
-
-fn dispatch_locale_command(
-    mode: DbusMode,
-    system_conn: Option<&Connection>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&Arc<OwnedFd>>,
-    cmd: LocaleCommand,
-) {
-    if !mode.supports_locale() {
-        log::debug!("ignoring locale command in daemon mode");
-    } else {
-        locale::spawn_locale_command(
-            system_conn.cloned(),
-            Arc::clone(snapshot),
-            wakeup_write_fd.cloned(),
-            cmd,
-        );
     }
 }
 

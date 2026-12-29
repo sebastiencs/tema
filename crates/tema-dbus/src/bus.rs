@@ -76,6 +76,16 @@ pub fn list_names() -> Message {
     Message::method_call(DBUS_NAME, DBUS_PATH, DBUS_INTERFACE, "ListNames")
 }
 
+/// Builds an `org.freedesktop.DBus.NameHasOwner` method call.
+pub fn name_has_owner(name: &str) -> Message {
+    Message::method_call(DBUS_NAME, DBUS_PATH, DBUS_INTERFACE, "NameHasOwner").arg(name)
+}
+
+/// Builds an `org.freedesktop.DBus.ListActivatableNames` method call.
+pub fn list_activatable_names() -> Message {
+    Message::method_call(DBUS_NAME, DBUS_PATH, DBUS_INTERFACE, "ListActivatableNames")
+}
+
 /// Builds an `org.freedesktop.DBus.AddMatch` method call.
 pub fn add_match(rule: &str) -> Message {
     Message::method_call(DBUS_NAME, DBUS_PATH, DBUS_INTERFACE, "AddMatch").arg(rule)
@@ -89,6 +99,16 @@ pub fn remove_match(rule: &str) -> Message {
 /// Builds an `org.freedesktop.DBus.ObjectManager.GetManagedObjects` method call.
 pub fn get_managed_objects(dest: &str, path: &str) -> Message {
     Message::method_call(dest, path, OBJECT_MANAGER_INTERFACE, "GetManagedObjects")
+}
+
+/// Decodes a single `BOOLEAN` (`b`) reply body (such as `NameHasOwner`).
+pub fn decode_bool_reply(msg: &Message) -> Result<bool, WireError> {
+    match msg.body.as_slice() {
+        [Value::Boolean(b)] => Ok(*b),
+        _ => Err(WireError::InvalidSignature(
+            "expected single boolean body argument (b)".to_string(),
+        )),
+    }
 }
 
 /// Decodes a single `UINT32` (`u`) reply body (such as `RequestName` or `ReleaseName`).
@@ -396,6 +416,32 @@ mod tests {
             ),
             Err(WireError::InvalidSignature(_))
         ));
+
+        let has_owner = round_trip(name_has_owner("org.fcitx.Fcitx5"));
+        assert_eq!(has_owner.kind, MessageType::MethodCall);
+        assert_eq!(has_owner.destination.as_deref(), Some(DBUS_NAME));
+        assert_eq!(has_owner.path(), Some(DBUS_PATH));
+        assert_eq!(has_owner.interface(), Some(DBUS_INTERFACE));
+        assert_eq!(has_owner.member(), Some("NameHasOwner"));
+        assert_eq!(has_owner.body(), &[Value::String("org.fcitx.Fcitx5".to_string())]);
+
+        let activatable = round_trip(list_activatable_names());
+        assert_eq!(activatable.kind, MessageType::MethodCall);
+        assert_eq!(activatable.destination.as_deref(), Some(DBUS_NAME));
+        assert_eq!(activatable.path(), Some(DBUS_PATH));
+        assert_eq!(activatable.interface(), Some(DBUS_INTERFACE));
+        assert_eq!(activatable.member(), Some("ListActivatableNames"));
+        assert!(activatable.body().is_empty());
+
+        let bool_true = round_trip(Message::method_return(4, Some(":1.5".to_string())).arg(true));
+        assert_eq!(decode_bool_reply(&bool_true), Ok(true));
+        let bool_false = round_trip(Message::method_return(5, Some(":1.5".to_string())).arg(false));
+        assert_eq!(decode_bool_reply(&bool_false), Ok(false));
+        assert!(matches!(
+            decode_bool_reply(&Message::method_return(4, None)),
+            Err(WireError::InvalidSignature(_))
+        ));
+        assert!(matches!(decode_bool_reply(&str_reply), Err(WireError::InvalidSignature(_))));
     }
 
     #[test]
