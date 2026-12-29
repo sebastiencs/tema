@@ -24,7 +24,7 @@ use {
 use {
     super::{
         bluetooth, fprintd, fwupd, mpris, network, notifications, permissions, polkit, storage,
-        system, tray, DbusMode, DbusSnapshot,
+        system, systemd_health, tray, DbusMode, DbusSnapshot,
     },
     crate::{
         bluetooth::BluetoothCommand,
@@ -34,6 +34,7 @@ use {
         polkit::{PolkitCommand, PolkitHelperEvent},
         storage::StorageCommand,
         system::SystemCommand,
+        systemd_health::{SystemdHealthCommand, SystemdScope},
         tray::TrayCommand,
     },
 };
@@ -141,6 +142,7 @@ impl ShutdownDriver<SessionState> for SessionShutdown {
                 runner.stop_loaded_singleton::<permissions::PermissionsModel>(dispatcher);
                 runner.stop_loaded_singleton::<fprintd::FprintModel>(dispatcher);
                 runner.stop_loaded_singleton::<fwupd::FwupdModel>(dispatcher);
+                runner.stop_loaded_singleton::<systemd_health::SystemdHealthModel>(dispatcher);
                 runner.maybe_remove_models(dispatcher);
                 Some(Self::StopTransports)
             }
@@ -198,6 +200,7 @@ pub(super) enum SessionCommand {
     Permission(permissions::PermissionCommand),
     Fingerprint(fprintd::FingerprintCommand),
     Firmware(fwupd::FirmwareCommand),
+    SystemdHealth(SystemdHealthCommand),
     Shutdown,
 }
 
@@ -369,6 +372,14 @@ impl Model for SessionWorkerModel {
                     dispatcher.dispatch(fwupd::FwupdAction::Command(cmd));
                 }
             }
+            SessionWorkerAction::Command(SessionCommand::SystemdHealth(cmd)) => {
+                if !state.mode.owns_daemon_services() {
+                    return Ok(());
+                }
+                if !self.stopped {
+                    dispatcher.dispatch(systemd_health::SystemdHealthAction::Command(cmd));
+                }
+            }
             SessionWorkerAction::Command(SessionCommand::Storage(cmd)) => {
                 if !state.mode.owns_daemon_services() {
                     log::debug!("ignoring storage command in settings-client mode");
@@ -409,8 +420,16 @@ impl Model for SessionWorkerModel {
                         } else if msg.interface() == Some("org.freedesktop.DBus.Properties")
                             && msg.member() == Some("PropertiesChanged")
                         {
-                            dispatcher
-                                .dispatch(mpris::MprisAction::PropertiesChanged(Arc::clone(&msg)));
+                            if msg.path() == Some(systemd_health::SYSTEMD_PATH) {
+                                dispatcher.dispatch(systemd_health::SystemdHealthAction::Signal {
+                                    scope: SystemdScope::User,
+                                    msg: Arc::clone(&msg),
+                                });
+                            } else {
+                                dispatcher.dispatch(mpris::MprisAction::PropertiesChanged(
+                                    Arc::clone(&msg),
+                                ));
+                            }
                         } else if msg.interface() == Some(tray::SNI_IFACE) {
                             dispatcher.dispatch(tray::TrayAction::SniSignal(Arc::clone(&msg)));
                         } else if msg.interface() == Some(tray::DBUSMENU_IFACE) {
@@ -422,6 +441,11 @@ impl Model for SessionWorkerModel {
             SessionWorkerAction::Disconnected(err) => {
                 log::warn!("session D-Bus disconnected: {err}");
                 state.session_connected = false;
+                if state.mode.owns_daemon_services() {
+                    dispatcher.dispatch(systemd_health::SystemdHealthAction::Disconnected(
+                        SystemdScope::User,
+                    ));
+                }
                 if state.mode.supports_permissions() {
                     dispatcher.dispatch(permissions::PermissionsAction::Disconnected);
                 }
@@ -439,6 +463,10 @@ impl Model for SessionWorkerModel {
                     dispatcher.dispatch(system::SystemAction::Signal(Arc::clone(&msg)));
                     if state.mode.owns_daemon_services() {
                         dispatcher.dispatch(storage::StorageAction::Signal(Arc::clone(&msg)));
+                        dispatcher.dispatch(systemd_health::SystemdHealthAction::Signal {
+                            scope: SystemdScope::System,
+                            msg: Arc::clone(&msg),
+                        });
                     }
                     dispatcher.dispatch(network::NetworkAction::Signal(Arc::clone(&msg)));
                     dispatcher.dispatch(bluetooth::BluetoothAction::Signal(Arc::clone(&msg)));
@@ -455,6 +483,11 @@ impl Model for SessionWorkerModel {
                 state.system_connected = false;
                 dispatcher.dispatch(network::NetworkAction::Disconnected);
                 dispatcher.dispatch(bluetooth::BluetoothAction::Disconnected);
+                if state.mode.owns_daemon_services() {
+                    dispatcher.dispatch(systemd_health::SystemdHealthAction::Disconnected(
+                        SystemdScope::System,
+                    ));
+                }
                 if state.mode.supports_fingerprint() {
                     dispatcher.dispatch(fprintd::FprintAction::Disconnected);
                 }
@@ -618,6 +651,7 @@ fn run_session_worker_with_conn(
         runner.add_model(Box::new(tray::TrayModel::default()));
         runner.add_model(Box::new(polkit::PolkitModel::default()));
         runner.add_model(Box::new(storage::StorageModel::default()));
+        runner.add_model(Box::new(systemd_health::SystemdHealthModel::default()));
     }
     if mode.supports_permissions() {
         runner.add_model(Box::new(permissions::PermissionsModel::default()));
@@ -647,6 +681,7 @@ fn run_session_worker_with_conn(
         dispatcher.dispatch(tray::TrayAction::Start);
         dispatcher.dispatch(polkit::PolkitAction::Start);
         dispatcher.dispatch(storage::StorageAction::Start);
+        dispatcher.dispatch(systemd_health::SystemdHealthAction::Start);
     }
     dispatcher.dispatch(CommandBridgeAction::<SessionCommand>::Start);
     if session_connected {
@@ -738,7 +773,16 @@ mod tests {
         let mut req_names = 0usize;
         let mut add_matches = 0usize;
         let mut list_names = 0usize;
-        while !(req_names == 2 && add_matches == 3 && list_names == 1) {
+        let mut subscribe = 0usize;
+        let mut get_state = 0usize;
+        let mut list_units = 0usize;
+        while !(req_names == 2
+            && add_matches == 4
+            && list_names == 1
+            && subscribe == 1
+            && get_state == 1
+            && list_units == 1)
+        {
             let req = read_frame(&mut peer_stream);
             assert_eq!(req.kind, MessageType::MethodCall);
             let reply = match req.member.as_deref() {
@@ -755,6 +799,20 @@ mod tests {
                     list_names += 1;
                     Message::method_return(req.serial, req.sender)
                         .arg(Value::string_array(Vec::new()))
+                }
+                Some("Subscribe") => {
+                    subscribe += 1;
+                    Message::method_return(req.serial, req.sender)
+                }
+                Some("Get") => {
+                    get_state += 1;
+                    Message::method_return(req.serial, req.sender)
+                        .arg(Value::Variant(Box::new(Value::String("running".into()))))
+                }
+                Some("ListUnitsByStates") => {
+                    list_units += 1;
+                    Message::method_return(req.serial, req.sender)
+                        .arg(Value::Array { elem_sig: "(ssssssouso)".into(), items: Vec::new() })
                 }
                 other => panic!("unexpected startup method call: {other:?}"),
             };
