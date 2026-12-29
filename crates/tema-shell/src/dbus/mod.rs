@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -11,6 +10,7 @@ use std::{
 
 use {
     futures_lite::{future, stream::StreamExt},
+    tema_dbus::bridge::CommandSender,
     zbus::{
         fdo::{DBusProxy, NameOwnerChangedStream, PropertiesChangedStream},
         Connection, Variant,
@@ -18,20 +18,17 @@ use {
 };
 
 use crate::{
-    battery::{apply_upower_properties, BatteryState},
+    battery::BatteryState,
     bluetooth::{BluetoothCommand, BluetoothState},
     mpris::{MediaCommand, MediaState},
     network::{NetworkCommand, WifiState},
     notifications::{
         InternalNotificationSpec, NotificationCommand, NotificationPolicy, NotificationState,
     },
-    polkit::{PolkitCommand, PolkitHelperEvent, PolkitState},
+    polkit::{PolkitCommand, PolkitState},
     printers::{PrinterCommand, PrintersState},
-    storage::{StorageCommand, StorageFeedbackKind, StorageOpFeedback, StorageState},
-    system::{
-        apply_upower_root_properties, BrightnessState, DateTimeState, PowerAction,
-        PowerProfileState, SystemCommand,
-    },
+    storage::{StorageCommand, StorageState},
+    system::{BrightnessState, DateTimeState, PowerAction, PowerProfileState, SystemCommand},
     tray::{TrayCommand, TrayState},
     vpn::{VpnCommand, VpnServicesState},
 };
@@ -126,11 +123,8 @@ pub struct DbusSnapshot {
 }
 
 enum RuntimeCommand {
-    Polkit(PolkitCommand),
-    System(SystemCommand),
     Network(NetworkCommand),
     Bluetooth(BluetoothCommand),
-    Storage(StorageCommand),
     Printers(PrinterCommand),
     Vpn(VpnCommand),
     Locale(LocaleCommand),
@@ -144,9 +138,6 @@ enum RuntimeCommand {
 
 enum LoopEvent {
     Cmd(Result<RuntimeCommand, async_channel::RecvError>),
-    PolkitHelper(Result<(String, u64, PolkitHelperEvent), async_channel::RecvError>),
-    Upower(Option<zbus::fdo::PropertiesChanged>),
-    UpowerRoot(Option<zbus::fdo::PropertiesChanged>),
     Network(Option<zbus::fdo::PropertiesChanged>),
     WifiDevice(Option<zbus::fdo::PropertiesChanged>),
     WifiStateChanged(Option<zbus::Message>),
@@ -158,10 +149,7 @@ enum LoopEvent {
     BtProps(Option<Result<zbus::Message, zbus::Error>>),
     SystemNameOwner(Option<zbus::fdo::NameOwnerChanged>),
     BtCoalesceTick(Result<(), async_channel::RecvError>),
-    UpowerDevices(Option<Result<zbus::Message, zbus::Error>>),
-    PowerProfiles(Option<zbus::fdo::PropertiesChanged>),
     Fwupd(Option<zbus::fdo::PropertiesChanged>),
-    Storage(Option<storage::StorageLoopEvent>),
     FprintEnroll(Option<Result<zbus::Message, zbus::Error>>),
     PermissionChanged(Option<Result<zbus::Message, zbus::Error>>),
 }
@@ -272,11 +260,14 @@ impl DbusRuntime {
         let pending_pairing_replies = bluetooth::PendingPairingReplies::new();
         let replies_bg = pending_pairing_replies.clone();
 
-        let session_worker = if mode == DbusMode::Daemon {
-            session_worker::start_session_worker(Arc::clone(&snapshot), wakeup_write_fd.clone())
-        } else {
-            None
-        };
+        let session_worker = session_worker::start_session_worker(
+            mode,
+            Arc::clone(&snapshot),
+            wakeup_write_fd.clone(),
+        );
+        let session_cmd_tx = session_worker
+            .as_ref()
+            .map(session_worker::SessionWorkerHandle::sender);
 
         let thread_name = match mode {
             DbusMode::Daemon => "tema-dbus",
@@ -286,7 +277,14 @@ impl DbusRuntime {
         let thread = match thread::Builder::new()
             .name(thread_name.to_string())
             .spawn(move || {
-                zbus::block_on(run_dbus_loop(mode, snap_bg, wakeup_write_fd, cmd_rx, replies_bg));
+                zbus::block_on(run_dbus_loop(
+                    mode,
+                    snap_bg,
+                    wakeup_write_fd,
+                    cmd_rx,
+                    replies_bg,
+                    session_cmd_tx,
+                ));
             }) {
             Ok(handle) => Some(handle),
             Err(err) => {
@@ -447,12 +445,16 @@ impl DbusRuntime {
 
     /// Queue a Polkit authentication command for the active Polkit request.
     pub fn send_polkit(&self, cmd: PolkitCommand) {
-        let _ = self.cmd_tx.try_send(RuntimeCommand::Polkit(cmd));
+        if let Some(worker) = self.session_worker.as_ref() {
+            worker.send(session_worker::SessionCommand::Polkit(cmd));
+        }
     }
 
     /// Queue a system brightness or power command.
     pub fn send_system(&self, cmd: SystemCommand) {
-        let _ = self.cmd_tx.try_send(RuntimeCommand::System(cmd));
+        if let Some(worker) = self.session_worker.as_ref() {
+            worker.send(session_worker::SessionCommand::System(cmd));
+        }
     }
 
     /// Queue a NetworkManager Wi-Fi command for execution on the D-Bus runtime thread.
@@ -479,9 +481,11 @@ impl DbusRuntime {
         let _ = self.cmd_tx.try_send(RuntimeCommand::Bluetooth(cmd));
     }
 
-    /// Queue a UDisks2 removable storage command for execution on a background worker thread.
+    /// Queue a UDisks2 removable storage command for execution on the D-Bus worker.
     pub fn send_storage(&self, cmd: StorageCommand) {
-        let _ = self.cmd_tx.try_send(RuntimeCommand::Storage(cmd));
+        if let Some(worker) = self.session_worker.as_ref() {
+            worker.send(session_worker::SessionCommand::Storage(cmd));
+        }
     }
 
     /// Queue a CUPS / `cups-pk-helper` printer command (handled in `SettingsClient` mode).
@@ -592,13 +596,6 @@ where
     }
 }
 
-async fn recv_opt<T>(rx: &Option<async_channel::Receiver<T>>) -> Option<T> {
-    match rx.as_ref() {
-        Some(rx) => rx.recv().await.ok(),
-        None => std::future::pending().await,
-    }
-}
-
 /// Upper bound on any outbound D-Bus method call made on `tema-dbus` connections
 /// so a hung peer (e.g. a frozen MPRIS player or tray app) cannot stall the loop.
 const DBUS_METHOD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -670,6 +667,7 @@ async fn run_dbus_loop(
     wakeup_write_fd: Option<Arc<OwnedFd>>,
     cmd_rx: async_channel::Receiver<RuntimeCommand>,
     pending_pairing_replies: bluetooth::PendingPairingReplies,
+    session_cmd_tx: Option<CommandSender<session_worker::SessionCommand>>,
 ) {
     let daemon = mode.owns_daemon_services();
 
@@ -689,30 +687,6 @@ async fn run_dbus_loop(
     };
     let mut session_conn: Option<Connection> = None;
 
-    let polkit_pending: polkit::PendingPolkitMap = Arc::new(Mutex::new(HashMap::new()));
-    let polkit_helpers: polkit::ActivePolkitHelpers = Arc::new(Mutex::new(HashMap::new()));
-    let (polkit_helper_tx, polkit_helper_rx) =
-        async_channel::unbounded::<(String, u64, PolkitHelperEvent)>();
-
-    let polkit_session_id = if daemon {
-        match system_conn.as_ref() {
-            Some(conn) => {
-                polkit::setup_polkit_agent(
-                    conn,
-                    &snapshot,
-                    wakeup_write_fd.clone(),
-                    &polkit_pending,
-                    &polkit_helpers,
-                    &polkit_helper_tx,
-                )
-                .await
-            }
-            None => None,
-        }
-    } else {
-        None
-    };
-
     let mut bluez_agent_registered = if mode == DbusMode::SettingsClient {
         bluetooth::register_bluez_agent(
             system_interactive_conn.as_ref().or(system_conn.as_ref()),
@@ -725,26 +699,6 @@ async fn run_dbus_loop(
         false
     };
 
-    let mut upower_stream = match system_conn.as_ref() {
-        Some(conn) => system::setup_upower(conn, &snapshot, wakeup_write_fd.as_deref()).await,
-        None => None,
-    };
-    let mut upower_root_stream = match system_conn.as_ref() {
-        Some(conn) => system::setup_upower_root(conn, &snapshot, wakeup_write_fd.as_deref()).await,
-        None => None,
-    };
-    if let Some(conn) = system_conn.as_ref() {
-        let caps = system::query_power_capabilities(conn).await;
-        update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-            if snap.power_capabilities != caps {
-                snap.power_capabilities = caps;
-                true
-            } else {
-                false
-            }
-        });
-    }
-    let mut lid_inhibitor: Option<zbus::OwnedFd> = None;
     let mut nm_stream = match system_conn.as_ref() {
         Some(conn) => network::setup_network_stream(conn).await,
         None => None,
@@ -777,23 +731,7 @@ async fn run_dbus_loop(
     let mut last_bt_signal_refresh: Option<Instant> = None;
     let mut bt_refresh_pending = false;
     let mut bt_gaming_battery_pending = false;
-    let mut upower_devices_stream = if daemon {
-        match system_conn.as_ref() {
-            Some(conn) => system::setup_upower_devices_stream(conn).await,
-            None => None,
-        }
-    } else {
-        None
-    };
-    let mut ppd_stream = match system_conn.as_ref() {
-        Some(conn) => {
-            system::setup_power_profiles(conn, &snapshot, wakeup_write_fd.as_deref()).await
-        }
-        None => None,
-    };
 
-    system::refresh_brightness(&snapshot, wakeup_write_fd.as_deref());
-    system::refresh_datetime(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
     let mut wifi_tracker = network::WifiTracker::default();
     network::refresh_wifi(
         system_conn.as_ref(),
@@ -834,48 +772,7 @@ async fn run_dbus_loop(
         &bt_op_state,
     )
     .await;
-    if daemon {
-        system::refresh_gaming_batteries(
-            system_conn.as_ref(),
-            &snapshot,
-            wakeup_write_fd.as_deref(),
-        )
-        .await;
-    }
 
-    let (storage_tx, mut storage_rx) = if daemon {
-        if let Some(sys) = system_conn.as_ref() {
-            let (tx, rx) = async_channel::unbounded::<storage::StorageLoopEvent>();
-            match storage::refresh_storage(sys).await {
-                Ok((drives, volumes)) => {
-                    update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-                        snap.storage.drives = drives;
-                        snap.storage.volumes = volumes;
-                        snap.storage.initial_sync_done = true;
-                        true
-                    });
-                }
-                Err(err) => {
-                    log::debug!("udisks2 initial refresh failed: {err}");
-                    update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-                        if !snap.storage.initial_sync_done {
-                            snap.storage.initial_sync_done = true;
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                }
-            }
-            storage::spawn_storage_watcher(sys.clone(), tx.clone());
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        }
-    } else {
-        (None, None)
-    };
-    let mut storage_feedback_seq: u64 = 0;
     let mut fprint_actor = fprintd::FprintSettingsActor::new();
     let mut permission_stream: Option<zbus::MessageStream> = None;
     let mut fwupd_stream: Option<PropertiesChangedStream> = None;
@@ -884,32 +781,6 @@ async fn run_dbus_loop(
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 RuntimeCommand::Shutdown => break 'main,
-                RuntimeCommand::Polkit(mut polkit_cmd) => {
-                    if !daemon {
-                        log::debug!("ignoring polkit command in settings-client mode");
-                    } else {
-                        polkit::handle_polkit_command(
-                            &snapshot,
-                            wakeup_write_fd.as_deref(),
-                            &polkit_pending,
-                            &polkit_helpers,
-                            &polkit_helper_tx,
-                            &mut polkit_cmd,
-                        );
-                    }
-                }
-                RuntimeCommand::System(sys_cmd) => {
-                    system::handle_system_command(
-                        system_conn.as_ref(),
-                        system_interactive_conn.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_ref(),
-                        daemon,
-                        &mut lid_inhibitor,
-                        sys_cmd,
-                    )
-                    .await;
-                }
                 RuntimeCommand::Network(net_cmd) => {
                     network::handle_network_command(
                         system_conn.as_ref(),
@@ -939,17 +810,6 @@ async fn run_dbus_loop(
                         &pending_pairing_replies,
                         &bt_op_state,
                         bt_cmd,
-                    );
-                }
-                RuntimeCommand::Storage(storage_cmd) => {
-                    dispatch_storage_command(
-                        daemon,
-                        system_interactive_conn.as_ref(),
-                        storage_tx.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                        &mut storage_feedback_seq,
-                        storage_cmd,
                     );
                 }
                 RuntimeCommand::Printers(printer_cmd) => {
@@ -1039,141 +899,66 @@ async fn run_dbus_loop(
             }
         }
 
-        while let Ok((cookie, session_id, event)) = polkit_helper_rx.try_recv() {
-            polkit::handle_polkit_helper_event(
-                &polkit_pending,
-                &polkit_helpers,
-                &snapshot,
-                wakeup_write_fd.as_deref(),
-                &polkit_helper_tx,
-                cookie,
-                Some(session_id),
-                event,
-            );
-        }
-
         let event = future::or(
             async { LoopEvent::Cmd(cmd_rx.recv().await) },
             future::or(
-                async { LoopEvent::PolkitHelper(polkit_helper_rx.recv().await) },
+                async { LoopEvent::Network(next_opt(&mut nm_stream).await) },
                 future::or(
-                    async { LoopEvent::Upower(next_opt(&mut upower_stream).await) },
                     future::or(
-                        async { LoopEvent::UpowerRoot(next_opt(&mut upower_root_stream).await) },
                         future::or(
-                            async { LoopEvent::Network(next_opt(&mut nm_stream).await) },
+                            async { LoopEvent::WifiDevice(next_opt(&mut wifi_dev_stream).await) },
+                            async {
+                                LoopEvent::WifiStateChanged(next_opt(&mut wifi_state_stream).await)
+                            },
+                        ),
+                        future::or(
+                            async {
+                                LoopEvent::NmVpnStateChanged(next_opt(&mut nm_vpn_stream).await)
+                            },
                             future::or(
+                                async {
+                                    LoopEvent::NmActiveConnStateChanged(
+                                        next_opt(&mut nm_ac_stream).await,
+                                    )
+                                },
+                                async {
+                                    LoopEvent::WiredDevice(next_opt(&mut wired_dev_stream).await)
+                                },
+                            ),
+                        ),
+                    ),
+                    future::or(
+                        async { LoopEvent::BtAdded(next_opt(&mut bt_added_stream).await) },
+                        future::or(
+                            async { LoopEvent::BtRemoved(next_opt(&mut bt_removed_stream).await) },
+                            future::or(
+                                async { LoopEvent::BtProps(next_opt(&mut bt_props_stream).await) },
                                 future::or(
                                     future::or(
                                         async {
-                                            LoopEvent::WifiDevice(
-                                                next_opt(&mut wifi_dev_stream).await,
+                                            LoopEvent::SystemNameOwner(
+                                                next_opt(&mut sys_name_owner_stream).await,
                                             )
                                         },
                                         async {
-                                            LoopEvent::WifiStateChanged(
-                                                next_opt(&mut wifi_state_stream).await,
-                                            )
+                                            LoopEvent::BtCoalesceTick(bt_coalesce_rx.recv().await)
                                         },
                                     ),
                                     future::or(
                                         async {
-                                            LoopEvent::NmVpnStateChanged(
-                                                next_opt(&mut nm_vpn_stream).await,
-                                            )
+                                            LoopEvent::Fwupd(next_opt(&mut fwupd_stream).await)
                                         },
                                         future::or(
                                             async {
-                                                LoopEvent::NmActiveConnStateChanged(
-                                                    next_opt(&mut nm_ac_stream).await,
+                                                LoopEvent::FprintEnroll(
+                                                    fprint_actor.next_enroll_signal().await,
                                                 )
                                             },
                                             async {
-                                                LoopEvent::WiredDevice(
-                                                    next_opt(&mut wired_dev_stream).await,
+                                                LoopEvent::PermissionChanged(
+                                                    next_opt(&mut permission_stream).await,
                                                 )
                                             },
-                                        ),
-                                    ),
-                                ),
-                                future::or(
-                                    async {
-                                        LoopEvent::BtAdded(next_opt(&mut bt_added_stream).await)
-                                    },
-                                    future::or(
-                                        async {
-                                            LoopEvent::BtRemoved(
-                                                next_opt(&mut bt_removed_stream).await,
-                                            )
-                                        },
-                                        future::or(
-                                            async {
-                                                LoopEvent::BtProps(
-                                                    next_opt(&mut bt_props_stream).await,
-                                                )
-                                            },
-                                            future::or(
-                                                future::or(
-                                                    async {
-                                                        LoopEvent::SystemNameOwner(
-                                                            next_opt(&mut sys_name_owner_stream)
-                                                                .await,
-                                                        )
-                                                    },
-                                                    async {
-                                                        LoopEvent::BtCoalesceTick(
-                                                            bt_coalesce_rx.recv().await,
-                                                        )
-                                                    },
-                                                ),
-                                                future::or(
-                                                    async {
-                                                        LoopEvent::UpowerDevices(
-                                                            next_opt(&mut upower_devices_stream)
-                                                                .await,
-                                                        )
-                                                    },
-                                                    future::or(
-                                                        async {
-                                                            LoopEvent::PowerProfiles(
-                                                                next_opt(&mut ppd_stream).await,
-                                                            )
-                                                        },
-                                                        future::or(
-                                                            future::or(
-                                                                async {
-                                                                    LoopEvent::Fwupd(
-                                                                        next_opt(&mut fwupd_stream)
-                                                                            .await,
-                                                                    )
-                                                                },
-                                                                async {
-                                                                    LoopEvent::Storage(
-                                                                        recv_opt(&storage_rx).await,
-                                                                    )
-                                                                },
-                                                            ),
-                                                            future::or(
-                                                                async {
-                                                                    LoopEvent::FprintEnroll(
-                                                                        fprint_actor
-                                                                            .next_enroll_signal()
-                                                                            .await,
-                                                                    )
-                                                                },
-                                                                async {
-                                                                    LoopEvent::PermissionChanged(
-                                                                        next_opt(
-                                                                            &mut permission_stream,
-                                                                        )
-                                                                        .await,
-                                                                    )
-                                                                },
-                                                            ),
-                                                        ),
-                                                    ),
-                                                ),
-                                            ),
                                         ),
                                     ),
                                 ),
@@ -1187,32 +972,6 @@ async fn run_dbus_loop(
 
         match event {
             LoopEvent::Cmd(Ok(RuntimeCommand::Shutdown)) | LoopEvent::Cmd(Err(_)) => break 'main,
-            LoopEvent::Cmd(Ok(RuntimeCommand::Polkit(mut polkit_cmd))) => {
-                if !daemon {
-                    log::debug!("ignoring polkit command in settings-client mode");
-                } else {
-                    polkit::handle_polkit_command(
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                        &polkit_pending,
-                        &polkit_helpers,
-                        &polkit_helper_tx,
-                        &mut polkit_cmd,
-                    );
-                }
-            }
-            LoopEvent::Cmd(Ok(RuntimeCommand::System(sys_cmd))) => {
-                system::handle_system_command(
-                    system_conn.as_ref(),
-                    system_interactive_conn.as_ref(),
-                    &snapshot,
-                    wakeup_write_fd.as_ref(),
-                    daemon,
-                    &mut lid_inhibitor,
-                    sys_cmd,
-                )
-                .await;
-            }
             LoopEvent::Cmd(Ok(RuntimeCommand::Network(net_cmd))) => {
                 network::handle_network_command(
                     system_conn.as_ref(),
@@ -1242,17 +1001,6 @@ async fn run_dbus_loop(
                     &pending_pairing_replies,
                     &bt_op_state,
                     bt_cmd,
-                );
-            }
-            LoopEvent::Cmd(Ok(RuntimeCommand::Storage(storage_cmd))) => {
-                dispatch_storage_command(
-                    daemon,
-                    system_interactive_conn.as_ref(),
-                    storage_tx.as_ref(),
-                    &snapshot,
-                    wakeup_write_fd.as_deref(),
-                    &mut storage_feedback_seq,
-                    storage_cmd,
                 );
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::Printers(printer_cmd))) => {
@@ -1362,49 +1110,6 @@ async fn run_dbus_loop(
                     wakeup_write_fd.as_ref(),
                     sharing_cmd,
                 );
-            }
-            LoopEvent::PolkitHelper(Ok((cookie, session_id, event))) => {
-                polkit::handle_polkit_helper_event(
-                    &polkit_pending,
-                    &polkit_helpers,
-                    &snapshot,
-                    wakeup_write_fd.as_deref(),
-                    &polkit_helper_tx,
-                    cookie,
-                    Some(session_id),
-                    event,
-                );
-            }
-            LoopEvent::PolkitHelper(Err(_)) => {}
-            LoopEvent::Upower(None) => {
-                upower_stream = None;
-            }
-            LoopEvent::Upower(Some(signal)) => {
-                if let Ok(args) = signal.args() {
-                    if args.interface_name == system::UPOWER_IFACE_NAME {
-                        update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-                            apply_upower_properties(
-                                &mut snap.battery,
-                                args.changed_properties.iter().map(|(k, v)| (*k, v)),
-                            )
-                        });
-                    }
-                }
-            }
-            LoopEvent::UpowerRoot(None) => {
-                upower_root_stream = None;
-            }
-            LoopEvent::UpowerRoot(Some(signal)) => {
-                if let Ok(args) = signal.args() {
-                    if args.interface_name == system::UPOWER_ROOT_IFACE_NAME {
-                        update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-                            apply_upower_root_properties(
-                                &mut snap.upower_root,
-                                args.changed_properties.iter().map(|(k, v)| (*k, v)),
-                            )
-                        });
-                    }
-                }
             }
             LoopEvent::Network(None) => {
                 nm_stream = None;
@@ -1597,12 +1302,10 @@ async fn run_dbus_loop(
                         .await;
                         if needs_gaming || bt_gaming_battery_pending {
                             bt_gaming_battery_pending = false;
-                            system::refresh_gaming_batteries(
-                                system_conn.as_ref(),
-                                &snapshot,
-                                wakeup_write_fd.as_deref(),
-                            )
-                            .await;
+                            if let Some(tx) = session_cmd_tx.as_ref() {
+                                let _ =
+                                    tx.send(session_worker::SessionCommand::RefreshGamingBatteries);
+                            }
                         }
                     } else {
                         match bt_signal_refresh_delay(&mut last_bt_signal_refresh, Instant::now()) {
@@ -1617,12 +1320,11 @@ async fn run_dbus_loop(
                                 .await;
                                 if needs_gaming || bt_gaming_battery_pending {
                                     bt_gaming_battery_pending = false;
-                                    system::refresh_gaming_batteries(
-                                        system_conn.as_ref(),
-                                        &snapshot,
-                                        wakeup_write_fd.as_deref(),
-                                    )
-                                    .await;
+                                    if let Some(tx) = session_cmd_tx.as_ref() {
+                                        let _ = tx.send(
+                                            session_worker::SessionCommand::RefreshGamingBatteries,
+                                        );
+                                    }
                                 }
                             }
                             Some(delay) => {
@@ -1703,43 +1405,13 @@ async fn run_dbus_loop(
                     }
                     if bt_gaming_battery_pending {
                         bt_gaming_battery_pending = false;
-                        system::refresh_gaming_batteries(
-                            system_conn.as_ref(),
-                            &snapshot,
-                            wakeup_write_fd.as_deref(),
-                        )
-                        .await;
+                        if let Some(tx) = session_cmd_tx.as_ref() {
+                            let _ = tx.send(session_worker::SessionCommand::RefreshGamingBatteries);
+                        }
                     }
                 }
             }
             LoopEvent::BtCoalesceTick(Err(_)) => {}
-            LoopEvent::UpowerDevices(None) => {
-                upower_devices_stream = None;
-            }
-            LoopEvent::UpowerDevices(Some(Err(err))) => {
-                log::debug!("upower devices stream error: {err}");
-            }
-            LoopEvent::UpowerDevices(Some(Ok(msg))) => {
-                if system::should_refresh_gaming_batteries(&msg) {
-                    system::refresh_gaming_batteries(
-                        system_conn.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                    )
-                    .await;
-                }
-            }
-            LoopEvent::PowerProfiles(None) => {
-                ppd_stream = None;
-            }
-            LoopEvent::PowerProfiles(Some(_)) => {
-                system::refresh_power_profile(
-                    system_conn.as_ref(),
-                    &snapshot,
-                    wakeup_write_fd.as_deref(),
-                )
-                .await;
-            }
             LoopEvent::Fwupd(None) => {
                 fwupd_stream = None;
             }
@@ -1755,59 +1427,12 @@ async fn run_dbus_loop(
                     }
                 }
             }
-            LoopEvent::Storage(None) => {
-                storage_rx = None;
-            }
-            LoopEvent::Storage(Some(storage::StorageLoopEvent::ObjectsChanged)) => {
-                if let Some(sys) = system_conn.as_ref() {
-                    match storage::refresh_storage(sys).await {
-                        Ok((drives, volumes)) => {
-                            update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-                                if snap.storage.drives != drives || snap.storage.volumes != volumes
-                                {
-                                    snap.storage.drives = drives;
-                                    snap.storage.volumes = volumes;
-                                    true
-                                } else {
-                                    false
-                                }
-                            });
-                        }
-                        Err(err) => {
-                            log::debug!("udisks2 refresh failed: {err}");
-                        }
-                    }
-                }
-            }
-            LoopEvent::Storage(Some(storage::StorageLoopEvent::OpFinished(kind))) => {
-                let refreshed = match system_conn.as_ref() {
-                    Some(sys) => match storage::refresh_storage(sys).await {
-                        Ok(res) => Some(res),
-                        Err(err) => {
-                            log::debug!("udisks2 post-op refresh failed: {err}");
-                            None
-                        }
-                    },
-                    None => None,
-                };
-                storage_feedback_seq += 1;
-                let seq = storage_feedback_seq;
-                update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-                    if let Some((drives, volumes)) = refreshed {
-                        snap.storage.drives = drives;
-                        snap.storage.volumes = volumes;
-                    }
-                    snap.storage.push_feedback(StorageOpFeedback { seq, kind });
-                    true
-                });
-            }
         }
     }
 
     fprint_actor
         .shutdown(system_interactive_conn.as_ref())
         .await;
-    drop(lid_inhibitor);
     if bt_op_state.take_discovery_owned() {
         let adapter_path = snapshot
             .lock()
@@ -1835,15 +1460,6 @@ async fn run_dbus_loop(
         .await;
     } else {
         pending_pairing_replies.cancel_all(&snapshot, wakeup_write_fd.as_deref());
-    }
-    polkit::cancel_all_pending_polkit(
-        &polkit_pending,
-        &polkit_helpers,
-        &snapshot,
-        wakeup_write_fd.as_deref(),
-    );
-    if let (Some(conn), Some(session_id)) = (system_conn.as_ref(), polkit_session_id.as_deref()) {
-        polkit::unregister_polkit_agent(conn, session_id).await;
     }
 }
 
@@ -1889,55 +1505,6 @@ async fn sync_wifi_device_streams(
     } else {
         *wired_dev_stream = None;
     }
-}
-
-fn dispatch_storage_command(
-    daemon: bool,
-    system_conn: Option<&Connection>,
-    storage_tx: Option<&async_channel::Sender<storage::StorageLoopEvent>>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    storage_feedback_seq: &mut u64,
-    cmd: StorageCommand,
-) {
-    if !daemon {
-        log::debug!("ignoring storage command in settings-client mode");
-        return;
-    }
-    let (Some(sys), Some(tx)) = (system_conn, storage_tx) else {
-        if matches!(cmd, StorageCommand::Refresh) {
-            return;
-        }
-        *storage_feedback_seq += 1;
-        let seq = *storage_feedback_seq;
-        update_snapshot(snapshot, wakeup_write_fd, |snap| {
-            let Some((err_obj, err_name)) = storage::storage_command_error_target(
-                &cmd,
-                &snap.storage.drives,
-                &snap.storage.volumes,
-            ) else {
-                return false;
-            };
-            snap.storage.push_feedback(StorageOpFeedback {
-                seq,
-                kind: StorageFeedbackKind::Error {
-                    object_path: err_obj,
-                    target_name: err_name,
-                    message: "System D-Bus unavailable".to_string(),
-                },
-            });
-            true
-        });
-        return;
-    };
-    let (drives, volumes) = snapshot
-        .lock()
-        .map(|s| (s.storage.drives.clone(), s.storage.volumes.clone()))
-        .unwrap_or_else(|poisoned| {
-            let guard = poisoned.into_inner();
-            (guard.storage.drives.clone(), guard.storage.volumes.clone())
-        });
-    storage::spawn_storage_command(sys.clone(), cmd, drives, volumes, tx.clone());
 }
 
 fn dispatch_locale_command(
@@ -2117,16 +1684,8 @@ fn extract_bytes(v: &Variant<'_>) -> Option<Vec<u8>> {
 mod tests {
     use {
         super::*,
-        crate::{
-            battery::BatteryStatus, mpris::PlaybackStatus, pam::current_username,
-            polkit::PolkitRequest,
-        },
+        crate::{battery::BatteryStatus, mpris::PlaybackStatus},
         mpris::assemble_selected_mpris_state,
-        polkit::{
-            cancel_all_pending_polkit, extract_unix_user_uid, handle_polkit_command,
-            handle_polkit_helper_event, resolve_identity_username, ActivePolkitHelpers,
-            PendingPolkitMap,
-        },
         tray::pick_best_icon_pixmap,
     };
 
@@ -2202,293 +1761,6 @@ mod tests {
         // Tie between 16 and 32 (both distance 8 from 24) prefers larger (32).
         let tie = pick_best_icon_pixmap(&[p16, p32]).expect("should pick 32x32 on tie");
         assert_eq!((tie.0, tie.1), (32, 32));
-    }
-
-    #[test]
-    fn polkit_error_name_and_unix_user_identity_extraction() {
-        use zbus::DBusError;
-
-        let cancelled = PolkitError::Cancelled("user dismissed".to_string());
-        assert_eq!(cancelled.name().as_str(), "org.freedesktop.PolicyKit1.Error.Cancelled");
-        assert!(cancelled.to_string().contains("user dismissed"));
-
-        let failed = PolkitError::Failed("helper failed".to_string());
-        assert_eq!(failed.name().as_str(), "org.freedesktop.PolicyKit1.Error.Failed");
-        assert!(failed.to_string().contains("helper failed"));
-
-        let euid = unsafe { libc::geteuid() };
-        let identities = vec![
-            (
-                "unix-group".to_string(),
-                HashMap::from([("gid".to_string(), zbus::OwnedVariant::from(100u32))]),
-            ),
-            (
-                "unix-user".to_string(),
-                HashMap::from([("uid".to_string(), zbus::OwnedVariant::from(euid))]),
-            ),
-            (
-                "unix-user".to_string(),
-                HashMap::from([("uid".to_string(), zbus::OwnedVariant::from(0u32))]),
-            ),
-        ];
-        assert_eq!(extract_unix_user_uid(&identities), Some(euid));
-        assert_eq!(resolve_identity_username(&identities), current_username());
-
-        let missing_uid = vec![(
-            "unix-group".to_string(),
-            HashMap::from([("gid".to_string(), zbus::OwnedVariant::from(100u32))]),
-        )];
-        assert_eq!(extract_unix_user_uid(&missing_uid), None);
-        assert_eq!(resolve_identity_username(&missing_uid), current_username());
-    }
-
-    #[test]
-    fn polkit_command_cancel_and_helper_result_update_state() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        let pending: PendingPolkitMap = Arc::new(Mutex::new(HashMap::new()));
-        let helpers: ActivePolkitHelpers = Arc::new(Mutex::new(HashMap::new()));
-        let (helper_tx, _helper_rx) = async_channel::unbounded();
-
-        // Wrong password keeps BeginAuthentication pending and bumps error_seq.
-        let (tx1, rx1) = async_channel::bounded(1);
-        pending.lock().unwrap().insert("cookie-1".to_string(), tx1);
-        snapshot.lock().unwrap().polkit.active = Some(PolkitRequest {
-            cookie: "cookie-1".to_string(),
-            action_id: "org.example.action".to_string(),
-            message: "Authenticate".to_string(),
-            username: "alice".to_string(),
-        });
-
-        handle_polkit_helper_event(
-            &pending,
-            &helpers,
-            &snapshot,
-            None,
-            &helper_tx,
-            "cookie-1".to_string(),
-            None,
-            PolkitHelperEvent::Finished(Err(Some("Authentication failure".to_string()))),
-        );
-        {
-            let snap = snapshot.lock().unwrap();
-            assert!(snap.polkit.active.is_some());
-            assert_eq!(snap.polkit.last_error.as_deref(), Some("Authentication failure"));
-            assert_eq!(snap.polkit.error_seq, 1);
-        }
-        assert!(rx1.try_recv().is_err());
-
-        // Second identical error still increments error_seq.
-        handle_polkit_helper_event(
-            &pending,
-            &helpers,
-            &snapshot,
-            None,
-            &helper_tx,
-            "cookie-1".to_string(),
-            None,
-            PolkitHelperEvent::Finished(Err(Some("Authentication failure".to_string()))),
-        );
-        assert_eq!(snapshot.lock().unwrap().polkit.error_seq, 2);
-
-        // Success clears active & last_error and resolves BeginAuthentication.
-        handle_polkit_helper_event(
-            &pending,
-            &helpers,
-            &snapshot,
-            None,
-            &helper_tx,
-            "cookie-1".to_string(),
-            None,
-            PolkitHelperEvent::Finished(Ok(())),
-        );
-        {
-            let snap = snapshot.lock().unwrap();
-            assert_eq!(snap.polkit.active, None);
-            assert_eq!(snap.polkit.prompt, None);
-            assert_eq!(snap.polkit.info_message, None);
-            assert_eq!(snap.polkit.last_error, None);
-        }
-        assert!(matches!(rx1.try_recv(), Ok(Ok(()))));
-
-        // Cancel command resolves BeginAuthentication with PolkitError::Cancelled.
-        let (tx2, rx2) = async_channel::bounded(1);
-        pending.lock().unwrap().insert("cookie-2".to_string(), tx2);
-        snapshot.lock().unwrap().polkit.active = Some(PolkitRequest {
-            cookie: "cookie-2".to_string(),
-            action_id: "org.example.action".to_string(),
-            message: "Authenticate".to_string(),
-            username: "alice".to_string(),
-        });
-
-        let mut cancel_cmd = PolkitCommand::Cancel { cookie: "cookie-2".to_string() };
-        handle_polkit_command(&snapshot, None, &pending, &helpers, &helper_tx, &mut cancel_cmd);
-        assert_eq!(snapshot.lock().unwrap().polkit.active, None);
-        assert_eq!(snapshot.lock().unwrap().polkit.prompt, None);
-        assert_eq!(snapshot.lock().unwrap().polkit.info_message, None);
-        assert!(matches!(rx2.try_recv(), Ok(Err(PolkitError::Cancelled(_)))));
-    }
-
-    #[test]
-    fn polkit_helper_event_updates_prompt_info_and_error_seq() {
-        use crate::polkit::PolkitPrompt;
-
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        let pending: PendingPolkitMap = Arc::new(Mutex::new(HashMap::new()));
-        let helpers: ActivePolkitHelpers = Arc::new(Mutex::new(HashMap::new()));
-        let (helper_tx, _helper_rx) = async_channel::unbounded();
-
-        let (tx, rx) = async_channel::bounded(1);
-        pending
-            .lock()
-            .unwrap()
-            .insert("cookie-stream".to_string(), tx);
-        snapshot.lock().unwrap().polkit.active = Some(PolkitRequest {
-            cookie: "cookie-stream".to_string(),
-            action_id: "org.example.action".to_string(),
-            message: "Authenticate".to_string(),
-            username: "alice".to_string(),
-        });
-        snapshot.lock().unwrap().polkit.last_error = Some("Stale error".to_string());
-
-        // Info sets info_message and clears previous last_error.
-        handle_polkit_helper_event(
-            &pending,
-            &helpers,
-            &snapshot,
-            None,
-            &helper_tx,
-            "cookie-stream".to_string(),
-            None,
-            PolkitHelperEvent::Info("Touch security key".to_string()),
-        );
-        {
-            let snap = snapshot.lock().unwrap();
-            assert_eq!(snap.polkit.info_message.as_deref(), Some("Touch security key"));
-            assert_eq!(snap.polkit.last_error, None);
-            assert_eq!(snap.polkit.prompt_seq, 0);
-            assert_eq!(snap.polkit.error_seq, 0);
-        }
-
-        // Prompt sets prompt with allow_empty_submit = true and bumps prompt_seq.
-        handle_polkit_helper_event(
-            &pending,
-            &helpers,
-            &snapshot,
-            None,
-            &helper_tx,
-            "cookie-stream".to_string(),
-            None,
-            PolkitHelperEvent::Prompt {
-                message: "Verification code: ".to_string(),
-                echo_visible: true,
-            },
-        );
-        {
-            let snap = snapshot.lock().unwrap();
-            assert_eq!(
-                snap.polkit.prompt,
-                Some(PolkitPrompt {
-                    message: "Verification code: ".to_string(),
-                    echo_visible: true,
-                    allow_empty_submit: true,
-                })
-            );
-            assert_eq!(snap.polkit.prompt_seq, 1);
-            assert_eq!(snap.polkit.info_message.as_deref(), Some("Touch security key"));
-        }
-
-        // Error sets last_error and increments error_seq.
-        handle_polkit_helper_event(
-            &pending,
-            &helpers,
-            &snapshot,
-            None,
-            &helper_tx,
-            "cookie-stream".to_string(),
-            None,
-            PolkitHelperEvent::Error("Invalid code".to_string()),
-        );
-        assert_eq!(snapshot.lock().unwrap().polkit.last_error.as_deref(), Some("Invalid code"));
-        assert_eq!(snapshot.lock().unwrap().polkit.error_seq, 1);
-
-        // Finished(Err(None)) clears prompt and info_message without double-incrementing error_seq.
-        handle_polkit_helper_event(
-            &pending,
-            &helpers,
-            &snapshot,
-            None,
-            &helper_tx,
-            "cookie-stream".to_string(),
-            None,
-            PolkitHelperEvent::Finished(Err(None)),
-        );
-        {
-            let snap = snapshot.lock().unwrap();
-            assert!(snap.polkit.active.is_some());
-            assert_eq!(snap.polkit.prompt, None);
-            assert_eq!(snap.polkit.info_message, None);
-            assert_eq!(snap.polkit.last_error.as_deref(), Some("Invalid code"));
-            assert_eq!(snap.polkit.error_seq, 1);
-        }
-
-        // Mismatched cookie and stale session_id are ignored.
-        handle_polkit_helper_event(
-            &pending,
-            &helpers,
-            &snapshot,
-            None,
-            &helper_tx,
-            "other-cookie".to_string(),
-            None,
-            PolkitHelperEvent::Info("Ignored".to_string()),
-        );
-        handle_polkit_helper_event(
-            &pending,
-            &helpers,
-            &snapshot,
-            None,
-            &helper_tx,
-            "cookie-stream".to_string(),
-            Some(42),
-            PolkitHelperEvent::Error("Stale session".to_string()),
-        );
-        {
-            let snap = snapshot.lock().unwrap();
-            assert_eq!(snap.polkit.info_message, None);
-            assert_eq!(snap.polkit.last_error.as_deref(), Some("Invalid code"));
-            assert_eq!(snap.polkit.error_seq, 1);
-        }
-
-        // cancel_all_pending_polkit clears prompt/info/error/active and cancels pending rx.
-        handle_polkit_helper_event(
-            &pending,
-            &helpers,
-            &snapshot,
-            None,
-            &helper_tx,
-            "cookie-stream".to_string(),
-            None,
-            PolkitHelperEvent::Info("Waiting...".to_string()),
-        );
-        handle_polkit_helper_event(
-            &pending,
-            &helpers,
-            &snapshot,
-            None,
-            &helper_tx,
-            "cookie-stream".to_string(),
-            None,
-            PolkitHelperEvent::Prompt { message: "Password: ".to_string(), echo_visible: false },
-        );
-        cancel_all_pending_polkit(&pending, &helpers, &snapshot, None);
-        {
-            let snap = snapshot.lock().unwrap();
-            assert_eq!(snap.polkit.active, None);
-            assert_eq!(snap.polkit.prompt, None);
-            assert_eq!(snap.polkit.info_message, None);
-            assert_eq!(snap.polkit.last_error, None);
-        }
-        assert!(matches!(rx.try_recv(), Ok(Err(PolkitError::Cancelled(_)))));
     }
 
     #[test]

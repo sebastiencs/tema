@@ -1,4 +1,4 @@
-use zbus::Variant;
+use tema_dbus::wire::Value;
 
 /// UPower well-known D-Bus service name.
 pub const UPOWER_DEST: &str = "org.freedesktop.UPower";
@@ -58,39 +58,26 @@ pub fn format_battery_label(state: &BatteryState) -> Option<String> {
     }
 }
 
+fn unwrap_variant(mut v: &Value) -> &Value {
+    while let Value::Variant(inner) = v {
+        v = inner.as_ref();
+    }
+    v
+}
+
 /// Apply UPower `Device` properties into `state`, returning `true` if `state` changed.
 pub(crate) fn apply_upower_properties<'a, I>(state: &mut BatteryState, props: I) -> bool
 where
-    I: IntoIterator<Item = (&'a str, &'a Variant<'a>)>,
+    I: IntoIterator<Item = (&'a str, &'a Value)>,
 {
     let before = state.clone();
     for (key, value) in props {
-        match key {
-            "IsPresent" => {
-                if let Ok(present) = bool::try_from(value) {
-                    state.is_present = present;
-                }
-            }
-            "Percentage" => {
-                if let Ok(pct) = f64::try_from(value) {
-                    state.percentage = pct;
-                }
-            }
-            "State" => {
-                if let Ok(code) = u32::try_from(value) {
-                    state.status = status_from_upower_u32(code);
-                }
-            }
-            "TimeToEmpty" => {
-                if let Ok(secs) = i64::try_from(value) {
-                    state.time_to_empty_secs = secs;
-                }
-            }
-            "TimeToFull" => {
-                if let Ok(secs) = i64::try_from(value) {
-                    state.time_to_full_secs = secs;
-                }
-            }
+        match (key, unwrap_variant(value)) {
+            ("IsPresent", Value::Boolean(present)) => state.is_present = *present,
+            ("Percentage", Value::Double(pct)) => state.percentage = *pct,
+            ("State", Value::Uint32(code)) => state.status = status_from_upower_u32(*code),
+            ("TimeToEmpty", Value::Int64(secs)) => state.time_to_empty_secs = *secs,
+            ("TimeToFull", Value::Int64(secs)) => state.time_to_full_secs = *secs,
             _ => {}
         }
     }
@@ -116,11 +103,11 @@ mod tests {
         assert_eq!(format_battery_label(&absent), None);
 
         let mut state = BatteryState::default();
-        let v_present = Variant::from(true);
-        let v_pct = Variant::from(84.6_f64);
-        let v_state = Variant::from(1_u32);
-        let v_empty = Variant::from(0_i64);
-        let v_full = Variant::from(1200_i64);
+        let v_present = Value::Boolean(true);
+        let v_pct = Value::Variant(Box::new(Value::Double(84.6)));
+        let v_state = Value::Uint32(1);
+        let v_empty = Value::Int64(0);
+        let v_full = Value::Int64(1200);
         let changed = apply_upower_properties(
             &mut state,
             [
@@ -144,13 +131,13 @@ mod tests {
         );
         assert_eq!(format_battery_label(&state).as_deref(), Some("85%+"));
 
-        let v_discharging = Variant::from(2_u32);
-        let v_over = Variant::from(104.2_f64);
+        let v_discharging = Value::Uint32(2);
+        let v_over = Value::Double(104.2);
         apply_upower_properties(&mut state, [("State", &v_discharging), ("Percentage", &v_over)]);
         assert_eq!(format_battery_label(&state).as_deref(), Some("100%"));
 
-        let v_negative = Variant::from(-3.0_f64);
-        let v_full_state = Variant::from(4_u32);
+        let v_negative = Value::Double(-3.0);
+        let v_full_state = Value::Uint32(4);
         apply_upower_properties(
             &mut state,
             [("Percentage", &v_negative), ("State", &v_full_state)],

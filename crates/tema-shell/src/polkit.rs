@@ -217,12 +217,13 @@ pub struct PolkitHelperSession {
 }
 
 impl PolkitHelperSession {
-    /// Spawn `helper <username>`, write `cookie\n`, and stream parsed protocol events to `event_tx`.
+    /// Spawn `helper <username>`, write `cookie\n`, and stream parsed protocol events to `on_event`.
+    /// Returning `false` from `on_event` stops reading helper output.
     pub fn spawn(
         helper: &Path,
         username: &str,
         cookie: &str,
-        event_tx: async_channel::Sender<(String, u64, PolkitHelperEvent)>,
+        on_event: impl FnMut(String, u64, PolkitHelperEvent) -> bool + Send + 'static,
     ) -> Result<Self, String> {
         let child = Command::new(helper)
             .arg(username)
@@ -273,7 +274,7 @@ impl PolkitHelperSession {
                     stdout,
                     cookie_owned,
                     session_id,
-                    event_tx,
+                    on_event,
                     stdin_thread,
                     reaper_thread,
                     cancelled_thread,
@@ -359,7 +360,7 @@ fn stream_helper_stdout(
     stdout: ChildStdout,
     cookie: String,
     session_id: u64,
-    event_tx: async_channel::Sender<(String, u64, PolkitHelperEvent)>,
+    mut on_event: impl FnMut(String, u64, PolkitHelperEvent) -> bool,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     child_reaper: Arc<Mutex<ChildReaper>>,
     cancelled: Arc<AtomicBool>,
@@ -385,11 +386,7 @@ fn stream_helper_stdout(
                         &mut last_error,
                         &format!("failed reading polkit helper output: {e}"),
                     );
-                    let _ = event_tx.send_blocking((
-                        cookie,
-                        session_id,
-                        PolkitHelperEvent::Finished(Err(msg)),
-                    ));
+                    let _ = on_event(cookie, session_id, PolkitHelperEvent::Finished(Err(msg)));
                 }
                 break;
             }
@@ -406,11 +403,7 @@ fn stream_helper_stdout(
                 .wait_reap();
             if !cancelled.load(Ordering::Acquire) {
                 let msg = finish_error_msg(emitted_error, &mut last_error, "Authentication failed");
-                let _ = event_tx.send_blocking((
-                    cookie,
-                    session_id,
-                    PolkitHelperEvent::Finished(Err(msg)),
-                ));
+                let _ = on_event(cookie, session_id, PolkitHelperEvent::Finished(Err(msg)));
             }
             break;
         }
@@ -428,14 +421,11 @@ fn stream_helper_stdout(
                 if cancelled.load(Ordering::Acquire) {
                     break;
                 }
-                if event_tx
-                    .send_blocking((
-                        cookie.clone(),
-                        session_id,
-                        PolkitHelperEvent::Prompt { message, echo_visible },
-                    ))
-                    .is_err()
-                {
+                if !on_event(
+                    cookie.clone(),
+                    session_id,
+                    PolkitHelperEvent::Prompt { message, echo_visible },
+                ) {
                     break;
                 }
             }
@@ -445,14 +435,11 @@ fn stream_helper_stdout(
                     if cancelled.load(Ordering::Acquire) {
                         break;
                     }
-                    if event_tx
-                        .send_blocking((
-                            cookie.clone(),
-                            session_id,
-                            PolkitHelperEvent::Info(trimmed.to_string()),
-                        ))
-                        .is_err()
-                    {
+                    if !on_event(
+                        cookie.clone(),
+                        session_id,
+                        PolkitHelperEvent::Info(trimmed.to_string()),
+                    ) {
                         break;
                     }
                 }
@@ -466,14 +453,7 @@ fn stream_helper_stdout(
                     if cancelled.load(Ordering::Acquire) {
                         break;
                     }
-                    if event_tx
-                        .send_blocking((
-                            cookie.clone(),
-                            session_id,
-                            PolkitHelperEvent::Error(trimmed),
-                        ))
-                        .is_err()
-                    {
+                    if !on_event(cookie.clone(), session_id, PolkitHelperEvent::Error(trimmed)) {
                         break;
                     }
                 }
@@ -485,11 +465,7 @@ fn stream_helper_stdout(
                     .unwrap_or_else(|e| e.into_inner())
                     .wait_reap();
                 if !cancelled.load(Ordering::Acquire) {
-                    let _ = event_tx.send_blocking((
-                        cookie,
-                        session_id,
-                        PolkitHelperEvent::Finished(Ok(())),
-                    ));
+                    let _ = on_event(cookie, session_id, PolkitHelperEvent::Finished(Ok(())));
                 }
                 break;
             }
@@ -501,11 +477,7 @@ fn stream_helper_stdout(
                 if !cancelled.load(Ordering::Acquire) {
                     let msg =
                         finish_error_msg(emitted_error, &mut last_error, "Authentication failed");
-                    let _ = event_tx.send_blocking((
-                        cookie,
-                        session_id,
-                        PolkitHelperEvent::Finished(Err(msg)),
-                    ));
+                    let _ = on_event(cookie, session_id, PolkitHelperEvent::Finished(Err(msg)));
                 }
                 break;
             }
@@ -517,7 +489,7 @@ fn stream_helper_stdout(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .wait_reap();
-    drop(event_tx);
+    drop(on_event);
 }
 
 /// Drive `polkit-agent-helper-1 <username>` for `cookie`, zeroizing `password` before return.
@@ -746,14 +718,17 @@ exit 1
         perms.set_mode(0o755);
         std::fs::set_permissions(&script_path, perms).unwrap();
 
-        let (tx, rx) = async_channel::unbounded();
+        let (tx, rx) = std::sync::mpsc::channel();
         let session =
-            PolkitHelperSession::spawn(&script_path, "alice", "stream-cookie", tx).unwrap();
+            PolkitHelperSession::spawn(&script_path, "alice", "stream-cookie", move |c, s, e| {
+                tx.send((c, s, e)).is_ok()
+            })
+            .unwrap();
         let sid = session.session_id();
         assert!(sid > 0);
 
         assert_eq!(
-            rx.recv_blocking().unwrap(),
+            rx.recv().unwrap(),
             (
                 "stream-cookie".to_string(),
                 sid,
@@ -761,7 +736,7 @@ exit 1
             )
         );
         assert_eq!(
-            rx.recv_blocking().unwrap(),
+            rx.recv().unwrap(),
             (
                 "stream-cookie".to_string(),
                 sid,
@@ -775,7 +750,7 @@ exit 1
         assert!(session.respond("123456".to_string()));
 
         assert_eq!(
-            rx.recv_blocking().unwrap(),
+            rx.recv().unwrap(),
             (
                 "stream-cookie".to_string(),
                 sid,
@@ -788,7 +763,7 @@ exit 1
         assert!(session.respond("correct-pw".to_string()));
 
         assert_eq!(
-            rx.recv_blocking().unwrap(),
+            rx.recv().unwrap(),
             ("stream-cookie".to_string(), sid, PolkitHelperEvent::Finished(Ok(())))
         );
 
@@ -812,13 +787,16 @@ printf 'FAILURE\n'
         perms.set_mode(0o755);
         std::fs::set_permissions(&script_path, perms).unwrap();
 
-        let (tx, rx) = async_channel::unbounded();
+        let (tx, rx) = std::sync::mpsc::channel();
         let session =
-            PolkitHelperSession::spawn(&script_path, "alice", "cancel-cookie", tx).unwrap();
+            PolkitHelperSession::spawn(&script_path, "alice", "cancel-cookie", move |c, s, e| {
+                tx.send((c, s, e)).is_ok()
+            })
+            .unwrap();
         let sid = session.session_id();
 
         assert_eq!(
-            rx.recv_blocking().unwrap(),
+            rx.recv().unwrap(),
             (
                 "cancel-cookie".to_string(),
                 sid,
@@ -834,7 +812,7 @@ printf 'FAILURE\n'
         session.cancel();
 
         // Reader thread exits without emitting Finished once cancelled, and reaps before dropping tx.
-        assert!(rx.recv_blocking().is_err());
+        assert!(rx.recv().is_err());
         assert!(!session.respond("too-late".to_string()));
         assert!(session.child_reaper.lock().unwrap().reaped);
 

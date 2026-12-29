@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use tema_dbus::wire::Value;
+
 /// `systemd-logind` well-known D-Bus service name.
 pub const LOGIN1_DEST: &str = "org.freedesktop.login1";
 
@@ -114,30 +116,25 @@ pub struct UpowerRootState {
     pub on_battery: bool,
 }
 
+fn unwrap_variant(mut v: &Value) -> &Value {
+    while let Value::Variant(inner) = v {
+        v = inner.as_ref();
+    }
+    v
+}
+
 /// Apply root `/org/freedesktop/UPower` properties into `state`, returning `true` if `state` changed.
 pub fn apply_upower_root_properties<'a, I>(state: &mut UpowerRootState, props: I) -> bool
 where
-    I: IntoIterator<Item = (&'a str, &'a zbus::Variant<'a>)>,
+    I: IntoIterator<Item = (&'a str, &'a Value)>,
 {
     let before = *state;
     state.synced = true;
     for (key, value) in props {
-        match key {
-            "LidIsPresent" => {
-                if let Ok(present) = bool::try_from(value) {
-                    state.lid_is_present = present;
-                }
-            }
-            "LidIsClosed" => {
-                if let Ok(closed) = bool::try_from(value) {
-                    state.lid_is_closed = closed;
-                }
-            }
-            "OnBattery" => {
-                if let Ok(on_battery) = bool::try_from(value) {
-                    state.on_battery = on_battery;
-                }
-            }
+        match (key, unwrap_variant(value)) {
+            ("LidIsPresent", Value::Boolean(present)) => state.lid_is_present = *present,
+            ("LidIsClosed", Value::Boolean(closed)) => state.lid_is_closed = *closed,
+            ("OnBattery", Value::Boolean(on_battery)) => state.on_battery = *on_battery,
             _ => {}
         }
     }
@@ -351,10 +348,10 @@ mod tests {
         let mut state = UpowerRootState::default();
         assert!(!state.synced);
 
-        let v_present = zbus::Variant::from(true);
-        let v_closed = zbus::Variant::from(true);
-        let v_battery = zbus::Variant::from(true);
-        let v_other = zbus::Variant::from("1.90.4");
+        let v_present = Value::Boolean(true);
+        let v_closed = Value::Variant(Box::new(Value::Boolean(true)));
+        let v_battery = Value::Boolean(true);
+        let v_other = Value::String("1.90.4".to_string());
 
         let changed = apply_upower_root_properties(
             &mut state,
@@ -378,7 +375,7 @@ mod tests {
 
         // Even on a desktop where all flags are false, the initial sync transitions `synced: false -> true`.
         let mut desktop = UpowerRootState::default();
-        let v_false = zbus::Variant::from(false);
+        let v_false = Value::Boolean(false);
         assert!(apply_upower_root_properties(
             &mut desktop,
             [("LidIsPresent", &v_false), ("LidIsClosed", &v_false), ("OnBattery", &v_false),],
@@ -398,9 +395,9 @@ mod tests {
             on_battery: false,
         };
 
-        let v_unknown = zbus::Variant::from("ignored");
-        let v_wrong_type = zbus::Variant::from("not-a-bool");
-        let v_same_closed = zbus::Variant::from(false);
+        let v_unknown = Value::String("ignored".to_string());
+        let v_wrong_type = Value::String("not-a-bool".to_string());
+        let v_same_closed = Value::Boolean(false);
 
         let changed = apply_upower_root_properties(
             &mut state,
@@ -421,7 +418,7 @@ mod tests {
             }
         );
 
-        let v_now_closed = zbus::Variant::from(true);
+        let v_now_closed = Value::Boolean(true);
         assert!(apply_upower_root_properties(&mut state, [("LidIsClosed", &v_now_closed)]));
         assert!(state.lid_is_closed);
     }
