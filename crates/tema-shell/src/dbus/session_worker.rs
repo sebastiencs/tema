@@ -21,8 +21,13 @@ use {
 };
 
 use {
-    super::{mpris, notifications, tray, DbusMode, DbusSnapshot},
-    crate::{mpris::MediaCommand, notifications::NotificationCommand, tray::TrayCommand},
+    super::{mpris, notifications, polkit, tray, DbusMode, DbusSnapshot},
+    crate::{
+        mpris::MediaCommand,
+        notifications::NotificationCommand,
+        polkit::{PolkitCommand, PolkitHelperEvent},
+        tray::TrayCommand,
+    },
 };
 
 pub(super) const SESSION_CONN_ID: DbusConnectionId<SessionState> = DbusConnectionId::new(1);
@@ -47,6 +52,8 @@ pub(super) enum SessionCommand {
     Notifications(NotificationCommand),
     Media(MediaCommand),
     Tray(TrayCommand),
+    Polkit(PolkitCommand),
+    PolkitHelper(String, u64, PolkitHelperEvent),
     Shutdown,
 }
 
@@ -63,6 +70,7 @@ pub(super) enum SessionWorkerAction {
     RequestNameReply { name: &'static str, result: CallResult },
     Mpris(mpris::MprisAction),
     Tray(tray::TrayAction),
+    Polkit(polkit::PolkitAction),
     Stop,
 }
 
@@ -102,10 +110,10 @@ pub(super) struct SessionWorkerModel {
     system_server: ObjectServer<SessionState>,
     mpris: mpris::MprisManager,
     tray: tray::TrayManager,
+    polkit: polkit::PolkitManager,
     conn_id: DbusConnectionId<SessionState>,
     connected: bool,
     system_connected: bool,
-    #[allow(dead_code)] // used by PolkitManager in Phase 2
     cmd_tx: CommandSender<SessionCommand>,
     stopped: bool,
 }
@@ -124,6 +132,7 @@ impl SessionWorkerModel {
             system_server: ObjectServer::new(SYSTEM_CONN_ID),
             mpris: mpris::MprisManager::default(),
             tray: tray::TrayManager::default(),
+            polkit: polkit::PolkitManager::default(),
             conn_id,
             connected,
             system_connected,
@@ -168,9 +177,17 @@ impl Model for SessionWorkerModel {
                     self.mpris.start(self.conn_id, dispatcher);
                     self.tray.setup(&mut self.server, self.conn_id, dispatcher);
                 }
+                if self.mode.owns_daemon_services() && self.system_connected {
+                    self.polkit
+                        .setup(&mut self.system_server, SYSTEM_CONN_ID, dispatcher);
+                }
             }
             SessionWorkerAction::Command(SessionCommand::Shutdown) => {
                 self.stopped = true;
+                if self.mode.owns_daemon_services() {
+                    self.polkit
+                        .shutdown(state, &mut self.system_server, dispatcher);
+                }
                 if self.connected {
                     dispatcher.dispatch_to(self.conn_id, DbusAction::Stop);
                 }
@@ -206,6 +223,34 @@ impl Model for SessionWorkerModel {
                         self.connected.then_some(self.conn_id),
                         dispatcher,
                         cmd,
+                    );
+                }
+            }
+            SessionWorkerAction::Command(SessionCommand::Polkit(cmd)) => {
+                if !self.mode.owns_daemon_services() {
+                    return Ok(());
+                }
+                if !self.stopped {
+                    self.polkit
+                        .handle_command(state, &self.cmd_tx, dispatcher, cmd);
+                }
+            }
+            SessionWorkerAction::Command(SessionCommand::PolkitHelper(
+                cookie,
+                session_id,
+                event,
+            )) => {
+                if !self.mode.owns_daemon_services() {
+                    return Ok(());
+                }
+                if !self.stopped {
+                    self.polkit.handle_helper_event(
+                        state,
+                        &self.cmd_tx,
+                        dispatcher,
+                        cookie,
+                        Some(session_id),
+                        event,
                     );
                 }
             }
@@ -258,6 +303,17 @@ impl Model for SessionWorkerModel {
                         .handle_action(state, self.conn_id, emitter, dispatcher, action);
                 }
             }
+            SessionWorkerAction::Polkit(action) => {
+                if !self.stopped && self.mode.owns_daemon_services() {
+                    self.polkit.handle_action(
+                        state,
+                        &self.cmd_tx,
+                        &mut self.system_server,
+                        dispatcher,
+                        action,
+                    );
+                }
+            }
             SessionWorkerAction::Disconnected(err) => {
                 log::warn!("session D-Bus disconnected: {err}");
                 self.connected = false;
@@ -293,6 +349,10 @@ impl Model for SessionWorkerModel {
             },
             SessionWorkerAction::Stop => {
                 self.stopped = true;
+                if self.mode.owns_daemon_services() {
+                    self.polkit
+                        .shutdown(state, &mut self.system_server, dispatcher);
+                }
             }
         }
         Ok(())
