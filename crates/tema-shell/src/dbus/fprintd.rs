@@ -703,7 +703,6 @@ mod tests {
             wakeup_write_fd: None,
             wakeup_closed: AtomicBool::new(false),
             cmd_tx: async_channel::unbounded().0,
-            pending_pairing_replies: crate::dbus::bluetooth::PendingPairingReplies::new(),
             session_worker: None,
             thread: None,
         };
@@ -863,7 +862,6 @@ mod tests {
             wakeup_write_fd: None,
             wakeup_closed: AtomicBool::new(false),
             cmd_tx: async_channel::unbounded().0,
-            pending_pairing_replies: crate::dbus::bluetooth::PendingPairingReplies::new(),
             session_worker: None,
             thread: None,
         };
