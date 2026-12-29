@@ -22,8 +22,8 @@ use {
 
 use {
     super::{
-        bluetooth, mpris, network, notifications, polkit, storage, system, tray, DbusMode,
-        DbusSnapshot,
+        bluetooth, mpris, network, notifications, permissions, polkit, storage, system, tray,
+        DbusMode, DbusSnapshot,
     },
     crate::{
         bluetooth::BluetoothCommand,
@@ -65,6 +65,7 @@ pub(super) enum SessionCommand {
     Network(NetworkCommand),
     NetworkNmcliFinished { err_msg: Option<String> },
     Bluetooth(BluetoothCommand),
+    Permission(permissions::PermissionCommand),
     Shutdown,
 }
 
@@ -86,6 +87,7 @@ pub(super) enum SessionWorkerAction {
     Storage(storage::StorageAction),
     Network(network::NetworkAction),
     Bluetooth(bluetooth::BluetoothAction),
+    Permissions(permissions::PermissionsAction),
     Stop,
 }
 
@@ -125,6 +127,7 @@ pub(super) struct SessionWorkerModel {
     storage: storage::StorageManager,
     network: network::NetworkManager,
     bluetooth: bluetooth::BluetoothManager,
+    permissions: permissions::PermissionsManager,
     conn_id: DbusConnectionId<SessionState>,
     connected: bool,
     system_connected: bool,
@@ -151,6 +154,7 @@ impl SessionWorkerModel {
             storage: storage::StorageManager::default(),
             network: network::NetworkManager::default(),
             bluetooth: bluetooth::BluetoothManager::default(),
+            permissions: permissions::PermissionsManager::default(),
             conn_id,
             connected,
             system_connected,
@@ -177,7 +181,7 @@ impl Model for SessionWorkerModel {
                 if self.stopped {
                     return Ok(());
                 }
-                if self.connected {
+                if self.mode.owns_daemon_services() && self.connected {
                     notifications::setup_notifications(&mut self.server, self.conn_id, dispatcher);
                     dispatcher.dispatch_to(
                         self.conn_id,
@@ -325,6 +329,20 @@ impl Model for SessionWorkerModel {
                     );
                 }
             }
+            SessionWorkerAction::Command(SessionCommand::Permission(cmd)) => {
+                if !self.mode.supports_permissions() {
+                    log::debug!("ignoring permission command in daemon mode");
+                    return Ok(());
+                }
+                if !self.stopped {
+                    self.permissions.handle_command(
+                        state,
+                        self.connected.then_some(self.conn_id),
+                        dispatcher,
+                        cmd,
+                    );
+                }
+            }
             SessionWorkerAction::Command(SessionCommand::Storage(cmd)) => {
                 if !self.mode.owns_daemon_services() {
                     log::debug!("ignoring storage command in settings-client mode");
@@ -368,31 +386,41 @@ impl Model for SessionWorkerModel {
             }
             SessionWorkerAction::InboundSignal(received) => {
                 if !self.stopped && self.connected {
-                    if let Some(noc) = bus::decode_name_owner_changed(&received.msg) {
-                        self.mpris
-                            .handle_name_owner_changed(self.conn_id, dispatcher, &noc);
-                        let emitter = self.server.signal_emitter();
-                        self.tray
-                            .handle_name_owner_changed(state, emitter, dispatcher, &noc);
-                    } else if received.msg.interface() == Some("org.freedesktop.DBus.Properties")
-                        && received.msg.member() == Some("PropertiesChanged")
-                    {
-                        self.mpris.handle_properties_changed(
-                            state,
-                            self.conn_id,
-                            dispatcher,
-                            &received.msg,
-                        );
-                    } else if received.msg.interface() == Some(tray::SNI_IFACE) {
-                        self.tray
-                            .handle_sni_signal(state, self.conn_id, dispatcher, &received.msg);
-                    } else if received.msg.interface() == Some(tray::DBUSMENU_IFACE) {
-                        self.tray.handle_dbusmenu_signal(
-                            state,
-                            self.conn_id,
-                            dispatcher,
-                            &received.msg,
-                        );
+                    if self.mode.owns_daemon_services() {
+                        if let Some(noc) = bus::decode_name_owner_changed(&received.msg) {
+                            self.mpris
+                                .handle_name_owner_changed(self.conn_id, dispatcher, &noc);
+                            let emitter = self.server.signal_emitter();
+                            self.tray
+                                .handle_name_owner_changed(state, emitter, dispatcher, &noc);
+                        } else if received.msg.interface()
+                            == Some("org.freedesktop.DBus.Properties")
+                            && received.msg.member() == Some("PropertiesChanged")
+                        {
+                            self.mpris.handle_properties_changed(
+                                state,
+                                self.conn_id,
+                                dispatcher,
+                                &received.msg,
+                            );
+                        } else if received.msg.interface() == Some(tray::SNI_IFACE) {
+                            self.tray.handle_sni_signal(
+                                state,
+                                self.conn_id,
+                                dispatcher,
+                                &received.msg,
+                            );
+                        } else if received.msg.interface() == Some(tray::DBUSMENU_IFACE) {
+                            self.tray.handle_dbusmenu_signal(
+                                state,
+                                self.conn_id,
+                                dispatcher,
+                                &received.msg,
+                            );
+                        }
+                    }
+                    if self.mode.supports_permissions() {
+                        self.permissions.handle_signal(state, &received.msg);
                     }
                 }
             }
@@ -461,9 +489,20 @@ impl Model for SessionWorkerModel {
                     );
                 }
             }
+            SessionWorkerAction::Permissions(action) => {
+                if !self.stopped && self.mode.supports_permissions() {
+                    self.permissions.handle_action(
+                        state,
+                        self.connected.then_some(self.conn_id),
+                        dispatcher,
+                        action,
+                    );
+                }
+            }
             SessionWorkerAction::Disconnected(err) => {
                 log::warn!("session D-Bus disconnected: {err}");
                 self.connected = false;
+                self.permissions.handle_disconnect(state);
             }
             SessionWorkerAction::SystemInboundMethodCall(received) => {
                 if !self.stopped && self.system_connected {
@@ -609,21 +648,17 @@ fn run_session_worker(
     cmd_tx: CommandSender<SessionCommand>,
     bridge_model: CommandBridgeModel<SessionState, SessionCommand>,
 ) {
-    let conn = if mode.owns_daemon_services() {
-        match DbusConnection::connect(
-            SESSION_CONN_ID,
-            BusKind::Session,
-            DBUS_CALL_TIMEOUT,
-            session_callbacks(),
-        ) {
-            Ok(conn) => Some(conn),
-            Err(err) => {
-                log::debug!("session D-Bus unavailable for tema-session-dbus worker: {err}");
-                None
-            }
+    let conn = match DbusConnection::connect(
+        SESSION_CONN_ID,
+        BusKind::Session,
+        DBUS_CALL_TIMEOUT,
+        session_callbacks(),
+    ) {
+        Ok(conn) => Some(conn),
+        Err(err) => {
+            log::debug!("session D-Bus unavailable for tema-session-dbus worker: {err}");
+            None
         }
-    } else {
-        None
     };
     let sys_conn = match DbusConnection::connect(
         SYSTEM_CONN_ID,
@@ -1250,6 +1285,138 @@ mod tests {
                 }
                 _ => {}
             }
+        }
+
+        let shutdown_start = Instant::now();
+        cmd_tx.send(SessionCommand::Shutdown).unwrap();
+        handle.join().unwrap();
+        assert!(shutdown_start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn settings_client_session_worker_skips_daemon_services_and_runs_permissions() {
+        if IoUringState::<SessionState>::try_new().is_err() {
+            return;
+        }
+
+        let (client_stream, mut peer_stream) = UnixStream::pair().unwrap();
+        peer_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let hs = HandshakeResult {
+            stream: client_stream,
+            unique_name: ":1.80".to_string(),
+            unix_fds_supported: true,
+            buffered_bytes: Vec::new(),
+            buffered_fds: VecDeque::new(),
+        };
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot_check = Arc::clone(&snapshot);
+
+        let handle = thread::spawn(move || {
+            let conn =
+                DbusConnection::from_handshake(SESSION_CONN_ID, hs, session_callbacks()).unwrap();
+            let (cmd_tx, bridge_model) =
+                command_bridge::<SessionState, SessionCommand>(Redispatcher::to::<
+                    SessionWorkerModel,
+                >(
+                    SessionWorkerAction::Command
+                ))
+                .unwrap();
+            tx.send(cmd_tx.clone()).unwrap();
+            run_session_worker_with_conn(
+                DbusMode::SettingsClient,
+                snapshot,
+                None,
+                cmd_tx,
+                bridge_model,
+                Some(conn),
+                None,
+            );
+        });
+        let cmd_tx = rx.recv().unwrap();
+
+        cmd_tx
+            .send(SessionCommand::Permission(permissions::PermissionCommand::Refresh))
+            .unwrap();
+
+        let mut saw_add_match = false;
+        let mut lookups = 0usize;
+        let mut saw_list = false;
+        while !(saw_add_match && lookups == 7 && saw_list) {
+            let req = read_frame(&mut peer_stream);
+            assert_eq!(req.kind, MessageType::MethodCall);
+            let reply = match req.member.as_deref() {
+                Some("AddMatch") => {
+                    assert_eq!(
+                        req.body(),
+                        &[Value::String(
+                            "type='signal',sender='org.freedesktop.impl.portal.PermissionStore',path='/org/freedesktop/impl/portal/PermissionStore',interface='org.freedesktop.impl.portal.PermissionStore',member='Changed'".to_string()
+                        )]
+                    );
+                    saw_add_match = true;
+                    Message::method_return(req.serial, req.sender)
+                }
+                Some("Lookup") => {
+                    lookups += 1;
+                    Message::error(req.serial, "org.freedesktop.portal.Error.NotFound", req.sender)
+                }
+                Some("List") => {
+                    saw_list = true;
+                    Message::method_return(req.serial, req.sender)
+                        .arg(Value::string_array(vec!["tok-init".to_string()]))
+                }
+                other => panic!(
+                    "SettingsClient must not emit daemon startup call on session bus: {other:?}"
+                ),
+            };
+            peer_stream.write_all(&reply.encode().unwrap()).unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let guard = snapshot_check.lock().unwrap();
+            if guard.permissions.initialized {
+                assert!(guard.permissions.available);
+                assert_eq!(guard.permissions.screencast_token_ids, vec!["tok-init"]);
+                break;
+            }
+            drop(guard);
+            assert!(Instant::now() < deadline, "timed out waiting for permissions Refresh");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Inbound Changed signal from unique sender updates snapshot.permissions.
+        let sig = Message::signal(
+            permissions::PERMISSION_STORE_PATH,
+            permissions::PERMISSION_STORE_IFACE,
+            "Changed",
+        )
+        .with_sender(":1.42")
+        .arg("screencast")
+        .arg("tok-new")
+        .arg(false)
+        .arg(Value::Variant(Box::new(Value::Boolean(false))))
+        .arg(Value::Array { elem_sig: "{sas}".to_string(), items: Vec::new() });
+        peer_stream.write_all(&sig.encode().unwrap()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let guard = snapshot_check.lock().unwrap();
+            if guard
+                .permissions
+                .screencast_token_ids
+                .iter()
+                .any(|t| t == "tok-new")
+            {
+                break;
+            }
+            drop(guard);
+            assert!(Instant::now() < deadline, "timed out waiting for Changed signal");
+            thread::sleep(Duration::from_millis(5));
         }
 
         let shutdown_start = Instant::now();

@@ -1,18 +1,26 @@
-use std::{
-    collections::HashMap,
-    os::fd::OwnedFd,
-    sync::{Arc, Mutex},
+use std::collections::HashMap;
+
+use {
+    tema_dbus::{
+        bus,
+        connection::{CallResult, DbusAction, DbusConnectionId},
+        wire::{Message, MessageType, Value, WireError},
+        DbusError,
+    },
+    tema_runner::{Dispatcher, Redispatcher},
 };
 
-use zbus::{Connection, MatchRule, OwnedVariant};
-
-use super::{update_snapshot, DbusSnapshot};
+use super::{
+    session_worker::{SessionState, SessionWorkerAction, SessionWorkerModel, DBUS_CALL_TIMEOUT},
+    update_snapshot,
+};
 
 pub const PERMISSION_STORE_DEST: &str = "org.freedesktop.impl.portal.PermissionStore";
 pub const PERMISSION_STORE_PATH: &str = "/org/freedesktop/impl/portal/PermissionStore";
 pub const PERMISSION_STORE_IFACE: &str = "org.freedesktop.impl.portal.PermissionStore";
 
 const PORTAL_NOT_FOUND_ERROR: &str = "org.freedesktop.portal.Error.NotFound";
+const MATCH_PERMISSION_CHANGED: &str = "type='signal',sender='org.freedesktop.impl.portal.PermissionStore',path='/org/freedesktop/impl/portal/PermissionStore',interface='org.freedesktop.impl.portal.PermissionStore',member='Changed'";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PermissionDecision {
@@ -108,6 +116,77 @@ pub enum PermissionCommand {
     RevokeScreencastTokens,
 }
 
+#[derive(Debug)]
+pub(super) enum PermissionsAction {
+    MatchRuleReply(CallResult),
+    RefreshLookupReply {
+        gen: u64,
+        category: PermissionCategory,
+        result: CallResult,
+    },
+    RefreshListReply {
+        gen: u64,
+        result: CallResult,
+    },
+    SetAppPermissionWriteReply {
+        gen: u64,
+        app_id: String,
+        category: PermissionCategory,
+        decision: PermissionDecision,
+        is_location_ask: bool,
+        result: CallResult,
+    },
+    SetAppPermissionLookupReply {
+        gen: u64,
+        app_id: String,
+        category: PermissionCategory,
+        decision: PermissionDecision,
+        is_location_ask: bool,
+        result: CallResult,
+    },
+    SetPortalCameraDeniedReply {
+        gen: u64,
+        denied: bool,
+        result: CallResult,
+    },
+    RevokeListReply {
+        gen: u64,
+        result: CallResult,
+    },
+    RevokeDeleteReply {
+        gen: u64,
+        id: String,
+        result: CallResult,
+    },
+    RevokeFallbackListReply {
+        gen: u64,
+        err_msg: String,
+        result: CallResult,
+    },
+}
+
+struct RefreshInFlight {
+    gen: u64,
+    pending_calls: usize,
+    next_state: PermissionsState,
+}
+
+struct RevokeInFlight {
+    gen: u64,
+    pending_deletes: usize,
+    first_error: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct PermissionsManager {
+    subscribed: bool,
+    refresh_gen: u64,
+    refresh: Option<RefreshInFlight>,
+    op_gen: u64,
+    mutation_active: bool,
+    revoke: Option<RevokeInFlight>,
+}
+
 /// Decodes a PermissionStore `as` permission array into a [`PermissionDecision`].
 pub fn decode_decision(category: PermissionCategory, perms: &[String]) -> PermissionDecision {
     let first = perms.first().map(String::as_str);
@@ -181,17 +260,17 @@ pub fn apply_table_lookup(
     }
 }
 
-fn is_portal_not_found(err: &zbus::Error) -> bool {
+fn is_portal_not_found(err: &DbusError) -> bool {
     matches!(
         err,
-        zbus::Error::MethodError(name, _, _) if name.as_str() == PORTAL_NOT_FOUND_ERROR
+        DbusError::RemoteError { name, .. } if name == PORTAL_NOT_FOUND_ERROR
     )
 }
 
-fn is_service_unavailable(err: &zbus::Error) -> bool {
+fn is_service_unavailable(err: &DbusError) -> bool {
     matches!(
         err,
-        zbus::Error::MethodError(name, _, _)
+        DbusError::RemoteError { name, .. }
             if matches!(
                 name.as_str(),
                 "org.freedesktop.DBus.Error.ServiceUnknown"
@@ -200,69 +279,64 @@ fn is_service_unavailable(err: &zbus::Error) -> bool {
     )
 }
 
-/// Subscribes to `org.freedesktop.impl.portal.PermissionStore.Changed` signals on `conn`.
-pub(super) async fn setup_changed_stream(conn: &Connection) -> Option<zbus::MessageStream> {
-    let rule = match MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .sender(PERMISSION_STORE_DEST)
-        .path(PERMISSION_STORE_PATH)
-        .interface(PERMISSION_STORE_IFACE)
-        .member("Changed")
-        .build()
-    {
-        Ok(rule) => rule,
-        Err(err) => {
-            log::debug!("permission store Changed match rule failed: {err}");
-            return None;
-        }
+fn decode_permissions_map(val: &Value) -> Result<HashMap<String, Vec<String>>, WireError> {
+    let Value::Array { elem_sig, items } = val else {
+        return Err(WireError::InvalidSignature("expected a{sas} array".to_string()));
     };
-    match zbus::MessageStream::for_match_rule(rule, conn, None).await {
-        Ok(stream) => Some(stream),
-        Err(err) => {
-            log::debug!("permission store Changed stream failed: {err}");
-            None
-        }
+    if elem_sig != "{sas}" {
+        return Err(WireError::InvalidSignature(format!(
+            "expected {{sas}} element signature, got {elem_sig}"
+        )));
     }
+    let mut map = HashMap::with_capacity(items.len());
+    for item in items {
+        let Value::DictEntry(key, val) = item else {
+            return Err(WireError::InvalidSignature("expected DictEntry in a{sas}".to_string()));
+        };
+        let Value::String(app_id) = key.as_ref() else {
+            return Err(WireError::InvalidSignature("expected String key in a{sas}".to_string()));
+        };
+        let Value::Array { elem_sig: perms_sig, items: perm_items } = val.as_ref() else {
+            return Err(WireError::InvalidSignature(
+                "expected string array value in a{sas}".to_string(),
+            ));
+        };
+        if perms_sig != "s" {
+            return Err(WireError::InvalidSignature(format!(
+                "expected s array signature in a{{sas}}, got {perms_sig}"
+            )));
+        }
+        let mut perms = Vec::with_capacity(perm_items.len());
+        for p in perm_items {
+            let Value::String(s) = p else {
+                return Err(WireError::InvalidSignature(
+                    "expected String element in permission array".to_string(),
+                ));
+            };
+            perms.push(s.clone());
+        }
+        map.insert(app_id.clone(), perms);
+    }
+    Ok(map)
 }
 
-async fn lookup_table(
-    conn: &Connection,
-    table: &str,
-    id: &str,
-) -> Result<HashMap<String, Vec<String>>, zbus::Error> {
-    match conn
-        .call_method(
-            Some(PERMISSION_STORE_DEST),
-            PERMISSION_STORE_PATH,
-            Some(PERMISSION_STORE_IFACE),
-            "Lookup",
-            &(table, id),
-        )
-        .await
-    {
-        Ok(reply) => {
-            let (apps, _data): (HashMap<String, Vec<String>>, OwnedVariant) =
-                reply.body().deserialize()?;
-            Ok(apps)
-        }
+fn decode_lookup_result(result: CallResult) -> Result<HashMap<String, Vec<String>>, DbusError> {
+    match result {
+        Ok(reply) => match reply.msg.body() {
+            [apps_val, _data] => decode_permissions_map(apps_val).map_err(DbusError::Wire),
+            _ => Err(DbusError::Wire(WireError::InvalidSignature(
+                "expected Lookup reply body (a{sas}, v)".to_string(),
+            ))),
+        },
         Err(err) if is_portal_not_found(&err) => Ok(HashMap::new()),
         Err(err) => Err(err),
     }
 }
 
-async fn list_table(conn: &Connection, table: &str) -> Result<Vec<String>, zbus::Error> {
-    match conn
-        .call_method(
-            Some(PERMISSION_STORE_DEST),
-            PERMISSION_STORE_PATH,
-            Some(PERMISSION_STORE_IFACE),
-            "List",
-            &(table,),
-        )
-        .await
-    {
+fn decode_list_result(result: CallResult) -> Result<Vec<String>, DbusError> {
+    match result {
         Ok(reply) => {
-            let mut ids: Vec<String> = reply.body().deserialize()?;
+            let mut ids = bus::decode_string_array_reply(&reply.msg)?;
             ids.sort();
             ids.dedup();
             Ok(ids)
@@ -272,8 +346,85 @@ async fn list_table(conn: &Connection, table: &str) -> Result<Vec<String>, zbus:
     }
 }
 
-fn mark_unavailable(snapshot: &Arc<Mutex<DbusSnapshot>>, wakeup_fd: Option<&OwnedFd>) {
-    update_snapshot(snapshot, wakeup_fd, |snap| {
+fn msg_lookup(table: &str, id: &str) -> Message {
+    Message::method_call(
+        PERMISSION_STORE_DEST,
+        PERMISSION_STORE_PATH,
+        PERMISSION_STORE_IFACE,
+        "Lookup",
+    )
+    .arg(table)
+    .arg(id)
+}
+
+fn msg_list(table: &str) -> Message {
+    Message::method_call(
+        PERMISSION_STORE_DEST,
+        PERMISSION_STORE_PATH,
+        PERMISSION_STORE_IFACE,
+        "List",
+    )
+    .arg(table)
+}
+
+fn msg_set_permission(table: &str, id: &str, app_id: &str, permissions: Vec<String>) -> Message {
+    Message::method_call(
+        PERMISSION_STORE_DEST,
+        PERMISSION_STORE_PATH,
+        PERMISSION_STORE_IFACE,
+        "SetPermission",
+    )
+    .arg(table)
+    .arg(true)
+    .arg(id)
+    .arg(app_id)
+    .arg(Value::string_array(permissions))
+}
+
+fn msg_delete_permission(table: &str, id: &str, app_id: &str) -> Message {
+    Message::method_call(
+        PERMISSION_STORE_DEST,
+        PERMISSION_STORE_PATH,
+        PERMISSION_STORE_IFACE,
+        "DeletePermission",
+    )
+    .arg(table)
+    .arg(id)
+    .arg(app_id)
+}
+
+fn msg_delete(table: &str, id: &str) -> Message {
+    Message::method_call(
+        PERMISSION_STORE_DEST,
+        PERMISSION_STORE_PATH,
+        PERMISSION_STORE_IFACE,
+        "Delete",
+    )
+    .arg(table)
+    .arg(id)
+}
+
+fn dispatch_call(
+    conn_id: DbusConnectionId<SessionState>,
+    dispatcher: &mut Dispatcher<SessionState>,
+    msg: Message,
+    map_fn: impl Fn(CallResult) -> PermissionsAction + 'static,
+) {
+    dispatcher.dispatch_to(
+        conn_id,
+        DbusAction::Call {
+            msg,
+            fds: Vec::new(),
+            timeout: DBUS_CALL_TIMEOUT,
+            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
+                SessionWorkerAction::Permissions(map_fn(result))
+            }),
+        },
+    );
+}
+
+fn mark_unavailable(state: &SessionState) {
+    update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
         let prev = snap.permissions.clone();
         snap.permissions = PermissionsState {
             initialized: true,
@@ -288,8 +439,8 @@ fn mark_unavailable(snapshot: &Arc<Mutex<DbusSnapshot>>, wakeup_fd: Option<&Owne
     });
 }
 
-fn set_busy(snapshot: &Arc<Mutex<DbusSnapshot>>, wakeup_fd: Option<&OwnedFd>, busy: bool) {
-    update_snapshot(snapshot, wakeup_fd, |snap| {
+fn set_busy(state: &SessionState, busy: bool) {
+    update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
         if snap.permissions.busy != busy {
             snap.permissions.busy = busy;
             true
@@ -297,286 +448,6 @@ fn set_busy(snapshot: &Arc<Mutex<DbusSnapshot>>, wakeup_fd: Option<&OwnedFd>, bu
             false
         }
     });
-}
-
-fn record_op_error(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_fd: Option<&OwnedFd>,
-    err: &zbus::Error,
-    context: &str,
-) {
-    if is_service_unavailable(err) {
-        mark_unavailable(snapshot, wakeup_fd);
-        return;
-    }
-    let msg = format!("{context}: {err}");
-    update_snapshot(snapshot, wakeup_fd, |snap| {
-        snap.permissions.busy = false;
-        snap.permissions.last_error = Some(msg);
-        true
-    });
-}
-
-/// Refreshes all tracked permission categories and saved screencast token IDs.
-pub(super) async fn refresh_all(
-    conn: &Connection,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_fd: Option<&OwnedFd>,
-) {
-    let mut next_state = PermissionsState {
-        initialized: true,
-        available: true,
-        busy: false,
-        ..PermissionsState::default()
-    };
-
-    for &category in PermissionCategory::ALL {
-        let (table, id) = category.table_and_id();
-        match lookup_table(conn, table, id).await {
-            Ok(apps) => apply_table_lookup(&mut next_state, category, &apps),
-            Err(err) => {
-                if is_service_unavailable(&err) {
-                    mark_unavailable(snapshot, wakeup_fd);
-                    return;
-                }
-                log::debug!("permission store lookup {table}/{id} failed: {err}");
-                next_state.last_error =
-                    Some(format!("Failed to read {table}/{id} permissions: {err}"));
-            }
-        }
-    }
-
-    match list_table(conn, "screencast").await {
-        Ok(ids) => {
-            next_state.screencast_token_ids = ids;
-        }
-        Err(err) => {
-            if is_service_unavailable(&err) {
-                mark_unavailable(snapshot, wakeup_fd);
-                return;
-            }
-            log::debug!("permission store list screencast failed: {err}");
-            next_state.last_error =
-                Some(format!("Failed to list saved screen-share sessions: {err}"));
-        }
-    }
-
-    update_snapshot(snapshot, wakeup_fd, |snap| {
-        let changed = snap.permissions != next_state;
-        snap.permissions = next_state;
-        changed
-    });
-}
-
-async fn set_app_permission(
-    conn: &Connection,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_fd: Option<&OwnedFd>,
-    app_id: String,
-    category: PermissionCategory,
-    decision: PermissionDecision,
-) {
-    set_busy(snapshot, wakeup_fd, true);
-    let (table, id) = category.table_and_id();
-    let is_location_ask =
-        category == PermissionCategory::Location && decision == PermissionDecision::Ask;
-
-    if is_location_ask {
-        match conn
-            .call_method(
-                Some(PERMISSION_STORE_DEST),
-                PERMISSION_STORE_PATH,
-                Some(PERMISSION_STORE_IFACE),
-                "DeletePermission",
-                &(table, id, app_id.as_str()),
-            )
-            .await
-        {
-            Ok(_) => {}
-            Err(err) if is_portal_not_found(&err) => {}
-            Err(err) => {
-                log::debug!("DeletePermission({table}, {id}, {app_id}) failed: {err}");
-                record_op_error(snapshot, wakeup_fd, &err, "Failed to update app permission");
-                return;
-            }
-        }
-    } else {
-        let encoded = encode_decision(category, decision);
-        if let Err(err) = conn
-            .call_method(
-                Some(PERMISSION_STORE_DEST),
-                PERMISSION_STORE_PATH,
-                Some(PERMISSION_STORE_IFACE),
-                "SetPermission",
-                &(table, true, id, app_id.as_str(), encoded),
-            )
-            .await
-        {
-            log::debug!("SetPermission({table}, {id}, {app_id}) failed: {err}");
-            record_op_error(snapshot, wakeup_fd, &err, "Failed to update app permission");
-            return;
-        }
-    }
-
-    let lookup_res = lookup_table(conn, table, id).await;
-    update_snapshot(snapshot, wakeup_fd, |snap| {
-        let prev = snap.permissions.clone();
-        snap.permissions.initialized = true;
-        snap.permissions.available = true;
-        snap.permissions.busy = false;
-        snap.permissions.last_error = None;
-        match lookup_res {
-            Ok(apps) => apply_table_lookup(&mut snap.permissions, category, &apps),
-            Err(err) => {
-                log::debug!("post-SetPermission lookup {table}/{id} failed: {err}");
-                if is_location_ask {
-                    snap.permissions
-                        .entries
-                        .retain(|e| !(e.app_id == app_id && e.category == category));
-                } else if let Some(entry) = snap
-                    .permissions
-                    .entries
-                    .iter_mut()
-                    .find(|e| e.app_id == app_id && e.category == category)
-                {
-                    entry.decision = decision;
-                } else if !app_id.is_empty() {
-                    snap.permissions.entries.push(AppPermissionEntry {
-                        app_id,
-                        category,
-                        decision,
-                    });
-                    snap.permissions.entries.sort_by(|a, b| {
-                        a.app_id
-                            .cmp(&b.app_id)
-                            .then_with(|| a.category.sort_rank().cmp(&b.category.sort_rank()))
-                    });
-                }
-            }
-        }
-        snap.permissions != prev
-    });
-}
-
-async fn set_portal_camera_denied(
-    conn: &Connection,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_fd: Option<&OwnedFd>,
-    denied: bool,
-) {
-    set_busy(snapshot, wakeup_fd, true);
-    let perms = if denied { vec!["no".to_string()] } else { vec!["yes".to_string()] };
-
-    if let Err(err) = conn
-        .call_method(
-            Some(PERMISSION_STORE_DEST),
-            PERMISSION_STORE_PATH,
-            Some(PERMISSION_STORE_IFACE),
-            "SetPermission",
-            &("devices", true, "camera", "", perms),
-        )
-        .await
-    {
-        log::debug!("SetPermission(devices, camera, \"\") failed: {err}");
-        record_op_error(snapshot, wakeup_fd, &err, "Failed to update portal camera permission");
-        return;
-    }
-
-    update_snapshot(snapshot, wakeup_fd, |snap| {
-        let prev = snap.permissions.clone();
-        snap.permissions.initialized = true;
-        snap.permissions.available = true;
-        snap.permissions.busy = false;
-        snap.permissions.last_error = None;
-        snap.permissions.portal_camera_denied = denied;
-        snap.permissions != prev
-    });
-}
-
-async fn revoke_screencast_tokens(
-    conn: &Connection,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_fd: Option<&OwnedFd>,
-) {
-    set_busy(snapshot, wakeup_fd, true);
-    let ids = match list_table(conn, "screencast").await {
-        Ok(ids) => ids,
-        Err(err) => {
-            log::debug!("List(screencast) failed: {err}");
-            record_op_error(
-                snapshot,
-                wakeup_fd,
-                &err,
-                "Failed to list saved screen-share sessions",
-            );
-            return;
-        }
-    };
-
-    for id in &ids {
-        match conn
-            .call_method(
-                Some(PERMISSION_STORE_DEST),
-                PERMISSION_STORE_PATH,
-                Some(PERMISSION_STORE_IFACE),
-                "Delete",
-                &("screencast", id.as_str()),
-            )
-            .await
-        {
-            Ok(_) => {}
-            Err(err) if is_portal_not_found(&err) => {}
-            Err(err) => {
-                log::debug!("Delete(screencast, {id}) failed: {err}");
-                if is_service_unavailable(&err) {
-                    mark_unavailable(snapshot, wakeup_fd);
-                    return;
-                }
-                let remaining = list_table(conn, "screencast").await.ok();
-                let msg = format!("Failed to revoke screen-share sessions: {err}");
-                update_snapshot(snapshot, wakeup_fd, |snap| {
-                    snap.permissions.busy = false;
-                    snap.permissions.last_error = Some(msg);
-                    if let Some(tokens) = remaining {
-                        snap.permissions.screencast_token_ids = tokens;
-                    }
-                    true
-                });
-                return;
-            }
-        }
-    }
-
-    update_snapshot(snapshot, wakeup_fd, |snap| {
-        let prev = snap.permissions.clone();
-        snap.permissions.initialized = true;
-        snap.permissions.available = true;
-        snap.permissions.busy = false;
-        snap.permissions.last_error = None;
-        snap.permissions.screencast_token_ids.clear();
-        snap.permissions != prev
-    });
-}
-
-/// Executes a [`PermissionCommand`] against the session-bus PermissionStore.
-pub(super) async fn handle_command(
-    conn: &Connection,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_fd: Option<&OwnedFd>,
-    cmd: PermissionCommand,
-) {
-    match cmd {
-        PermissionCommand::Refresh => refresh_all(conn, snapshot, wakeup_fd).await,
-        PermissionCommand::SetAppPermission { app_id, category, decision } => {
-            set_app_permission(conn, snapshot, wakeup_fd, app_id, category, decision).await;
-        }
-        PermissionCommand::SetPortalCameraDenied(denied) => {
-            set_portal_camera_denied(conn, snapshot, wakeup_fd, denied).await;
-        }
-        PermissionCommand::RevokeScreencastTokens => {
-            revoke_screencast_tokens(conn, snapshot, wakeup_fd).await;
-        }
-    }
 }
 
 fn apply_changed_entry(
@@ -607,26 +478,575 @@ fn apply_changed_entry(
     *state != prev
 }
 
-/// Applies a `PermissionStore.Changed` signal message to `snapshot.permissions` and wakes the UI.
-pub(super) fn apply_changed_signal(
-    msg: zbus::Message,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_fd: Option<&OwnedFd>,
-) {
-    let Ok((table, id, deleted, _data, permissions)) =
-        msg.body()
-            .deserialize::<(String, String, bool, OwnedVariant, HashMap<String, Vec<String>>)>()
-    else {
-        return;
-    };
-    update_snapshot(snapshot, wakeup_fd, |snap| {
-        apply_changed_entry(&mut snap.permissions, &table, &id, deleted, &permissions)
-    });
+impl PermissionsManager {
+    fn reset_pending(&mut self) {
+        self.refresh = None;
+        self.refresh_gen = self.refresh_gen.wrapping_add(1);
+        self.revoke = None;
+        self.mutation_active = false;
+        self.op_gen = self.op_gen.wrapping_add(1);
+    }
+
+    fn invalidate_refresh(&mut self) {
+        self.refresh = None;
+        self.refresh_gen = self.refresh_gen.wrapping_add(1);
+    }
+
+    fn abort_unavailable(&mut self, state: &SessionState) {
+        self.reset_pending();
+        mark_unavailable(state);
+    }
+
+    fn record_op_error(&mut self, state: &SessionState, err: &DbusError, context: &str) {
+        if is_service_unavailable(err) {
+            self.abort_unavailable(state);
+            return;
+        }
+        self.mutation_active = false;
+        self.revoke = None;
+        let msg = format!("{context}: {err}");
+        update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+            snap.permissions.busy = false;
+            snap.permissions.last_error = Some(msg);
+            true
+        });
+    }
+
+    fn maybe_commit_refresh(&mut self, state: &SessionState) {
+        if self
+            .refresh
+            .as_ref()
+            .is_none_or(|in_flight| in_flight.pending_calls > 0)
+        {
+            return;
+        }
+        let mut next_state = self.refresh.take().unwrap().next_state;
+        next_state.busy = self.mutation_active;
+        update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+            let changed = snap.permissions != next_state;
+            snap.permissions = next_state;
+            changed
+        });
+    }
+
+    fn start_refresh(
+        &mut self,
+        conn_id: DbusConnectionId<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) {
+        self.refresh_gen = self.refresh_gen.wrapping_add(1);
+        let gen = self.refresh_gen;
+        self.refresh = Some(RefreshInFlight {
+            gen,
+            pending_calls: PermissionCategory::ALL.len() + 1,
+            next_state: PermissionsState {
+                initialized: true,
+                available: true,
+                busy: self.mutation_active,
+                ..PermissionsState::default()
+            },
+        });
+
+        for &category in PermissionCategory::ALL {
+            let (table, id) = category.table_and_id();
+            dispatch_call(conn_id, dispatcher, msg_lookup(table, id), move |result| {
+                PermissionsAction::RefreshLookupReply { gen, category, result }
+            });
+        }
+
+        dispatch_call(conn_id, dispatcher, msg_list("screencast"), move |result| {
+            PermissionsAction::RefreshListReply { gen, result }
+        });
+    }
+
+    pub(super) fn handle_command(
+        &mut self,
+        state: &SessionState,
+        conn_id: Option<DbusConnectionId<SessionState>>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        cmd: PermissionCommand,
+    ) {
+        let Some(conn_id) = conn_id else {
+            self.subscribed = false;
+            self.abort_unavailable(state);
+            return;
+        };
+
+        if !self.subscribed {
+            self.subscribed = true;
+            dispatch_call(
+                conn_id,
+                dispatcher,
+                bus::add_match(MATCH_PERMISSION_CHANGED),
+                PermissionsAction::MatchRuleReply,
+            );
+        }
+
+        match cmd {
+            PermissionCommand::Refresh => {
+                self.start_refresh(conn_id, dispatcher);
+            }
+            PermissionCommand::SetAppPermission { app_id, category, decision } => {
+                self.invalidate_refresh();
+                self.revoke = None;
+                self.op_gen = self.op_gen.wrapping_add(1);
+                let gen = self.op_gen;
+                self.mutation_active = true;
+                set_busy(state, true);
+
+                let (table, id) = category.table_and_id();
+                let is_location_ask =
+                    category == PermissionCategory::Location && decision == PermissionDecision::Ask;
+                let msg = if is_location_ask {
+                    msg_delete_permission(table, id, &app_id)
+                } else {
+                    let encoded = encode_decision(category, decision);
+                    msg_set_permission(table, id, &app_id, encoded)
+                };
+
+                dispatch_call(conn_id, dispatcher, msg, move |result| {
+                    PermissionsAction::SetAppPermissionWriteReply {
+                        gen,
+                        app_id: app_id.clone(),
+                        category,
+                        decision,
+                        is_location_ask,
+                        result,
+                    }
+                });
+            }
+            PermissionCommand::SetPortalCameraDenied(denied) => {
+                self.invalidate_refresh();
+                self.revoke = None;
+                self.op_gen = self.op_gen.wrapping_add(1);
+                let gen = self.op_gen;
+                self.mutation_active = true;
+                set_busy(state, true);
+
+                let perms = if denied { vec!["no".to_string()] } else { vec!["yes".to_string()] };
+                dispatch_call(
+                    conn_id,
+                    dispatcher,
+                    msg_set_permission("devices", "camera", "", perms),
+                    move |result| PermissionsAction::SetPortalCameraDeniedReply {
+                        gen,
+                        denied,
+                        result,
+                    },
+                );
+            }
+            PermissionCommand::RevokeScreencastTokens => {
+                self.invalidate_refresh();
+                self.revoke = None;
+                self.op_gen = self.op_gen.wrapping_add(1);
+                let gen = self.op_gen;
+                self.mutation_active = true;
+                set_busy(state, true);
+
+                dispatch_call(conn_id, dispatcher, msg_list("screencast"), move |result| {
+                    PermissionsAction::RevokeListReply { gen, result }
+                });
+            }
+        }
+    }
+
+    pub(super) fn handle_action(
+        &mut self,
+        state: &SessionState,
+        conn_id: Option<DbusConnectionId<SessionState>>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        action: PermissionsAction,
+    ) {
+        match action {
+            PermissionsAction::MatchRuleReply(result) => {
+                if let Err(err) = result {
+                    log::debug!("permission store Changed match rule failed: {err}");
+                }
+            }
+            PermissionsAction::RefreshLookupReply { gen, category, result } => {
+                let Some(in_flight) = self.refresh.as_mut() else {
+                    return;
+                };
+                if in_flight.gen != gen {
+                    return;
+                }
+                let (table, id) = category.table_and_id();
+                match decode_lookup_result(result) {
+                    Ok(apps) => apply_table_lookup(&mut in_flight.next_state, category, &apps),
+                    Err(err) => {
+                        if is_service_unavailable(&err) {
+                            self.abort_unavailable(state);
+                            return;
+                        }
+                        log::debug!("permission store lookup {table}/{id} failed: {err}");
+                        in_flight.next_state.last_error =
+                            Some(format!("Failed to read {table}/{id} permissions: {err}"));
+                    }
+                }
+                in_flight.pending_calls = in_flight.pending_calls.saturating_sub(1);
+                self.maybe_commit_refresh(state);
+            }
+            PermissionsAction::RefreshListReply { gen, result } => {
+                let Some(in_flight) = self.refresh.as_mut() else {
+                    return;
+                };
+                if in_flight.gen != gen {
+                    return;
+                }
+                match decode_list_result(result) {
+                    Ok(ids) => in_flight.next_state.screencast_token_ids = ids,
+                    Err(err) => {
+                        if is_service_unavailable(&err) {
+                            self.abort_unavailable(state);
+                            return;
+                        }
+                        log::debug!("permission store list screencast failed: {err}");
+                        in_flight.next_state.last_error =
+                            Some(format!("Failed to list saved screen-share sessions: {err}"));
+                    }
+                }
+                in_flight.pending_calls = in_flight.pending_calls.saturating_sub(1);
+                self.maybe_commit_refresh(state);
+            }
+            PermissionsAction::SetAppPermissionWriteReply {
+                gen,
+                app_id,
+                category,
+                decision,
+                is_location_ask,
+                result,
+            } => {
+                if gen != self.op_gen {
+                    return;
+                }
+                let (table, id) = category.table_and_id();
+                let write_res = match result {
+                    Ok(_) => Ok(()),
+                    Err(err) if is_location_ask && is_portal_not_found(&err) => Ok(()),
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = write_res {
+                    let method = if is_location_ask { "DeletePermission" } else { "SetPermission" };
+                    log::debug!("{method}({table}, {id}, {app_id}) failed: {err}");
+                    self.record_op_error(state, &err, "Failed to update app permission");
+                    return;
+                }
+
+                let Some(conn_id) = conn_id else {
+                    self.abort_unavailable(state);
+                    return;
+                };
+                dispatch_call(conn_id, dispatcher, msg_lookup(table, id), move |result| {
+                    PermissionsAction::SetAppPermissionLookupReply {
+                        gen,
+                        app_id: app_id.clone(),
+                        category,
+                        decision,
+                        is_location_ask,
+                        result,
+                    }
+                });
+            }
+            PermissionsAction::SetAppPermissionLookupReply {
+                gen,
+                app_id,
+                category,
+                decision,
+                is_location_ask,
+                result,
+            } => {
+                if gen != self.op_gen {
+                    return;
+                }
+                self.mutation_active = false;
+                let (table, id) = category.table_and_id();
+                let lookup_res = decode_lookup_result(result);
+                update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                    let prev = snap.permissions.clone();
+                    snap.permissions.initialized = true;
+                    snap.permissions.available = true;
+                    snap.permissions.busy = false;
+                    snap.permissions.last_error = None;
+                    match lookup_res {
+                        Ok(apps) => apply_table_lookup(&mut snap.permissions, category, &apps),
+                        Err(err) => {
+                            log::debug!("post-SetPermission lookup {table}/{id} failed: {err}");
+                            if is_location_ask {
+                                snap.permissions
+                                    .entries
+                                    .retain(|e| !(e.app_id == app_id && e.category == category));
+                            } else if let Some(entry) = snap
+                                .permissions
+                                .entries
+                                .iter_mut()
+                                .find(|e| e.app_id == app_id && e.category == category)
+                            {
+                                entry.decision = decision;
+                            } else if !app_id.is_empty() {
+                                snap.permissions.entries.push(AppPermissionEntry {
+                                    app_id,
+                                    category,
+                                    decision,
+                                });
+                                snap.permissions.entries.sort_by(|a, b| {
+                                    a.app_id.cmp(&b.app_id).then_with(|| {
+                                        a.category.sort_rank().cmp(&b.category.sort_rank())
+                                    })
+                                });
+                            }
+                        }
+                    }
+                    snap.permissions != prev
+                });
+            }
+            PermissionsAction::SetPortalCameraDeniedReply { gen, denied, result } => {
+                if gen != self.op_gen {
+                    return;
+                }
+                if let Err(err) = result {
+                    log::debug!("SetPermission(devices, camera, \"\") failed: {err}");
+                    self.record_op_error(state, &err, "Failed to update portal camera permission");
+                    return;
+                }
+                self.mutation_active = false;
+                update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                    let prev = snap.permissions.clone();
+                    snap.permissions.initialized = true;
+                    snap.permissions.available = true;
+                    snap.permissions.busy = false;
+                    snap.permissions.last_error = None;
+                    snap.permissions.portal_camera_denied = denied;
+                    snap.permissions != prev
+                });
+            }
+            PermissionsAction::RevokeListReply { gen, result } => {
+                if gen != self.op_gen {
+                    return;
+                }
+                let ids = match decode_list_result(result) {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        log::debug!("List(screencast) failed: {err}");
+                        self.record_op_error(
+                            state,
+                            &err,
+                            "Failed to list saved screen-share sessions",
+                        );
+                        return;
+                    }
+                };
+                if ids.is_empty() {
+                    self.mutation_active = false;
+                    update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                        let prev = snap.permissions.clone();
+                        snap.permissions.initialized = true;
+                        snap.permissions.available = true;
+                        snap.permissions.busy = false;
+                        snap.permissions.last_error = None;
+                        snap.permissions.screencast_token_ids.clear();
+                        snap.permissions != prev
+                    });
+                    return;
+                }
+                let Some(conn_id) = conn_id else {
+                    self.abort_unavailable(state);
+                    return;
+                };
+                self.revoke =
+                    Some(RevokeInFlight { gen, pending_deletes: ids.len(), first_error: None });
+                for id in ids {
+                    dispatch_call(
+                        conn_id,
+                        dispatcher,
+                        msg_delete("screencast", &id),
+                        move |result| PermissionsAction::RevokeDeleteReply {
+                            gen,
+                            id: id.clone(),
+                            result,
+                        },
+                    );
+                }
+            }
+            PermissionsAction::RevokeDeleteReply { gen, id, result } => {
+                let Some(revoke) = self.revoke.as_mut() else {
+                    return;
+                };
+                if gen != self.op_gen || revoke.gen != gen {
+                    return;
+                }
+                match result {
+                    Ok(_) => {}
+                    Err(err) if is_portal_not_found(&err) => {}
+                    Err(err) => {
+                        log::debug!("Delete(screencast, {id}) failed: {err}");
+                        if is_service_unavailable(&err) {
+                            self.abort_unavailable(state);
+                            return;
+                        }
+                        if revoke.first_error.is_none() {
+                            revoke.first_error =
+                                Some(format!("Failed to revoke screen-share sessions: {err}"));
+                        }
+                    }
+                }
+                revoke.pending_deletes = revoke.pending_deletes.saturating_sub(1);
+                if revoke.pending_deletes > 0 {
+                    return;
+                }
+                let revoke = self.revoke.take().unwrap();
+                if let Some(err_msg) = revoke.first_error {
+                    if let Some(conn_id) = conn_id {
+                        dispatch_call(conn_id, dispatcher, msg_list("screencast"), move |result| {
+                            PermissionsAction::RevokeFallbackListReply {
+                                gen,
+                                err_msg: err_msg.clone(),
+                                result,
+                            }
+                        });
+                    } else {
+                        self.mutation_active = false;
+                        update_snapshot(
+                            &state.snapshot,
+                            state.wakeup_write_fd.as_deref(),
+                            |snap| {
+                                snap.permissions.busy = false;
+                                snap.permissions.last_error = Some(err_msg);
+                                true
+                            },
+                        );
+                    }
+                } else {
+                    self.mutation_active = false;
+                    update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                        let prev = snap.permissions.clone();
+                        snap.permissions.initialized = true;
+                        snap.permissions.available = true;
+                        snap.permissions.busy = false;
+                        snap.permissions.last_error = None;
+                        snap.permissions.screencast_token_ids.clear();
+                        snap.permissions != prev
+                    });
+                }
+            }
+            PermissionsAction::RevokeFallbackListReply { gen, err_msg, result } => {
+                if gen != self.op_gen {
+                    return;
+                }
+                self.mutation_active = false;
+                let remaining = decode_list_result(result).ok();
+                update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                    snap.permissions.busy = false;
+                    snap.permissions.last_error = Some(err_msg);
+                    if let Some(tokens) = remaining {
+                        snap.permissions.screencast_token_ids = tokens;
+                    }
+                    true
+                });
+            }
+        }
+    }
+
+    pub(super) fn handle_signal(&self, state: &SessionState, msg: &Message) {
+        if msg.kind != MessageType::Signal
+            || msg.path() != Some(PERMISSION_STORE_PATH)
+            || msg.interface() != Some(PERMISSION_STORE_IFACE)
+            || msg.member() != Some("Changed")
+        {
+            return;
+        }
+        let [Value::String(table), Value::String(id), Value::Boolean(deleted), _data, perms_val] =
+            msg.body()
+        else {
+            return;
+        };
+        let Ok(permissions) = decode_permissions_map(perms_val) else {
+            return;
+        };
+        update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+            apply_changed_entry(&mut snap.permissions, table, id, *deleted, &permissions)
+        });
+    }
+
+    pub(super) fn handle_disconnect(&mut self, state: &SessionState) {
+        self.subscribed = false;
+        self.reset_pending();
+        set_busy(state, false);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {
+        super::*,
+        crate::dbus::{create_wakeup_pipe, DbusSnapshot},
+        std::sync::{Arc, Mutex},
+        tema_dbus::ReceivedMessage,
+    };
+
+    const TEST_CONN_ID: DbusConnectionId<SessionState> = DbusConnectionId::new(1);
+
+    fn encode_permissions_map(entries: Vec<(&str, Vec<&str>)>) -> Value {
+        Value::Array {
+            elem_sig: "{sas}".to_string(),
+            items: entries
+                .into_iter()
+                .map(|(app_id, perms)| {
+                    Value::DictEntry(
+                        Box::new(Value::String(app_id.to_string())),
+                        Box::new(Value::string_array(
+                            perms.into_iter().map(str::to_string).collect(),
+                        )),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn make_state() -> SessionState {
+        let (_read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        SessionState {
+            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
+            wakeup_write_fd: Some(Arc::new(write_fd)),
+        }
+    }
+
+    fn take_calls(
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) -> Vec<(Message, tema_runner::Redispatcher<CallResult>)> {
+        dispatcher
+            .test_take_actions_for::<DbusAction, _>(TEST_CONN_ID)
+            .into_iter()
+            .filter_map(|action| match action {
+                DbusAction::Call { msg, dispatch_to, .. } => Some((msg, dispatch_to)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn drain_actions(
+        mgr: &mut PermissionsManager,
+        state: &SessionState,
+        conn_id: Option<DbusConnectionId<SessionState>>,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) {
+        for action in dispatcher.test_take_queued_actions::<SessionWorkerAction>() {
+            if let SessionWorkerAction::Permissions(perm_action) = action {
+                mgr.handle_action(state, conn_id, dispatcher, perm_action);
+            }
+        }
+    }
+
+    fn ok_msg(body: Vec<Value>) -> CallResult {
+        let mut msg = Message::method_return(1, None);
+        for v in body {
+            msg.add_value(v);
+        }
+        Ok(ReceivedMessage { msg, fds: Vec::new() })
+    }
+
+    fn err_msg(name: &str, message: &str) -> CallResult {
+        Err(DbusError::RemoteError { name: name.to_string(), message: message.to_string() })
+    }
 
     #[test]
     fn encode_decode_standard_and_location_decisions() {
@@ -745,19 +1165,15 @@ mod tests {
 
     #[test]
     fn portal_not_found_detection_and_changed_entry_updates() {
-        let dummy_msg = zbus::Message::method_call("/test", "Ping")
-            .build(&())
-            .expect("valid dummy message");
-        let not_found_name =
-            zbus::names::OwnedErrorName::try_from("org.freedesktop.portal.Error.NotFound").unwrap();
-        let not_found_err = zbus::Error::MethodError(not_found_name, None, dummy_msg.clone());
+        let not_found_err =
+            DbusError::RemoteError { name: PORTAL_NOT_FOUND_ERROR.to_string(), message: "".into() };
         assert!(is_portal_not_found(&not_found_err));
         assert!(!is_service_unavailable(&not_found_err));
 
-        let missing_svc_name =
-            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.ServiceUnknown")
-                .unwrap();
-        let missing_svc_err = zbus::Error::MethodError(missing_svc_name, None, dummy_msg);
+        let missing_svc_err = DbusError::RemoteError {
+            name: "org.freedesktop.DBus.Error.ServiceUnknown".to_string(),
+            message: "not provided".into(),
+        };
         assert!(!is_portal_not_found(&missing_svc_err));
         assert!(is_service_unavailable(&missing_svc_err));
 
@@ -783,5 +1199,419 @@ mod tests {
         );
         assert!(apply_changed_entry(&mut state, "location", "location", true, &HashMap::new()));
         assert!(state.entries.is_empty());
+    }
+
+    #[test]
+    fn refresh_fans_out_8_calls_installs_match_and_updates_snapshot() {
+        let state = make_state();
+        let mut dispatcher = Dispatcher::default();
+        let mut mgr = PermissionsManager::default();
+
+        mgr.handle_command(&state, Some(TEST_CONN_ID), &mut dispatcher, PermissionCommand::Refresh);
+        let calls = take_calls(&mut dispatcher);
+        // 1 AddMatch + 7 Lookup + 1 List
+        assert_eq!(calls.len(), 9);
+        assert_eq!(calls[0].0.member(), Some("AddMatch"));
+        assert_eq!(calls[0].0.body(), &[Value::String(MATCH_PERMISSION_CHANGED.to_string())]);
+
+        let lookup_count = calls
+            .iter()
+            .filter(|(m, _)| m.member() == Some("Lookup"))
+            .count();
+        let list_count = calls
+            .iter()
+            .filter(|(m, _)| m.member() == Some("List"))
+            .count();
+        assert_eq!(lookup_count, 7);
+        assert_eq!(list_count, 1);
+
+        // Snapshot is not initialized until all 8 calls complete.
+        for (idx, (msg, dispatch_to)) in calls.into_iter().enumerate() {
+            let reply = match msg.member() {
+                Some("AddMatch") => ok_msg(vec![]),
+                Some("Lookup") => {
+                    let [Value::String(table), Value::String(id)] = msg.body() else {
+                        panic!("unexpected Lookup body");
+                    };
+                    if table == "devices" && id == "camera" {
+                        ok_msg(vec![
+                            encode_permissions_map(vec![
+                                ("", vec!["no"]),
+                                ("org.mozilla.firefox", vec!["yes"]),
+                            ]),
+                            Value::Variant(Box::new(Value::Boolean(false))),
+                        ])
+                    } else {
+                        err_msg(PORTAL_NOT_FOUND_ERROR, "missing")
+                    }
+                }
+                Some("List") => ok_msg(vec![Value::string_array(vec![
+                    "tok-b".to_string(),
+                    "tok-a".to_string(),
+                    "tok-b".to_string(),
+                ])]),
+                other => panic!("unexpected method {other:?}"),
+            };
+            dispatcher.redispatch_to(dispatch_to, reply);
+            drain_actions(&mut mgr, &state, Some(TEST_CONN_ID), &mut dispatcher);
+            if idx < 8 {
+                assert!(!state.snapshot.lock().unwrap().permissions.initialized);
+            }
+        }
+
+        let snap = state.snapshot.lock().unwrap();
+        assert!(snap.permissions.initialized);
+        assert!(snap.permissions.available);
+        assert!(!snap.permissions.busy);
+        assert!(snap.permissions.portal_camera_denied);
+        assert_eq!(snap.permissions.screencast_token_ids, vec!["tok-a", "tok-b"]);
+        assert_eq!(
+            snap.permissions.entries,
+            vec![AppPermissionEntry {
+                app_id: "org.mozilla.firefox".to_string(),
+                category: PermissionCategory::Camera,
+                decision: PermissionDecision::Allow,
+            }]
+        );
+        assert_eq!(snap.permissions.last_error, None);
+    }
+
+    #[test]
+    fn refresh_service_unavailable_clears_state_and_ignores_remaining_replies() {
+        let state = make_state();
+        {
+            let mut snap = state.snapshot.lock().unwrap();
+            snap.permissions.available = true;
+            snap.permissions.portal_camera_denied = true;
+            snap.permissions.screencast_token_ids = vec!["tok".to_string()];
+        }
+        let mut dispatcher = Dispatcher::default();
+        let mut mgr = PermissionsManager::default();
+
+        mgr.handle_command(&state, Some(TEST_CONN_ID), &mut dispatcher, PermissionCommand::Refresh);
+        let calls = take_calls(&mut dispatcher);
+        let mut iter = calls.into_iter();
+        let (_add_match, add_match_disp) = iter.next().unwrap();
+        dispatcher.redispatch_to(add_match_disp, ok_msg(vec![]));
+        drain_actions(&mut mgr, &state, Some(TEST_CONN_ID), &mut dispatcher);
+
+        // First lookup fails with ServiceUnknown -> immediately unavailable.
+        let (_first_lookup, first_disp) = iter.next().unwrap();
+        dispatcher.redispatch_to(
+            first_disp,
+            err_msg("org.freedesktop.DBus.Error.ServiceUnknown", "no service"),
+        );
+        drain_actions(&mut mgr, &state, Some(TEST_CONN_ID), &mut dispatcher);
+        {
+            let snap = state.snapshot.lock().unwrap();
+            assert!(snap.permissions.initialized);
+            assert!(!snap.permissions.available);
+            assert!(!snap.permissions.portal_camera_denied);
+            assert!(snap.permissions.screencast_token_ids.is_empty());
+        }
+
+        // Remaining replies from the aborted refresh are ignored.
+        for (msg, disp) in iter {
+            let reply = if msg.member() == Some("List") {
+                ok_msg(vec![Value::string_array(vec!["late".to_string()])])
+            } else {
+                ok_msg(vec![
+                    encode_permissions_map(vec![("org.example.App", vec!["yes"])]),
+                    Value::Variant(Box::new(Value::Boolean(false))),
+                ])
+            };
+            dispatcher.redispatch_to(disp, reply);
+            drain_actions(&mut mgr, &state, Some(TEST_CONN_ID), &mut dispatcher);
+        }
+        let snap = state.snapshot.lock().unwrap();
+        assert!(!snap.permissions.available);
+        assert!(snap.permissions.entries.is_empty());
+        assert!(snap.permissions.screencast_token_ids.is_empty());
+    }
+
+    #[test]
+    fn set_app_permission_location_ask_uses_delete_permission_and_others_use_set_permission() {
+        let state = make_state();
+        let mut dispatcher = Dispatcher::default();
+        let mut mgr = PermissionsManager::default();
+        mgr.subscribed = true;
+
+        // (Location, Ask) -> DeletePermission(sss)
+        mgr.handle_command(
+            &state,
+            Some(TEST_CONN_ID),
+            &mut dispatcher,
+            PermissionCommand::SetAppPermission {
+                app_id: "org.gnome.Maps".to_string(),
+                category: PermissionCategory::Location,
+                decision: PermissionDecision::Ask,
+            },
+        );
+        assert!(state.snapshot.lock().unwrap().permissions.busy);
+        let mut calls = take_calls(&mut dispatcher);
+        assert_eq!(calls.len(), 1);
+        let (msg, disp) = calls.pop().unwrap();
+        assert_eq!(msg.member(), Some("DeletePermission"));
+        assert_eq!(
+            msg.body(),
+            &[
+                Value::String("location".to_string()),
+                Value::String("location".to_string()),
+                Value::String("org.gnome.Maps".to_string()),
+            ]
+        );
+        dispatcher.redispatch_to(disp, err_msg(PORTAL_NOT_FOUND_ERROR, "not found"));
+        drain_actions(&mut mgr, &state, Some(TEST_CONN_ID), &mut dispatcher);
+
+        // Triggers post-write Lookup(location, location); simulate Lookup failure -> optimistic removal.
+        let mut calls = take_calls(&mut dispatcher);
+        assert_eq!(calls.len(), 1);
+        let (lookup_msg, lookup_disp) = calls.pop().unwrap();
+        assert_eq!(lookup_msg.member(), Some("Lookup"));
+        dispatcher.redispatch_to(lookup_disp, err_msg("org.freedesktop.DBus.Error.Failed", "oops"));
+        drain_actions(&mut mgr, &state, Some(TEST_CONN_ID), &mut dispatcher);
+        assert!(!state.snapshot.lock().unwrap().permissions.busy);
+        assert!(state
+            .snapshot
+            .lock()
+            .unwrap()
+            .permissions
+            .entries
+            .is_empty());
+
+        // (Location, Allow) -> SetPermission(sbssas)
+        mgr.handle_command(
+            &state,
+            Some(TEST_CONN_ID),
+            &mut dispatcher,
+            PermissionCommand::SetAppPermission {
+                app_id: "org.gnome.Maps".to_string(),
+                category: PermissionCategory::Location,
+                decision: PermissionDecision::Allow,
+            },
+        );
+        let mut calls = take_calls(&mut dispatcher);
+        assert_eq!(calls.len(), 1);
+        let (msg, disp) = calls.pop().unwrap();
+        assert_eq!(msg.member(), Some("SetPermission"));
+        assert_eq!(
+            msg.body(),
+            &[
+                Value::String("location".to_string()),
+                Value::Boolean(true),
+                Value::String("location".to_string()),
+                Value::String("org.gnome.Maps".to_string()),
+                Value::string_array(vec!["EXACT".to_string(), "0".to_string()]),
+            ]
+        );
+        dispatcher.redispatch_to(disp, ok_msg(vec![]));
+        drain_actions(&mut mgr, &state, Some(TEST_CONN_ID), &mut dispatcher);
+
+        let mut calls = take_calls(&mut dispatcher);
+        assert_eq!(calls.len(), 1);
+        let (_lookup_msg, lookup_disp) = calls.pop().unwrap();
+        dispatcher.redispatch_to(
+            lookup_disp,
+            ok_msg(vec![
+                encode_permissions_map(vec![("org.gnome.Maps", vec!["EXACT", "0"])]),
+                Value::Variant(Box::new(Value::Boolean(false))),
+            ]),
+        );
+        drain_actions(&mut mgr, &state, Some(TEST_CONN_ID), &mut dispatcher);
+        assert_eq!(
+            state.snapshot.lock().unwrap().permissions.entries,
+            vec![AppPermissionEntry {
+                app_id: "org.gnome.Maps".to_string(),
+                category: PermissionCategory::Location,
+                decision: PermissionDecision::Allow,
+            }]
+        );
+
+        // (Camera, Ask) -> SetPermission(sbssas), NOT DeletePermission
+        mgr.handle_command(
+            &state,
+            Some(TEST_CONN_ID),
+            &mut dispatcher,
+            PermissionCommand::SetAppPermission {
+                app_id: "com.obsproject.Studio".to_string(),
+                category: PermissionCategory::Camera,
+                decision: PermissionDecision::Ask,
+            },
+        );
+        let mut calls = take_calls(&mut dispatcher);
+        assert_eq!(calls.len(), 1);
+        let (msg, _disp) = calls.pop().unwrap();
+        assert_eq!(msg.member(), Some("SetPermission"));
+        assert_eq!(
+            msg.body(),
+            &[
+                Value::String("devices".to_string()),
+                Value::Boolean(true),
+                Value::String("camera".to_string()),
+                Value::String("com.obsproject.Studio".to_string()),
+                Value::string_array(vec!["ask".to_string()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn set_portal_camera_denied_and_revoke_screencast_tokens_behaviors() {
+        let state = make_state();
+        let mut dispatcher = Dispatcher::default();
+        let mut mgr = PermissionsManager::default();
+        mgr.subscribed = true;
+
+        mgr.handle_command(
+            &state,
+            Some(TEST_CONN_ID),
+            &mut dispatcher,
+            PermissionCommand::SetPortalCameraDenied(true),
+        );
+        let mut calls = take_calls(&mut dispatcher);
+        assert_eq!(calls.len(), 1);
+        let (msg, disp) = calls.pop().unwrap();
+        assert_eq!(msg.member(), Some("SetPermission"));
+        assert_eq!(
+            msg.body(),
+            &[
+                Value::String("devices".to_string()),
+                Value::Boolean(true),
+                Value::String("camera".to_string()),
+                Value::String("".to_string()),
+                Value::string_array(vec!["no".to_string()]),
+            ]
+        );
+        dispatcher.redispatch_to(disp, ok_msg(vec![]));
+        drain_actions(&mut mgr, &state, Some(TEST_CONN_ID), &mut dispatcher);
+        assert!(
+            state
+                .snapshot
+                .lock()
+                .unwrap()
+                .permissions
+                .portal_camera_denied
+        );
+        assert!(!state.snapshot.lock().unwrap().permissions.busy);
+
+        // RevokeScreencastTokens: 2 tokens, one Delete fails -> re-lists remaining tokens.
+        mgr.handle_command(
+            &state,
+            Some(TEST_CONN_ID),
+            &mut dispatcher,
+            PermissionCommand::RevokeScreencastTokens,
+        );
+        let mut calls = take_calls(&mut dispatcher);
+        assert_eq!(calls.len(), 1);
+        let (list_msg, list_disp) = calls.pop().unwrap();
+        assert_eq!(list_msg.member(), Some("List"));
+        dispatcher.redispatch_to(
+            list_disp,
+            ok_msg(vec![Value::string_array(vec!["tok-1".to_string(), "tok-2".to_string()])]),
+        );
+        drain_actions(&mut mgr, &state, Some(TEST_CONN_ID), &mut dispatcher);
+
+        let del_calls = take_calls(&mut dispatcher);
+        assert_eq!(del_calls.len(), 2);
+        for (idx, (msg, disp)) in del_calls.into_iter().enumerate() {
+            assert_eq!(msg.member(), Some("Delete"));
+            if idx == 0 {
+                dispatcher.redispatch_to(disp, ok_msg(vec![]));
+            } else {
+                dispatcher
+                    .redispatch_to(disp, err_msg("org.freedesktop.DBus.Error.Failed", "busy"));
+            }
+            drain_actions(&mut mgr, &state, Some(TEST_CONN_ID), &mut dispatcher);
+        }
+
+        // Fallback List("screencast") runs to reflect remaining tokens.
+        let mut calls = take_calls(&mut dispatcher);
+        assert_eq!(calls.len(), 1);
+        let (relist_msg, relist_disp) = calls.pop().unwrap();
+        assert_eq!(relist_msg.member(), Some("List"));
+        dispatcher.redispatch_to(
+            relist_disp,
+            ok_msg(vec![Value::string_array(vec!["tok-2".to_string()])]),
+        );
+        drain_actions(&mut mgr, &state, Some(TEST_CONN_ID), &mut dispatcher);
+
+        let snap = state.snapshot.lock().unwrap();
+        assert!(!snap.permissions.busy);
+        assert_eq!(snap.permissions.screencast_token_ids, vec!["tok-2"]);
+        assert!(snap
+            .permissions
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Failed to revoke screen-share sessions")));
+    }
+
+    #[test]
+    fn handle_signal_decodes_changed_and_disconnect_clears_busy() {
+        let state = make_state();
+        let mut dispatcher = Dispatcher::default();
+        let mut mgr = PermissionsManager::default();
+
+        // Wrong path/interface ignored.
+        let wrong = Message::signal("/wrong", PERMISSION_STORE_IFACE, "Changed")
+            .with_sender(":1.99")
+            .arg("screencast")
+            .arg("tok-x")
+            .arg(false)
+            .arg(Value::Variant(Box::new(Value::Boolean(false))))
+            .arg(encode_permissions_map(vec![]));
+        mgr.handle_signal(&state, &wrong);
+        assert!(state
+            .snapshot
+            .lock()
+            .unwrap()
+            .permissions
+            .screencast_token_ids
+            .is_empty());
+
+        // Valid Changed signal with unique sender name applies update.
+        let sig = Message::signal(PERMISSION_STORE_PATH, PERMISSION_STORE_IFACE, "Changed")
+            .with_sender(":1.42")
+            .arg("devices")
+            .arg("camera")
+            .arg(false)
+            .arg(Value::Variant(Box::new(Value::Boolean(false))))
+            .arg(encode_permissions_map(vec![
+                ("", vec!["no"]),
+                ("org.mozilla.firefox", vec!["yes"]),
+            ]));
+        mgr.handle_signal(&state, &sig);
+        {
+            let snap = state.snapshot.lock().unwrap();
+            assert!(snap.permissions.initialized);
+            assert!(snap.permissions.available);
+            assert!(snap.permissions.portal_camera_denied);
+            assert_eq!(
+                snap.permissions.entries,
+                vec![AppPermissionEntry {
+                    app_id: "org.mozilla.firefox".to_string(),
+                    category: PermissionCategory::Camera,
+                    decision: PermissionDecision::Allow,
+                }]
+            );
+        }
+
+        // Handle command without conn_id marks unavailable.
+        mgr.subscribed = true;
+        mgr.handle_command(&state, None, &mut dispatcher, PermissionCommand::Refresh);
+        assert!(!mgr.subscribed);
+        assert!(!state.snapshot.lock().unwrap().permissions.available);
+        assert!(state
+            .snapshot
+            .lock()
+            .unwrap()
+            .permissions
+            .entries
+            .is_empty());
+
+        // Disconnect clears busy and resets subscribed.
+        mgr.subscribed = true;
+        state.snapshot.lock().unwrap().permissions.busy = true;
+        mgr.handle_disconnect(&state);
+        assert!(!mgr.subscribed);
+        assert!(!state.snapshot.lock().unwrap().permissions.busy);
     }
 }

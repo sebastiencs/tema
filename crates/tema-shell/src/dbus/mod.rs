@@ -122,7 +122,6 @@ pub struct DbusSnapshot {
 
 enum RuntimeCommand {
     Fingerprint(FingerprintCommand),
-    Permissions(PermissionCommand),
     Firmware(FirmwareCommand),
     Shutdown,
 }
@@ -131,7 +130,6 @@ enum LoopEvent {
     Cmd(Result<RuntimeCommand, async_channel::RecvError>),
     Fwupd(Option<zbus::fdo::PropertiesChanged>),
     FprintEnroll(Option<Result<zbus::Message, zbus::Error>>),
-    PermissionChanged(Option<Result<zbus::Message, zbus::Error>>),
 }
 
 /// Operating mode for [`DbusRuntime`].
@@ -512,7 +510,9 @@ impl DbusRuntime {
 
     /// Queue a lazy portal permission store command (handled in `SettingsClient` mode).
     pub fn send_permission(&self, cmd: PermissionCommand) {
-        let _ = self.cmd_tx.try_send(RuntimeCommand::Permissions(cmd));
+        if let Some(worker) = self.session_worker.as_ref() {
+            worker.send(session_worker::SessionCommand::Permission(cmd));
+        }
     }
 
     /// Queue a lazy firmware update command (handled in `SettingsClient` mode).
@@ -632,6 +632,7 @@ async fn connect_system_interactive_bus() -> zbus::Result<Connection> {
         .await
 }
 
+#[cfg(test)]
 async fn connect_session_bus() -> zbus::Result<Connection> {
     zbus::connection::Builder::session()
         .method_timeout(DBUS_METHOD_TIMEOUT)
@@ -659,10 +660,8 @@ async fn run_dbus_loop(
             system_conn.clone()
         }
     };
-    let mut session_conn: Option<Connection> = None;
 
     let mut fprint_actor = fprintd::FprintSettingsActor::new();
-    let mut permission_stream: Option<zbus::MessageStream> = None;
     let mut fwupd_stream: Option<PropertiesChangedStream> = None;
 
     'main: loop {
@@ -677,17 +676,6 @@ async fn run_dbus_loop(
                         &snapshot,
                         wakeup_write_fd.as_deref(),
                         fprint_cmd,
-                    )
-                    .await;
-                }
-                RuntimeCommand::Permissions(perm_cmd) => {
-                    handle_permission_runtime_command(
-                        mode,
-                        &mut session_conn,
-                        &mut permission_stream,
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                        perm_cmd,
                     )
                     .await;
                 }
@@ -708,13 +696,9 @@ async fn run_dbus_loop(
 
         let event = future::or(
             async { LoopEvent::Cmd(cmd_rx.recv().await) },
-            future::or(
-                async { LoopEvent::Fwupd(next_opt(&mut fwupd_stream).await) },
-                future::or(
-                    async { LoopEvent::FprintEnroll(fprint_actor.next_enroll_signal().await) },
-                    async { LoopEvent::PermissionChanged(next_opt(&mut permission_stream).await) },
-                ),
-            ),
+            future::or(async { LoopEvent::Fwupd(next_opt(&mut fwupd_stream).await) }, async {
+                LoopEvent::FprintEnroll(fprint_actor.next_enroll_signal().await)
+            }),
         )
         .await;
 
@@ -749,26 +733,6 @@ async fn run_dbus_loop(
                         .handle_enroll_signal(msg, conn, &snapshot, wakeup_write_fd.as_deref())
                         .await;
                 }
-            }
-            LoopEvent::Cmd(Ok(RuntimeCommand::Permissions(perm_cmd))) => {
-                handle_permission_runtime_command(
-                    mode,
-                    &mut session_conn,
-                    &mut permission_stream,
-                    &snapshot,
-                    wakeup_write_fd.as_deref(),
-                    perm_cmd,
-                )
-                .await;
-            }
-            LoopEvent::PermissionChanged(None) => {
-                permission_stream = None;
-            }
-            LoopEvent::PermissionChanged(Some(Err(err))) => {
-                log::debug!("permission store signal error: {err}");
-            }
-            LoopEvent::PermissionChanged(Some(Ok(msg))) => {
-                permissions::apply_changed_signal(msg, &snapshot, wakeup_write_fd.as_deref());
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::Firmware(fw_cmd))) => {
                 dispatch_firmware_command(
@@ -820,43 +784,6 @@ async fn dispatch_fingerprint_command(
     actor
         .handle_command(system_conn, snapshot, wakeup_write_fd, cmd)
         .await;
-}
-
-async fn handle_permission_runtime_command(
-    mode: DbusMode,
-    session_conn: &mut Option<Connection>,
-    permission_stream: &mut Option<zbus::MessageStream>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    cmd: PermissionCommand,
-) {
-    if !mode.supports_permissions() {
-        log::debug!("ignoring permission command in daemon mode");
-        return;
-    }
-    if session_conn.is_none() {
-        match connect_session_bus().await {
-            Ok(conn) => *session_conn = Some(conn),
-            Err(err) => {
-                log::debug!("session D-Bus unavailable for permission store: {err}");
-            }
-        }
-    }
-    let Some(conn) = session_conn.as_ref() else {
-        update_snapshot(snapshot, wakeup_write_fd, |snap| {
-            let prev = snap.permissions.clone();
-            snap.permissions.initialized = true;
-            snap.permissions.available = false;
-            snap.permissions.busy = false;
-            snap.permissions.last_error = None;
-            snap.permissions != prev
-        });
-        return;
-    };
-    if permission_stream.is_none() {
-        *permission_stream = permissions::setup_changed_stream(conn).await;
-    }
-    permissions::handle_command(conn, snapshot, wakeup_write_fd, cmd).await;
 }
 
 async fn dispatch_firmware_command(
