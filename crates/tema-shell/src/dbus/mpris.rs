@@ -1,17 +1,21 @@
-use std::{
-    os::fd::OwnedFd,
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use std::{collections::HashMap, time::Instant};
 
-use zbus::{
-    fdo::{DBusProxy, PropertiesChangedStream, PropertiesProxy},
-    names::InterfaceName,
-    Connection, ObjectPath,
+use {
+    tema_dbus::{
+        bus::{self, NameOwnerChanged},
+        connection::{CallResult, DbusAction, DbusConnectionId},
+        wire::{Message, Value},
+    },
+    tema_runner::{Dispatcher, Redispatcher},
 };
 
 use {
-    super::{update_snapshot, DbusSnapshot},
+    super::{
+        session_worker::{
+            SessionState, SessionWorkerAction, SessionWorkerModel, DBUS_CALL_TIMEOUT,
+        },
+        update_snapshot,
+    },
     crate::mpris::{
         apply_mpris_properties, extract_mpris_position, player_display_name, MediaCommand,
         MediaPlayerSummary, MediaState, PlaybackStatus, MPRIS_PATH, MPRIS_PLAYER_IFACE,
@@ -19,63 +23,7 @@ use {
     },
 };
 
-pub(super) const MPRIS_IFACE_NAME: InterfaceName<'static> =
-    InterfaceName::from_static_str_unchecked(MPRIS_PLAYER_IFACE);
-
-async fn fetch_mpris_position(conn: &Connection, bus_name: &str) -> Option<u64> {
-    let proxy = PropertiesProxy::builder(conn)
-        .destination(bus_name)
-        .path(MPRIS_PATH)
-        .build()
-        .await
-        .ok()?;
-    let val = proxy.get(MPRIS_IFACE_NAME, "Position").await.ok()?;
-    extract_mpris_position(&val)
-}
-
-pub(super) async fn refresh_mpris_position(
-    conn: &Connection,
-    bus_name: &str,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-) {
-    if let Some(pos_us) = fetch_mpris_position(conn, bus_name).await {
-        let now = Instant::now();
-        update_snapshot(snapshot, wakeup_write_fd, |snap| {
-            if snap.media.player_name.as_deref() == Some(bus_name) {
-                snap.media.position_us = pos_us;
-                snap.media.position_sampled_at = Some(now);
-                true
-            } else {
-                false
-            }
-        });
-    }
-}
-
-async fn fetch_mpris_candidate(conn: &Connection, bus_name: &str) -> Option<MediaState> {
-    let proxy = PropertiesProxy::builder(conn)
-        .destination(bus_name)
-        .path(MPRIS_PATH)
-        .build()
-        .await
-        .ok()?;
-    let props = proxy.get_all(MPRIS_IFACE_NAME).await.ok()?;
-    let mut state = MediaState {
-        player_name: Some(bus_name.to_string()),
-        ..MediaState::default()
-    };
-    apply_mpris_properties(&mut state, props.iter().map(|(k, v)| (k.as_str(), &**v)));
-    if !props.contains_key("Position") {
-        if let Ok(pos_val) = proxy.get(MPRIS_IFACE_NAME, "Position").await {
-            if let Some(pos_us) = extract_mpris_position(&pos_val) {
-                state.position_us = pos_us;
-            }
-        }
-    }
-    state.position_sampled_at = Some(Instant::now());
-    Some(state)
-}
+const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 
 pub(super) fn assemble_selected_mpris_state(
     mut candidates: Vec<MediaState>,
@@ -123,172 +71,887 @@ pub(super) fn assemble_selected_mpris_state(
     state
 }
 
-pub(super) async fn select_mpris_player(
-    conn: &Connection,
-    dbus_proxy: &DBusProxy<'_>,
-    preferred: Option<&str>,
-) -> (MediaState, Option<PropertiesChangedStream>) {
-    let names = match dbus_proxy.list_names().await {
-        Ok(names) => names,
-        Err(err) => {
-            log::debug!("dbus list_names failed: {err}");
-            return (MediaState::default(), None);
-        }
-    };
-
-    let mut candidates = Vec::new();
-    for bus_name in names {
-        let name = bus_name.as_str();
-        if !name.starts_with(MPRIS_PREFIX) {
-            continue;
-        }
-        if let Some(candidate) = fetch_mpris_candidate(conn, name).await {
-            candidates.push(candidate);
-        }
-    }
-
-    let state = assemble_selected_mpris_state(candidates, preferred);
-    if state.player_name.is_none() {
-        return (state, None);
-    }
-
-    let stream = match state.player_name.as_deref() {
-        Some(player) => match PropertiesProxy::builder(conn)
-            .destination(player)
-            .path(MPRIS_PATH)
-            .build()
-            .await
-        {
-            Ok(proxy) => proxy.receive_properties_changed().await.ok(),
-            Err(err) => {
-                log::debug!("mpris properties proxy failed for {player}: {err}");
-                None
-            }
-        },
-        None => None,
-    };
-
-    (state, stream)
+#[derive(Debug)]
+pub(super) enum MprisAction {
+    ListNamesReply { gen: u64, result: CallResult },
+    CandidatePropsReply { gen: u64, bus_name: String, result: CallResult },
+    CandidatePosFallbackReply { gen: u64, bus_name: String, result: CallResult },
+    RefreshPositionReply { bus_name: String, result: CallResult },
+    ControlMethodReply { bus_name: String, result: CallResult },
+    SeekReply { bus_name: String, pos_us: u64, result: CallResult },
+    MatchRuleReply(CallResult),
 }
 
-pub(super) async fn handle_media_command(
-    session_conn: Option<&Connection>,
-    dbus_proxy: Option<&DBusProxy<'_>>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    preferred_player: &mut Option<String>,
-    mpris_stream: &mut Option<PropertiesChangedStream>,
-    cmd: MediaCommand,
-) {
-    let Some(conn) = session_conn else {
-        return;
-    };
+enum CandidateSlot {
+    WaitingProps,
+    WaitingPosition(MediaState),
+    Ready(MediaState),
+}
 
-    if let MediaCommand::SelectPlayer(bus_name) = cmd {
-        *preferred_player = Some(bus_name);
-        if let Some(proxy) = dbus_proxy {
-            let (new_media, new_stream) =
-                select_mpris_player(conn, proxy, preferred_player.as_deref()).await;
-            if new_media.player_name.as_deref() != preferred_player.as_deref() {
-                *preferred_player = None;
-            }
-            *mpris_stream = new_stream;
-            update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                if snap.media != new_media {
-                    snap.media = new_media;
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-        return;
+#[derive(Default)]
+pub(super) struct MprisManager {
+    preferred_player: Option<String>,
+    active_match_rule: Option<String>,
+    discovery_gen: u64,
+    pending_candidates: HashMap<String, CandidateSlot>,
+}
+
+fn properties_changed_match_rule(player: &str) -> String {
+    format!(
+        "type='signal',sender='{player}',path='{MPRIS_PATH}',interface='{PROPERTIES_IFACE}',member='PropertiesChanged'"
+    )
+}
+
+fn is_valid_object_path(path: &str) -> bool {
+    if path == "/" {
+        return true;
+    }
+    path.starts_with('/')
+        && !path.ends_with('/')
+        && !path.contains("//")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'/')
+}
+
+fn decode_props_array(val: &Value) -> Option<Vec<(&str, &Value)>> {
+    let Value::Array { elem_sig, items } = val else {
+        return None;
+    };
+    if elem_sig != "{sv}" {
+        return None;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::DictEntry(key, val) = item else {
+            return None;
+        };
+        let Value::String(k) = key.as_ref() else {
+            return None;
+        };
+        let inner = match val.as_ref() {
+            Value::Variant(v) => v.as_ref(),
+            other => other,
+        };
+        out.push((k.as_str(), inner));
+    }
+    Some(out)
+}
+
+fn dispatch_match_call(
+    conn_id: DbusConnectionId<SessionState>,
+    dispatcher: &mut Dispatcher<SessionState>,
+    msg: Message,
+) {
+    dispatcher.dispatch_to(
+        conn_id,
+        DbusAction::Call {
+            msg,
+            fds: Vec::new(),
+            timeout: DBUS_CALL_TIMEOUT,
+            dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
+                SessionWorkerAction::Mpris(MprisAction::MatchRuleReply(result))
+            }),
+        },
+    );
+}
+
+fn refresh_position(
+    conn_id: DbusConnectionId<SessionState>,
+    dispatcher: &mut Dispatcher<SessionState>,
+    bus_name: &str,
+) {
+    let target = bus_name.to_owned();
+    let msg = Message::property_get(bus_name, MPRIS_PATH, MPRIS_PLAYER_IFACE, "Position");
+    dispatcher.dispatch_to(
+        conn_id,
+        DbusAction::Call {
+            msg,
+            fds: Vec::new(),
+            timeout: DBUS_CALL_TIMEOUT,
+            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
+                SessionWorkerAction::Mpris(MprisAction::RefreshPositionReply {
+                    bus_name: target.clone(),
+                    result,
+                })
+            }),
+        },
+    );
+}
+
+impl MprisManager {
+    pub(super) fn start(
+        &mut self,
+        conn_id: DbusConnectionId<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) {
+        self.start_discovery(conn_id, dispatcher);
     }
 
-    let (player_name, track_id, interp_pos_us, length_us) = {
-        let guard = snapshot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (
-            guard.media.player_name.clone(),
-            guard.media.track_id.clone(),
-            guard.media.interpolated_position_us(Instant::now()),
-            guard.media.length_us,
-        )
-    };
-    let Some(player) = player_name else {
-        return;
-    };
+    fn start_discovery(
+        &mut self,
+        conn_id: DbusConnectionId<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) {
+        self.discovery_gen = self.discovery_gen.wrapping_add(1);
+        let gen = self.discovery_gen;
+        self.pending_candidates.clear();
+        dispatcher.dispatch_to(
+            conn_id,
+            DbusAction::Call {
+                msg: bus::list_names(),
+                fds: Vec::new(),
+                timeout: DBUS_CALL_TIMEOUT,
+                dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
+                    SessionWorkerAction::Mpris(MprisAction::ListNamesReply { gen, result })
+                }),
+            },
+        );
+    }
 
-    match cmd {
-        MediaCommand::PlayPause | MediaCommand::Next | MediaCommand::Previous => {
-            if let Some(method) = cmd.dbus_method() {
-                if let Err(err) = conn
-                    .call_method(
-                        Some(player.as_str()),
+    fn try_finalize_discovery(
+        &mut self,
+        state: &SessionState,
+        conn_id: DbusConnectionId<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) {
+        if !self
+            .pending_candidates
+            .values()
+            .all(|slot| matches!(slot, CandidateSlot::Ready(_)))
+        {
+            return;
+        }
+
+        let candidates: Vec<MediaState> = self
+            .pending_candidates
+            .drain()
+            .filter_map(|(_, slot)| match slot {
+                CandidateSlot::Ready(media) => Some(media),
+                CandidateSlot::WaitingProps | CandidateSlot::WaitingPosition(_) => None,
+            })
+            .collect();
+
+        let new_media = assemble_selected_mpris_state(candidates, self.preferred_player.as_deref());
+        if new_media.player_name.as_deref() != self.preferred_player.as_deref() {
+            self.preferred_player = None;
+        }
+
+        let new_rule = new_media
+            .player_name
+            .as_deref()
+            .map(properties_changed_match_rule);
+        if new_rule != self.active_match_rule {
+            if let Some(old_rule) = self.active_match_rule.take() {
+                dispatch_match_call(conn_id, dispatcher, bus::remove_match(&old_rule));
+            }
+            if let Some(ref rule) = new_rule {
+                dispatch_match_call(conn_id, dispatcher, bus::add_match(rule));
+            }
+            self.active_match_rule = new_rule;
+        }
+
+        update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+            if snap.media != new_media {
+                snap.media = new_media;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub(super) fn handle_command(
+        &mut self,
+        state: &SessionState,
+        conn_id: DbusConnectionId<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        cmd: MediaCommand,
+    ) {
+        if let MediaCommand::SelectPlayer(bus_name) = cmd {
+            self.preferred_player = Some(bus_name);
+            self.start_discovery(conn_id, dispatcher);
+            return;
+        }
+
+        let (player_name, track_id, interp_pos_us, length_us) = {
+            let guard = state
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                guard.media.player_name.clone(),
+                guard.media.track_id.clone(),
+                guard.media.interpolated_position_us(Instant::now()),
+                guard.media.length_us,
+            )
+        };
+        let Some(player) = player_name else {
+            return;
+        };
+
+        match cmd {
+            MediaCommand::PlayPause | MediaCommand::Next | MediaCommand::Previous => {
+                if let Some(method) = cmd.dbus_method() {
+                    let msg = Message::method_call(
+                        player.clone(),
                         MPRIS_PATH,
-                        Some(MPRIS_PLAYER_IFACE),
+                        MPRIS_PLAYER_IFACE,
                         method,
-                        &(),
+                    );
+                    dispatcher.dispatch_to(
+                        conn_id,
+                        DbusAction::Call {
+                            msg,
+                            fds: Vec::new(),
+                            timeout: DBUS_CALL_TIMEOUT,
+                            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
+                                SessionWorkerAction::Mpris(MprisAction::ControlMethodReply {
+                                    bus_name: player.clone(),
+                                    result,
+                                })
+                            }),
+                        },
+                    );
+                }
+            }
+            MediaCommand::SetPosition(pos_us) => {
+                let clamped_pos_us = match length_us {
+                    Some(len) => pos_us.min(len),
+                    None => pos_us,
+                };
+                let pos_i64 = i64::try_from(clamped_pos_us).unwrap_or(i64::MAX);
+                let msg = match track_id.filter(|p| is_valid_object_path(p)) {
+                    Some(valid_track_id) => Message::method_call(
+                        player.clone(),
+                        MPRIS_PATH,
+                        MPRIS_PLAYER_IFACE,
+                        "SetPosition",
                     )
-                    .await
-                {
-                    log::debug!("mpris {method} on {player} failed: {err}");
+                    .arg(Value::ObjectPath(valid_track_id))
+                    .arg(Value::Int64(pos_i64)),
+                    None => {
+                        let cur_i64 = i64::try_from(interp_pos_us).unwrap_or(i64::MAX);
+                        let delta = pos_i64.saturating_sub(cur_i64);
+                        Message::method_call(player.clone(), MPRIS_PATH, MPRIS_PLAYER_IFACE, "Seek")
+                            .arg(Value::Int64(delta))
+                    }
+                };
+                dispatcher.dispatch_to(
+                    conn_id,
+                    DbusAction::Call {
+                        msg,
+                        fds: Vec::new(),
+                        timeout: DBUS_CALL_TIMEOUT,
+                        dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
+                            SessionWorkerAction::Mpris(MprisAction::SeekReply {
+                                bus_name: player.clone(),
+                                pos_us: clamped_pos_us,
+                                result,
+                            })
+                        }),
+                    },
+                );
+            }
+            MediaCommand::RefreshPosition => {
+                refresh_position(conn_id, dispatcher, &player);
+            }
+            MediaCommand::SelectPlayer(_) => {}
+        }
+    }
+
+    pub(super) fn handle_action(
+        &mut self,
+        state: &SessionState,
+        conn_id: DbusConnectionId<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        action: MprisAction,
+    ) {
+        match action {
+            MprisAction::ListNamesReply { gen, result } => {
+                if gen != self.discovery_gen {
+                    return;
+                }
+                let names = match result {
+                    Ok(reply) => match bus::decode_string_array_reply(&reply.msg) {
+                        Ok(names) => names,
+                        Err(err) => {
+                            log::debug!("dbus ListNames decode failed: {err}");
+                            Vec::new()
+                        }
+                    },
+                    Err(err) => {
+                        log::debug!("dbus ListNames failed: {err}");
+                        Vec::new()
+                    }
+                };
+
+                self.pending_candidates.clear();
+                let mpris_names: Vec<String> = names
+                    .into_iter()
+                    .filter(|n| n.starts_with(MPRIS_PREFIX))
+                    .collect();
+
+                if mpris_names.is_empty() {
+                    self.try_finalize_discovery(state, conn_id, dispatcher);
+                    return;
+                }
+
+                for bus_name in mpris_names {
+                    if self
+                        .pending_candidates
+                        .insert(bus_name.clone(), CandidateSlot::WaitingProps)
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    let msg = Message::method_call(
+                        bus_name.clone(),
+                        MPRIS_PATH,
+                        PROPERTIES_IFACE,
+                        "GetAll",
+                    )
+                    .arg(MPRIS_PLAYER_IFACE);
+                    dispatcher.dispatch_to(
+                        conn_id,
+                        DbusAction::Call {
+                            msg,
+                            fds: Vec::new(),
+                            timeout: DBUS_CALL_TIMEOUT,
+                            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
+                                SessionWorkerAction::Mpris(MprisAction::CandidatePropsReply {
+                                    gen,
+                                    bus_name: bus_name.clone(),
+                                    result,
+                                })
+                            }),
+                        },
+                    );
+                }
+            }
+            MprisAction::CandidatePropsReply { gen, bus_name, result } => {
+                if gen != self.discovery_gen {
+                    return;
+                }
+                if !matches!(
+                    self.pending_candidates.get(&bus_name),
+                    Some(CandidateSlot::WaitingProps)
+                ) {
+                    return;
+                }
+
+                let reply_msg = match result {
+                    Ok(reply) => reply,
+                    Err(err) => {
+                        log::debug!("mpris GetAll on {bus_name} failed: {err}");
+                        self.pending_candidates.remove(&bus_name);
+                        self.try_finalize_discovery(state, conn_id, dispatcher);
+                        return;
+                    }
+                };
+
+                let Some(props) = (match reply_msg.msg.body() {
+                    [arr] => decode_props_array(arr),
+                    _ => None,
+                }) else {
+                    self.pending_candidates.remove(&bus_name);
+                    self.try_finalize_discovery(state, conn_id, dispatcher);
+                    return;
+                };
+
+                let has_position = props.iter().any(|(k, _)| *k == "Position");
+                let mut candidate_state =
+                    MediaState { player_name: Some(bus_name.clone()), ..MediaState::default() };
+                apply_mpris_properties(&mut candidate_state, props);
+
+                if has_position {
+                    candidate_state.position_sampled_at = Some(Instant::now());
+                    self.pending_candidates
+                        .insert(bus_name, CandidateSlot::Ready(candidate_state));
+                    self.try_finalize_discovery(state, conn_id, dispatcher);
                 } else {
-                    refresh_mpris_position(conn, &player, snapshot, wakeup_write_fd).await;
+                    self.pending_candidates
+                        .insert(bus_name.clone(), CandidateSlot::WaitingPosition(candidate_state));
+                    let msg = Message::property_get(
+                        bus_name.clone(),
+                        MPRIS_PATH,
+                        MPRIS_PLAYER_IFACE,
+                        "Position",
+                    );
+                    dispatcher.dispatch_to(
+                        conn_id,
+                        DbusAction::Call {
+                            msg,
+                            fds: Vec::new(),
+                            timeout: DBUS_CALL_TIMEOUT,
+                            dispatch_to: Redispatcher::to::<SessionWorkerModel>(move |result| {
+                                SessionWorkerAction::Mpris(MprisAction::CandidatePosFallbackReply {
+                                    gen,
+                                    bus_name: bus_name.clone(),
+                                    result,
+                                })
+                            }),
+                        },
+                    );
+                }
+            }
+            MprisAction::CandidatePosFallbackReply { gen, bus_name, result } => {
+                if gen != self.discovery_gen {
+                    return;
+                }
+                let Some(CandidateSlot::WaitingPosition(mut candidate_state)) =
+                    self.pending_candidates.remove(&bus_name)
+                else {
+                    return;
+                };
+                if let Ok(reply) = result {
+                    if let [val] = reply.msg.body() {
+                        if let Some(pos_us) = extract_mpris_position(val) {
+                            candidate_state.position_us = pos_us;
+                        }
+                    }
+                }
+                candidate_state.position_sampled_at = Some(Instant::now());
+                self.pending_candidates
+                    .insert(bus_name, CandidateSlot::Ready(candidate_state));
+                self.try_finalize_discovery(state, conn_id, dispatcher);
+            }
+            MprisAction::RefreshPositionReply { bus_name, result } => {
+                if let Ok(reply) = result {
+                    if let [val] = reply.msg.body() {
+                        if let Some(pos_us) = extract_mpris_position(val) {
+                            let now = Instant::now();
+                            update_snapshot(
+                                &state.snapshot,
+                                state.wakeup_write_fd.as_deref(),
+                                |snap| {
+                                    if snap.media.player_name.as_deref() == Some(bus_name.as_str())
+                                    {
+                                        snap.media.position_us = pos_us;
+                                        snap.media.position_sampled_at = Some(now);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            MprisAction::ControlMethodReply { bus_name, result } => match result {
+                Ok(_) => refresh_position(conn_id, dispatcher, &bus_name),
+                Err(err) => log::debug!("mpris control method on {bus_name} failed: {err}"),
+            },
+            MprisAction::SeekReply { bus_name, pos_us, result } => match result {
+                Ok(_) => {
+                    let now = Instant::now();
+                    update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                        if snap.media.player_name.as_deref() == Some(bus_name.as_str()) {
+                            snap.media.position_us = pos_us;
+                            snap.media.position_sampled_at = Some(now);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+                Err(err) => log::debug!("mpris seek on {bus_name} failed: {err}"),
+            },
+            MprisAction::MatchRuleReply(result) => {
+                if let Err(err) = result {
+                    log::debug!("mpris match rule update failed: {err}");
                 }
             }
         }
-        MediaCommand::SetPosition(pos_us) => {
-            let clamped_pos_us = match length_us {
-                Some(len) => pos_us.min(len),
-                None => pos_us,
-            };
-            let pos_i64 = i64::try_from(clamped_pos_us).unwrap_or(i64::MAX);
-            let sent = if let Some(obj_path) = track_id
-                .as_deref()
-                .and_then(|p| ObjectPath::try_from(p).ok())
-            {
-                conn.call_method(
-                    Some(player.as_str()),
-                    MPRIS_PATH,
-                    Some(MPRIS_PLAYER_IFACE),
-                    "SetPosition",
-                    &(obj_path, pos_i64),
-                )
-                .await
-                .map_err(|err| log::debug!("mpris SetPosition on {player} failed: {err}"))
-                .is_ok()
-            } else {
-                let cur_i64 = i64::try_from(interp_pos_us).unwrap_or(i64::MAX);
-                let delta = pos_i64.saturating_sub(cur_i64);
-                conn.call_method(
-                    Some(player.as_str()),
-                    MPRIS_PATH,
-                    Some(MPRIS_PLAYER_IFACE),
-                    "Seek",
-                    &(delta,),
-                )
-                .await
-                .map_err(|err| log::debug!("mpris Seek on {player} failed: {err}"))
-                .is_ok()
-            };
-            if sent {
-                let now = Instant::now();
-                update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                    if snap.media.player_name.as_deref() == Some(player.as_str()) {
-                        snap.media.position_us = clamped_pos_us;
-                        snap.media.position_sampled_at = Some(now);
-                        true
-                    } else {
-                        false
+    }
+
+    pub(super) fn handle_name_owner_changed(
+        &mut self,
+        conn_id: DbusConnectionId<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        noc: &NameOwnerChanged,
+    ) {
+        if !noc.name.starts_with(MPRIS_PREFIX) {
+            return;
+        }
+        if noc.new_owner.is_empty() && self.preferred_player.as_deref() == Some(noc.name.as_str()) {
+            self.preferred_player = None;
+        }
+        self.start_discovery(conn_id, dispatcher);
+    }
+
+    pub(super) fn handle_properties_changed(
+        &mut self,
+        state: &SessionState,
+        conn_id: DbusConnectionId<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        msg: &Message,
+    ) {
+        if msg.path() != Some(MPRIS_PATH) {
+            return;
+        }
+        let [Value::String(iface), changed_val, ..] = msg.body() else {
+            return;
+        };
+        if iface != MPRIS_PLAYER_IFACE {
+            return;
+        }
+        let Some(changed_props) = decode_props_array(changed_val) else {
+            return;
+        };
+
+        let metadata_changed = changed_props.iter().any(|(k, _)| *k == "Metadata");
+        let position_in_signal = changed_props.iter().any(|(k, _)| *k == "Position");
+        let mut active_player_for_pos: Option<String> = None;
+
+        update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+            if snap.media.player_name.is_none() {
+                return false;
+            }
+            let now = Instant::now();
+            let old_status = snap.media.status;
+            let old_title = snap.media.title.clone();
+            let old_interp_pos = snap.media.interpolated_position_us(now);
+
+            let mut changed = apply_mpris_properties(&mut snap.media, changed_props);
+
+            if !position_in_signal && !metadata_changed && snap.media.status != old_status {
+                if old_status == PlaybackStatus::Playing
+                    && snap.media.status == PlaybackStatus::Paused
+                {
+                    snap.media.position_us = old_interp_pos;
+                    snap.media.position_sampled_at = Some(now);
+                    changed = true;
+                } else if snap.media.status == PlaybackStatus::Playing {
+                    snap.media.position_sampled_at = Some(now);
+                    changed = true;
+                }
+            }
+
+            if snap.media.status != old_status || snap.media.title != old_title {
+                if let Some(active_name) = snap.media.player_name.as_deref() {
+                    if let Some(entry) = snap
+                        .media
+                        .players
+                        .iter_mut()
+                        .find(|p| p.bus_name == active_name)
+                    {
+                        entry.status = snap.media.status;
+                        entry.title = snap.media.title.clone();
+                        changed = true;
                     }
-                });
+                }
+            }
+
+            let transitioned = snap.media.status != old_status
+                && matches!(snap.media.status, PlaybackStatus::Playing | PlaybackStatus::Paused);
+            if !position_in_signal && (transitioned || metadata_changed) {
+                active_player_for_pos = snap.media.player_name.clone();
+            }
+
+            changed
+        });
+
+        if let Some(player) = active_player_for_pos {
+            refresh_position(conn_id, dispatcher, &player);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::Read,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use tema_dbus::{bus::DBUS_INTERFACE, ReceivedMessage};
+
+    use {
+        super::*,
+        crate::dbus::{create_wakeup_pipe, DbusSnapshot},
+    };
+
+    struct DispatchedCall {
+        msg: Message,
+        dispatch_to: Redispatcher<CallResult>,
+    }
+
+    fn take_calls(
+        dispatcher: &mut Dispatcher<SessionState>,
+        conn_id: DbusConnectionId<SessionState>,
+    ) -> Vec<DispatchedCall> {
+        dispatcher
+            .test_take_actions_for::<DbusAction, _>(conn_id)
+            .into_iter()
+            .map(|action| match action {
+                DbusAction::Call { msg, dispatch_to, .. } => DispatchedCall { msg, dispatch_to },
+                other => panic!("unexpected DbusAction: {:?}", std::mem::discriminant(&other)),
+            })
+            .collect()
+    }
+
+    fn drain_mpris_actions(
+        mgr: &mut MprisManager,
+        state: &SessionState,
+        conn_id: DbusConnectionId<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) {
+        let actions = dispatcher.test_take_queued_actions::<SessionWorkerAction>();
+        for action in actions {
+            if let SessionWorkerAction::Mpris(mpris_action) = action {
+                mgr.handle_action(state, conn_id, dispatcher, mpris_action);
             }
         }
-        MediaCommand::RefreshPosition => {
-            refresh_mpris_position(conn, &player, snapshot, wakeup_write_fd).await;
+    }
+
+    fn ok_reply(body: Vec<Value>) -> CallResult {
+        let mut msg = Message::method_return(1, Some(":1.50".to_string()));
+        msg.body = body;
+        Ok(ReceivedMessage { msg, fds: Vec::new() })
+    }
+
+    #[test]
+    fn mpris_discovery_fans_out_concurrently_and_ignores_stale_generation() {
+        let conn_id = DbusConnectionId::<SessionState>::new(1);
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let state = SessionState {
+            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
+            wakeup_write_fd: Some(Arc::new(write_fd)),
+        };
+        let mut dispatcher = Dispatcher::default();
+        let mut mgr = MprisManager::default();
+
+        // Gen 1: start discovery -> ListNames.
+        mgr.start(conn_id, &mut dispatcher);
+        let mut calls = take_calls(&mut dispatcher, conn_id);
+        assert_eq!(calls.len(), 1);
+        let list_call_1 = calls.pop().unwrap();
+        assert_eq!(list_call_1.msg.member(), Some("ListNames"));
+
+        dispatcher.redispatch_to(
+            list_call_1.dispatch_to,
+            ok_reply(vec![Value::string_array(vec![
+                "org.freedesktop.Notifications".to_string(),
+                "org.mpris.MediaPlayer2.spotify".to_string(),
+                "org.mpris.MediaPlayer2.mpv".to_string(),
+            ])]),
+        );
+        drain_mpris_actions(&mut mgr, &state, conn_id, &mut dispatcher);
+
+        // Concurrent GetAll fan-out for both MPRIS players (skipping non-MPRIS).
+        let gen1_calls = take_calls(&mut dispatcher, conn_id);
+        assert_eq!(gen1_calls.len(), 2);
+        let mut gen1_by_dest: HashMap<String, Redispatcher<CallResult>> = gen1_calls
+            .into_iter()
+            .map(|c| {
+                assert_eq!(c.msg.member(), Some("GetAll"));
+                assert_eq!(c.msg.path(), Some(MPRIS_PATH));
+                (c.msg.destination.unwrap(), c.dispatch_to)
+            })
+            .collect();
+        assert!(gen1_by_dest.contains_key("org.mpris.MediaPlayer2.spotify"));
+        assert!(gen1_by_dest.contains_key("org.mpris.MediaPlayer2.mpv"));
+
+        // Bump generation via NameOwnerChanged before gen 1 replies arrive -> gen 2.
+        mgr.handle_name_owner_changed(
+            conn_id,
+            &mut dispatcher,
+            &NameOwnerChanged {
+                name: "org.mpris.MediaPlayer2.mpv".to_string(),
+                old_owner: String::new(),
+                new_owner: ":1.88".to_string(),
+            },
+        );
+        let mut calls = take_calls(&mut dispatcher, conn_id);
+        assert_eq!(calls.len(), 1);
+        let list_call_2 = calls.pop().unwrap();
+        assert_eq!(list_call_2.msg.member(), Some("ListNames"));
+
+        // Stale gen 1 GetAll reply must be completely ignored.
+        let stale_spotify = gen1_by_dest
+            .remove("org.mpris.MediaPlayer2.spotify")
+            .unwrap();
+        dispatcher.redispatch_to(
+            stale_spotify,
+            ok_reply(vec![Value::dict_sv(vec![
+                ("PlaybackStatus".to_string(), Value::String("Playing".to_string())),
+                ("Position".to_string(), Value::Int64(99_000_000)),
+                (
+                    "Metadata".to_string(),
+                    Value::dict_sv(vec![(
+                        "xesam:title".to_string(),
+                        Value::String("Stale Track".to_string()),
+                    )]),
+                ),
+            ])]),
+        );
+        drain_mpris_actions(&mut mgr, &state, conn_id, &mut dispatcher);
+        assert!(take_calls(&mut dispatcher, conn_id).is_empty());
+        assert_eq!(state.snapshot.lock().unwrap().media, MediaState::default());
+
+        // Gen 2 ListNames returns mpv and spotify.
+        dispatcher.redispatch_to(
+            list_call_2.dispatch_to,
+            ok_reply(vec![Value::string_array(vec![
+                "org.mpris.MediaPlayer2.mpv".to_string(),
+                "org.mpris.MediaPlayer2.spotify".to_string(),
+            ])]),
+        );
+        drain_mpris_actions(&mut mgr, &state, conn_id, &mut dispatcher);
+
+        let gen2_calls = take_calls(&mut dispatcher, conn_id);
+        assert_eq!(gen2_calls.len(), 2);
+        let mut gen2_by_dest: HashMap<String, Redispatcher<CallResult>> = gen2_calls
+            .into_iter()
+            .map(|c| (c.msg.destination.unwrap(), c.dispatch_to))
+            .collect();
+
+        // mpv replies without Position -> triggers Properties.Get("Position") fallback.
+        dispatcher.redispatch_to(
+            gen2_by_dest.remove("org.mpris.MediaPlayer2.mpv").unwrap(),
+            ok_reply(vec![Value::dict_sv(vec![
+                ("PlaybackStatus".to_string(), Value::String("Paused".to_string())),
+                (
+                    "Metadata".to_string(),
+                    Value::dict_sv(vec![(
+                        "xesam:title".to_string(),
+                        Value::String("Clip".to_string()),
+                    )]),
+                ),
+            ])]),
+        );
+        drain_mpris_actions(&mut mgr, &state, conn_id, &mut dispatcher);
+        let mut pos_calls = take_calls(&mut dispatcher, conn_id);
+        assert_eq!(pos_calls.len(), 1);
+        let mpv_pos_call = pos_calls.pop().unwrap();
+        assert_eq!(mpv_pos_call.msg.destination.as_deref(), Some("org.mpris.MediaPlayer2.mpv"));
+        assert_eq!(mpv_pos_call.msg.member(), Some("Get"));
+
+        // spotify replies with Position -> still waiting on mpv's Position fallback.
+        dispatcher.redispatch_to(
+            gen2_by_dest
+                .remove("org.mpris.MediaPlayer2.spotify")
+                .unwrap(),
+            ok_reply(vec![Value::dict_sv(vec![
+                ("PlaybackStatus".to_string(), Value::String("Playing".to_string())),
+                ("Position".to_string(), Value::Int64(42_000_000)),
+                (
+                    "Metadata".to_string(),
+                    Value::dict_sv(vec![(
+                        "xesam:title".to_string(),
+                        Value::String("Fresh Track".to_string()),
+                    )]),
+                ),
+            ])]),
+        );
+        drain_mpris_actions(&mut mgr, &state, conn_id, &mut dispatcher);
+        assert!(take_calls(&mut dispatcher, conn_id).is_empty());
+        assert_eq!(state.snapshot.lock().unwrap().media.player_name, None);
+
+        // mpv Position fallback arrives -> discovery finalizes, AddMatch dispatched, snapshot updated.
+        dispatcher.redispatch_to(
+            mpv_pos_call.dispatch_to,
+            ok_reply(vec![Value::Variant(Box::new(Value::Int64(5_000_000)))]),
+        );
+        drain_mpris_actions(&mut mgr, &state, conn_id, &mut dispatcher);
+
+        let match_calls = take_calls(&mut dispatcher, conn_id);
+        assert_eq!(match_calls.len(), 1);
+        assert_eq!(match_calls[0].msg.member(), Some("AddMatch"));
+        assert_eq!(
+            match_calls[0].msg.body(),
+            &[Value::String(properties_changed_match_rule("org.mpris.MediaPlayer2.spotify"))]
+        );
+
+        let snap = state.snapshot.lock().unwrap();
+        assert_eq!(snap.media.player_name.as_deref(), Some("org.mpris.MediaPlayer2.spotify"));
+        assert_eq!(snap.media.title, "Fresh Track");
+        assert_eq!(snap.media.position_us, 42_000_000);
+        assert_eq!(snap.media.players.len(), 2);
+        drop(snap);
+
+        let mut wake_buf = [0u8; 8];
+        let mut read_file = std::fs::File::from(read_fd);
+        assert!(read_file.read(&mut wake_buf).unwrap() > 0);
+    }
+
+    #[test]
+    fn mpris_properties_changed_updates_state_and_requests_position_refresh() {
+        let conn_id = DbusConnectionId::<SessionState>::new(1);
+        let (_read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        {
+            let mut snap = snapshot.lock().unwrap();
+            snap.media = MediaState {
+                player_name: Some("org.mpris.MediaPlayer2.spotify".to_string()),
+                title: "Song A".to_string(),
+                status: PlaybackStatus::Playing,
+                position_us: 10_000_000,
+                position_sampled_at: Some(Instant::now() - Duration::from_secs(2)),
+                players: vec![MediaPlayerSummary {
+                    bus_name: "org.mpris.MediaPlayer2.spotify".to_string(),
+                    display_name: "Spotify".to_string(),
+                    status: PlaybackStatus::Playing,
+                    title: "Song A".to_string(),
+                }],
+                ..MediaState::default()
+            };
         }
-        MediaCommand::SelectPlayer(_) => {}
+        let state = SessionState { snapshot, wakeup_write_fd: Some(Arc::new(write_fd)) };
+        let mut dispatcher = Dispatcher::default();
+        let mut mgr = MprisManager::default();
+
+        // Transition Playing -> Paused without Position in signal: interpolates position & refreshes.
+        let sig = Message::signal(MPRIS_PATH, PROPERTIES_IFACE, "PropertiesChanged")
+            .with_sender(":1.42")
+            .arg(MPRIS_PLAYER_IFACE)
+            .arg(Value::dict_sv(vec![(
+                "PlaybackStatus".to_string(),
+                Value::String("Paused".to_string()),
+            )]))
+            .arg(Value::string_array(Vec::new()));
+        mgr.handle_properties_changed(&state, conn_id, &mut dispatcher, &sig);
+
+        {
+            let snap = state.snapshot.lock().unwrap();
+            assert_eq!(snap.media.status, PlaybackStatus::Paused);
+            assert!(snap.media.position_us >= 12_000_000);
+            assert_eq!(snap.media.players[0].status, PlaybackStatus::Paused);
+        }
+
+        let mut calls = take_calls(&mut dispatcher, conn_id);
+        assert_eq!(calls.len(), 1);
+        let refresh_call = calls.pop().unwrap();
+        assert_eq!(refresh_call.msg.destination.as_deref(), Some("org.mpris.MediaPlayer2.spotify"));
+        assert_eq!(refresh_call.msg.member(), Some("Get"));
+        assert_eq!(
+            refresh_call.msg.body(),
+            &[Value::String(MPRIS_PLAYER_IFACE.to_string()), Value::String("Position".to_string()),]
+        );
+
+        dispatcher.redispatch_to(
+            refresh_call.dispatch_to,
+            ok_reply(vec![Value::Variant(Box::new(Value::Int64(12_345_000)))]),
+        );
+        drain_mpris_actions(&mut mgr, &state, conn_id, &mut dispatcher);
+        assert_eq!(state.snapshot.lock().unwrap().media.position_us, 12_345_000);
+
+        // Non-MPRIS path or interface (even with DBUS_INTERFACE) is ignored.
+        let wrong_path = Message::signal("/other", PROPERTIES_IFACE, "PropertiesChanged")
+            .arg(MPRIS_PLAYER_IFACE)
+            .arg(Value::dict_sv(vec![("CanSeek".to_string(), Value::Boolean(true))]))
+            .arg(Value::string_array(Vec::new()));
+        mgr.handle_properties_changed(&state, conn_id, &mut dispatcher, &wrong_path);
+        assert!(take_calls(&mut dispatcher, conn_id).is_empty());
+
+        let wrong_iface = Message::signal(MPRIS_PATH, PROPERTIES_IFACE, "PropertiesChanged")
+            .arg(DBUS_INTERFACE)
+            .arg(Value::dict_sv(vec![("CanSeek".to_string(), Value::Boolean(true))]))
+            .arg(Value::string_array(Vec::new()));
+        mgr.handle_properties_changed(&state, conn_id, &mut dispatcher, &wrong_iface);
+        assert!(!state.snapshot.lock().unwrap().media.can_seek);
     }
 }

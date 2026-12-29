@@ -21,12 +21,14 @@ use {
 };
 
 use {
-    super::{notifications, DbusSnapshot},
-    crate::notifications::NotificationCommand,
+    super::{mpris, notifications, DbusSnapshot},
+    crate::{mpris::MediaCommand, notifications::NotificationCommand},
 };
 
 pub(super) const SESSION_CONN_ID: DbusConnectionId<SessionState> = DbusConnectionId::new(1);
 pub(super) const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+const NAME_OWNER_CHANGED_MATCH: &str =
+    "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
 
 pub(super) struct SessionState {
     pub(super) snapshot: Arc<Mutex<DbusSnapshot>>,
@@ -40,6 +42,7 @@ impl RunnerState for SessionState {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum SessionCommand {
     Notifications(NotificationCommand),
+    Media(MediaCommand),
     Shutdown,
 }
 
@@ -51,6 +54,7 @@ pub(super) enum SessionWorkerAction {
     InboundSignal(ReceivedMessage),
     Disconnected(DbusError),
     RequestNameReply { name: &'static str, result: CallResult },
+    Mpris(mpris::MprisAction),
     Stop,
 }
 
@@ -81,6 +85,7 @@ impl SessionWorkerHandle {
 
 pub(super) struct SessionWorkerModel {
     server: ObjectServer<SessionState>,
+    mpris: mpris::MprisManager,
     conn_id: DbusConnectionId<SessionState>,
     connected: bool,
     stopped: bool,
@@ -90,6 +95,7 @@ impl SessionWorkerModel {
     fn new(conn_id: DbusConnectionId<SessionState>, connected: bool) -> Self {
         Self {
             server: ObjectServer::new(conn_id),
+            mpris: mpris::MprisManager::default(),
             conn_id,
             connected,
             stopped: false,
@@ -116,6 +122,20 @@ impl Model for SessionWorkerModel {
                 }
                 if self.connected {
                     notifications::setup_notifications(&mut self.server, self.conn_id, dispatcher);
+                    dispatcher.dispatch_to(
+                        self.conn_id,
+                        DbusAction::Call {
+                            msg: bus::add_match(NAME_OWNER_CHANGED_MATCH),
+                            fds: Vec::new(),
+                            timeout: DBUS_CALL_TIMEOUT,
+                            dispatch_to: Redispatcher::to::<SessionWorkerModel>(|result| {
+                                SessionWorkerAction::Mpris(mpris::MprisAction::MatchRuleReply(
+                                    result,
+                                ))
+                            }),
+                        },
+                    );
+                    self.mpris.start(self.conn_id, dispatcher);
                 }
             }
             SessionWorkerAction::Command(SessionCommand::Shutdown) => {
@@ -130,13 +150,41 @@ impl Model for SessionWorkerModel {
                 let emitter = self.connected.then(|| self.server.signal_emitter());
                 notifications::handle_notification_command(state, emitter, dispatcher, cmd);
             }
+            SessionWorkerAction::Command(SessionCommand::Media(cmd)) => {
+                if !self.stopped && self.connected {
+                    self.mpris
+                        .handle_command(state, self.conn_id, dispatcher, cmd);
+                }
+            }
             SessionWorkerAction::InboundMethodCall(received) => {
                 if !self.stopped && self.connected {
                     self.server
                         .dispatch_method_call(state, received, dispatcher);
                 }
             }
-            SessionWorkerAction::InboundSignal(_received) => {}
+            SessionWorkerAction::InboundSignal(received) => {
+                if !self.stopped && self.connected {
+                    if let Some(noc) = bus::decode_name_owner_changed(&received.msg) {
+                        self.mpris
+                            .handle_name_owner_changed(self.conn_id, dispatcher, &noc);
+                    } else if received.msg.interface() == Some("org.freedesktop.DBus.Properties")
+                        && received.msg.member() == Some("PropertiesChanged")
+                    {
+                        self.mpris.handle_properties_changed(
+                            state,
+                            self.conn_id,
+                            dispatcher,
+                            &received.msg,
+                        );
+                    }
+                }
+            }
+            SessionWorkerAction::Mpris(action) => {
+                if !self.stopped && self.connected {
+                    self.mpris
+                        .handle_action(state, self.conn_id, dispatcher, action);
+                }
+            }
             SessionWorkerAction::Disconnected(err) => {
                 log::warn!("session D-Bus disconnected: {err}");
                 self.connected = false;
@@ -280,7 +328,7 @@ mod tests {
 
     use tema_dbus::{
         handshake::HandshakeResult,
-        wire::{Message, MessageType},
+        wire::{Message, MessageType, Value},
     };
 
     use super::*;
@@ -334,12 +382,31 @@ mod tests {
         });
         let cmd_tx = rx.recv().unwrap();
 
-        let req = read_frame(&mut peer_stream);
-        assert_eq!(req.kind, MessageType::MethodCall);
-        assert_eq!(req.member.as_deref(), Some("RequestName"));
-        let req_reply = Message::method_return(req.serial, req.sender)
-            .arg(bus::REQUEST_NAME_REPLY_PRIMARY_OWNER);
-        peer_stream.write_all(&req_reply.encode().unwrap()).unwrap();
+        let mut seen_req = false;
+        let mut seen_match = false;
+        let mut seen_list = false;
+        while !(seen_req && seen_match && seen_list) {
+            let req = read_frame(&mut peer_stream);
+            assert_eq!(req.kind, MessageType::MethodCall);
+            let reply = match req.member.as_deref() {
+                Some("RequestName") => {
+                    seen_req = true;
+                    Message::method_return(req.serial, req.sender)
+                        .arg(bus::REQUEST_NAME_REPLY_PRIMARY_OWNER)
+                }
+                Some("AddMatch") => {
+                    seen_match = true;
+                    Message::method_return(req.serial, req.sender)
+                }
+                Some("ListNames") => {
+                    seen_list = true;
+                    Message::method_return(req.serial, req.sender)
+                        .arg(Value::string_array(Vec::new()))
+                }
+                other => panic!("unexpected startup method call: {other:?}"),
+            };
+            peer_stream.write_all(&reply.encode().unwrap()).unwrap();
+        }
 
         let ping = Message::method_call(":1.50", "/", "org.freedesktop.DBus.Peer", "Ping")
             .with_serial(10)

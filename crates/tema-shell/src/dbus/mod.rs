@@ -20,7 +20,7 @@ use {
 use crate::{
     battery::{apply_upower_properties, BatteryState},
     bluetooth::{BluetoothCommand, BluetoothState},
-    mpris::{apply_mpris_properties, MediaCommand, MediaState, PlaybackStatus, MPRIS_PREFIX},
+    mpris::{MediaCommand, MediaState},
     network::{NetworkCommand, WifiState},
     notifications::{
         InternalNotificationSpec, NotificationCommand, NotificationPolicy, NotificationState,
@@ -126,7 +126,6 @@ pub struct DbusSnapshot {
 }
 
 enum RuntimeCommand {
-    Media(MediaCommand),
     Tray(TrayCommand),
     Polkit(PolkitCommand),
     System(SystemCommand),
@@ -153,7 +152,6 @@ enum LoopEvent {
     Upower(Option<zbus::fdo::PropertiesChanged>),
     UpowerRoot(Option<zbus::fdo::PropertiesChanged>),
     NameOwner(Option<zbus::fdo::NameOwnerChanged>),
-    Mpris(Option<zbus::fdo::PropertiesChanged>),
     Network(Option<zbus::fdo::PropertiesChanged>),
     WifiDevice(Option<zbus::fdo::PropertiesChanged>),
     WifiStateChanged(Option<zbus::Message>),
@@ -369,7 +367,9 @@ impl DbusRuntime {
 
     /// Queue an MPRIS transport command for the active media player.
     pub fn send_media(&self, cmd: MediaCommand) {
-        let _ = self.cmd_tx.try_send(RuntimeCommand::Media(cmd));
+        if let Some(worker) = self.session_worker.as_ref() {
+            worker.send(session_worker::SessionCommand::Media(cmd));
+        }
     }
 
     /// Queue a system tray / DBusMenu command for execution on the D-Bus runtime thread.
@@ -903,28 +903,6 @@ async fn run_dbus_loop(
         None
     };
 
-    let mut preferred_player: Option<String> = None;
-    let mut mpris_stream: Option<PropertiesChangedStream> = if daemon {
-        match (session_conn.as_ref(), dbus_proxy.as_ref()) {
-            (Some(conn), Some(proxy)) => {
-                let (initial_media, stream) =
-                    mpris::select_mpris_player(conn, proxy, preferred_player.as_deref()).await;
-                update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-                    if snap.media != initial_media {
-                        snap.media = initial_media;
-                        true
-                    } else {
-                        false
-                    }
-                });
-                stream
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-
     system::refresh_brightness(&snapshot, wakeup_write_fd.as_deref());
     system::refresh_datetime(system_conn.as_ref(), &snapshot, wakeup_write_fd.as_deref()).await;
     let mut wifi_tracker = network::WifiTracker::default();
@@ -1017,22 +995,6 @@ async fn run_dbus_loop(
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 RuntimeCommand::Shutdown => break 'main,
-                RuntimeCommand::Media(media_cmd) => {
-                    if !daemon {
-                        log::debug!("ignoring media command in settings-client mode");
-                    } else {
-                        mpris::handle_media_command(
-                            session_conn.as_ref(),
-                            dbus_proxy.as_ref(),
-                            &snapshot,
-                            wakeup_write_fd.as_deref(),
-                            &mut preferred_player,
-                            &mut mpris_stream,
-                            media_cmd,
-                        )
-                        .await;
-                    }
-                }
                 RuntimeCommand::Tray(tray_cmd) => {
                     if !daemon {
                         log::debug!("ignoring tray command in settings-client mode");
@@ -1254,13 +1216,11 @@ async fn run_dbus_loop(
                                     LoopEvent::NameOwner(next_opt(&mut name_owner_stream).await)
                                 },
                                 future::or(
-                                    async { LoopEvent::Mpris(next_opt(&mut mpris_stream).await) },
+                                    async {
+                                        LoopEvent::Network(next_opt(&mut nm_stream).await)
+                                    },
                                     future::or(
-                                        async {
-                                            LoopEvent::Network(next_opt(&mut nm_stream).await)
-                                        },
                                         future::or(
-                                            future::or(
                                                 future::or(
                                                     async {
                                                         LoopEvent::WifiDevice(
@@ -1391,28 +1351,11 @@ async fn run_dbus_loop(
                         ),
                     ),
                 ),
-            ),
         )
         .await;
 
         match event {
             LoopEvent::Cmd(Ok(RuntimeCommand::Shutdown)) | LoopEvent::Cmd(Err(_)) => break 'main,
-            LoopEvent::Cmd(Ok(RuntimeCommand::Media(media_cmd))) => {
-                if !daemon {
-                    log::debug!("ignoring media command in settings-client mode");
-                } else {
-                    mpris::handle_media_command(
-                        session_conn.as_ref(),
-                        dbus_proxy.as_ref(),
-                        &snapshot,
-                        wakeup_write_fd.as_deref(),
-                        &mut preferred_player,
-                        &mut mpris_stream,
-                        media_cmd,
-                    )
-                    .await;
-                }
-            }
             LoopEvent::Cmd(Ok(RuntimeCommand::Tray(tray_cmd))) => {
                 if !daemon {
                     log::debug!("ignoring tray command in settings-client mode");
@@ -1717,115 +1660,16 @@ async fn run_dbus_loop(
                 name_owner_stream = None;
             }
             LoopEvent::NameOwner(Some(signal)) => {
-                if let (Some(conn), Some(proxy), Ok(args)) =
-                    (session_conn.as_ref(), dbus_proxy.as_ref(), signal.args())
-                {
-                    let name = args.name().as_str();
-                    if name.starts_with(MPRIS_PREFIX) {
-                        if args.new_owner().is_none() && preferred_player.as_deref() == Some(name) {
-                            preferred_player = None;
-                        }
-                        let (new_media, new_stream) =
-                            mpris::select_mpris_player(conn, proxy, preferred_player.as_deref())
-                                .await;
-                        mpris_stream = new_stream;
-                        update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-                            if snap.media != new_media {
-                                snap.media = new_media;
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    }
-
+                if let (Some(conn), Ok(args)) = (session_conn.as_ref(), signal.args()) {
                     if args.new_owner().is_none() {
                         tray::remove_vanished_tray_items(
                             conn,
                             &snapshot,
                             wakeup_write_fd.as_deref(),
                             &mut tray_owner_senders,
-                            name,
+                            args.name().as_str(),
                         )
                         .await;
-                    }
-                }
-            }
-            LoopEvent::Mpris(None) => {
-                mpris_stream = None;
-            }
-            LoopEvent::Mpris(Some(signal)) => {
-                if let Ok(args) = signal.args() {
-                    if args.interface_name == mpris::MPRIS_IFACE_NAME {
-                        let metadata_changed = args.changed_properties.contains_key("Metadata");
-                        let position_in_signal = args.changed_properties.contains_key("Position");
-                        let mut active_player_for_pos: Option<String> = None;
-
-                        update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-                            let now = Instant::now();
-                            let old_status = snap.media.status;
-                            let old_title = snap.media.title.clone();
-                            let old_interp_pos = snap.media.interpolated_position_us(now);
-
-                            let mut changed = apply_mpris_properties(
-                                &mut snap.media,
-                                args.changed_properties.iter().map(|(k, v)| (*k, v)),
-                            );
-
-                            if !position_in_signal
-                                && !metadata_changed
-                                && snap.media.status != old_status
-                            {
-                                if old_status == PlaybackStatus::Playing
-                                    && snap.media.status == PlaybackStatus::Paused
-                                {
-                                    snap.media.position_us = old_interp_pos;
-                                    snap.media.position_sampled_at = Some(now);
-                                    changed = true;
-                                } else if snap.media.status == PlaybackStatus::Playing {
-                                    snap.media.position_sampled_at = Some(now);
-                                    changed = true;
-                                }
-                            }
-
-                            if snap.media.status != old_status || snap.media.title != old_title {
-                                if let Some(active_name) = snap.media.player_name.as_deref() {
-                                    if let Some(entry) = snap
-                                        .media
-                                        .players
-                                        .iter_mut()
-                                        .find(|p| p.bus_name == active_name)
-                                    {
-                                        entry.status = snap.media.status;
-                                        entry.title = snap.media.title.clone();
-                                        changed = true;
-                                    }
-                                }
-                            }
-
-                            let transitioned = snap.media.status != old_status
-                                && matches!(
-                                    snap.media.status,
-                                    PlaybackStatus::Playing | PlaybackStatus::Paused
-                                );
-                            if !position_in_signal && (transitioned || metadata_changed) {
-                                active_player_for_pos = snap.media.player_name.clone();
-                            }
-
-                            changed
-                        });
-
-                        if let (Some(conn), Some(player)) =
-                            (session_conn.as_ref(), active_player_for_pos.as_deref())
-                        {
-                            mpris::refresh_mpris_position(
-                                conn,
-                                player,
-                                &snapshot,
-                                wakeup_write_fd.as_deref(),
-                            )
-                            .await;
-                        }
                     }
                 }
             }
@@ -2540,7 +2384,10 @@ fn extract_bytes(v: &Variant<'_>) -> Option<Vec<u8>> {
 mod tests {
     use {
         super::*,
-        crate::{battery::BatteryStatus, pam::current_username, polkit::PolkitRequest},
+        crate::{
+            battery::BatteryStatus, mpris::PlaybackStatus, pam::current_username,
+            polkit::PolkitRequest,
+        },
         mpris::assemble_selected_mpris_state,
         polkit::{
             cancel_all_pending_polkit, extract_unix_user_uid, handle_polkit_command,

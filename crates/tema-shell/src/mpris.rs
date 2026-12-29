@@ -1,6 +1,6 @@
 use std::{collections::HashMap, time::Instant};
 
-use zbus::{ObjectPath, OwnedVariant, Variant};
+use tema_dbus::wire::Value;
 
 /// Prefix shared by all MPRIS D-Bus bus names.
 pub const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
@@ -184,60 +184,96 @@ pub fn format_media_label(state: &MediaState, max_chars: usize) -> String {
     }
 }
 
+fn unwrap_value(mut v: &Value) -> &Value {
+    while let Value::Variant(inner) = v {
+        v = inner.as_ref();
+    }
+    v
+}
+
 /// Extract an MPRIS `Position` value in microseconds from `i64` or `u64` variants.
-pub(crate) fn extract_mpris_position(value: &Variant<'_>) -> Option<u64> {
-    i64::try_from(value)
-        .ok()
-        .map(|n| n.max(0) as u64)
-        .or_else(|| u64::try_from(value).ok())
+pub(crate) fn extract_mpris_position(value: &Value) -> Option<u64> {
+    match unwrap_value(value) {
+        Value::Int64(n) => Some((*n).max(0) as u64),
+        Value::Uint64(n) => Some(*n),
+        _ => None,
+    }
 }
 
 /// Extract metadata fields from an MPRIS `Metadata` property dictionary.
-pub fn extract_metadata(metadata: &HashMap<String, OwnedVariant>) -> ExtractedMetadata {
+pub fn extract_metadata(metadata: &HashMap<String, Value>) -> ExtractedMetadata {
     let title = metadata
         .get("xesam:title")
-        .and_then(|v| <&str>::try_from(v).ok())
-        .map(str::to_owned)
+        .and_then(|v| match unwrap_value(v) {
+            Value::String(s) => Some(s.clone()),
+            _ => None,
+        })
         .unwrap_or_default();
     let artist = metadata
         .get("xesam:artist")
-        .and_then(|v| Vec::<String>::try_from(v.clone()).ok())
-        .map(|artists| artists.join(", "))
+        .and_then(|v| match unwrap_value(v) {
+            Value::Array { items, .. } => items
+                .iter()
+                .map(|item| match unwrap_value(item) {
+                    Value::String(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<&str>>>()
+                .map(|artists| artists.join(", ")),
+            _ => None,
+        })
         .unwrap_or_default();
     let album = metadata
         .get("xesam:album")
-        .and_then(|v| <&str>::try_from(v).ok())
-        .map(str::to_owned)
+        .and_then(|v| match unwrap_value(v) {
+            Value::String(s) => Some(s.clone()),
+            _ => None,
+        })
         .unwrap_or_default();
     let art_url = metadata
         .get("mpris:artUrl")
-        .and_then(|v| <&str>::try_from(v).ok())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let track_id = metadata.get("mpris:trackid").and_then(|v| {
-        ObjectPath::try_from(&**v)
-            .ok()
-            .map(|p| p.to_string())
-            .or_else(|| {
-                <&str>::try_from(v)
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            })
-    });
-    let length_us = metadata.get("mpris:length").and_then(|v| {
-        i64::try_from(v)
-            .ok()
-            .and_then(|n| (n > 0).then_some(n as u64))
-            .or_else(|| u64::try_from(v).ok().filter(|&n| n > 0))
-    });
+        .and_then(|v| match unwrap_value(v) {
+            Value::String(s) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        });
+    let track_id = metadata
+        .get("mpris:trackid")
+        .and_then(|v| match unwrap_value(v) {
+            Value::ObjectPath(p) => Some(p.clone()),
+            Value::String(s) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        });
+    let length_us = metadata
+        .get("mpris:length")
+        .and_then(|v| match unwrap_value(v) {
+            Value::Int64(n) if *n > 0 => Some(*n as u64),
+            Value::Uint64(n) if *n > 0 => Some(*n),
+            _ => None,
+        });
     ExtractedMetadata { title, artist, album, art_url, track_id, length_us }
+}
+
+fn decode_metadata_map(value: &Value) -> Option<HashMap<String, Value>> {
+    let Value::Array { items, .. } = unwrap_value(value) else {
+        return None;
+    };
+    let mut map = HashMap::with_capacity(items.len());
+    for item in items {
+        let Value::DictEntry(key, val) = item else {
+            return None;
+        };
+        let Value::String(k) = unwrap_value(key) else {
+            return None;
+        };
+        map.insert(k.clone(), unwrap_value(val).clone());
+    }
+    Some(map)
 }
 
 /// Apply MPRIS `Player` properties into `state`, returning `true` if `state` changed.
 pub(crate) fn apply_mpris_properties<'a, I>(state: &mut MediaState, props: I) -> bool
 where
-    I: IntoIterator<Item = (&'a str, &'a Variant<'a>)>,
+    I: IntoIterator<Item = (&'a str, &'a Value)>,
 {
     let before = state.clone();
     let mut saw_position: Option<u64> = None;
@@ -246,12 +282,12 @@ where
     for (key, value) in props {
         match key {
             "PlaybackStatus" => {
-                if let Ok(status_str) = <&str>::try_from(value) {
+                if let Value::String(status_str) = unwrap_value(value) {
                     state.status = playback_status_from_str(status_str);
                 }
             }
             "CanSeek" => {
-                if let Ok(can_seek) = bool::try_from(value) {
+                if let Value::Boolean(can_seek) = *unwrap_value(value) {
                     state.can_seek = can_seek;
                 }
             }
@@ -261,11 +297,7 @@ where
                 }
             }
             "Metadata" => {
-                if let Some(map) = value
-                    .try_to_owned()
-                    .ok()
-                    .and_then(|ov| HashMap::<String, OwnedVariant>::try_from(ov).ok())
-                {
+                if let Some(map) = decode_metadata_map(value) {
                     let extracted = extract_metadata(&map);
                     if state.track_id != extracted.track_id || state.title != extracted.title {
                         track_changed = true;
@@ -343,17 +375,15 @@ mod tests {
         assert_eq!(playback_status_from_str("Other"), PlaybackStatus::Stopped);
 
         let mut metadata = HashMap::new();
+        metadata.insert("xesam:title".to_string(), Value::String("Nightcall".to_string()));
         metadata.insert(
-            "xesam:title".to_string(),
-            OwnedVariant::from(zbus::wire::Str::from("Nightcall")),
+            "xesam:artist".to_string(),
+            Value::string_array(vec!["Kavinsky".to_string(), "Guy-Man".to_string()]),
         );
-        let artists = zbus::wire::Array::from(vec!["Kavinsky", "Guy-Man"]);
-        metadata.insert("xesam:artist".to_string(), OwnedVariant::try_from(artists).unwrap());
-        metadata
-            .insert("xesam:album".to_string(), OwnedVariant::from(zbus::wire::Str::from("OutRun")));
+        metadata.insert("xesam:album".to_string(), Value::String("OutRun".to_string()));
         metadata.insert(
             "mpris:artUrl".to_string(),
-            OwnedVariant::from(zbus::wire::Str::from("https://example.com/cover.jpg")),
+            Value::String("https://example.com/cover.jpg".to_string()),
         );
         let extracted = extract_metadata(&metadata);
         assert_eq!(extracted.title, "Nightcall");
@@ -367,37 +397,32 @@ mod tests {
     #[test]
     fn mpris_extracts_album_track_id_and_length_for_i64_and_u64() {
         let mut meta_i64 = HashMap::new();
-        meta_i64.insert(
-            "xesam:album".to_string(),
-            OwnedVariant::from(zbus::wire::Str::from("Discovery")),
-        );
+        meta_i64.insert("xesam:album".to_string(), Value::String("Discovery".to_string()));
         meta_i64.insert(
             "mpris:trackid".to_string(),
-            OwnedVariant::from(ObjectPath::try_from("/org/mpris/track/42").unwrap()),
+            Value::ObjectPath("/org/mpris/track/42".to_string()),
         );
-        meta_i64.insert("mpris:length".to_string(), OwnedVariant::from(245_000_000i64));
+        meta_i64.insert("mpris:length".to_string(), Value::Int64(245_000_000));
         let extracted_i64 = extract_metadata(&meta_i64);
         assert_eq!(extracted_i64.album, "Discovery");
         assert_eq!(extracted_i64.track_id.as_deref(), Some("/org/mpris/track/42"));
         assert_eq!(extracted_i64.length_us, Some(245_000_000));
 
         let mut meta_u64 = HashMap::new();
-        meta_u64.insert(
-            "mpris:trackid".to_string(),
-            OwnedVariant::from(zbus::wire::Str::from("/spotify/track/abc")),
-        );
-        meta_u64.insert("mpris:length".to_string(), OwnedVariant::from(180_000_000u64));
+        meta_u64
+            .insert("mpris:trackid".to_string(), Value::String("/spotify/track/abc".to_string()));
+        meta_u64.insert("mpris:length".to_string(), Value::Uint64(180_000_000));
         let extracted_u64 = extract_metadata(&meta_u64);
         assert_eq!(extracted_u64.track_id.as_deref(), Some("/spotify/track/abc"));
         assert_eq!(extracted_u64.length_us, Some(180_000_000));
 
         // Zero or negative lengths are ignored.
         let mut meta_nonpos = HashMap::new();
-        meta_nonpos.insert("mpris:length".to_string(), OwnedVariant::from(-10i64));
+        meta_nonpos.insert("mpris:length".to_string(), Value::Int64(-10));
         assert_eq!(extract_metadata(&meta_nonpos).length_us, None);
-        meta_nonpos.insert("mpris:length".to_string(), OwnedVariant::from(0i64));
+        meta_nonpos.insert("mpris:length".to_string(), Value::Int64(0));
         assert_eq!(extract_metadata(&meta_nonpos).length_us, None);
-        meta_nonpos.insert("mpris:length".to_string(), OwnedVariant::from(0u64));
+        meta_nonpos.insert("mpris:length".to_string(), Value::Uint64(0));
         assert_eq!(extract_metadata(&meta_nonpos).length_us, None);
     }
 
@@ -471,15 +496,12 @@ mod tests {
             ..MediaState::default()
         };
 
-        let mut meta_map: HashMap<String, OwnedVariant> = HashMap::new();
-        meta_map.insert(
-            "xesam:title".to_string(),
-            OwnedVariant::from(zbus::wire::Str::from("New Track")),
-        );
-        meta_map.insert("mpris:length".to_string(), OwnedVariant::from(120_000_000i64));
-        let meta_val = Variant::from(meta_map);
-        let pos_val = Variant::from(12_000_000i64);
-        let can_seek_val = Variant::from(true);
+        let meta_val = Value::dict_sv(vec![
+            ("xesam:title".to_string(), Value::String("New Track".to_string())),
+            ("mpris:length".to_string(), Value::Int64(120_000_000)),
+        ]);
+        let pos_val = Value::Int64(12_000_000);
+        let can_seek_val = Value::Boolean(true);
 
         // Even when "Position" appears before "Metadata", "Position" wins over reset-to-0.
         let changed = apply_mpris_properties(
@@ -494,12 +516,10 @@ mod tests {
         assert!(state.can_seek);
 
         // When Metadata changes track without Position, position resets to 0.
-        let mut meta2_map: HashMap<String, OwnedVariant> = HashMap::new();
-        meta2_map.insert(
+        let meta2_val = Value::dict_sv(vec![(
             "xesam:title".to_string(),
-            OwnedVariant::from(zbus::wire::Str::from("Next Track")),
-        );
-        let meta2_val = Variant::from(meta2_map);
+            Value::String("Next Track".to_string()),
+        )]);
         assert!(apply_mpris_properties(&mut state, [("Metadata", &meta2_val)]));
         assert_eq!(state.title, "Next Track");
         assert_eq!(state.position_us, 0);
