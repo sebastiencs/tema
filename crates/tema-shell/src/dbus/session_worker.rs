@@ -136,7 +136,9 @@ impl ShutdownDriver<SessionState> for SessionShutdown {
                 runner.stop_loaded_singleton::<polkit::PolkitModel>(dispatcher);
                 runner.stop_loaded_singleton::<system::SystemModel>(dispatcher);
                 runner.stop_loaded_singleton::<storage::StorageModel>(dispatcher);
-                // Phases 3–4 add NetworkModel, BluetoothModel, PermissionsModel, FprintModel, FwupdModel here.
+                runner.stop_loaded_singleton::<network::NetworkModel>(dispatcher);
+                runner.stop_loaded_singleton::<bluetooth::BluetoothModel>(dispatcher);
+                // Phase 4 adds PermissionsModel, FprintModel, FwupdModel here.
                 runner.maybe_remove_models(dispatcher);
                 Some(Self::StopTransports)
             }
@@ -207,8 +209,6 @@ pub(super) enum SessionWorkerAction {
     SystemInboundMethodCall(ReceivedMessage),
     SystemInboundSignal(ReceivedMessage),
     SystemDisconnected(DbusError),
-    Network(network::NetworkAction),
-    Bluetooth(bluetooth::BluetoothAction),
     Permissions(permissions::PermissionsAction),
     Fprint(fprintd::FprintAction),
     FwupdMatchReply(CallResult),
@@ -241,8 +241,6 @@ impl SessionWorkerHandle {
 }
 
 pub(super) struct SessionWorkerModel {
-    network: network::NetworkManager,
-    bluetooth: bluetooth::BluetoothManager,
     permissions: permissions::PermissionsManager,
     fprint: fprintd::FprintManager,
     fwupd: fwupd::FwupdManager,
@@ -252,8 +250,6 @@ pub(super) struct SessionWorkerModel {
 impl SessionWorkerModel {
     fn new() -> Self {
         Self {
-            network: network::NetworkManager::default(),
-            bluetooth: bluetooth::BluetoothManager::default(),
             permissions: permissions::PermissionsManager::default(),
             fprint: fprintd::FprintManager::new(),
             fwupd: fwupd::FwupdManager::default(),
@@ -266,12 +262,7 @@ impl SessionWorkerModel {
         state: &mut SessionState,
         dispatcher: &mut Dispatcher<SessionState>,
     ) {
-        let system_conn_id = state.system_conn_id();
-        state.with_system_server_and_state(|state, srv| {
-            self.bluetooth
-                .shutdown(state, system_conn_id, srv, dispatcher);
-        });
-        self.fprint.shutdown(system_conn_id, dispatcher);
+        self.fprint.shutdown(state.system_conn_id(), dispatcher);
     }
 }
 
@@ -305,14 +296,6 @@ impl Model for SessionWorkerModel {
                         },
                     );
                 }
-                self.network
-                    .setup(state, state.system_conn_id(), dispatcher);
-                let mode = state.mode;
-                let system_conn_id = state.system_conn_id();
-                state.with_system_server_and_state(|state, srv| {
-                    self.bluetooth
-                        .setup(state, mode, system_conn_id, srv, dispatcher);
-                });
             }
             SessionWorkerAction::Command(SessionCommand::Shutdown) => {
                 self.stopped = true;
@@ -374,8 +357,7 @@ impl Model for SessionWorkerModel {
             }
             SessionWorkerAction::Command(SessionCommand::Bluetooth(cmd)) => {
                 if !self.stopped {
-                    self.bluetooth
-                        .handle_command(state, state.system_conn_id(), dispatcher, cmd);
+                    dispatcher.dispatch(bluetooth::BluetoothAction::Command(cmd));
                 }
             }
             SessionWorkerAction::Command(SessionCommand::Permission(cmd)) => {
@@ -423,25 +405,12 @@ impl Model for SessionWorkerModel {
             }
             SessionWorkerAction::Command(SessionCommand::Network(cmd)) => {
                 if !self.stopped {
-                    if let Some(ref cmd_tx) = state.cmd_tx {
-                        self.network.handle_command(
-                            state,
-                            state.system_conn_id(),
-                            cmd_tx,
-                            dispatcher,
-                            cmd,
-                        );
-                    }
+                    dispatcher.dispatch(network::NetworkAction::Command(cmd));
                 }
             }
             SessionWorkerAction::Command(SessionCommand::NetworkNmcliFinished { err_msg }) => {
                 if !self.stopped {
-                    self.network.handle_nmcli_finished(
-                        state,
-                        state.system_conn_id(),
-                        dispatcher,
-                        err_msg,
-                    );
+                    dispatcher.dispatch(network::NetworkAction::NmcliFinished { err_msg });
                 }
             }
             SessionWorkerAction::InboundMethodCall(received) => {
@@ -475,26 +444,6 @@ impl Model for SessionWorkerModel {
                                 .dispatch(tray::TrayAction::DbusMenuSignal(Arc::new(received.msg)));
                         }
                     }
-                }
-            }
-            SessionWorkerAction::Network(action) => {
-                if !self.stopped {
-                    self.network
-                        .handle_action(state, state.system_conn_id(), dispatcher, action);
-                }
-            }
-            SessionWorkerAction::Bluetooth(action) => {
-                if !self.stopped {
-                    let system_conn_id = state.system_conn_id();
-                    state.with_system_server_and_state(|state, srv| {
-                        self.bluetooth.handle_action(
-                            state,
-                            system_conn_id,
-                            srv,
-                            dispatcher,
-                            action,
-                        );
-                    });
                 }
             }
             SessionWorkerAction::Permissions(action) => {
@@ -537,22 +486,8 @@ impl Model for SessionWorkerModel {
                     if state.mode.owns_daemon_services() {
                         dispatcher.dispatch(storage::StorageAction::Signal(Arc::clone(&msg)));
                     }
-                    self.network
-                        .handle_signal(state, SYSTEM_CONN_ID, dispatcher, &msg);
-                    let mode = state.mode;
-                    if state.with_system_server_and_state(|state, srv| {
-                        self.bluetooth.handle_signal(
-                            state,
-                            mode,
-                            SYSTEM_CONN_ID,
-                            srv,
-                            dispatcher,
-                            &msg,
-                        )
-                    }) == Some(true)
-                    {
-                        dispatcher.dispatch(system::SystemAction::RefreshGamingBatteries);
-                    }
+                    dispatcher.dispatch(network::NetworkAction::Signal(Arc::clone(&msg)));
+                    dispatcher.dispatch(bluetooth::BluetoothAction::Signal(Arc::clone(&msg)));
                     if state.mode.supports_fingerprint() {
                         self.fprint
                             .handle_signal(state, Some(SYSTEM_CONN_ID), dispatcher, &msg);
@@ -565,10 +500,8 @@ impl Model for SessionWorkerModel {
             SessionWorkerAction::SystemDisconnected(err) => {
                 log::warn!("system D-Bus disconnected: {err}");
                 state.system_connected = false;
-                self.network.handle_disconnect();
-                state.with_system_server_and_state(|state, srv| {
-                    self.bluetooth.handle_disconnect(state, srv, dispatcher);
-                });
+                dispatcher.dispatch(network::NetworkAction::Disconnected);
+                dispatcher.dispatch(bluetooth::BluetoothAction::Disconnected);
                 if state.mode.supports_fingerprint() {
                     self.fprint.handle_disconnect(state);
                 }
@@ -727,6 +660,8 @@ fn run_session_worker_with_conn(
     runner.add_model(Box::new(ring));
     runner.add_model(Box::new(SessionWorkerModel::new()));
     runner.add_model(Box::new(system::SystemModel::default()));
+    runner.add_model(Box::new(network::NetworkModel::default()));
+    runner.add_model(Box::new(bluetooth::BluetoothModel::default()));
     if mode.owns_daemon_services() {
         runner.add_model(Box::new(notifications::NotificationsModel));
         runner.add_model(Box::new(mpris::MprisModel::default()));
@@ -745,6 +680,8 @@ fn run_session_worker_with_conn(
     let mut dispatcher = Dispatcher::default();
     dispatcher.dispatch(SessionWorkerAction::Start);
     dispatcher.dispatch(system::SystemAction::Start);
+    dispatcher.dispatch(network::NetworkAction::Start);
+    dispatcher.dispatch(bluetooth::BluetoothAction::Start);
     if mode.owns_daemon_services() {
         dispatcher.dispatch(notifications::NotificationsAction::Start);
         dispatcher.dispatch(mpris::MprisAction::Start);
