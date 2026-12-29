@@ -24,7 +24,7 @@ use {
             xdg_activation_token_v1, xdg_activation_v1, xdg_surface, xdg_toplevel, xdg_wm_base,
             zwlr_layer_shell_v1, zwlr_layer_surface_v1, zwp_idle_inhibit_manager_v1,
             zwp_idle_inhibitor_v1, zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1,
-            zwp_linux_dmabuf_v1, Anchor, SeatCapabilities,
+            zwp_linux_dmabuf_v1, zxdg_output_manager_v1, zxdg_output_v1, Anchor, SeatCapabilities,
         },
         shm::{ShmBuffer, ShmCaptureBuffer},
         wire::{WaylandSocket, WireError, WL_DISPLAY_ID},
@@ -43,6 +43,8 @@ pub struct OutputInfo {
     pub width: i32,
     pub height: i32,
     pub scale: i32,
+    pub logical_width: Option<i32>,
+    pub logical_height: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,6 +349,8 @@ enum ObjectKind {
     XdgToplevel { surface_id: u32, xdg_surface_id: u32 },
     XdgActivation,
     ActivationToken,
+    XdgOutputManager,
+    XdgOutput { wl_output_id: u32 },
     Buffer,
     DataControlManager,
     DataControlDevice,
@@ -396,6 +400,9 @@ pub struct WaylandClient {
     cursor_session_events: Vec<CursorSessionEvent>,
     outputs: Vec<OutputInfo>,
     output_versions: HashMap<u32, u32>,
+    xdg_output_manager_id: Option<u32>,
+    /// Maps `wl_output_id -> zxdg_output_v1` object ID.
+    xdg_outputs: HashMap<u32, u32>,
     pointer_surface_id: Option<u32>,
     last_pointer_button_serial: Option<u32>,
     last_input_serial: Option<u32>,
@@ -454,6 +461,8 @@ impl WaylandClient {
             cursor_session_events: Vec::new(),
             outputs: Vec::new(),
             output_versions: HashMap::new(),
+            xdg_output_manager_id: None,
+            xdg_outputs: HashMap::new(),
             pointer_surface_id: None,
             last_pointer_button_serial: None,
             last_input_serial: None,
@@ -533,6 +542,21 @@ impl WaylandClient {
 
     pub fn outputs(&self) -> &[OutputInfo] {
         &self.outputs
+    }
+
+    fn ensure_xdg_output(&mut self, wl_output_id: u32) {
+        let Some(mgr_id) = self.xdg_output_manager_id else {
+            return;
+        };
+        if self.xdg_outputs.contains_key(&wl_output_id) {
+            return;
+        }
+        let id = self.socket.alloc_id();
+        self.objects
+            .insert(id, ObjectKind::XdgOutput { wl_output_id });
+        self.xdg_outputs.insert(wl_output_id, id);
+        self.socket
+            .send(zxdg_output_manager_v1::get_xdg_output(mgr_id, id, wl_output_id));
     }
 
     pub fn dmabuf_feedback(&self) -> Option<&DmabufFeedback> {
@@ -1675,6 +1699,12 @@ impl WaylandClient {
                                     self.outputs.iter().position(|o| o.global_name == name)
                                 {
                                     let info = self.outputs.remove(pos);
+                                    if let Some(xdg_out_id) =
+                                        self.xdg_outputs.remove(&info.wl_output_id)
+                                    {
+                                        self.socket.send(zxdg_output_v1::destroy(xdg_out_id));
+                                        self.objects.remove(&xdg_out_id);
+                                    }
                                     if let Some(ver) =
                                         self.output_versions.remove(&info.wl_output_id)
                                     {
@@ -2397,6 +2427,32 @@ impl WaylandClient {
                             .insert(msg.object_id, token);
                     }
                 }
+                ObjectKind::XdgOutput { wl_output_id } => {
+                    if let Some(evt) = zxdg_output_v1::decode(msg.opcode, &msg.payload)? {
+                        if let Some(info) = self
+                            .outputs
+                            .iter_mut()
+                            .find(|o| o.wl_output_id == wl_output_id)
+                        {
+                            match evt {
+                                zxdg_output_v1::Event::LogicalSize { width, height } => {
+                                    info.logical_width = Some(width);
+                                    info.logical_height = Some(height);
+                                }
+                                zxdg_output_v1::Event::Name { name } => {
+                                    if info.name.is_none() {
+                                        info.name = Some(name);
+                                    }
+                                }
+                                zxdg_output_v1::Event::Done => {
+                                    events.push(ShellEvent::OutputReady(info.clone()));
+                                }
+                                zxdg_output_v1::Event::LogicalPosition { .. }
+                                | zxdg_output_v1::Event::Description { .. } => {}
+                            }
+                        }
+                    }
+                }
                 ObjectKind::Compositor
                 | ObjectKind::CursorShapeManager
                 | ObjectKind::CursorShapeDevice
@@ -2412,7 +2468,8 @@ impl WaylandClient {
                 | ObjectKind::ImageCaptureSource
                 | ObjectKind::ImageCopyCaptureManager
                 | ObjectKind::DataControlManager
-                | ObjectKind::XdgActivation => {}
+                | ObjectKind::XdgActivation
+                | ObjectKind::XdgOutputManager => {}
             }
         }
 
@@ -2449,9 +2506,24 @@ impl WaylandClient {
                     width: 0,
                     height: 0,
                     scale: 1,
+                    logical_width: None,
+                    logical_height: None,
                 });
                 self.socket
                     .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.ensure_xdg_output(id);
+            }
+            zxdg_output_manager_v1::INTERFACE if self.xdg_output_manager_id.is_none() => {
+                let id = self.socket.alloc_id();
+                let bind_ver = version.min(3);
+                self.objects.insert(id, ObjectKind::XdgOutputManager);
+                self.socket
+                    .send(wl_registry::bind(registry_id, name, interface, bind_ver, id));
+                self.xdg_output_manager_id = Some(id);
+                let wl_output_ids: Vec<u32> = self.outputs.iter().map(|o| o.wl_output_id).collect();
+                for wl_output_id in wl_output_ids {
+                    self.ensure_xdg_output(wl_output_id);
+                }
             }
             wl_seat::INTERFACE if self.seat_id.is_none() => {
                 let id = self.socket.alloc_id();
@@ -5225,5 +5297,282 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, ShellEvent::PointerEnter { surface_id: 55, serial: 101, .. })));
+    }
+
+    #[test]
+    fn client_binds_xdg_output_regardless_of_global_order_and_destroys_on_remove() {
+        // Sub-case 1: wl_output advertised before zxdg_output_manager_v1.
+        {
+            let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+            let server_thread = std::thread::spawn(move || {
+                let mut server = WaylandSocket::from_stream(server_stream);
+
+                let mut registry_id = None;
+                let mut sync1_id = None;
+                while registry_id.is_none() || sync1_id.is_none() {
+                    for m in server.read_messages().unwrap() {
+                        if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY
+                        {
+                            registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                        } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC
+                        {
+                            sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                        }
+                    }
+                }
+                let registry_id = registry_id.unwrap();
+                let sync1_id = sync1_id.unwrap();
+
+                send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+                send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+                send_evt(&mut server, evt_global(registry_id, 3, "wl_output", 4));
+                send_evt(&mut server, evt_global(registry_id, 4, "zxdg_output_manager_v1", 3));
+                send_evt(&mut server, evt_callback_done(sync1_id));
+
+                let mut output_id = None;
+                let mut xdg_mgr_id = None;
+                let mut xdg_output_id = None;
+                let mut sync2_id = None;
+                let mut get_xdg_before_sync2 = false;
+                while sync2_id.is_none()
+                    || output_id.is_none()
+                    || xdg_mgr_id.is_none()
+                    || xdg_output_id.is_none()
+                {
+                    for m in server.read_messages().unwrap() {
+                        if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                            let mut r = MsgReader::new(&m.payload);
+                            let _name = r.u32().unwrap();
+                            let iface = r.str().unwrap();
+                            let ver = r.u32().unwrap();
+                            let new_id = r.u32().unwrap();
+                            if iface == "wl_output" {
+                                output_id = Some(new_id);
+                            } else if iface == "zxdg_output_manager_v1" {
+                                assert_eq!(ver, 3);
+                                xdg_mgr_id = Some(new_id);
+                            }
+                        } else if Some(m.object_id) == xdg_mgr_id
+                            && m.opcode == zxdg_output_manager_v1::req::GET_XDG_OUTPUT
+                        {
+                            let mut r = MsgReader::new(&m.payload);
+                            let xdg_id = r.u32().unwrap();
+                            let out_id = r.u32().unwrap();
+                            assert_eq!(Some(out_id), output_id);
+                            xdg_output_id = Some(xdg_id);
+                            if sync2_id.is_none() {
+                                get_xdg_before_sync2 = true;
+                            }
+                        } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC
+                        {
+                            sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                        }
+                    }
+                }
+                assert!(get_xdg_before_sync2);
+                let output_id = output_id.unwrap();
+                let xdg_output_id = xdg_output_id.unwrap();
+                let sync2_id = sync2_id.unwrap();
+
+                // Physical mode 3840x2160, no wl_output::evt::NAME.
+                let mut mode = MsgBuilder::new();
+                mode.u32(proto::OutputModeFlags::CURRENT.bits())
+                    .i32(3840)
+                    .i32(2160)
+                    .i32(60000);
+                send_evt(&mut server, mode.finish(output_id, wl_output::evt::MODE));
+
+                let mut scale = MsgBuilder::new();
+                scale.i32(2);
+                send_evt(&mut server, scale.finish(output_id, wl_output::evt::SCALE));
+
+                let mut lsize = MsgBuilder::new();
+                lsize.i32(2560).i32(1440);
+                send_evt(
+                    &mut server,
+                    lsize.finish(xdg_output_id, zxdg_output_v1::evt::LOGICAL_SIZE),
+                );
+
+                let mut xname = MsgBuilder::new();
+                xname.str("DP-1");
+                send_evt(&mut server, xname.finish(xdg_output_id, zxdg_output_v1::evt::NAME));
+
+                send_evt(&mut server, MsgBuilder::new().finish(output_id, wl_output::evt::DONE));
+                send_evt(&mut server, evt_callback_done(sync2_id));
+
+                (server, registry_id, output_id, xdg_output_id)
+            });
+
+            let mut client =
+                WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream))
+                    .unwrap();
+            let (mut server, registry_id, output_id, xdg_output_id) = server_thread.join().unwrap();
+
+            assert_eq!(client.outputs().len(), 1);
+            let out = &client.outputs()[0];
+            assert_eq!(out.width, 3840);
+            assert_eq!(out.height, 2160);
+            assert_eq!(out.logical_width, Some(2560));
+            assert_eq!(out.logical_height, Some(1440));
+            assert_eq!(out.name.as_deref(), Some("DP-1"));
+
+            // zxdg_output_v1::evt::DONE emits ShellEvent::OutputReady.
+            send_evt(
+                &mut server,
+                MsgBuilder::new().finish(xdg_output_id, zxdg_output_v1::evt::DONE),
+            );
+            let events = client.dispatch_pending().unwrap();
+            assert!(events.iter().any(|e| matches!(
+                e,
+                ShellEvent::OutputReady(info)
+                    if info.wl_output_id == output_id
+                        && info.logical_width == Some(2560)
+                        && info.logical_height == Some(1440)
+                        && info.name.as_deref() == Some("DP-1")
+            )));
+
+            // wl_registry::global_remove destroys zxdg_output_v1 before wl_output::release.
+            let mut rem = MsgBuilder::new();
+            rem.u32(3);
+            send_evt(&mut server, rem.finish(registry_id, wl_registry::evt::GLOBAL_REMOVE));
+            let events = client.dispatch_pending().unwrap();
+            assert!(client.outputs().is_empty());
+            assert!(events.iter().any(|e| matches!(
+                e,
+                ShellEvent::OutputRemoved { wl_output_id } if *wl_output_id == output_id
+            )));
+
+            client.flush().unwrap();
+            let msgs = server.read_messages().unwrap();
+            let destroy_idx = msgs
+                .iter()
+                .position(|m| {
+                    m.object_id == xdg_output_id && m.opcode == zxdg_output_v1::req::DESTROY
+                })
+                .expect("expected zxdg_output_v1::destroy");
+            let release_idx = msgs
+                .iter()
+                .position(|m| m.object_id == output_id && m.opcode == wl_output::req::RELEASE)
+                .expect("expected wl_output::release");
+            assert!(destroy_idx < release_idx);
+        }
+
+        // Sub-case 2: zxdg_output_manager_v1 advertised before wl_output.
+        {
+            let (client_stream, server_stream) = UnixStream::pair().unwrap();
+
+            let server_thread = std::thread::spawn(move || {
+                let mut server = WaylandSocket::from_stream(server_stream);
+
+                let mut registry_id = None;
+                let mut sync1_id = None;
+                while registry_id.is_none() || sync1_id.is_none() {
+                    for m in server.read_messages().unwrap() {
+                        if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::GET_REGISTRY
+                        {
+                            registry_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                        } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC
+                        {
+                            sync1_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                        }
+                    }
+                }
+                let registry_id = registry_id.unwrap();
+                let sync1_id = sync1_id.unwrap();
+
+                send_evt(&mut server, evt_global(registry_id, 1, "wl_compositor", 4));
+                send_evt(&mut server, evt_global(registry_id, 2, "wl_shm", 1));
+                send_evt(&mut server, evt_global(registry_id, 3, "zxdg_output_manager_v1", 3));
+                send_evt(&mut server, evt_global(registry_id, 4, "wl_output", 4));
+                send_evt(&mut server, evt_callback_done(sync1_id));
+
+                let mut xdg_mgr_id = None;
+                let mut output_id = None;
+                let mut xdg_output_id = None;
+                let mut sync2_id = None;
+                let mut get_xdg_before_sync2 = false;
+                while sync2_id.is_none()
+                    || xdg_mgr_id.is_none()
+                    || output_id.is_none()
+                    || xdg_output_id.is_none()
+                {
+                    for m in server.read_messages().unwrap() {
+                        if m.object_id == registry_id && m.opcode == wl_registry::req::BIND {
+                            let mut r = MsgReader::new(&m.payload);
+                            let _name = r.u32().unwrap();
+                            let iface = r.str().unwrap();
+                            let _ver = r.u32().unwrap();
+                            let new_id = r.u32().unwrap();
+                            if iface == "zxdg_output_manager_v1" {
+                                xdg_mgr_id = Some(new_id);
+                            } else if iface == "wl_output" {
+                                output_id = Some(new_id);
+                            }
+                        } else if Some(m.object_id) == xdg_mgr_id
+                            && m.opcode == zxdg_output_manager_v1::req::GET_XDG_OUTPUT
+                        {
+                            let mut r = MsgReader::new(&m.payload);
+                            let xdg_id = r.u32().unwrap();
+                            let out_id = r.u32().unwrap();
+                            assert_eq!(Some(out_id), output_id);
+                            xdg_output_id = Some(xdg_id);
+                            if sync2_id.is_none() {
+                                get_xdg_before_sync2 = true;
+                            }
+                        } else if m.object_id == WL_DISPLAY_ID && m.opcode == wl_display::req::SYNC
+                        {
+                            sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                        }
+                    }
+                }
+                assert!(get_xdg_before_sync2);
+                let output_id = output_id.unwrap();
+                let xdg_output_id = xdg_output_id.unwrap();
+                let sync2_id = sync2_id.unwrap();
+
+                let mut mode = MsgBuilder::new();
+                mode.u32(proto::OutputModeFlags::CURRENT.bits())
+                    .i32(1920)
+                    .i32(1080)
+                    .i32(60000);
+                send_evt(&mut server, mode.finish(output_id, wl_output::evt::MODE));
+
+                let mut lpos = MsgBuilder::new();
+                lpos.i32(0).i32(0);
+                send_evt(
+                    &mut server,
+                    lpos.finish(xdg_output_id, zxdg_output_v1::evt::LOGICAL_POSITION),
+                );
+
+                let mut lsize = MsgBuilder::new();
+                lsize.i32(1080).i32(1920);
+                send_evt(
+                    &mut server,
+                    lsize.finish(xdg_output_id, zxdg_output_v1::evt::LOGICAL_SIZE),
+                );
+
+                let mut desc = MsgBuilder::new();
+                desc.str("Rotated monitor");
+                send_evt(&mut server, desc.finish(xdg_output_id, zxdg_output_v1::evt::DESCRIPTION));
+
+                send_evt(&mut server, MsgBuilder::new().finish(output_id, wl_output::evt::DONE));
+                send_evt(&mut server, evt_callback_done(sync2_id));
+
+                server
+            });
+
+            let client =
+                WaylandClient::connect_with_socket(WaylandSocket::from_stream(client_stream))
+                    .unwrap();
+            let _server = server_thread.join().unwrap();
+
+            assert_eq!(client.outputs().len(), 1);
+            let out = &client.outputs()[0];
+            assert_eq!(out.width, 1920);
+            assert_eq!(out.height, 1080);
+            assert_eq!(out.logical_width, Some(1080));
+            assert_eq!(out.logical_height, Some(1920));
+        }
     }
 }
