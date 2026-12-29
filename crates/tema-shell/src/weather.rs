@@ -14,7 +14,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use {futures_lite::stream::StreamExt, serde::Deserialize, zbus::OwnedObjectPath};
+use {
+    serde::Deserialize,
+    tema_dbus::{
+        blocking::BlockingClient,
+        wire::{Message, Value},
+    },
+};
 
 use crate::config::{GeoCoord, TemperatureUnit, WeatherConfig, WindSpeedUnit};
 
@@ -438,109 +444,159 @@ fn write_weather_cache_to(path: &Path, data: &WeatherData) -> Result<(), String>
     Ok(())
 }
 
+fn get_location_path(
+    client: &mut BlockingClient,
+    client_path: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let reply = client
+        .call(
+            Message::property_get(GEOCLUE_DEST, client_path, GEOCLUE_CLIENT_IFACE, "Location"),
+            &[],
+            timeout,
+        )
+        .ok()?;
+    match reply.msg.body() {
+        [Value::Variant(inner)] => match inner.as_ref() {
+            Value::ObjectPath(path) if path != "/" => Some(path.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn get_location_double(
+    client: &mut BlockingClient,
+    loc_path: &str,
+    property: &str,
+    timeout: Duration,
+) -> Option<f64> {
+    let reply = client
+        .call(
+            Message::property_get(GEOCLUE_DEST, loc_path, GEOCLUE_LOCATION_IFACE, property),
+            &[],
+            timeout,
+        )
+        .ok()?;
+    match reply.msg.body() {
+        [Value::Variant(inner)] => match inner.as_ref() {
+            Value::Double(val) => Some(*val),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Queries `org.freedesktop.GeoClue2` on the system D-Bus for coarse city-level coordinates.
 /// Returns `None` cleanly if GeoClue2 is absent, denies access, or times out after 5 seconds.
 pub fn query_geoclue2_location() -> Option<GeoCoord> {
-    zbus::block_on(async {
-        let conn = zbus::Connection::system().await.ok()?;
-        let manager =
-            zbus::Proxy::new(&conn, GEOCLUE_DEST, GEOCLUE_MANAGER_PATH, GEOCLUE_MANAGER_IFACE)
-                .await
-                .ok()?;
-        let client_path: OwnedObjectPath = manager.call("GetClient", &()).await.ok()?;
-        let client =
-            zbus::Proxy::new(&conn, GEOCLUE_DEST, client_path.as_str(), GEOCLUE_CLIENT_IFACE)
-                .await
-                .ok()?;
+    let timeout = Duration::from_secs(GEOCLUE_TIMEOUT_SECS);
+    let mut client = BlockingClient::connect_system(timeout).ok()?;
 
-        if client
-            .set_property("DesktopId", "tema-shell")
-            .await
-            .is_err()
-        {
-            return None;
-        }
-        let _ = client.set_property("DistanceThreshold", 5000u32).await;
+    let manager_reply = client
+        .call(
+            Message::method_call(
+                GEOCLUE_DEST,
+                GEOCLUE_MANAGER_PATH,
+                GEOCLUE_MANAGER_IFACE,
+                "GetClient",
+            ),
+            &[],
+            timeout,
+        )
+        .ok()?;
+    let client_path = match manager_reply.msg.body() {
+        [Value::ObjectPath(path)] => path.clone(),
+        _ => return None,
+    };
 
-        let mut loc_stream = client.receive_signal("LocationUpdated").await.ok()?;
-        if client.call::<_, _, ()>("Start", &()).await.is_err() {
-            return None;
-        }
+    client
+        .call(
+            Message::method_call(
+                GEOCLUE_DEST,
+                client_path.as_str(),
+                "org.freedesktop.DBus.Properties",
+                "Set",
+            )
+            .arg(GEOCLUE_CLIENT_IFACE)
+            .arg("DesktopId")
+            .arg(Value::Variant(Box::new(Value::String("tema-shell".into())))),
+            &[],
+            timeout,
+        )
+        .ok()?;
 
-        let mut loc_path = client
-            .get_property::<OwnedObjectPath>("Location")
-            .await
-            .ok()
-            .filter(|p| p.as_str() != "/");
+    let _ = client.call(
+        Message::method_call(
+            GEOCLUE_DEST,
+            client_path.as_str(),
+            "org.freedesktop.DBus.Properties",
+            "Set",
+        )
+        .arg(GEOCLUE_CLIENT_IFACE)
+        .arg("DistanceThreshold")
+        .arg(Value::Variant(Box::new(Value::Uint32(5000)))),
+        &[],
+        timeout,
+    );
 
-        if loc_path.is_none() {
-            let (timeout_tx, timeout_rx) = async_channel::bounded::<()>(1);
-            let _ = thread::Builder::new()
-                .name("tema-geoclue-timeout".into())
-                .spawn(move || {
-                    thread::sleep(Duration::from_secs(GEOCLUE_TIMEOUT_SECS));
-                    let _ = timeout_tx.try_send(());
-                });
+    let match_rule = format!(
+        "type='signal',interface='{GEOCLUE_CLIENT_IFACE}',member='LocationUpdated',path='{client_path}'"
+    );
+    client.add_match(&match_rule, timeout).ok()?;
 
-            enum WaitOutcome {
-                Signal(Option<zbus::Message>),
-                Timeout,
-            }
+    client
+        .call(
+            Message::method_call(GEOCLUE_DEST, client_path.as_str(), GEOCLUE_CLIENT_IFACE, "Start"),
+            &[],
+            timeout,
+        )
+        .ok()?;
 
-            loop {
-                let outcome = futures_lite::future::or(
-                    async { WaitOutcome::Signal(loc_stream.next().await) },
-                    async {
-                        let _ = timeout_rx.recv().await;
-                        WaitOutcome::Timeout
+    let loc_path = match get_location_path(&mut client, &client_path, timeout) {
+        Some(path) => Some(path),
+        None => {
+            let signal = client
+                .wait_for_signal(
+                    |rm| {
+                        rm.msg.interface() == Some(GEOCLUE_CLIENT_IFACE)
+                            && rm.msg.member() == Some("LocationUpdated")
+                            && rm.msg.path() == Some(client_path.as_str())
+                            && matches!(
+                                rm.msg.body(),
+                                [Value::ObjectPath(_), Value::ObjectPath(new_path)]
+                                    if new_path != "/"
+                            )
                     },
+                    Some(timeout),
                 )
-                .await;
+                .ok()
+                .flatten();
 
-                match outcome {
-                    WaitOutcome::Signal(Some(msg)) => {
-                        if let Ok((_old, new_path)) = msg
-                            .body()
-                            .deserialize::<(OwnedObjectPath, OwnedObjectPath)>()
-                        {
-                            if new_path.as_str() != "/" {
-                                loc_path = Some(new_path);
-                                break;
-                            }
-                        }
-                    }
-                    WaitOutcome::Signal(None) | WaitOutcome::Timeout => {
-                        loc_path = client
-                            .get_property::<OwnedObjectPath>("Location")
-                            .await
-                            .ok()
-                            .filter(|p| p.as_str() != "/");
-                        break;
-                    }
-                }
+            match signal.as_ref().map(|rm| rm.msg.body()) {
+                Some([Value::ObjectPath(_), Value::ObjectPath(new_path)]) => Some(new_path.clone()),
+                _ => get_location_path(&mut client, &client_path, timeout),
             }
         }
+    };
 
-        let coord = if let Some(path) = loc_path {
-            if let Ok(loc_proxy) =
-                zbus::Proxy::new(&conn, GEOCLUE_DEST, path.as_str(), GEOCLUE_LOCATION_IFACE).await
-            {
-                let lat: Option<f64> = loc_proxy.get_property("Latitude").await.ok();
-                let lon: Option<f64> = loc_proxy.get_property("Longitude").await.ok();
-                match (lat, lon) {
-                    (Some(la), Some(lo)) => GeoCoord::from_degrees(la, lo),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+    let coord = if let Some(path) = loc_path {
+        let lat = get_location_double(&mut client, &path, "Latitude", timeout);
+        let lon = get_location_double(&mut client, &path, "Longitude", timeout);
+        match (lat, lon) {
+            (Some(la), Some(lo)) => GeoCoord::from_degrees(la, lo),
+            _ => None,
+        }
+    } else {
+        None
+    };
 
-        let _ = client.call::<_, _, ()>("Stop", &()).await;
-        coord
-    })
+    let _ = client.call(
+        Message::method_call(GEOCLUE_DEST, client_path.as_str(), GEOCLUE_CLIENT_IFACE, "Stop"),
+        &[],
+        Duration::from_millis(500),
+    );
+    coord
 }
 
 fn unix_now_secs() -> u64 {

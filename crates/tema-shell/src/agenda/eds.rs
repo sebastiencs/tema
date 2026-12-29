@@ -1,6 +1,10 @@
-use std::{thread, time::Duration};
+use std::time::{Duration, Instant};
 
-use zbus::fdo::ObjectManagerProxy;
+use tema_dbus::{
+    blocking::{BlockingClient, DbusError},
+    bus,
+    wire::{Message, Value},
+};
 
 pub const EDS_SOURCES_DEST: &str = "org.gnome.evolution.dataserver.Sources5";
 pub const EDS_SOURCES_PATH: &str = "/org/gnome/evolution/dataserver/SourceManager";
@@ -11,6 +15,7 @@ pub const EDS_CALENDAR_FACTORY_IFACE: &str = "org.gnome.evolution.dataserver.Cal
 pub const EDS_CALENDAR_IFACE: &str = "org.gnome.evolution.dataserver.Calendar";
 
 const EDS_TIMEOUT_SECS: u64 = 5;
+const EDS_CLOSE_TIMEOUT_MS: u64 = 500;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EdsCalendarSource {
@@ -73,70 +78,91 @@ pub fn parse_eds_source_ini(ini: &str) -> Option<String> {
     }
 }
 
-fn extract_variant_str(v: &zbus::Variant<'_>) -> Option<String> {
-    let mut cur = v;
-    while let zbus::Variant::Variant(inner) = cur {
-        cur = inner.as_ref();
+fn extract_variant_str(mut v: &Value) -> Option<&str> {
+    while let Value::Variant(inner) = v {
+        v = inner.as_ref();
     }
-    match cur {
-        zbus::Variant::Str(s) => Some(s.as_str().to_string()),
+    match v {
+        Value::String(s) => Some(s.as_str()),
         _ => None,
     }
 }
 
-async fn close_eds_calendar(conn: &zbus::Connection, bus_name: &str, object_path: &str) {
-    let _ = conn
-        .call_method(Some(bus_name), object_path, Some(EDS_CALENDAR_IFACE), "Close", &())
-        .await;
+fn remaining(deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
 }
 
-async fn fetch_eds_calendars_async() -> Vec<(String, Vec<String>)> {
-    let Ok(conn) = zbus::Connection::session().await else {
-        log::debug!("EDS session D-Bus unavailable");
-        return Vec::new();
+fn close_eds_calendar(client: &mut BlockingClient, bus_name: &str, object_path: &str) {
+    let _ = client.call(
+        Message::method_call(bus_name, object_path, EDS_CALENDAR_IFACE, "Close"),
+        &[],
+        Duration::from_millis(EDS_CLOSE_TIMEOUT_MS),
+    );
+}
+
+/// Queries the session bus for enabled EDS calendars and fetches their `VEVENT` ICS blobs
+/// (`(display_name, vec_of_ics_strings)`), bounded by a 5-second timeout.
+/// Degrades silently (returning `Ok(Vec::new())`) when EDS is not running or has no calendars.
+pub fn fetch_eds_calendars_blocking() -> Result<Vec<(String, Vec<String>)>, String> {
+    let deadline = Instant::now() + Duration::from_secs(EDS_TIMEOUT_SECS);
+    let Some(rem) = remaining(deadline) else {
+        return Ok(Vec::new());
     };
 
-    let obj_mgr = match ObjectManagerProxy::builder(&conn)
-        .destination(EDS_SOURCES_DEST)
-        .path(EDS_SOURCES_PATH)
-        .build()
-        .await
-    {
-        Ok(proxy) => proxy,
+    let mut client = match BlockingClient::connect_session(rem) {
+        Ok(client) => client,
         Err(err) => {
-            log::debug!("EDS ObjectManagerProxy unavailable: {err}");
-            return Vec::new();
+            log::debug!("EDS session D-Bus unavailable: {err}");
+            return Ok(Vec::new());
         }
     };
 
-    let objects = match obj_mgr.get_managed_objects().await {
+    let Some(rem) = remaining(deadline) else {
+        log::debug!("EDS calendar fetch timed out after {EDS_TIMEOUT_SECS}s");
+        return Ok(Vec::new());
+    };
+
+    let reply =
+        match client.call(bus::get_managed_objects(EDS_SOURCES_DEST, EDS_SOURCES_PATH), &[], rem) {
+            Ok(reply) => reply,
+            Err(DbusError::TimedOut) => {
+                log::debug!("EDS calendar fetch timed out after {EDS_TIMEOUT_SECS}s");
+                return Ok(Vec::new());
+            }
+            Err(err) => {
+                log::debug!("EDS GetManagedObjects failed: {err}");
+                return Ok(Vec::new());
+            }
+        };
+
+    let objects = match bus::decode_managed_objects(&reply.msg) {
         Ok(objs) => objs,
         Err(err) => {
-            log::debug!("EDS GetManagedObjects failed: {err}");
-            return Vec::new();
+            log::debug!("EDS GetManagedObjects invalid reply: {err}");
+            return Ok(Vec::new());
         }
     };
 
     let mut sources = Vec::new();
-    for (_obj_path, ifaces) in &objects {
-        let Some((_, props)) = ifaces
-            .iter()
-            .find(|(iface, _)| iface.as_str() == EDS_SOURCE_IFACE)
-        else {
+    for ifaces in objects.values() {
+        let Some(props) = ifaces.get(EDS_SOURCE_IFACE) else {
             continue;
         };
 
         let Some(uid) = props
             .get("UID")
-            .and_then(|v| extract_variant_str(&**v))
+            .and_then(extract_variant_str)
             .filter(|s| !s.is_empty())
+            .map(str::to_string)
         else {
             continue;
         };
-        let Some(data) = props.get("Data").and_then(|v| extract_variant_str(&**v)) else {
+        let Some(data) = props.get("Data").and_then(extract_variant_str) else {
             continue;
         };
-        let Some(display_name) = parse_eds_source_ini(&data) else {
+        let Some(display_name) = parse_eds_source_ini(data) else {
             continue;
         };
 
@@ -147,27 +173,37 @@ async fn fetch_eds_calendars_async() -> Vec<(String, Vec<String>)> {
 
     let mut calendars = Vec::with_capacity(sources.len());
     for source in sources {
-        let open_factory = match conn
-            .call_method(
-                Some(EDS_CALENDAR_DEST),
+        let Some(rem) = remaining(deadline) else {
+            log::debug!("EDS calendar fetch timed out after {EDS_TIMEOUT_SECS}s");
+            return Ok(Vec::new());
+        };
+
+        let open_factory = match client.call(
+            Message::method_call(
+                EDS_CALENDAR_DEST,
                 EDS_CALENDAR_FACTORY_PATH,
-                Some(EDS_CALENDAR_FACTORY_IFACE),
+                EDS_CALENDAR_FACTORY_IFACE,
                 "OpenCalendar",
-                &(source.uid.as_str(),),
             )
-            .await
-        {
-            Ok(msg) => msg,
+            .arg(source.uid.as_str()),
+            &[],
+            rem,
+        ) {
+            Ok(reply) => reply,
+            Err(DbusError::TimedOut) => {
+                log::debug!("EDS calendar fetch timed out after {EDS_TIMEOUT_SECS}s");
+                return Ok(Vec::new());
+            }
             Err(err) => {
                 log::debug!("EDS OpenCalendar({}) failed: {err}", source.uid);
                 continue;
             }
         };
 
-        let (object_path, bus_name): (String, String) = match open_factory.body().deserialize() {
-            Ok(pair) => pair,
-            Err(err) => {
-                log::debug!("EDS OpenCalendar({}) invalid reply: {err}", source.uid);
+        let (object_path, bus_name) = match open_factory.msg.body() {
+            [Value::String(obj), Value::String(bus)] => (obj.clone(), bus.clone()),
+            _ => {
+                log::debug!("EDS OpenCalendar({}) invalid reply", source.uid);
                 continue;
             }
         };
@@ -175,42 +211,64 @@ async fn fetch_eds_calendars_async() -> Vec<(String, Vec<String>)> {
             continue;
         }
 
-        if let Err(err) = conn
-            .call_method(
-                Some(bus_name.as_str()),
+        let Some(rem) = remaining(deadline) else {
+            close_eds_calendar(&mut client, &bus_name, &object_path);
+            log::debug!("EDS calendar fetch timed out after {EDS_TIMEOUT_SECS}s");
+            return Ok(Vec::new());
+        };
+
+        if let Err(err) = client.call(
+            Message::method_call(
+                bus_name.as_str(),
                 object_path.as_str(),
-                Some(EDS_CALENDAR_IFACE),
+                EDS_CALENDAR_IFACE,
                 "Open",
-                &(),
-            )
-            .await
-        {
+            ),
+            &[],
+            rem,
+        ) {
+            close_eds_calendar(&mut client, &bus_name, &object_path);
+            if matches!(err, DbusError::TimedOut) {
+                log::debug!("EDS calendar fetch timed out after {EDS_TIMEOUT_SECS}s");
+                return Ok(Vec::new());
+            }
             log::debug!("EDS Calendar.Open({}) failed: {err}", source.uid);
-            close_eds_calendar(&conn, &bus_name, &object_path).await;
             continue;
         }
 
-        let list_res = conn
-            .call_method(
-                Some(bus_name.as_str()),
+        let Some(rem) = remaining(deadline) else {
+            close_eds_calendar(&mut client, &bus_name, &object_path);
+            log::debug!("EDS calendar fetch timed out after {EDS_TIMEOUT_SECS}s");
+            return Ok(Vec::new());
+        };
+
+        let list_res = client.call(
+            Message::method_call(
+                bus_name.as_str(),
                 object_path.as_str(),
-                Some(EDS_CALENDAR_IFACE),
+                EDS_CALENDAR_IFACE,
                 "GetObjectList",
-                &("#t",),
             )
-            .await;
+            .arg("#t"),
+            &[],
+            rem,
+        );
 
-        close_eds_calendar(&conn, &bus_name, &object_path).await;
+        close_eds_calendar(&mut client, &bus_name, &object_path);
 
-        let list_msg = match list_res {
-            Ok(msg) => msg,
+        let list_reply = match list_res {
+            Ok(reply) => reply,
+            Err(DbusError::TimedOut) => {
+                log::debug!("EDS calendar fetch timed out after {EDS_TIMEOUT_SECS}s");
+                return Ok(Vec::new());
+            }
             Err(err) => {
                 log::debug!("EDS Calendar.GetObjectList({}) failed: {err}", source.uid);
                 continue;
             }
         };
 
-        let ics_objects: Vec<String> = match list_msg.body().deserialize() {
+        let ics_objects = match bus::decode_string_array_reply(&list_reply.msg) {
             Ok(objs) => objs,
             Err(err) => {
                 log::debug!("EDS Calendar.GetObjectList({}) invalid reply: {err}", source.uid);
@@ -221,44 +279,7 @@ async fn fetch_eds_calendars_async() -> Vec<(String, Vec<String>)> {
         calendars.push((source.display_name, ics_objects));
     }
 
-    calendars
-}
-
-/// Queries the session bus for enabled EDS calendars and fetches their `VEVENT` ICS blobs
-/// (`(display_name, vec_of_ics_strings)`), bounded by a 5-second timeout.
-/// Degrades silently (returning `Ok(Vec::new())`) when EDS is not running or has no calendars.
-pub fn fetch_eds_calendars_blocking() -> Result<Vec<(String, Vec<String>)>, String> {
-    zbus::block_on(async {
-        let (timeout_tx, timeout_rx) = async_channel::bounded::<()>(1);
-        let _ = thread::Builder::new()
-            .name("tema-eds-timeout".into())
-            .spawn(move || {
-                thread::sleep(Duration::from_secs(EDS_TIMEOUT_SECS));
-                let _ = timeout_tx.try_send(());
-            });
-
-        enum WaitOutcome {
-            Done(Vec<(String, Vec<String>)>),
-            Timeout,
-        }
-
-        let outcome = futures_lite::future::or(
-            async { WaitOutcome::Done(fetch_eds_calendars_async().await) },
-            async {
-                let _ = timeout_rx.recv().await;
-                WaitOutcome::Timeout
-            },
-        )
-        .await;
-
-        match outcome {
-            WaitOutcome::Done(calendars) => Ok(calendars),
-            WaitOutcome::Timeout => {
-                log::debug!("EDS calendar fetch timed out after {EDS_TIMEOUT_SECS}s");
-                Ok(Vec::new())
-            }
-        }
-    })
+    Ok(calendars)
 }
 
 #[cfg(test)]
@@ -332,13 +353,13 @@ Enabled=true
 
     #[test]
     fn extract_variant_str_handles_direct_and_nested_variants() {
-        let direct = zbus::Variant::from("abc");
-        assert_eq!(extract_variant_str(&direct), Some("abc".to_string()));
+        let direct = Value::String("abc".to_string());
+        assert_eq!(extract_variant_str(&direct), Some("abc"));
 
-        let nested = zbus::Variant::Variant(Box::new(zbus::Variant::from("xyz")));
-        assert_eq!(extract_variant_str(&nested), Some("xyz".to_string()));
+        let nested = Value::Variant(Box::new(Value::String("xyz".to_string())));
+        assert_eq!(extract_variant_str(&nested), Some("xyz"));
 
-        let non_str = zbus::Variant::from(42u32);
+        let non_str = Value::Uint32(42);
         assert_eq!(extract_variant_str(&non_str), None);
     }
 }
