@@ -41,6 +41,7 @@ pub mod screenshot;
 pub mod settings;
 pub mod storage;
 pub mod system;
+pub mod systemd_health;
 pub mod telemetry;
 pub mod theme_export;
 pub mod tray;
