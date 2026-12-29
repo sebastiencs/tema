@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::{ErrorKind, Read, Write},
     os::{
-        fd::{AsFd, AsRawFd, OwnedFd},
+        fd::{AsFd, OwnedFd},
         unix::net::UnixStream,
     },
     path::Path,
@@ -146,17 +146,6 @@ fn unwrap_variant<'a, 'b>(mut v: &'a Variant<'b>) -> &'a Variant<'b> {
     v
 }
 
-fn write_wakeup_byte(write_fd: &OwnedFd) {
-    let byte = [1u8; 1];
-    loop {
-        let n = unsafe { libc::write(write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
-        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        break;
-    }
-}
-
 async fn login1_inhibit(what: &str, who: &str, why: &str) -> Result<zbus::OwnedFd, String> {
     let sys_conn = zbus::Connection::system().await.map_err(|err| {
         log::warn!("login1 Inhibit({what}) skipped: system D-Bus unavailable: {err}");
@@ -188,34 +177,6 @@ struct IdleAcquireState {
 }
 
 impl IdleAcquireState {
-    fn acquire_if_open(
-        state: &Mutex<Self>,
-        tx: &async_channel::Sender<InhibitWork>,
-        wakeup_fd: &OwnedFd,
-        token: String,
-    ) {
-        let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
-        if !guard.closed {
-            let _ = tx.try_send(InhibitWork::AcquireIdle { token });
-            write_wakeup_byte(wakeup_fd);
-            guard.acquired = true;
-        }
-    }
-
-    fn close(
-        state: &Mutex<Self>,
-        tx: &async_channel::Sender<InhibitWork>,
-        wakeup_fd: &OwnedFd,
-        token: String,
-    ) {
-        let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
-        guard.closed = true;
-        if guard.acquired {
-            let _ = tx.try_send(InhibitWork::ReleaseIdle { token });
-            write_wakeup_byte(wakeup_fd);
-        }
-    }
-
     fn acquire_if_open_with(state: &Mutex<Self>, send: &IdleWorkSender, token: String) {
         let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
         if !guard.closed {
@@ -238,18 +199,18 @@ impl IdleAcquireState {
 pub struct InhibitPortal {
     registry: PortalRegistry,
     monitor_store: InhibitMonitorStore,
-    idle_target: Option<(async_channel::Sender<InhibitWork>, Arc<OwnedFd>)>,
+    idle_sender: Option<IdleWorkSender>,
 }
 
 impl InhibitPortal {
-    /// `idle_target` is `Some((inhibit_tx, wakeup_fd))` when the Wayland worker is available,
+    /// `idle_sender` is `Some(...)` when the Wayland worker is available,
     /// or `None` in headless mode (so `login1` and `CreateMonitor`/`StateChanged` still work).
     pub fn new(
         registry: PortalRegistry,
         monitor_store: InhibitMonitorStore,
-        idle_target: Option<(async_channel::Sender<InhibitWork>, Arc<OwnedFd>)>,
+        idle_sender: Option<IdleWorkSender>,
     ) -> Self {
-        Self { registry, monitor_store, idle_target }
+        Self { registry, monitor_store, idle_sender }
     }
 
     /// Returns a reference to the shared monitor store.
@@ -283,17 +244,17 @@ impl InhibitPortal {
             None
         };
 
-        let idle_target =
-            if (flags & INHIBIT_FLAG_IDLE) != 0 { self.idle_target.clone() } else { None };
+        let idle_sender =
+            if (flags & INHIBIT_FLAG_IDLE) != 0 { self.idle_sender.clone() } else { None };
         let token = handle.as_str().to_string();
         let idle_state = Arc::new(Mutex::new(IdleAcquireState::default()));
         let close_state = Arc::clone(&idle_state);
-        let close_idle = idle_target.clone();
+        let close_idle = idle_sender.clone();
         let close_token = token.clone();
         let close_cb: CloseCallback = Box::new(move || {
             drop(login1_fd);
-            if let Some((tx, wakeup_fd)) = close_idle {
-                IdleAcquireState::close(&close_state, &tx, &wakeup_fd, close_token);
+            if let Some(send) = close_idle {
+                IdleAcquireState::close_with(&close_state, &send, close_token);
             }
         });
 
@@ -302,8 +263,8 @@ impl InhibitPortal {
             .await
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
 
-        if let Some((tx, wakeup_fd)) = idle_target {
-            IdleAcquireState::acquire_if_open(&idle_state, &tx, &wakeup_fd, token);
+        if let Some(send) = idle_sender {
+            IdleAcquireState::acquire_if_open_with(&idle_state, &send, token);
         }
 
         Ok(())
@@ -670,7 +631,7 @@ fn sleep_interruptible(duration: Duration, stop_flag: &AtomicBool) {
 
 fn process_watcher_lines(
     read_buf: &mut LineBuffer,
-    lock_tx: &async_channel::Sender<bool>,
+    on_lock: &impl Fn(bool) -> bool,
     saw_traffic: &mut bool,
 ) -> Result<bool, String> {
     while let Some(line) = read_buf
@@ -679,7 +640,7 @@ fn process_watcher_lines(
     {
         if let Ok(Event::SessionLock { locked }) = serde_json::from_str::<Event>(&line) {
             *saw_traffic = true;
-            if lock_tx.send_blocking(locked).is_err() {
+            if !on_lock(locked) {
                 return Ok(false);
             }
             continue;
@@ -704,7 +665,7 @@ fn process_watcher_lines(
 
 fn watch_session_lock_connection(
     sock_path: &Path,
-    lock_tx: &async_channel::Sender<bool>,
+    on_lock: &impl Fn(bool) -> bool,
     stop_flag: &AtomicBool,
 ) -> Result<WatchConnectionOutcome, String> {
     let mut stream =
@@ -747,7 +708,7 @@ fn watch_session_lock_connection(
                 }
                 Ok(n) => {
                     read_buf.push(&buf[..n]);
-                    match process_watcher_lines(&mut read_buf, lock_tx, &mut saw_traffic) {
+                    match process_watcher_lines(&mut read_buf, on_lock, &mut saw_traffic) {
                         Ok(true) => {}
                         Ok(false) => return Ok(WatchConnectionOutcome::ChannelClosed),
                         Err(err) => {
@@ -771,12 +732,12 @@ fn watch_session_lock_connection(
 
 fn run_session_lock_watcher_loop(
     sock_path: &Path,
-    lock_tx: &async_channel::Sender<bool>,
+    on_lock: &impl Fn(bool) -> bool,
     stop_flag: &AtomicBool,
 ) {
     let mut backoff_ms = WATCHER_INITIAL_BACKOFF_MS;
     while !stop_flag.load(Ordering::Acquire) {
-        match watch_session_lock_connection(sock_path, lock_tx, stop_flag) {
+        match watch_session_lock_connection(sock_path, on_lock, stop_flag) {
             Ok(WatchConnectionOutcome::ChannelClosed) => break,
             Ok(WatchConnectionOutcome::Disconnected { saw_traffic }) => {
                 if saw_traffic {
@@ -797,15 +758,15 @@ fn run_session_lock_watcher_loop(
 }
 
 /// Spawns a background thread subscribing to `tema-ipc` `Topic::SessionLock` and forwarding
-/// lock/unlock transitions to `lock_tx` until `stop_flag` is raised or `lock_tx` closes.
+/// lock/unlock transitions to `on_lock` until `stop_flag` is raised or `on_lock` returns `false`.
 pub fn spawn_session_lock_watcher(
-    lock_tx: async_channel::Sender<bool>,
+    on_lock: impl Fn(bool) -> bool + Send + 'static,
     stop_flag: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("portal-session-lock".to_string())
         .spawn(move || {
-            run_session_lock_watcher_loop(&socket_path(), &lock_tx, &stop_flag);
+            run_session_lock_watcher_loop(&socket_path(), &on_lock, &stop_flag);
         })
         .expect("spawn portal-session-lock watcher thread")
 }
@@ -814,7 +775,7 @@ pub fn spawn_session_lock_watcher(
 mod tests {
     use std::{
         io::{BufRead, BufReader},
-        os::unix::net::UnixListener,
+        os::{fd::AsRawFd, unix::net::UnixListener},
         path::PathBuf,
     };
 
@@ -929,16 +890,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(250));
         });
 
-        let (lock_tx, lock_rx) = async_channel::unbounded();
+        let (lock_tx, lock_rx) = std::sync::mpsc::channel();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
         let sock_bg = sock_path.clone();
         let watcher = std::thread::spawn(move || {
-            run_session_lock_watcher_loop(&sock_bg, &lock_tx, &stop_bg);
+            run_session_lock_watcher_loop(
+                &sock_bg,
+                &move |locked| lock_tx.send(locked).is_ok(),
+                &stop_bg,
+            );
         });
 
-        assert!(lock_rx.recv_blocking().unwrap());
-        assert!(!lock_rx.recv_blocking().unwrap());
+        assert!(lock_rx.recv().unwrap());
+        assert!(!lock_rx.recv().unwrap());
 
         stop_flag.store(true, Ordering::Release);
         watcher.join().unwrap();
@@ -946,56 +911,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
+    #[test]
+    fn idle_acquire_state_normal_acquire_then_close() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sender: IdleWorkSender = Arc::new(move |work| {
+            let _ = tx.send(work);
+        });
+        let state = Mutex::new(IdleAcquireState::default());
+
+        IdleAcquireState::acquire_if_open_with(&state, &sender, "req-1".to_string());
+        assert!(
+            matches!(rx.try_recv(), Ok(InhibitWork::AcquireIdle { ref token }) if token == "req-1")
+        );
+
+        IdleAcquireState::close_with(&state, &sender, "req-1".to_string());
+        assert!(
+            matches!(rx.try_recv(), Ok(InhibitWork::ReleaseIdle { ref token }) if token == "req-1")
+        );
+    }
+
+    #[test]
+    fn idle_acquire_state_close_before_acquire_drops_both_messages() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sender: IdleWorkSender = Arc::new(move |work| {
+            let _ = tx.send(work);
+        });
+        let state = Mutex::new(IdleAcquireState::default());
+
+        // Close arrives before acquire_if_open: neither ReleaseIdle nor AcquireIdle is sent.
+        IdleAcquireState::close_with(&state, &sender, "req-2".to_string());
+        assert!(rx.try_recv().is_err());
+
+        IdleAcquireState::acquire_if_open_with(&state, &sender, "req-2".to_string());
+        assert!(rx.try_recv().is_err());
+    }
+
     fn make_wakeup_pipe() -> (OwnedFd, OwnedFd) {
         let mut fds = [0i32; 2];
         assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) }, 0);
         use std::os::fd::FromRawFd;
         unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
-    }
-
-    fn drain_wakeup_bytes(read_fd: &OwnedFd) -> usize {
-        let mut buf = [0u8; 16];
-        let n = unsafe { libc::read(read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-        if n < 0 {
-            0
-        } else {
-            n as usize
-        }
-    }
-
-    #[test]
-    fn idle_acquire_state_normal_acquire_then_close() {
-        let (tx, rx) = async_channel::unbounded();
-        let (read_fd, write_fd) = make_wakeup_pipe();
-        let state = Mutex::new(IdleAcquireState::default());
-
-        IdleAcquireState::acquire_if_open(&state, &tx, &write_fd, "req-1".to_string());
-        assert!(
-            matches!(rx.try_recv(), Ok(InhibitWork::AcquireIdle { ref token }) if token == "req-1")
-        );
-        assert_eq!(drain_wakeup_bytes(&read_fd), 1);
-
-        IdleAcquireState::close(&state, &tx, &write_fd, "req-1".to_string());
-        assert!(
-            matches!(rx.try_recv(), Ok(InhibitWork::ReleaseIdle { ref token }) if token == "req-1")
-        );
-        assert_eq!(drain_wakeup_bytes(&read_fd), 1);
-    }
-
-    #[test]
-    fn idle_acquire_state_close_before_acquire_drops_both_messages() {
-        let (tx, rx) = async_channel::unbounded();
-        let (read_fd, write_fd) = make_wakeup_pipe();
-        let state = Mutex::new(IdleAcquireState::default());
-
-        // Close arrives before acquire_if_open: neither ReleaseIdle nor AcquireIdle is sent.
-        IdleAcquireState::close(&state, &tx, &write_fd, "req-2".to_string());
-        assert!(rx.try_recv().is_err());
-        assert_eq!(drain_wakeup_bytes(&read_fd), 0);
-
-        IdleAcquireState::acquire_if_open(&state, &tx, &write_fd, "req-2".to_string());
-        assert!(rx.try_recv().is_err());
-        assert_eq!(drain_wakeup_bytes(&read_fd), 0);
     }
 
     fn received_inhibit_call(

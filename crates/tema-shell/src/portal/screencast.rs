@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    os::fd::{AsRawFd, OwnedFd},
+    os::fd::OwnedFd,
     sync::{Arc, Mutex},
 };
 
@@ -156,13 +156,15 @@ impl ScreenCastSessionStore {
     }
 }
 
+pub type ScreenCastReplyFn = Arc<dyn Fn(ScreenCastStartReply) + Send + Sync>;
+
 pub enum ScreenCastWork {
     StartSession {
         handle: String,
         session_handle: String,
         app_id: String,
         options: ScreenCastSelectOptions,
-        reply_tx: async_channel::Sender<ScreenCastStartReply>,
+        on_reply: ScreenCastReplyFn,
     },
     CancelRequest {
         handle: String,
@@ -170,6 +172,28 @@ pub enum ScreenCastWork {
     StopSession {
         session_handle: String,
     },
+}
+
+impl std::fmt::Debug for ScreenCastWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StartSession { handle, session_handle, app_id, options, .. } => f
+                .debug_struct("StartSession")
+                .field("handle", handle)
+                .field("session_handle", session_handle)
+                .field("app_id", app_id)
+                .field("options", options)
+                .finish_non_exhaustive(),
+            Self::CancelRequest { handle } => f
+                .debug_struct("CancelRequest")
+                .field("handle", handle)
+                .finish(),
+            Self::StopSession { session_handle } => f
+                .debug_struct("StopSession")
+                .field("session_handle", session_handle)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -293,17 +317,6 @@ pub fn parse_select_options(
     })
 }
 
-fn write_wakeup_byte(write_fd: &OwnedFd) {
-    let byte = [1u8; 1];
-    loop {
-        let n = unsafe { libc::write(write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
-        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        break;
-    }
-}
-
 fn map_start_reply(
     reply: Result<ScreenCastStartReply, async_channel::RecvError>,
     requested_persist_mode: u32,
@@ -340,8 +353,7 @@ fn map_start_reply(
 pub struct ScreenCastPortal {
     registry: PortalRegistry,
     store: ScreenCastSessionStore,
-    work_tx: async_channel::Sender<ScreenCastWork>,
-    wakeup_fd: Arc<OwnedFd>,
+    send_work: Arc<dyn Fn(ScreenCastWork) -> bool + Send + Sync>,
 }
 
 impl ScreenCastPortal {
@@ -349,10 +361,9 @@ impl ScreenCastPortal {
     pub fn new(
         registry: PortalRegistry,
         store: ScreenCastSessionStore,
-        work_tx: async_channel::Sender<ScreenCastWork>,
-        wakeup_fd: Arc<OwnedFd>,
+        send_work: Arc<dyn Fn(ScreenCastWork) -> bool + Send + Sync>,
     ) -> Self {
-        Self { registry, store, work_tx, wakeup_fd }
+        Self { registry, store, send_work }
     }
 
     /// Returns a handle to the shared `ScreenCast` session store.
@@ -391,15 +402,13 @@ impl ScreenCastPortal {
         }
 
         let close_store = self.store.clone();
-        let close_tx = self.work_tx.clone();
-        let close_wakeup = Arc::clone(&self.wakeup_fd);
+        let close_send = Arc::clone(&self.send_work);
         let close_session = session_handle.clone();
         let on_close: CloseCallback = Box::new(move || {
             close_store.remove_session(&close_session);
-            let _ = close_tx.try_send(ScreenCastWork::StopSession {
+            let _ = close_send(ScreenCastWork::StopSession {
                 session_handle: close_session.to_string(),
             });
-            write_wakeup_byte(&close_wakeup);
         });
 
         if self
@@ -453,12 +462,10 @@ impl ScreenCastPortal {
 
         let (reply_tx, reply_rx) = async_channel::bounded::<ScreenCastStartReply>(1);
 
-        let cancel_tx = self.work_tx.clone();
-        let cancel_wakeup = Arc::clone(&self.wakeup_fd);
+        let cancel_send = Arc::clone(&self.send_work);
         let cancel_handle = handle.to_string();
         let on_close: CloseCallback = Box::new(move || {
-            let _ = cancel_tx.try_send(ScreenCastWork::CancelRequest { handle: cancel_handle });
-            write_wakeup_byte(&cancel_wakeup);
+            let _ = cancel_send(ScreenCastWork::CancelRequest { handle: cancel_handle });
         });
 
         if self
@@ -470,22 +477,19 @@ impl ScreenCastPortal {
             return (RESPONSE_OTHER, HashMap::new());
         }
 
-        if self
-            .work_tx
-            .send(ScreenCastWork::StartSession {
-                handle: handle.to_string(),
-                session_handle: session_handle.to_string(),
-                app_id,
-                options: session.options,
-                reply_tx,
-            })
-            .await
-            .is_err()
-        {
+        let on_reply: ScreenCastReplyFn = Arc::new(move |reply| {
+            let _ = reply_tx.try_send(reply);
+        });
+        if !(self.send_work)(ScreenCastWork::StartSession {
+            handle: handle.to_string(),
+            session_handle: session_handle.to_string(),
+            app_id,
+            options: session.options,
+            on_reply,
+        }) {
             self.registry.remove_request(conn, &handle).await;
             return (RESPONSE_OTHER, HashMap::new());
         }
-        write_wakeup_byte(&self.wakeup_fd);
 
         let reply = reply_rx.recv().await;
         self.registry.remove_request(conn, &handle).await;
@@ -1124,26 +1128,15 @@ mod tests {
 
     #[test]
     fn screencast_portal_properties_store_and_reply_mapping() {
-        let (work_tx, _work_rx) = async_channel::unbounded();
-        let mut fds = [0 as libc::c_int; 2];
-        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
-        let read_fd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fds[0]) };
-        let write_fd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fds[1]) };
-
         let store = ScreenCastSessionStore::new();
-        let portal = ScreenCastPortal::new(
-            PortalRegistry::new(),
-            store.clone(),
-            work_tx,
-            Arc::new(write_fd),
-        );
+        let portal =
+            ScreenCastPortal::new(PortalRegistry::new(), store.clone(), Arc::new(|_| true));
         assert_eq!(portal.available_source_types(), SOURCE_TYPE_MONITOR | SOURCE_TYPE_WINDOW);
         assert_eq!(
             portal.available_cursor_modes(),
             CURSOR_MODE_HIDDEN | CURSOR_MODE_EMBEDDED | CURSOR_MODE_METADATA
         );
         assert_eq!(portal.version(), 5);
-        drop(read_fd);
 
         let sess_path =
             zbus::OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/1/sc1")

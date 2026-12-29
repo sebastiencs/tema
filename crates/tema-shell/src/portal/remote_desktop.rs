@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    os::fd::{AsRawFd, OwnedFd},
+    os::fd::OwnedFd,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -29,7 +29,7 @@ use {
         request::{CloseCallback, PortalRegistry},
         screencast::{
             encode_streams_value, encode_streams_variant, ScreenCastCancelFn, ScreenCastPathStore,
-            ScreenCastSelectOptions, ScreenCastSessionStore, ScreenCastStartFn,
+            ScreenCastReplyFn, ScreenCastSelectOptions, ScreenCastSessionStore, ScreenCastStartFn,
             ScreenCastStartReply, ScreenCastStopFn, ScreenCastWork, StartedStreamInfo,
             RESTORE_VENDOR, RESTORE_VERSION,
         },
@@ -38,7 +38,7 @@ use {
             CloseCallback as ServerCloseCallback, ConsentCancelFn, ConsentDispatchFn,
             PortalServerState, PORTAL_ERR_FAILED, PORTAL_ERR_NOT_SUPPORTED,
         },
-        wayland_worker::{ConsentReply, ConsentWork},
+        wayland_worker::{ConsentReply, ConsentReplyFn, ConsentWork},
         PortalResponse, RESPONSE_CANCELLED, RESPONSE_OTHER, RESPONSE_SUCCESS,
     },
     crate::ui::PortalConsentRequest,
@@ -116,17 +116,6 @@ pub fn decode_rd_restore_data(val: &OwnedVariant) -> Option<RemoteDesktopRestore
 
     let json = <&str>::try_from(unwrap_variant(&fields[2])).ok()?;
     serde_json::from_str(json).ok()
-}
-
-fn write_wakeup_byte(write_fd: &OwnedFd) {
-    let byte = [1u8; 1];
-    loop {
-        let n = unsafe { libc::write(write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
-        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        break;
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,8 +284,8 @@ pub struct RemoteDesktopPortal {
     registry: PortalRegistry,
     store: RemoteDesktopSessionStore,
     screencast_store: ScreenCastSessionStore,
-    screencast_target: Option<(async_channel::Sender<ScreenCastWork>, Arc<OwnedFd>)>,
-    consent_target: Option<(async_channel::Sender<ConsentWork>, Arc<OwnedFd>)>,
+    screencast_sender: Option<Arc<dyn Fn(ScreenCastWork) -> bool + Send + Sync>>,
+    consent_sender: Option<Arc<dyn Fn(ConsentWork) -> bool + Send + Sync>>,
 }
 
 impl RemoteDesktopPortal {
@@ -304,24 +293,22 @@ impl RemoteDesktopPortal {
     pub fn new(
         registry: PortalRegistry,
         screencast_store: ScreenCastSessionStore,
-        screencast_target: Option<(async_channel::Sender<ScreenCastWork>, Arc<OwnedFd>)>,
-        consent_target: Option<(async_channel::Sender<ConsentWork>, Arc<OwnedFd>)>,
+        screencast_sender: Option<Arc<dyn Fn(ScreenCastWork) -> bool + Send + Sync>>,
+        consent_sender: Option<Arc<dyn Fn(ConsentWork) -> bool + Send + Sync>>,
     ) -> Self {
         Self {
             registry,
             store: RemoteDesktopSessionStore::new(),
             screencast_store,
-            screencast_target,
-            consent_target,
+            screencast_sender,
+            consent_sender,
         }
     }
 
     fn stop_paired_screencast(&self, session_handle: &OwnedObjectPath) {
-        if let Some((sc_tx, sc_wakeup)) = &self.screencast_target {
-            let _ = sc_tx.try_send(ScreenCastWork::StopSession {
-                session_handle: session_handle.to_string(),
-            });
-            write_wakeup_byte(sc_wakeup);
+        if let Some(send_sc) = &self.screencast_sender {
+            let _ =
+                send_sc(ScreenCastWork::StopSession { session_handle: session_handle.to_string() });
         }
     }
 }
@@ -359,7 +346,7 @@ impl RemoteDesktopPortal {
 
         let close_store = self.store.clone();
         let close_sc_store = self.screencast_store.clone();
-        let close_sc_target = self.screencast_target.clone();
+        let close_sc_sender = self.screencast_sender.clone();
         let close_session = session_handle.clone();
         let on_close: CloseCallback = Box::new(move || {
             if let Some((eis_client, eis_fd)) = close_store.remove_session(&close_session) {
@@ -369,11 +356,10 @@ impl RemoteDesktopPortal {
                 }
             }
             close_sc_store.remove_session(&close_session);
-            if let Some((sc_tx, sc_wakeup)) = close_sc_target {
-                let _ = sc_tx.try_send(ScreenCastWork::StopSession {
+            if let Some(send_sc) = close_sc_sender {
+                let _ = send_sc(ScreenCastWork::StopSession {
                     session_handle: close_session.to_string(),
                 });
-                write_wakeup_byte(&sc_wakeup);
             }
         });
 
@@ -440,18 +426,16 @@ impl RemoteDesktopPortal {
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel_flag = Arc::clone(&cancelled);
-        let cancel_consent = self.consent_target.clone();
-        let cancel_sc = self.screencast_target.clone();
+        let cancel_consent = self.consent_sender.clone();
+        let cancel_sc = self.screencast_sender.clone();
         let cancel_handle = handle.to_string();
         let on_close: CloseCallback = Box::new(move || {
             cancel_flag.store(true, Ordering::Release);
-            if let Some((tx, wakeup)) = cancel_consent {
-                let _ = tx.try_send(ConsentWork::Cancel { handle: cancel_handle.clone() });
-                write_wakeup_byte(&wakeup);
+            if let Some(send_consent) = cancel_consent {
+                let _ = send_consent(ConsentWork::Cancel { handle: cancel_handle.clone() });
             }
-            if let Some((tx, wakeup)) = cancel_sc {
-                let _ = tx.try_send(ScreenCastWork::CancelRequest { handle: cancel_handle });
-                write_wakeup_byte(&wakeup);
+            if let Some(send_sc) = cancel_sc {
+                let _ = send_sc(ScreenCastWork::CancelRequest { handle: cancel_handle });
             }
         });
 
@@ -473,13 +457,16 @@ impl RemoteDesktopPortal {
         let effective_persist_mode = if restore_matches {
             persist_mode
         } else {
-            let Some((consent_tx, consent_wakeup)) = &self.consent_target else {
+            let Some(send_consent) = &self.consent_sender else {
                 self.registry.remove_request(conn, &handle).await;
                 self.store.abort_start(&session_handle);
                 return (RESPONSE_OTHER, HashMap::new());
             };
 
             let (reply_tx, reply_rx) = async_channel::bounded::<ConsentReply>(1);
+            let on_reply: ConsentReplyFn = Arc::new(move |reply| {
+                let _ = reply_tx.try_send(reply);
+            });
             let req = PortalConsentRequest {
                 app_id: app_id.clone(),
                 title: "Allow Remote Control".to_string(),
@@ -489,16 +476,15 @@ impl RemoteDesktopPortal {
                 confirm_label: "Allow".to_string(),
                 deny_label: "Deny".to_string(),
             };
-            if consent_tx
-                .send(ConsentWork::Prompt { handle: handle.to_string(), request: req, reply_tx })
-                .await
-                .is_err()
-            {
+            if !send_consent(ConsentWork::Prompt {
+                handle: handle.to_string(),
+                request: req,
+                on_reply,
+            }) {
                 self.registry.remove_request(conn, &handle).await;
                 self.store.abort_start(&session_handle);
                 return (RESPONSE_OTHER, HashMap::new());
             }
-            write_wakeup_byte(consent_wakeup);
 
             match reply_rx.recv().await {
                 Ok(ConsentReply::Allowed { remember }) => {
@@ -527,28 +513,26 @@ impl RemoteDesktopPortal {
         };
 
         let started_streams = if let Some(entry) = sc_entry.filter(|e| e.sources_selected) {
-            let Some((sc_tx, sc_wakeup)) = &self.screencast_target else {
+            let Some(send_sc) = &self.screencast_sender else {
                 self.registry.remove_request(conn, &handle).await;
                 self.store.abort_start(&session_handle);
                 return (RESPONSE_OTHER, HashMap::new());
             };
             let (sc_reply_tx, sc_reply_rx) = async_channel::bounded::<ScreenCastStartReply>(1);
-            if sc_tx
-                .send(ScreenCastWork::StartSession {
-                    handle: handle.to_string(),
-                    session_handle: session_handle.to_string(),
-                    app_id,
-                    options: entry.options,
-                    reply_tx: sc_reply_tx,
-                })
-                .await
-                .is_err()
-            {
+            let on_sc_reply: ScreenCastReplyFn = Arc::new(move |reply| {
+                let _ = sc_reply_tx.try_send(reply);
+            });
+            if !send_sc(ScreenCastWork::StartSession {
+                handle: handle.to_string(),
+                session_handle: session_handle.to_string(),
+                app_id,
+                options: entry.options,
+                on_reply: on_sc_reply,
+            }) {
                 self.registry.remove_request(conn, &handle).await;
                 self.store.abort_start(&session_handle);
                 return (RESPONSE_OTHER, HashMap::new());
             }
-            write_wakeup_byte(sc_wakeup);
 
             match sc_reply_rx.recv().await {
                 Ok(ScreenCastStartReply::Started { streams, .. }) => {
@@ -1844,7 +1828,7 @@ mod tests {
                 Ok(c) => c,
                 Err(_) => {
                     // No session bus available in sandbox; verify store/consent gate logic directly.
-                    assert!(portal.consent_target.is_none());
+                    assert!(portal.consent_sender.is_none());
                     return;
                 }
             };

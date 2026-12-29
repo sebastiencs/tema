@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     rc::Rc,
-    sync::{mpsc, Arc},
+    sync::{mpsc, Arc, Mutex},
     thread,
     time::Instant,
 };
@@ -24,13 +24,13 @@ use {
             PwStreamCommand, PwStreamEvent, StreamVideoSpec,
         },
         screencast::{
-            RestoreSourceDescriptor, ScreenCastSelectOptions, ScreenCastSourceTarget,
-            ScreenCastStartReply, ScreenCastWork, StartedStreamInfo, CURSOR_MODE_EMBEDDED,
-            CURSOR_MODE_METADATA, SOURCE_TYPE_MONITOR, SOURCE_TYPE_WINDOW,
+            RestoreSourceDescriptor, ScreenCastReplyFn, ScreenCastSelectOptions,
+            ScreenCastSourceTarget, ScreenCastStartReply, ScreenCastWork, StartedStreamInfo,
+            CURSOR_MODE_EMBEDDED, CURSOR_MODE_METADATA, SOURCE_TYPE_MONITOR, SOURCE_TYPE_WINDOW,
         },
         screenshot::{
             path_to_file_uri, sample_shm_pixel_srgb, save_portal_screenshot_png,
-            shm_buffer_to_rgba, ScreenshotKind, ScreenshotReply, ScreenshotWork,
+            shm_buffer_to_rgba, ScreenshotKind, ScreenshotReply, ScreenshotReplyFn, ScreenshotWork,
         },
     },
     crate::{
@@ -64,15 +64,24 @@ use {
 
 const SCREENCAST_SLOT_COUNT: usize = 3;
 
+pub type ConsentReplyFn = Arc<dyn Fn(ConsentReply) + Send + Sync>;
+
 pub enum ConsentWork {
-    Prompt {
-        handle: String,
-        request: PortalConsentRequest,
-        reply_tx: async_channel::Sender<ConsentReply>,
-    },
-    Cancel {
-        handle: String,
-    },
+    Prompt { handle: String, request: PortalConsentRequest, on_reply: ConsentReplyFn },
+    Cancel { handle: String },
+}
+
+impl std::fmt::Debug for ConsentWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Prompt { handle, request, .. } => f
+                .debug_struct("Prompt")
+                .field("handle", handle)
+                .field("request", request)
+                .finish_non_exhaustive(),
+            Self::Cancel { handle } => f.debug_struct("Cancel").field("handle", handle).finish(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,15 +91,54 @@ pub enum ConsentReply {
     Error,
 }
 
+fn send_and_wake<T>(tx: &Mutex<mpsc::Sender<T>>, wakeup_fd: &OwnedFd, msg: T) -> bool {
+    let ok = tx
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .send(msg)
+        .is_ok();
+    if ok {
+        write_wakeup_byte(wakeup_fd);
+    }
+    ok
+}
+
+/// Cloneable `Send + Sync` sender handle for pushing work to the `"portal-wayland"` thread.
+#[derive(Clone)]
+pub struct PortalWaylandSender {
+    work_tx: Arc<Mutex<mpsc::Sender<ScreenshotWork>>>,
+    screencast_tx: Arc<Mutex<mpsc::Sender<ScreenCastWork>>>,
+    inhibit_tx: Arc<Mutex<mpsc::Sender<InhibitWork>>>,
+    consent_tx: Arc<Mutex<mpsc::Sender<ConsentWork>>>,
+    config_tx: Arc<Mutex<mpsc::Sender<ShellConfig>>>,
+    wakeup_fd: Arc<OwnedFd>,
+}
+
+impl PortalWaylandSender {
+    pub fn send_screenshot(&self, work: ScreenshotWork) -> bool {
+        send_and_wake(&self.work_tx, &self.wakeup_fd, work)
+    }
+
+    pub fn send_screencast(&self, work: ScreenCastWork) -> bool {
+        send_and_wake(&self.screencast_tx, &self.wakeup_fd, work)
+    }
+
+    pub fn send_inhibit(&self, work: InhibitWork) -> bool {
+        send_and_wake(&self.inhibit_tx, &self.wakeup_fd, work)
+    }
+
+    pub fn send_consent(&self, work: ConsentWork) -> bool {
+        send_and_wake(&self.consent_tx, &self.wakeup_fd, work)
+    }
+
+    pub fn update_config(&self, config: ShellConfig) {
+        let _ = send_and_wake(&self.config_tx, &self.wakeup_fd, config);
+    }
+}
+
 /// Handle to the persistent Wayland worker thread backing `Screenshot` / `PickColor` / `ScreenCast` / `Inhibit` / `Consent`.
 pub struct PortalWaylandHandle {
-    pub work_tx: async_channel::Sender<ScreenshotWork>,
-    pub screencast_tx: async_channel::Sender<ScreenCastWork>,
-    pub inhibit_tx: async_channel::Sender<InhibitWork>,
-    pub consent_tx: async_channel::Sender<ConsentWork>,
-    pub session_closed_rx: async_channel::Receiver<String>,
-    pub wakeup_fd: Arc<OwnedFd>,
-    config_tx: mpsc::Sender<ShellConfig>,
+    sender: PortalWaylandSender,
     shutdown_tx: mpsc::Sender<()>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -98,15 +146,17 @@ pub struct PortalWaylandHandle {
 impl PortalWaylandHandle {
     /// Spawn the `"portal-wayland"` worker thread, connect to Wayland inside it,
     /// and wait for the initial connection result.
-    pub fn spawn(initial_config: ShellConfig) -> Result<Self, String> {
+    pub fn spawn(
+        initial_config: ShellConfig,
+        on_session_closed: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Result<Self, String> {
         let (wakeup_read_fd, wakeup_write_fd) = create_wakeup_pipe()?;
         let wakeup_fd = Arc::new(wakeup_write_fd);
         let worker_wakeup_fd = Arc::clone(&wakeup_fd);
-        let (work_tx, work_rx) = async_channel::unbounded();
-        let (screencast_tx, screencast_rx) = async_channel::unbounded();
-        let (inhibit_tx, inhibit_rx) = async_channel::unbounded();
-        let (consent_tx, consent_rx) = async_channel::unbounded();
-        let (session_closed_tx, session_closed_rx) = async_channel::unbounded();
+        let (work_tx, work_rx) = mpsc::channel();
+        let (screencast_tx, screencast_rx) = mpsc::channel();
+        let (inhibit_tx, inhibit_rx) = mpsc::channel();
+        let (consent_tx, consent_rx) = mpsc::channel();
         let (config_tx, config_rx) = mpsc::channel();
         let (shutdown_tx, shutdown_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
@@ -134,7 +184,7 @@ impl PortalWaylandHandle {
                     screencast_rx,
                     inhibit_rx,
                     consent_rx,
-                    session_closed_tx,
+                    on_session_closed,
                     config_rx,
                     shutdown_rx,
                 );
@@ -143,13 +193,14 @@ impl PortalWaylandHandle {
 
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
-                work_tx,
-                screencast_tx,
-                inhibit_tx,
-                consent_tx,
-                session_closed_rx,
-                wakeup_fd,
-                config_tx,
+                sender: PortalWaylandSender {
+                    work_tx: Arc::new(Mutex::new(work_tx)),
+                    screencast_tx: Arc::new(Mutex::new(screencast_tx)),
+                    inhibit_tx: Arc::new(Mutex::new(inhibit_tx)),
+                    consent_tx: Arc::new(Mutex::new(consent_tx)),
+                    config_tx: Arc::new(Mutex::new(config_tx)),
+                    wakeup_fd,
+                },
                 shutdown_tx,
                 thread: Some(thread),
             }),
@@ -164,17 +215,21 @@ impl PortalWaylandHandle {
         }
     }
 
+    /// Returns a cloneable sender handle for the Wayland worker thread.
+    pub fn sender(&self) -> PortalWaylandSender {
+        self.sender.clone()
+    }
+
     /// Push an updated [`ShellConfig`] to the worker thread.
     pub fn update_config(&self, config: ShellConfig) {
-        let _ = self.config_tx.send(config);
-        write_wakeup_byte(&self.wakeup_fd);
+        self.sender.update_config(config);
     }
 
     /// Signal the worker thread to exit and wait for it to join cleanly.
     pub fn shutdown(&mut self) {
         if let Some(handle) = self.thread.take() {
             let _ = self.shutdown_tx.send(());
-            write_wakeup_byte(&self.wakeup_fd);
+            write_wakeup_byte(&self.sender.wakeup_fd);
             let _ = handle.join();
         }
     }
@@ -287,7 +342,7 @@ struct ActiveRequest {
     handle: String,
     kind: ScreenshotKind,
     output: OutputInfo,
-    reply_tx: async_channel::Sender<ScreenshotReply>,
+    on_reply: ScreenshotReplyFn,
     phase: RequestPhase,
 }
 
@@ -450,7 +505,7 @@ fn finish_request(
             drop(shm_buf);
         }
     }
-    let _ = req.reply_tx.try_send(reply);
+    (req.on_reply)(reply);
 }
 
 fn present_active_overlay(
@@ -551,23 +606,21 @@ fn start_request(
     active_modal: &Option<ActiveModal>,
     handle: String,
     kind: ScreenshotKind,
-    reply_tx: async_channel::Sender<ScreenshotReply>,
+    on_reply: ScreenshotReplyFn,
 ) {
     if active.is_some() {
-        let _ = reply_tx.try_send(ScreenshotReply::Error(
+        on_reply(ScreenshotReply::Error(
             "another screenshot operation is already in progress".to_string(),
         ));
         return;
     }
     if active_modal.is_some() {
-        let _ = reply_tx
-            .try_send(ScreenshotReply::Error("another portal dialog is already open".to_string()));
+        on_reply(ScreenshotReply::Error("another portal dialog is already open".to_string()));
         return;
     }
 
     let Some(output) = client.outputs().first().cloned() else {
-        let _ =
-            reply_tx.try_send(ScreenshotReply::Error("no Wayland output available".to_string()));
+        on_reply(ScreenshotReply::Error("no Wayland output available".to_string()));
         return;
     };
 
@@ -575,7 +628,7 @@ fn start_request(
         match client.create_output_capture_session(output.wl_output_id, false) {
             Ok(ids) => ids,
             Err(err) => {
-                let _ = reply_tx.try_send(ScreenshotReply::Error(format!(
+                on_reply(ScreenshotReply::Error(format!(
                     "failed to create Wayland capture session: {err}"
                 )));
                 return;
@@ -586,7 +639,7 @@ fn start_request(
         handle,
         kind,
         output,
-        reply_tx,
+        on_reply,
         phase: RequestPhase::WaitingConstraints { source_id, session_id },
     });
 }
@@ -633,7 +686,7 @@ fn handle_capture_frame_ready(
                     "failed to decode captured SHM buffer to RGBA".to_string(),
                 ),
             };
-            let _ = req.reply_tx.try_send(reply);
+            (req.on_reply)(reply);
         }
         ScreenshotKind::Interactive | ScreenshotKind::PickColor => {
             if gpu.is_none() {
@@ -642,7 +695,7 @@ fn handle_capture_frame_ready(
                     Err(err) => {
                         client.destroy_buffer(shm_buf.buffer_id);
                         drop(shm_buf);
-                        let _ = req.reply_tx.try_send(ScreenshotReply::Error(format!(
+                        (req.on_reply)(ScreenshotReply::Error(format!(
                             "failed to initialize portal GPU overlay renderer: {err}"
                         )));
                         return;
@@ -676,7 +729,7 @@ fn handle_capture_frame_ready(
                 Err(err) => {
                     client.destroy_buffer(shm_buf.buffer_id);
                     drop(shm_buf);
-                    let _ = req.reply_tx.try_send(ScreenshotReply::Error(format!(
+                    (req.on_reply)(ScreenshotReply::Error(format!(
                         "failed to create portal overlay surface: {err}"
                     )));
                     return;
@@ -1098,7 +1151,7 @@ struct PendingStart {
     ready_nodes: HashMap<u64, u32>,
     restore_descriptor: Option<RestoreSourceDescriptor>,
     effective_persist_mode: u32,
-    reply_tx: async_channel::Sender<ScreenCastStartReply>,
+    on_reply: ScreenCastReplyFn,
 }
 
 fn retire_capture_slots(
@@ -1126,7 +1179,7 @@ fn monotonic_time_ns() -> i64 {
 
 struct ScreenCastManager {
     pw_handle: PipeWireStreamHandle,
-    session_closed_tx: async_channel::Sender<String>,
+    on_session_closed: Arc<dyn Fn(String) + Send + Sync>,
     next_stream_id: u64,
     next_slot_id: u64,
     streams: HashMap<u64, ScreenCastStream>,
@@ -1140,11 +1193,11 @@ impl ScreenCastManager {
     fn new(
         pw_event_tx: mpsc::Sender<PwStreamEvent>,
         wakeup_fd: Arc<OwnedFd>,
-        session_closed_tx: async_channel::Sender<String>,
+        on_session_closed: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Self {
         Self {
             pw_handle: PipeWireStreamHandle::new(pw_event_tx, wakeup_fd),
-            session_closed_tx,
+            on_session_closed,
             next_stream_id: 1,
             next_slot_id: 1,
             streams: HashMap::new(),
@@ -1176,10 +1229,10 @@ impl ScreenCastManager {
         options: ScreenCastSelectOptions,
         targets: Vec<ResolvedTarget>,
         effective_persist_mode: u32,
-        reply_tx: async_channel::Sender<ScreenCastStartReply>,
+        on_reply: ScreenCastReplyFn,
     ) {
         if targets.is_empty() {
-            let _ = reply_tx.try_send(ScreenCastStartReply::Error(
+            on_reply(ScreenCastStartReply::Error(
                 "no matching ScreenCast capture sources available".to_string(),
             ));
             return;
@@ -1216,7 +1269,7 @@ impl ScreenCastManager {
                     for id in created_ids {
                         self.teardown_stream(client, id, false);
                     }
-                    let _ = reply_tx.try_send(ScreenCastStartReply::Error(format!(
+                    on_reply(ScreenCastStartReply::Error(format!(
                         "failed to create Wayland capture session: {err}"
                     )));
                     return;
@@ -1276,7 +1329,7 @@ impl ScreenCastManager {
             ready_nodes: HashMap::new(),
             restore_descriptor,
             effective_persist_mode,
-            reply_tx,
+            on_reply,
         });
     }
 
@@ -1288,7 +1341,7 @@ impl ScreenCastManager {
         for id in pending.stream_ids {
             self.teardown_stream(client, id, false);
         }
-        let _ = pending.reply_tx.try_send(ScreenCastStartReply::Cancelled);
+        (pending.on_reply)(ScreenCastStartReply::Cancelled);
     }
 
     fn handle_stop_session(&mut self, client: &mut WaylandClient, session_handle: &str) {
@@ -1299,7 +1352,7 @@ impl ScreenCastManager {
                 for id in pending.stream_ids {
                     self.teardown_stream(client, id, false);
                 }
-                let _ = pending.reply_tx.try_send(ScreenCastStartReply::Cancelled);
+                (pending.on_reply)(ScreenCastStartReply::Cancelled);
             } else {
                 idx += 1;
             }
@@ -1574,7 +1627,7 @@ impl ScreenCastManager {
                     });
                 }
 
-                let _ = pending.reply_tx.try_send(ScreenCastStartReply::Started {
+                (pending.on_reply)(ScreenCastStartReply::Started {
                     streams: started_streams,
                     restore_descriptor: pending.restore_descriptor,
                     effective_persist_mode: pending.effective_persist_mode,
@@ -1914,9 +1967,7 @@ impl ScreenCastManager {
         for id in pending.stream_ids {
             self.teardown_stream(client, id, false);
         }
-        let _ = pending
-            .reply_tx
-            .try_send(ScreenCastStartReply::Error(message));
+        (pending.on_reply)(ScreenCastStartReply::Error(message));
         true
     }
 
@@ -1962,14 +2013,14 @@ impl ScreenCastManager {
                 .values()
                 .any(|s| s.session_handle == stream.session_handle);
             if !session_has_streams {
-                let _ = self.session_closed_tx.try_send(stream.session_handle);
+                (self.on_session_closed)(stream.session_handle);
             }
         }
     }
 
     fn shutdown_all(&mut self, client: &mut WaylandClient) {
         for pending in self.pending_starts.drain(..) {
-            let _ = pending.reply_tx.try_send(ScreenCastStartReply::Cancelled);
+            (pending.on_reply)(ScreenCastStartReply::Cancelled);
         }
         let ids: Vec<u64> = self.streams.keys().copied().collect();
         for id in ids {
@@ -2697,7 +2748,7 @@ struct ActiveScreenCastPicker {
     view: ScreenCastPickerModalView,
     thumbs: PickerThumbnailCapture,
     surface: ModalSurface,
-    reply_tx: async_channel::Sender<ScreenCastStartReply>,
+    on_reply: ScreenCastReplyFn,
 }
 
 struct ActiveConsentModal {
@@ -2705,7 +2756,7 @@ struct ActiveConsentModal {
     request: PortalConsentRequest,
     view: PortalConsentModalView,
     surface: ModalSurface,
-    reply_tx: async_channel::Sender<ConsentReply>,
+    on_reply: ConsentReplyFn,
 }
 
 enum ActiveModal {
@@ -2719,12 +2770,12 @@ enum QueuedModal {
         session_handle: String,
         app_id: String,
         options: ScreenCastSelectOptions,
-        reply_tx: async_channel::Sender<ScreenCastStartReply>,
+        on_reply: ScreenCastReplyFn,
     },
     Consent {
         handle: String,
         request: PortalConsentRequest,
-        reply_tx: async_channel::Sender<ConsentReply>,
+        on_reply: ConsentReplyFn,
     },
 }
 
@@ -2887,11 +2938,11 @@ fn cancel_active_modal(client: &mut WaylandClient, active_modal: &mut Option<Act
         ActiveModal::ScreenCastPicker(mut picker) => {
             picker.thumbs.destroy_all(client);
             picker.surface.cleanup(client);
-            let _ = picker.reply_tx.try_send(ScreenCastStartReply::Cancelled);
+            (picker.on_reply)(ScreenCastStartReply::Cancelled);
         }
         ActiveModal::Consent(mut consent) => {
             consent.surface.cleanup(client);
-            let _ = consent.reply_tx.try_send(ConsentReply::Denied);
+            (consent.on_reply)(ConsentReply::Denied);
         }
     }
 }
@@ -2908,11 +2959,11 @@ fn fail_active_modal(
         ActiveModal::ScreenCastPicker(mut picker) => {
             picker.thumbs.destroy_all(client);
             picker.surface.cleanup(client);
-            let _ = picker.reply_tx.try_send(ScreenCastStartReply::Error(err));
+            (picker.on_reply)(ScreenCastStartReply::Error(err));
         }
         ActiveModal::Consent(mut consent) => {
             consent.surface.cleanup(client);
-            let _ = consent.reply_tx.try_send(ConsentReply::Error);
+            (consent.on_reply)(ConsentReply::Error);
         }
     }
 }
@@ -2925,11 +2976,11 @@ fn cancel_all_modals(
     cancel_active_modal(client, active_modal);
     while let Some(queued) = modal_queue.pop_front() {
         match queued {
-            QueuedModal::ScreenCastPicker { reply_tx, .. } => {
-                let _ = reply_tx.try_send(ScreenCastStartReply::Cancelled);
+            QueuedModal::ScreenCastPicker { on_reply, .. } => {
+                on_reply(ScreenCastStartReply::Cancelled);
             }
-            QueuedModal::Consent { reply_tx, .. } => {
-                let _ = reply_tx.try_send(ConsentReply::Denied);
+            QueuedModal::Consent { on_reply, .. } => {
+                on_reply(ConsentReply::Denied);
             }
         }
     }
@@ -2945,7 +2996,7 @@ fn open_screencast_picker(
     session_handle: String,
     app_id: String,
     options: ScreenCastSelectOptions,
-    reply_tx: async_channel::Sender<ScreenCastStartReply>,
+    on_reply: ScreenCastReplyFn,
 ) -> Option<ActiveModal> {
     let toplevels = client.toplevels();
     let allow_monitors =
@@ -2960,14 +3011,13 @@ fn open_screencast_picker(
         options.source_types,
     );
     if items.is_empty() {
-        let _ = reply_tx
-            .try_send(ScreenCastStartReply::Error("no capturable sources available".to_string()));
+        on_reply(ScreenCastStartReply::Error("no capturable sources available".to_string()));
         return None;
     }
 
     if gpu.is_none() {
         if let Err(err) = PortalGpuState::init(client, gbm_cache).map(|s| *gpu = Some(s)) {
-            let _ = reply_tx.try_send(ScreenCastStartReply::Error(format!(
+            on_reply(ScreenCastStartReply::Error(format!(
                 "failed to initialize portal GPU renderer: {err}"
             )));
             return None;
@@ -2982,7 +3032,7 @@ fn open_screencast_picker(
     ) {
         Ok(surface) => surface,
         Err(err) => {
-            let _ = reply_tx.try_send(ScreenCastStartReply::Error(err));
+            on_reply(ScreenCastStartReply::Error(err));
             return None;
         }
     };
@@ -3020,7 +3070,7 @@ fn open_screencast_picker(
         view,
         thumbs,
         surface,
-        reply_tx,
+        on_reply,
     })))
 }
 
@@ -3031,12 +3081,12 @@ fn open_consent_modal(
     config: &ShellConfig,
     handle: String,
     request: PortalConsentRequest,
-    reply_tx: async_channel::Sender<ConsentReply>,
+    on_reply: ConsentReplyFn,
 ) -> Option<ActiveModal> {
     if gpu.is_none() {
         if let Err(err) = PortalGpuState::init(client, gbm_cache).map(|s| *gpu = Some(s)) {
             log::warn!("failed to initialize portal GPU renderer for consent modal: {err}");
-            let _ = reply_tx.try_send(ConsentReply::Error);
+            on_reply(ConsentReply::Error);
             return None;
         }
     }
@@ -3050,7 +3100,7 @@ fn open_consent_modal(
         Ok(surface) => surface,
         Err(err) => {
             log::warn!("failed to open consent modal surface: {err}");
-            let _ = reply_tx.try_send(ConsentReply::Error);
+            on_reply(ConsentReply::Error);
             return None;
         }
     };
@@ -3063,7 +3113,7 @@ fn open_consent_modal(
         request,
         view,
         surface,
-        reply_tx,
+        on_reply,
     })))
 }
 
@@ -3081,7 +3131,7 @@ fn pump_modal_queue(
             break;
         };
         *active_modal = match next {
-            QueuedModal::ScreenCastPicker { handle, session_handle, app_id, options, reply_tx } => {
+            QueuedModal::ScreenCastPicker { handle, session_handle, app_id, options, on_reply } => {
                 open_screencast_picker(
                     client,
                     gpu,
@@ -3091,11 +3141,11 @@ fn pump_modal_queue(
                     session_handle,
                     app_id,
                     options,
-                    reply_tx,
+                    on_reply,
                 )
             }
-            QueuedModal::Consent { handle, request, reply_tx } => {
-                open_consent_modal(client, gpu, gbm_cache, config, handle, request, reply_tx)
+            QueuedModal::Consent { handle, request, on_reply } => {
+                open_consent_modal(client, gpu, gbm_cache, config, handle, request, on_reply)
             }
         };
     }
@@ -3146,7 +3196,7 @@ fn apply_screencast_picker_action(
             let handle = picker.handle.clone();
             let session_handle = picker.session_handle.clone();
             let options = picker.options.clone();
-            let reply_tx = picker.reply_tx.clone();
+            let on_reply = Arc::clone(&picker.on_reply);
             teardown_active_modal(client, ActiveModal::ScreenCastPicker(picker));
 
             let toplevels = client.toplevels();
@@ -3166,7 +3216,7 @@ fn apply_screencast_picker_action(
                 options,
                 targets,
                 effective_persist_mode,
-                reply_tx,
+                on_reply,
             );
         }
         ScreenCastPickerAction::Cancel => {
@@ -3195,9 +3245,7 @@ fn apply_consent_action(
             };
             let remember = consent.view.remember();
             consent.surface.cleanup(client);
-            let _ = consent
-                .reply_tx
-                .try_send(ConsentReply::Allowed { remember });
+            (consent.on_reply)(ConsentReply::Allowed { remember });
         }
         PortalConsentAction::Deny => {
             cancel_active_modal(client, active_modal);
@@ -3252,7 +3300,7 @@ fn handle_screencast_work(
     work: ScreenCastWork,
 ) {
     match work {
-        ScreenCastWork::StartSession { handle, session_handle, app_id, options, reply_tx } => {
+        ScreenCastWork::StartSession { handle, session_handle, app_id, options, on_reply } => {
             let toplevels = client.toplevels();
             let restore_targets = resolve_restore_targets(
                 client.outputs(),
@@ -3269,7 +3317,7 @@ fn handle_screencast_work(
                     options.clone(),
                     restore_targets,
                     options.persist_mode.min(2),
-                    reply_tx,
+                    on_reply,
                 );
                 return;
             }
@@ -3282,7 +3330,7 @@ fn handle_screencast_work(
                 options.source_types,
             );
             if items.is_empty() {
-                let _ = reply_tx.try_send(ScreenCastStartReply::Error(
+                on_reply(ScreenCastStartReply::Error(
                     "no capturable sources available".to_string(),
                 ));
                 return;
@@ -3293,7 +3341,7 @@ fn handle_screencast_work(
                 session_handle,
                 app_id,
                 options,
-                reply_tx,
+                on_reply,
             });
             pump_modal_queue(client, gpu, gbm_cache, active, active_modal, modal_queue, config);
         }
@@ -3312,10 +3360,10 @@ fn handle_screencast_work(
                         QueuedModal::ScreenCastPicker { handle: h, .. } if *h == handle
                     );
                     if matches {
-                        if let Some(QueuedModal::ScreenCastPicker { reply_tx, .. }) =
+                        if let Some(QueuedModal::ScreenCastPicker { on_reply, .. }) =
                             modal_queue.remove(idx)
                         {
-                            let _ = reply_tx.try_send(ScreenCastStartReply::Cancelled);
+                            on_reply(ScreenCastStartReply::Cancelled);
                         }
                     } else {
                         idx += 1;
@@ -3340,10 +3388,10 @@ fn handle_screencast_work(
                     QueuedModal::ScreenCastPicker { session_handle: sh, .. } if *sh == session_handle
                 );
                 if matches {
-                    if let Some(QueuedModal::ScreenCastPicker { reply_tx, .. }) =
+                    if let Some(QueuedModal::ScreenCastPicker { on_reply, .. }) =
                         modal_queue.remove(idx)
                     {
-                        let _ = reply_tx.try_send(ScreenCastStartReply::Cancelled);
+                        on_reply(ScreenCastStartReply::Cancelled);
                     }
                 } else {
                     idx += 1;
@@ -3367,8 +3415,8 @@ fn handle_consent_work(
     work: ConsentWork,
 ) {
     match work {
-        ConsentWork::Prompt { handle, request, reply_tx } => {
-            modal_queue.push_back(QueuedModal::Consent { handle, request, reply_tx });
+        ConsentWork::Prompt { handle, request, on_reply } => {
+            modal_queue.push_back(QueuedModal::Consent { handle, request, on_reply });
             pump_modal_queue(client, gpu, gbm_cache, active, active_modal, modal_queue, config);
         }
         ConsentWork::Cancel { handle } => {
@@ -3386,9 +3434,9 @@ fn handle_consent_work(
                         QueuedModal::Consent { handle: h, .. } if *h == handle
                     );
                     if matches {
-                        if let Some(QueuedModal::Consent { reply_tx, .. }) = modal_queue.remove(idx)
+                        if let Some(QueuedModal::Consent { on_reply, .. }) = modal_queue.remove(idx)
                         {
-                            let _ = reply_tx.try_send(ConsentReply::Denied);
+                            on_reply(ConsentReply::Denied);
                         }
                     } else {
                         idx += 1;
@@ -4058,7 +4106,7 @@ fn handle_shell_event(
                         "failed to decode captured SHM buffer to RGBA".to_string(),
                     ),
                 };
-                let _ = req.reply_tx.try_send(reply);
+                (req.on_reply)(reply);
             } else {
                 let res = {
                     let Some(req) = active.as_mut() else {
@@ -4147,7 +4195,7 @@ fn handle_shell_event(
                         "failed to decode captured SHM buffer to RGBA".to_string(),
                     ),
                 };
-                let _ = req.reply_tx.try_send(reply);
+                (req.on_reply)(reply);
             }
         }
         _ => {}
@@ -4160,11 +4208,11 @@ fn run_worker_loop(
     mut config: ShellConfig,
     wakeup_read_fd: OwnedFd,
     wakeup_write_fd: Arc<OwnedFd>,
-    work_rx: async_channel::Receiver<ScreenshotWork>,
-    screencast_rx: async_channel::Receiver<ScreenCastWork>,
-    inhibit_rx: async_channel::Receiver<InhibitWork>,
-    consent_rx: async_channel::Receiver<ConsentWork>,
-    session_closed_tx: async_channel::Sender<String>,
+    work_rx: mpsc::Receiver<ScreenshotWork>,
+    screencast_rx: mpsc::Receiver<ScreenCastWork>,
+    inhibit_rx: mpsc::Receiver<InhibitWork>,
+    consent_rx: mpsc::Receiver<ConsentWork>,
+    on_session_closed: Arc<dyn Fn(String) + Send + Sync>,
     config_rx: mpsc::Receiver<ShellConfig>,
     shutdown_rx: mpsc::Receiver<()>,
 ) {
@@ -4174,7 +4222,7 @@ fn run_worker_loop(
     let mut active_modal: Option<ActiveModal> = None;
     let mut modal_queue: VecDeque<QueuedModal> = VecDeque::new();
     let (pw_event_tx, pw_event_rx) = mpsc::channel();
-    let mut screencast = ScreenCastManager::new(pw_event_tx, wakeup_write_fd, session_closed_tx);
+    let mut screencast = ScreenCastManager::new(pw_event_tx, wakeup_write_fd, on_session_closed);
     let mut idle_inhibit = IdleInhibitManager::default();
 
     loop {
@@ -4304,8 +4352,8 @@ fn run_worker_loop(
 
             while let Ok(work) = work_rx.try_recv() {
                 match work {
-                    ScreenshotWork::Start { handle, kind, reply_tx } => {
-                        start_request(client, &mut active, &active_modal, handle, kind, reply_tx);
+                    ScreenshotWork::Start { handle, kind, on_reply } => {
+                        start_request(client, &mut active, &active_modal, handle, kind, on_reply);
                     }
                     ScreenshotWork::Cancel { handle } => {
                         if active.as_ref().is_some_and(|req| req.handle == handle) {

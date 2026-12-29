@@ -32,10 +32,10 @@ use {
             },
             remote_desktop::RemoteDesktopPortal,
             request::PortalRegistry,
-            screencast::{ScreenCastPortal, ScreenCastSessionStore},
+            screencast::{ScreenCastPortal, ScreenCastSessionStore, ScreenCastWork},
             screenshot::ScreenshotPortal,
             settings::{AppearanceSettings, SettingsPortal, APPEARANCE_NAMESPACE},
-            wayland_worker::PortalWaylandHandle,
+            wayland_worker::{ConsentWork, PortalWaylandHandle},
             FRONTEND_BUS_NAME, PORTAL_BUS_NAME, PORTAL_OBJECT_PATH,
         },
     },
@@ -313,6 +313,7 @@ struct DaemonChannels {
     ic_event_rx: async_channel::Receiver<InputCaptureEvent>,
     gs_event_rx: async_channel::Receiver<GlobalShortcutSignalEvent>,
     outputs_rx: async_channel::Receiver<Vec<tema_ipc::Output>>,
+    session_closed_rx: async_channel::Receiver<String>,
     shutdown_rx: async_channel::Receiver<()>,
 }
 
@@ -451,12 +452,9 @@ async fn run_dbus_daemon(
                     },
                     future::or(
                         async {
-                            match wayland_handle {
-                                Some(handle) => match handle.session_closed_rx.recv().await {
-                                    Ok(path) => DaemonEvent::SessionClosed(path),
-                                    Err(_) => future::pending().await,
-                                },
-                                None => future::pending().await,
+                            match channels.session_closed_rx.recv().await {
+                                Ok(path) => DaemonEvent::SessionClosed(path),
+                                Err(_) => future::pending().await,
                             }
                         },
                         future::or(
@@ -698,7 +696,13 @@ fn run() -> Result<(), String> {
         SettingsPortal::new(AppearanceSettings::from_shell_config(&initial_config));
     let registry = PortalRegistry::new();
 
-    let mut wayland_handle = match PortalWaylandHandle::spawn(initial_config.clone()) {
+    let (session_closed_tx, session_closed_rx) = async_channel::unbounded();
+    let mut wayland_handle = match PortalWaylandHandle::spawn(
+        initial_config.clone(),
+        Arc::new(move |path| {
+            let _ = session_closed_tx.try_send(path);
+        }),
+    ) {
         Ok(handle) => Some(handle),
         Err(err) => {
             log::warn!(
@@ -707,49 +711,52 @@ fn run() -> Result<(), String> {
             None
         }
     };
+    let wayland_sender = wayland_handle.as_ref().map(|handle| handle.sender());
     let monitor_store = InhibitMonitorStore::new();
     let inhibit_portal = InhibitPortal::new(
         registry.clone(),
         monitor_store.clone(),
-        wayland_handle
-            .as_ref()
-            .map(|handle| (handle.inhibit_tx.clone(), Arc::clone(&handle.wakeup_fd))),
+        wayland_sender.as_ref().map(|s| {
+            let s = s.clone();
+            Arc::new(move |w| {
+                let _ = s.send_inhibit(w);
+            }) as inhibit::IdleWorkSender
+        }),
     );
     let screencast_store = ScreenCastSessionStore::new();
-    let screenshot_portal = wayland_handle.as_ref().map(|handle| {
-        ScreenshotPortal::new(
-            registry.clone(),
-            handle.work_tx.clone(),
-            Arc::clone(&handle.wakeup_fd),
-        )
+    let screenshot_portal = wayland_sender.as_ref().map(|s| {
+        let s = s.clone();
+        ScreenshotPortal::new(registry.clone(), Arc::new(move |w| s.send_screenshot(w)))
     });
-    let screencast_portal = wayland_handle.as_ref().map(|handle| {
+    let screencast_portal = wayland_sender.as_ref().map(|s| {
+        let s = s.clone();
         ScreenCastPortal::new(
             registry.clone(),
             screencast_store.clone(),
-            handle.screencast_tx.clone(),
-            Arc::clone(&handle.wakeup_fd),
+            Arc::new(move |w| s.send_screencast(w)),
         )
     });
-    let screencast_target = wayland_handle
-        .as_ref()
-        .map(|handle| (handle.screencast_tx.clone(), Arc::clone(&handle.wakeup_fd)));
-    let consent_target = wayland_handle
-        .as_ref()
-        .map(|handle| (handle.consent_tx.clone(), Arc::clone(&handle.wakeup_fd)));
+    let screencast_sender = wayland_sender.as_ref().map(|s| {
+        let s = s.clone();
+        Arc::new(move |w| s.send_screencast(w)) as Arc<dyn Fn(ScreenCastWork) -> bool + Send + Sync>
+    });
+    let consent_sender = wayland_sender.as_ref().map(|s| {
+        let s = s.clone();
+        Arc::new(move |w| s.send_consent(w)) as Arc<dyn Fn(ConsentWork) -> bool + Send + Sync>
+    });
     let remote_desktop_portal = RemoteDesktopPortal::new(
         registry.clone(),
         screencast_store,
-        screencast_target,
-        consent_target.clone(),
+        screencast_sender,
+        consent_sender.clone(),
     );
     let ic_store = InputCaptureStore::new();
     let (ic_event_tx, ic_event_rx) = async_channel::unbounded();
     let input_capture_portal =
-        InputCapturePortal::new(registry.clone(), ic_store, consent_target.clone(), ic_event_tx);
+        InputCapturePortal::new(registry.clone(), ic_store, consent_sender.clone(), ic_event_tx);
     let gs_store = GlobalShortcutsStore::load_default();
     let global_shortcuts_portal =
-        GlobalShortcutsPortal::new(registry.clone(), gs_store.clone(), consent_target);
+        GlobalShortcutsPortal::new(registry.clone(), gs_store.clone(), consent_sender);
 
     let (sig_read_fd, sig_write_fd) = create_signal_pipe()?;
     install_signal_handlers(sig_write_fd.as_fd())?;
@@ -761,15 +768,19 @@ fn run() -> Result<(), String> {
 
     let (lock_tx, lock_rx) = async_channel::unbounded();
     let lock_stop_flag = Arc::new(AtomicBool::new(false));
-    let lock_watcher_handle =
-        inhibit::spawn_session_lock_watcher(lock_tx, Arc::clone(&lock_stop_flag));
+    let lock_watcher_handle = inhibit::spawn_session_lock_watcher(
+        move |locked| lock_tx.send_blocking(locked).is_ok(),
+        Arc::clone(&lock_stop_flag),
+    );
     let (outputs_tx, outputs_rx) = async_channel::unbounded();
-    let outputs_watcher_handle =
-        input_capture::spawn_outputs_watcher(outputs_tx, Arc::clone(&lock_stop_flag));
+    let outputs_watcher_handle = input_capture::spawn_outputs_watcher(
+        move |outputs| outputs_tx.send_blocking(outputs).is_ok(),
+        Arc::clone(&lock_stop_flag),
+    );
     let (gs_event_tx, gs_event_rx) = async_channel::unbounded();
     let gs_watcher_handle = global_shortcuts::spawn_global_shortcuts_watcher(
         gs_store,
-        gs_event_tx,
+        move |ev| gs_event_tx.send_blocking(ev).is_ok(),
         Arc::clone(&lock_stop_flag),
     );
 
@@ -792,6 +803,7 @@ fn run() -> Result<(), String> {
             ic_event_rx,
             gs_event_rx,
             outputs_rx,
+            session_closed_rx,
             shutdown_rx,
         },
     ));

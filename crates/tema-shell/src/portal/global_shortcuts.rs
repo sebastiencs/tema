@@ -5,7 +5,7 @@ use std::{
     fs::{DirBuilder, OpenOptions},
     io::{ErrorKind, Read, Write},
     os::{
-        fd::{AsFd, AsRawFd, OwnedFd},
+        fd::{AsFd, OwnedFd},
         unix::{
             fs::{DirBuilderExt, OpenOptionsExt},
             net::UnixStream,
@@ -49,7 +49,7 @@ use {
             CloseCallback as ServerCloseCallback, ConsentCancelFn, ConsentDispatchFn,
             PortalServerState, GLOBAL_SHORTCUTS_IFACE,
         },
-        wayland_worker::{ConsentReply, ConsentWork},
+        wayland_worker::{ConsentReply, ConsentReplyFn, ConsentWork},
         PortalResponse, PORTAL_OBJECT_PATH, RESPONSE_CANCELLED, RESPONSE_OTHER, RESPONSE_SUCCESS,
     },
     crate::ui::PortalConsentRequest,
@@ -489,17 +489,6 @@ fn format_configure_consent_body(shortcuts: &[BoundShortcut]) -> String {
     format!("Confirm global shortcuts: {}{suffix}", preview.join(", "))
 }
 
-fn write_wakeup_byte(write_fd: &OwnedFd) {
-    let byte = [1u8; 1];
-    loop {
-        let n = unsafe { libc::write(write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
-        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        break;
-    }
-}
-
 fn send_ipc_request(sock_path: &Path, req: &Request) -> Result<(), String> {
     let mut stream =
         UnixStream::connect(sock_path).map_err(|err| format!("connect failed: {err}"))?;
@@ -542,23 +531,23 @@ fn send_ipc_request(sock_path: &Path, req: &Request) -> Result<(), String> {
     }
 }
 
-fn ipc_register_shortcuts(session_id: &str, shortcuts: &[BoundShortcut]) {
+pub fn ipc_register_shortcuts(session_handle: &str, shortcuts: &[BoundShortcut]) {
     let req = Request::RegisterGlobalShortcuts {
-        session_id: session_id.to_string(),
+        session_id: session_handle.to_string(),
         shortcuts: shortcuts
             .iter()
             .map(|s| GlobalShortcutSpec { id: s.id.clone(), trigger: s.trigger.clone() })
             .collect(),
     };
     if let Err(err) = send_ipc_request(&socket_path(), &req) {
-        log::debug!("RegisterGlobalShortcuts({session_id}) skipped: {err}");
+        log::debug!("RegisterGlobalShortcuts({session_handle}) skipped: {err}");
     }
 }
 
-fn ipc_unregister_shortcuts(session_id: &str) {
-    let req = Request::UnregisterGlobalShortcuts { session_id: session_id.to_string() };
+pub fn ipc_unregister_shortcuts(session_handle: &str) {
+    let req = Request::UnregisterGlobalShortcuts { session_id: session_handle.to_string() };
     if let Err(err) = send_ipc_request(&socket_path(), &req) {
-        log::debug!("UnregisterGlobalShortcuts({session_id}) skipped: {err}");
+        log::debug!("UnregisterGlobalShortcuts({session_handle}) skipped: {err}");
     }
 }
 
@@ -567,7 +556,7 @@ fn ipc_unregister_shortcuts(session_id: &str) {
 pub struct GlobalShortcutsPortal {
     registry: PortalRegistry,
     store: GlobalShortcutsStore,
-    consent_target: Option<(async_channel::Sender<ConsentWork>, Arc<OwnedFd>)>,
+    consent_sender: Option<Arc<dyn Fn(ConsentWork) -> bool + Send + Sync>>,
 }
 
 impl GlobalShortcutsPortal {
@@ -575,9 +564,9 @@ impl GlobalShortcutsPortal {
     pub fn new(
         registry: PortalRegistry,
         store: GlobalShortcutsStore,
-        consent_target: Option<(async_channel::Sender<ConsentWork>, Arc<OwnedFd>)>,
+        consent_sender: Option<Arc<dyn Fn(ConsentWork) -> bool + Send + Sync>>,
     ) -> Self {
-        Self { registry, store, consent_target }
+        Self { registry, store, consent_sender }
     }
 
     /// Returns a reference to the shared shortcut store.
@@ -606,13 +595,11 @@ impl GlobalShortcutsPortal {
         }
 
         let close_store = self.store.clone();
-        let close_consent = self.consent_target.clone();
+        let close_consent = self.consent_sender.clone();
         let close_session = session_handle.clone();
         let on_close: CloseCallback = Box::new(move || {
-            if let Some((consent_tx, wakeup_fd)) = close_consent {
-                let _ =
-                    consent_tx.try_send(ConsentWork::Cancel { handle: close_session.to_string() });
-                write_wakeup_byte(&wakeup_fd);
+            if let Some(send_consent) = close_consent {
+                let _ = send_consent(ConsentWork::Cancel { handle: close_session.to_string() });
             }
             close_store.remove_session(&close_session);
             ipc_unregister_shortcuts(close_session.as_str());
@@ -650,17 +637,15 @@ impl GlobalShortcutsPortal {
         let auto_approved = is_bind_auto_approved(&app_id, persisted.as_deref(), &requested);
 
         if !auto_approved {
-            let Some((consent_tx, wakeup_fd)) = &self.consent_target else {
+            let Some(send_consent) = &self.consent_sender else {
                 return (RESPONSE_OTHER, HashMap::new());
             };
 
             let (reply_tx, reply_rx) = async_channel::bounded::<ConsentReply>(1);
-            let cancel_tx = consent_tx.clone();
-            let cancel_wakeup = Arc::clone(wakeup_fd);
+            let cancel_consent = Arc::clone(send_consent);
             let cancel_handle = handle.to_string();
             let on_close: CloseCallback = Box::new(move || {
-                let _ = cancel_tx.try_send(ConsentWork::Cancel { handle: cancel_handle });
-                write_wakeup_byte(&cancel_wakeup);
+                let _ = cancel_consent(ConsentWork::Cancel { handle: cancel_handle });
             });
 
             if self
@@ -672,6 +657,9 @@ impl GlobalShortcutsPortal {
                 return (RESPONSE_OTHER, HashMap::new());
             }
 
+            let on_reply: ConsentReplyFn = Arc::new(move |reply| {
+                let _ = reply_tx.try_send(reply);
+            });
             let request = PortalConsentRequest {
                 app_id: app_id.clone(),
                 title: "Allow Global Shortcuts".to_string(),
@@ -682,14 +670,11 @@ impl GlobalShortcutsPortal {
                 deny_label: "Deny".to_string(),
             };
 
-            if consent_tx
-                .try_send(ConsentWork::Prompt { handle: handle.to_string(), request, reply_tx })
-                .is_err()
+            if !send_consent(ConsentWork::Prompt { handle: handle.to_string(), request, on_reply })
             {
                 self.registry.remove_request(conn, &handle).await;
                 return (RESPONSE_OTHER, HashMap::new());
             }
-            write_wakeup_byte(wakeup_fd);
 
             let reply = reply_rx.recv().await;
             self.registry.remove_request(conn, &handle).await;
@@ -744,11 +729,14 @@ impl GlobalShortcutsPortal {
             return Err(zbus::fdo::Error::Failed("unknown session".to_string()));
         };
 
-        let Some((consent_tx, wakeup_fd)) = &self.consent_target else {
+        let Some(send_consent) = &self.consent_sender else {
             return Ok(());
         };
 
         let (reply_tx, reply_rx) = async_channel::bounded::<ConsentReply>(1);
+        let on_reply: ConsentReplyFn = Arc::new(move |reply| {
+            let _ = reply_tx.try_send(reply);
+        });
         let request = PortalConsentRequest {
             app_id,
             title: "Configure Global Shortcuts".to_string(),
@@ -759,13 +747,13 @@ impl GlobalShortcutsPortal {
             deny_label: "Deny".to_string(),
         };
 
-        if consent_tx
-            .try_send(ConsentWork::Prompt { handle: session_handle.to_string(), request, reply_tx })
-            .is_err()
-        {
+        if !send_consent(ConsentWork::Prompt {
+            handle: session_handle.to_string(),
+            request,
+            on_reply,
+        }) {
             return Ok(());
         }
-        write_wakeup_byte(wakeup_fd);
 
         if matches!(reply_rx.recv().await, Ok(ConsentReply::Allowed { .. })) {
             if let Some((_app_id, latest_list)) =
@@ -883,6 +871,15 @@ impl GlobalShortcutsPathStore {
     pub fn has_session(&self, session_handle: &str) -> bool {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.sessions.contains_key(session_handle)
+    }
+
+    /// Returns the active session handle string for an IPC `session_id`, if the session is still open.
+    pub fn session_handle_for_id(&self, session_id: &str) -> Option<String> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .sessions
+            .contains_key(session_id)
+            .then(|| session_id.to_string())
     }
 
     fn session_bind_context(&self, session_handle: &str) -> Option<SessionBindContext> {
@@ -1479,10 +1476,17 @@ fn sleep_interruptible(duration: Duration, stop_flag: &AtomicBool) {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GlobalShortcutPathEvent {
+    pub session_handle: String,
+    pub shortcut_id: String,
+    pub timestamp: u64,
+    pub activated: bool,
+}
+
 fn process_watcher_lines(
     read_buf: &mut LineBuffer,
-    store: &GlobalShortcutsStore,
-    event_tx: &async_channel::Sender<GlobalShortcutSignalEvent>,
+    on_raw_event: &impl Fn(&str, String, u64, bool) -> bool,
     saw_traffic: &mut bool,
 ) -> Result<bool, String> {
     while let Some(line) = read_buf
@@ -1491,27 +1495,17 @@ fn process_watcher_lines(
     {
         if let Ok(event) = serde_json::from_str::<Event>(&line) {
             *saw_traffic = true;
-            let signal = match event {
-                Event::GlobalShortcutActivated { session_id, shortcut_id, timestamp_ms } => store
-                    .session_handle_for_id(&session_id)
-                    .map(|session_handle| GlobalShortcutSignalEvent::Activated {
-                        session_handle,
-                        shortcut_id,
-                        timestamp: timestamp_ms,
-                    }),
-                Event::GlobalShortcutDeactivated { session_id, shortcut_id, timestamp_ms } => store
-                    .session_handle_for_id(&session_id)
-                    .map(|session_handle| GlobalShortcutSignalEvent::Deactivated {
-                        session_handle,
-                        shortcut_id,
-                        timestamp: timestamp_ms,
-                    }),
-                _ => None,
-            };
-            if let Some(sig) = signal {
-                if event_tx.send_blocking(sig).is_err() {
-                    return Ok(false);
+            let delivered = match event {
+                Event::GlobalShortcutActivated { session_id, shortcut_id, timestamp_ms } => {
+                    on_raw_event(&session_id, shortcut_id, timestamp_ms, true)
                 }
+                Event::GlobalShortcutDeactivated { session_id, shortcut_id, timestamp_ms } => {
+                    on_raw_event(&session_id, shortcut_id, timestamp_ms, false)
+                }
+                _ => true,
+            };
+            if !delivered {
+                return Ok(false);
             }
             continue;
         }
@@ -1535,8 +1529,7 @@ fn process_watcher_lines(
 
 fn watch_global_shortcuts_connection(
     sock_path: &Path,
-    store: &GlobalShortcutsStore,
-    event_tx: &async_channel::Sender<GlobalShortcutSignalEvent>,
+    on_raw_event: &impl Fn(&str, String, u64, bool) -> bool,
     stop_flag: &AtomicBool,
 ) -> Result<WatchConnectionOutcome, String> {
     let mut stream =
@@ -1579,7 +1572,7 @@ fn watch_global_shortcuts_connection(
                 }
                 Ok(n) => {
                     read_buf.push(&buf[..n]);
-                    match process_watcher_lines(&mut read_buf, store, event_tx, &mut saw_traffic) {
+                    match process_watcher_lines(&mut read_buf, on_raw_event, &mut saw_traffic) {
                         Ok(true) => {}
                         Ok(false) => return Ok(WatchConnectionOutcome::ChannelClosed),
                         Err(err) => {
@@ -1603,13 +1596,12 @@ fn watch_global_shortcuts_connection(
 
 fn run_global_shortcuts_watcher_loop(
     sock_path: &Path,
-    store: &GlobalShortcutsStore,
-    event_tx: &async_channel::Sender<GlobalShortcutSignalEvent>,
+    on_raw_event: &impl Fn(&str, String, u64, bool) -> bool,
     stop_flag: &AtomicBool,
 ) {
     let mut backoff_ms = WATCHER_INITIAL_BACKOFF_MS;
     while !stop_flag.load(Ordering::Acquire) {
-        match watch_global_shortcuts_connection(sock_path, store, event_tx, stop_flag) {
+        match watch_global_shortcuts_connection(sock_path, on_raw_event, stop_flag) {
             Ok(WatchConnectionOutcome::ChannelClosed) => break,
             Ok(WatchConnectionOutcome::Disconnected { saw_traffic }) => {
                 if saw_traffic {
@@ -1631,16 +1623,66 @@ fn run_global_shortcuts_watcher_loop(
 
 /// Spawns a background thread subscribing to `tema-ipc` `Topic::GlobalShortcuts` and
 /// forwarding `Activated` / `Deactivated` events for active sessions until `stop_flag`
-/// is raised or `event_tx` closes.
+/// is raised or `on_event` returns `false`.
 pub fn spawn_global_shortcuts_watcher(
     store: GlobalShortcutsStore,
-    event_tx: async_channel::Sender<GlobalShortcutSignalEvent>,
+    on_event: impl Fn(GlobalShortcutSignalEvent) -> bool + Send + 'static,
     stop_flag: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("portal-global-shortcuts".to_string())
         .spawn(move || {
-            run_global_shortcuts_watcher_loop(&socket_path(), &store, &event_tx, &stop_flag);
+            let emit =
+                move |session_id: &str, shortcut_id: String, timestamp: u64, activated: bool| {
+                    if let Some(session_handle) = store.session_handle_for_id(session_id) {
+                        let sig = if activated {
+                            GlobalShortcutSignalEvent::Activated {
+                                session_handle,
+                                shortcut_id,
+                                timestamp,
+                            }
+                        } else {
+                            GlobalShortcutSignalEvent::Deactivated {
+                                session_handle,
+                                shortcut_id,
+                                timestamp,
+                            }
+                        };
+                        on_event(sig)
+                    } else {
+                        true
+                    }
+                };
+            run_global_shortcuts_watcher_loop(&socket_path(), &emit, &stop_flag);
+        })
+        .expect("spawn portal-global-shortcuts watcher thread")
+}
+
+/// Spawns a background thread subscribing to `tema-ipc` `Topic::GlobalShortcuts` and
+/// forwarding [`GlobalShortcutPathEvent`] notifications for active sessions in `store`
+/// until `stop_flag` is raised or `on_event` returns `false`.
+pub fn spawn_global_shortcuts_path_watcher(
+    store: GlobalShortcutsPathStore,
+    on_event: impl Fn(GlobalShortcutPathEvent) -> bool + Send + 'static,
+    stop_flag: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("portal-global-shortcuts".to_string())
+        .spawn(move || {
+            let emit =
+                move |session_id: &str, shortcut_id: String, timestamp: u64, activated: bool| {
+                    if let Some(session_handle) = store.session_handle_for_id(session_id) {
+                        on_event(GlobalShortcutPathEvent {
+                            session_handle,
+                            shortcut_id,
+                            timestamp,
+                            activated,
+                        })
+                    } else {
+                        true
+                    }
+                };
+            run_global_shortcuts_watcher_loop(&socket_path(), &emit, &stop_flag);
         })
         .expect("spawn portal-global-shortcuts watcher thread")
 }
@@ -1876,16 +1918,37 @@ mod tests {
             std::thread::sleep(Duration::from_millis(250));
         });
 
-        let (event_tx, event_rx) = async_channel::unbounded();
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
         let store_bg = store.clone();
         let sock_bg = sock_path.clone();
         let watcher = std::thread::spawn(move || {
-            run_global_shortcuts_watcher_loop(&sock_bg, &store_bg, &event_tx, &stop_bg);
+            let emit =
+                move |session_id: &str, shortcut_id: String, timestamp: u64, activated: bool| {
+                    if let Some(session_handle) = store_bg.session_handle_for_id(session_id) {
+                        let sig = if activated {
+                            GlobalShortcutSignalEvent::Activated {
+                                session_handle,
+                                shortcut_id,
+                                timestamp,
+                            }
+                        } else {
+                            GlobalShortcutSignalEvent::Deactivated {
+                                session_handle,
+                                shortcut_id,
+                                timestamp,
+                            }
+                        };
+                        event_tx.send(sig).is_ok()
+                    } else {
+                        true
+                    }
+                };
+            run_global_shortcuts_watcher_loop(&sock_bg, &emit, &stop_bg);
         });
 
-        match event_rx.recv_blocking().unwrap() {
+        match event_rx.recv().unwrap() {
             GlobalShortcutSignalEvent::Activated { session_handle, shortcut_id, timestamp } => {
                 assert_eq!(session_handle, active_session);
                 assert_eq!(shortcut_id, "toggle");
@@ -1894,7 +1957,7 @@ mod tests {
             other => panic!("expected Activated, got {other:?}"),
         }
 
-        match event_rx.recv_blocking().unwrap() {
+        match event_rx.recv().unwrap() {
             GlobalShortcutSignalEvent::Deactivated { session_handle, shortcut_id, timestamp } => {
                 assert_eq!(session_handle, active_session);
                 assert_eq!(shortcut_id, "toggle");
@@ -2677,6 +2740,105 @@ mod tests {
         assert_eq!(sent[5].reply_serial, Some(4));
         assert!(sent[5].body.is_empty());
 
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn path_store_session_handle_for_id_and_watcher_loop() {
+        let tmp_dir = unique_temp_dir("tema-gs-path-watcher-test");
+        let store = GlobalShortcutsPathStore::load_path(tmp_dir.join("store.json"));
+        let active_session = "/org/freedesktop/portal/desktop/session/1/s_path".to_string();
+        assert_eq!(store.session_handle_for_id(&active_session), None);
+        assert!(store.insert_session(active_session.clone(), "org.example.App".to_string()));
+        assert_eq!(store.session_handle_for_id(&active_session), Some(active_session.clone()));
+
+        let sock_path = tmp_dir.join("tema.ipc.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let active_id_srv = active_session.clone();
+        let server_handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: Request = serde_json::from_str(line.trim_end()).unwrap();
+            assert_eq!(req, Request::Subscribe { events: vec![Topic::GlobalShortcuts] });
+
+            stream
+                .write_all(&encode_line(&Reply::Ok(Response::Subscribed)))
+                .unwrap();
+            stream
+                .write_all(&encode_line(&Event::GlobalShortcutActivated {
+                    session_id: "/org/freedesktop/portal/desktop/session/1/unknown".to_string(),
+                    shortcut_id: "ignored".to_string(),
+                    timestamp_ms: 10,
+                }))
+                .unwrap();
+            stream
+                .write_all(&encode_line(&Event::GlobalShortcutActivated {
+                    session_id: active_id_srv.clone(),
+                    shortcut_id: "toggle".to_string(),
+                    timestamp_ms: 321,
+                }))
+                .unwrap();
+            stream
+                .write_all(&encode_line(&Event::GlobalShortcutDeactivated {
+                    session_id: active_id_srv,
+                    shortcut_id: "toggle".to_string(),
+                    timestamp_ms: 654,
+                }))
+                .unwrap();
+            stream.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+        });
+
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+        let store_bg = store.clone();
+        let sock_bg = sock_path.clone();
+        let watcher = std::thread::spawn(move || {
+            let emit =
+                move |session_id: &str, shortcut_id: String, timestamp: u64, activated: bool| {
+                    if let Some(session_handle) = store_bg.session_handle_for_id(session_id) {
+                        event_tx
+                            .send(GlobalShortcutPathEvent {
+                                session_handle,
+                                shortcut_id,
+                                timestamp,
+                                activated,
+                            })
+                            .is_ok()
+                    } else {
+                        true
+                    }
+                };
+            run_global_shortcuts_watcher_loop(&sock_bg, &emit, &stop_bg);
+        });
+
+        assert_eq!(
+            event_rx.recv().unwrap(),
+            GlobalShortcutPathEvent {
+                session_handle: active_session.clone(),
+                shortcut_id: "toggle".to_string(),
+                timestamp: 321,
+                activated: true,
+            }
+        );
+        assert_eq!(
+            event_rx.recv().unwrap(),
+            GlobalShortcutPathEvent {
+                session_handle: active_session.clone(),
+                shortcut_id: "toggle".to_string(),
+                timestamp: 654,
+                activated: false,
+            }
+        );
+
+        stop_flag.store(true, Ordering::Release);
+        watcher.join().unwrap();
+        server_handle.join().unwrap();
+        store.remove_session(&active_session);
+        assert_eq!(store.session_handle_for_id(&active_session), None);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

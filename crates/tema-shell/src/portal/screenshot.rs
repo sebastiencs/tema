@@ -5,7 +5,7 @@ use std::{
     fs::{DirBuilder, OpenOptions},
     io::{ErrorKind, Write as _},
     os::{
-        fd::{AsRawFd, OwnedFd},
+        fd::OwnedFd,
         unix::{
             ffi::OsStrExt,
             fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -57,10 +57,24 @@ pub enum ScreenshotReply {
     Error(String),
 }
 
-#[derive(Debug)]
+pub type ScreenshotReplyFn = Arc<dyn Fn(ScreenshotReply) + Send + Sync>;
+
 pub enum ScreenshotWork {
-    Start { handle: String, kind: ScreenshotKind, reply_tx: async_channel::Sender<ScreenshotReply> },
+    Start { handle: String, kind: ScreenshotKind, on_reply: ScreenshotReplyFn },
     Cancel { handle: String },
+}
+
+impl std::fmt::Debug for ScreenshotWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Start { handle, kind, .. } => f
+                .debug_struct("Start")
+                .field("handle", handle)
+                .field("kind", kind)
+                .finish_non_exhaustive(),
+            Self::Cancel { handle } => f.debug_struct("Cancel").field("handle", handle).finish(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -324,17 +338,6 @@ pub fn parse_interactive_option(options: &HashMap<String, OwnedVariant>) -> bool
         .unwrap_or(false)
 }
 
-fn write_wakeup_byte(write_fd: &OwnedFd) {
-    let byte = [1u8; 1];
-    loop {
-        let n = unsafe { libc::write(write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
-        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        break;
-    }
-}
-
 fn map_screenshot_reply(
     reply: Result<ScreenshotReply, async_channel::RecvError>,
 ) -> PortalResponse {
@@ -362,17 +365,15 @@ fn map_screenshot_reply(
 #[derive(Clone)]
 pub struct ScreenshotPortal {
     registry: PortalRegistry,
-    work_tx: async_channel::Sender<ScreenshotWork>,
-    wakeup_fd: Arc<OwnedFd>,
+    send_work: Arc<dyn Fn(ScreenshotWork) -> bool + Send + Sync>,
 }
 
 impl ScreenshotPortal {
     pub fn new(
         registry: PortalRegistry,
-        work_tx: async_channel::Sender<ScreenshotWork>,
-        wakeup_fd: Arc<OwnedFd>,
+        send_work: Arc<dyn Fn(ScreenshotWork) -> bool + Send + Sync>,
     ) -> Self {
-        Self { registry, work_tx, wakeup_fd }
+        Self { registry, send_work }
     }
 
     async fn dispatch_request(
@@ -383,12 +384,10 @@ impl ScreenshotPortal {
     ) -> PortalResponse {
         let (reply_tx, reply_rx) = async_channel::bounded::<ScreenshotReply>(1);
 
-        let cancel_tx = self.work_tx.clone();
-        let cancel_wakeup = Arc::clone(&self.wakeup_fd);
+        let cancel_send = Arc::clone(&self.send_work);
         let cancel_handle = handle.to_string();
         let on_close: CloseCallback = Box::new(move || {
-            let _ = cancel_tx.try_send(ScreenshotWork::Cancel { handle: cancel_handle });
-            write_wakeup_byte(&cancel_wakeup);
+            let _ = cancel_send(ScreenshotWork::Cancel { handle: cancel_handle });
         });
 
         if self
@@ -400,16 +399,13 @@ impl ScreenshotPortal {
             return (RESPONSE_OTHER, HashMap::new());
         }
 
-        if self
-            .work_tx
-            .send(ScreenshotWork::Start { handle: handle.to_string(), kind, reply_tx })
-            .await
-            .is_err()
-        {
+        let on_reply: ScreenshotReplyFn = Arc::new(move |reply| {
+            let _ = reply_tx.try_send(reply);
+        });
+        if !(self.send_work)(ScreenshotWork::Start { handle: handle.to_string(), kind, on_reply }) {
             self.registry.remove_request(conn, &handle).await;
             return (RESPONSE_OTHER, HashMap::new());
         }
-        write_wakeup_byte(&self.wakeup_fd);
 
         let reply = reply_rx.recv().await;
         self.registry.remove_request(conn, &handle).await;
@@ -807,14 +803,8 @@ mod tests {
 
     #[test]
     fn screenshot_portal_reply_mapping_and_version() {
-        let (work_tx, _work_rx) = async_channel::unbounded();
-        let mut fds = [0 as libc::c_int; 2];
-        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
-        let read_fd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fds[0]) };
-        let write_fd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fds[1]) };
-        let portal = ScreenshotPortal::new(PortalRegistry::new(), work_tx, Arc::new(write_fd));
+        let portal = ScreenshotPortal::new(PortalRegistry::new(), Arc::new(|_| true));
         assert_eq!(portal.version(), 2);
-        drop(read_fd);
 
         let (code, res) =
             map_screenshot_reply(Ok(ScreenshotReply::Uri("file:///tmp/shot.png".to_string())));

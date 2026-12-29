@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     io::{ErrorKind, Read, Write},
     os::{
-        fd::{AsFd, AsRawFd, OwnedFd},
+        fd::{AsFd, OwnedFd},
         unix::net::UnixStream,
     },
     path::Path,
@@ -42,7 +42,7 @@ use {
             portal_response_body, CloseCallback as ServerCloseCallback, ConsentCancelFn,
             ConsentDispatchFn, PortalServerState, INPUT_CAPTURE_IFACE,
         },
-        wayland_worker::{ConsentReply, ConsentWork},
+        wayland_worker::{ConsentReply, ConsentReplyFn, ConsentWork},
         PortalResponse, PORTAL_OBJECT_PATH, RESPONSE_CANCELLED, RESPONSE_OTHER, RESPONSE_SUCCESS,
     },
     crate::ui::PortalConsentRequest,
@@ -116,17 +116,6 @@ pub fn decode_ic_restore_data(val: &OwnedVariant) -> Option<InputCaptureRestoreD
 
     let json = <&str>::try_from(unwrap_variant(&fields[2])).ok()?;
     serde_json::from_str(json).ok()
-}
-
-fn write_wakeup_byte(write_fd: &OwnedFd) {
-    let byte = [1u8; 1];
-    loop {
-        let n = unsafe { libc::write(write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
-        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        break;
-    }
 }
 
 /// Events forwarded from per-session EIS capture bridges and zone updates to the D-Bus daemon loop.
@@ -472,6 +461,11 @@ fn query_ipc_outputs_with_timeout(sock_path: &Path) -> Result<Vec<tema_ipc::Outp
     }
 }
 
+/// Queries the active compositor output layout over `tema-ipc`.
+pub fn query_ipc_outputs() -> Result<Vec<tema_ipc::Output>, String> {
+    query_ipc_outputs_with_timeout(&socket_path())
+}
+
 fn forward_eis_event(
     session_handle: &OwnedObjectPath,
     ev: EisCaptureEvent,
@@ -542,7 +536,7 @@ fn run_session_event_bridge(
 pub struct InputCapturePortal {
     registry: PortalRegistry,
     store: InputCaptureStore,
-    consent_target: Option<(async_channel::Sender<ConsentWork>, Arc<OwnedFd>)>,
+    consent_sender: Option<Arc<dyn Fn(ConsentWork) -> bool + Send + Sync>>,
     event_tx: async_channel::Sender<InputCaptureEvent>,
 }
 
@@ -551,10 +545,10 @@ impl InputCapturePortal {
     pub fn new(
         registry: PortalRegistry,
         store: InputCaptureStore,
-        consent_target: Option<(async_channel::Sender<ConsentWork>, Arc<OwnedFd>)>,
+        consent_sender: Option<Arc<dyn Fn(ConsentWork) -> bool + Send + Sync>>,
         event_tx: async_channel::Sender<InputCaptureEvent>,
     ) -> Self {
-        Self { registry, store, consent_target, event_tx }
+        Self { registry, store, consent_sender, event_tx }
     }
 
     /// Returns a handle to the shared [`InputCaptureStore`].
@@ -648,13 +642,12 @@ impl InputCapturePortal {
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel_flag = Arc::clone(&cancelled);
-        let cancel_consent = self.consent_target.clone();
+        let cancel_consent = self.consent_sender.clone();
         let cancel_handle = handle.to_string();
         let on_close: CloseCallback = Box::new(move || {
             cancel_flag.store(true, Ordering::Release);
-            if let Some((tx, wakeup)) = cancel_consent {
-                let _ = tx.try_send(ConsentWork::Cancel { handle: cancel_handle });
-                write_wakeup_byte(&wakeup);
+            if let Some(send_consent) = cancel_consent {
+                let _ = send_consent(ConsentWork::Cancel { handle: cancel_handle });
             }
         });
 
@@ -672,13 +665,16 @@ impl InputCapturePortal {
         let effective_persist_mode = if restore_matches {
             persist_mode
         } else {
-            let Some((consent_tx, consent_wakeup)) = &self.consent_target else {
+            let Some(send_consent) = &self.consent_sender else {
                 self.registry.remove_request(conn, &handle).await;
                 self.store.abort_start(&session_handle);
                 return (RESPONSE_OTHER, HashMap::new());
             };
 
             let (reply_tx, reply_rx) = async_channel::bounded::<ConsentReply>(1);
+            let on_reply: ConsentReplyFn = Arc::new(move |reply| {
+                let _ = reply_tx.try_send(reply);
+            });
             let req = PortalConsentRequest {
                 app_id,
                 title: "Allow Input Capture".to_string(),
@@ -689,16 +685,15 @@ impl InputCapturePortal {
                 confirm_label: "Allow".to_string(),
                 deny_label: "Deny".to_string(),
             };
-            if consent_tx
-                .send(ConsentWork::Prompt { handle: handle.to_string(), request: req, reply_tx })
-                .await
-                .is_err()
-            {
+            if !send_consent(ConsentWork::Prompt {
+                handle: handle.to_string(),
+                request: req,
+                on_reply,
+            }) {
                 self.registry.remove_request(conn, &handle).await;
                 self.store.abort_start(&session_handle);
                 return (RESPONSE_OTHER, HashMap::new());
             }
-            write_wakeup_byte(consent_wakeup);
 
             match reply_rx.recv().await {
                 Ok(ConsentReply::Allowed { remember }) => {
@@ -1012,7 +1007,7 @@ fn sleep_interruptible(duration: Duration, stop_flag: &AtomicBool) {
 
 fn process_outputs_watcher_lines(
     read_buf: &mut LineBuffer,
-    outputs_tx: &async_channel::Sender<Vec<tema_ipc::Output>>,
+    on_outputs: &impl Fn(Vec<tema_ipc::Output>) -> bool,
     saw_traffic: &mut bool,
 ) -> Result<bool, String> {
     while let Some(line) = read_buf
@@ -1021,7 +1016,7 @@ fn process_outputs_watcher_lines(
     {
         if let Ok(Event::Outputs { outputs }) = serde_json::from_str::<Event>(&line) {
             *saw_traffic = true;
-            if outputs_tx.send_blocking(outputs).is_err() {
+            if !on_outputs(outputs) {
                 return Ok(false);
             }
             continue;
@@ -1043,7 +1038,7 @@ fn process_outputs_watcher_lines(
 
 fn watch_outputs_connection(
     sock_path: &Path,
-    outputs_tx: &async_channel::Sender<Vec<tema_ipc::Output>>,
+    on_outputs: &impl Fn(Vec<tema_ipc::Output>) -> bool,
     stop_flag: &AtomicBool,
 ) -> Result<WatchConnectionOutcome, String> {
     let mut stream =
@@ -1084,7 +1079,7 @@ fn watch_outputs_connection(
                 Ok(0) => return Ok(WatchConnectionOutcome::Disconnected { saw_traffic }),
                 Ok(n) => {
                     read_buf.push(&buf[..n]);
-                    match process_outputs_watcher_lines(&mut read_buf, outputs_tx, &mut saw_traffic)
+                    match process_outputs_watcher_lines(&mut read_buf, on_outputs, &mut saw_traffic)
                     {
                         Ok(true) => {}
                         Ok(false) => return Ok(WatchConnectionOutcome::ChannelClosed),
@@ -1109,12 +1104,12 @@ fn watch_outputs_connection(
 
 fn run_outputs_watcher_loop(
     sock_path: &Path,
-    outputs_tx: &async_channel::Sender<Vec<tema_ipc::Output>>,
+    on_outputs: &impl Fn(Vec<tema_ipc::Output>) -> bool,
     stop_flag: &AtomicBool,
 ) {
     let mut backoff_ms = WATCHER_INITIAL_BACKOFF_MS;
     while !stop_flag.load(Ordering::Acquire) {
-        match watch_outputs_connection(sock_path, outputs_tx, stop_flag) {
+        match watch_outputs_connection(sock_path, on_outputs, stop_flag) {
             Ok(WatchConnectionOutcome::ChannelClosed) => break,
             Ok(WatchConnectionOutcome::Disconnected { saw_traffic }) => {
                 if saw_traffic {
@@ -1135,15 +1130,15 @@ fn run_outputs_watcher_loop(
 }
 
 /// Spawns a background thread subscribing to `tema-ipc` `Topic::Outputs` and forwarding
-/// output layout updates to `outputs_tx` until `stop_flag` is raised or `outputs_tx` closes.
+/// output layout updates to `on_outputs` until `stop_flag` is raised or `on_outputs` returns `false`.
 pub fn spawn_outputs_watcher(
-    outputs_tx: async_channel::Sender<Vec<tema_ipc::Output>>,
+    on_outputs: impl Fn(Vec<tema_ipc::Output>) -> bool + Send + 'static,
     stop_flag: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("portal-outputs-watcher".to_string())
         .spawn(move || {
-            run_outputs_watcher_loop(&socket_path(), &outputs_tx, &stop_flag);
+            run_outputs_watcher_loop(&socket_path(), &on_outputs, &stop_flag);
         })
         .expect("spawn portal-outputs-watcher thread")
 }
@@ -2314,7 +2309,7 @@ pub fn complete_input_capture_consent(
 mod tests {
     use std::{
         io::{BufRead, BufReader},
-        os::unix::net::UnixListener,
+        os::{fd::AsRawFd, unix::net::UnixListener},
         path::PathBuf,
     };
 
@@ -2604,15 +2599,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(250));
         });
 
-        let (outputs_tx, outputs_rx) = async_channel::unbounded();
+        let (outputs_tx, outputs_rx) = std::sync::mpsc::channel();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
         let sock_bg = sock_path.clone();
         let watcher = std::thread::spawn(move || {
-            run_outputs_watcher_loop(&sock_bg, &outputs_tx, &stop_bg);
+            run_outputs_watcher_loop(
+                &sock_bg,
+                &move |outputs| outputs_tx.send(outputs).is_ok(),
+                &stop_bg,
+            );
         });
 
-        let received = outputs_rx.recv_blocking().unwrap();
+        let received = outputs_rx.recv().unwrap();
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].name, "DP-1");
 
