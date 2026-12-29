@@ -1,8 +1,8 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io::{ErrorKind, Read, Write},
     os::{
-        fd::{AsFd, AsRawFd, OwnedFd},
+        fd::{AsFd, OwnedFd},
         unix::net::UnixStream,
     },
     path::Path,
@@ -17,25 +17,21 @@ use {
     nix::poll::{poll, PollFd, PollFlags, PollTimeout},
     tema_dbus::{
         server::{
-            CallContext, CallOutcome, InterfaceHandler, ObjectServer, ERR_FAILED, ERR_INVALID_ARGS,
+            CallContext, CallOutcome, InterfaceHandler, ObjectServer, SignalEmitter, ERR_FAILED,
+            ERR_INVALID_ARGS,
         },
         wire::Value,
     },
     tema_ipc::{encode_line, socket_path, Event, LineBuffer, Reply, Request, Response, Topic},
     tema_runner::Dispatcher,
-    zbus::{object_server::SignalEmitter, ObjectPath, OwnedObjectPath, OwnedVariant, Variant},
 };
 
-use {
-    super::{
-        request::{CloseCallback, PortalRegistry},
-        server::{
-            arg_object_path, arg_str, arg_u32, arg_vardict, PendingLogin1Inhibit,
-            PortalServerState, INHIBIT_IFACE,
-        },
-        PORTAL_OBJECT_PATH, RESPONSE_OTHER, RESPONSE_SUCCESS,
+use super::{
+    server::{
+        arg_object_path, arg_str, arg_u32, arg_vardict, CloseCallback, PendingLogin1Inhibit,
+        PortalServerState, INHIBIT_IFACE,
     },
-    crate::system::{LOGIN1_DEST, LOGIN1_MANAGER_IFACE, LOGIN1_MANAGER_PATH},
+    PORTAL_OBJECT_PATH, RESPONSE_OTHER, RESPONSE_SUCCESS,
 };
 
 pub const INHIBIT_FLAG_LOGOUT: u32 = 1;
@@ -72,115 +68,6 @@ pub fn login1_what_for_flags(flags: u32) -> Option<&'static str> {
     }
 }
 
-/// Builds the `StateChanged` `a{sv}` vardict with:
-/// - `"screensaver-active"`: `bool`
-/// - `"session-state"`: `SESSION_STATE_RUNNING` (`1u32`)
-pub fn build_state_changed_map(screensaver_active: bool) -> HashMap<String, OwnedVariant> {
-    HashMap::from([
-        ("screensaver-active".to_string(), OwnedVariant::from(screensaver_active)),
-        ("session-state".to_string(), OwnedVariant::from(SESSION_STATE_RUNNING)),
-    ])
-}
-
-#[derive(Default)]
-struct InhibitMonitorState {
-    sessions: HashMap<String, OwnedObjectPath>,
-    screensaver_active: bool,
-}
-
-/// Tracks active `org.freedesktop.impl.portal.Inhibit` monitoring sessions and
-/// the current compositor lock state so `StateChanged` signals only fire on transitions.
-#[derive(Clone, Default)]
-pub struct InhibitMonitorStore {
-    inner: Arc<Mutex<InhibitMonitorState>>,
-}
-
-impl InhibitMonitorStore {
-    /// Creates an empty `InhibitMonitorStore` with `screensaver_active = false`.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Registers an exported `session_handle` as an active monitor session.
-    pub fn insert_session(&self, session_handle: OwnedObjectPath) {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        guard
-            .sessions
-            .insert(session_handle.as_str().to_string(), session_handle);
-    }
-
-    /// Removes `session_handle` when its `PortalSession` is closed.
-    pub fn remove_session(&self, session_handle: &ObjectPath<'_>) {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        guard.sessions.remove(session_handle.as_str());
-    }
-
-    /// Returns the current `screensaver_active` state.
-    pub fn screensaver_active(&self) -> bool {
-        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        guard.screensaver_active
-    }
-
-    /// Updates `screensaver_active`; returns `Some(active_sessions)` if the value changed,
-    /// or `None` if unchanged.
-    pub fn set_screensaver_active(&self, locked: bool) -> Option<Vec<OwnedObjectPath>> {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.screensaver_active == locked {
-            return None;
-        }
-        guard.screensaver_active = locked;
-        Some(guard.sessions.values().cloned().collect())
-    }
-
-    /// Returns a snapshot of all currently registered monitor session handles.
-    pub fn active_sessions(&self) -> Vec<OwnedObjectPath> {
-        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        guard.sessions.values().cloned().collect()
-    }
-}
-
-fn unwrap_variant<'a, 'b>(mut v: &'a Variant<'b>) -> &'a Variant<'b> {
-    while let Variant::Variant(inner) = v {
-        v = inner.as_ref();
-    }
-    v
-}
-
-fn write_wakeup_byte(write_fd: &OwnedFd) {
-    let byte = [1u8; 1];
-    loop {
-        let n = unsafe { libc::write(write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
-        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        break;
-    }
-}
-
-async fn login1_inhibit(what: &str, who: &str, why: &str) -> Result<zbus::OwnedFd, String> {
-    let sys_conn = zbus::Connection::system().await.map_err(|err| {
-        log::warn!("login1 Inhibit({what}) skipped: system D-Bus unavailable: {err}");
-        format!("system D-Bus unavailable: {err}")
-    })?;
-    let reply = sys_conn
-        .call_method(
-            Some(LOGIN1_DEST),
-            LOGIN1_MANAGER_PATH,
-            Some(LOGIN1_MANAGER_IFACE),
-            "Inhibit",
-            &(what, who, why, "block"),
-        )
-        .await
-        .map_err(|err| {
-            log::warn!("login1 Manager.Inhibit({what}, {who}) failed: {err}");
-            format!("login1 Manager.Inhibit failed: {err}")
-        })?;
-    reply.body().deserialize::<zbus::OwnedFd>().map_err(|err| {
-        log::warn!("login1 Manager.Inhibit returned invalid fd: {err}");
-        format!("login1 Manager.Inhibit returned invalid fd: {err}")
-    })
-}
-
 #[derive(Default)]
 struct IdleAcquireState {
     acquired: bool,
@@ -188,34 +75,6 @@ struct IdleAcquireState {
 }
 
 impl IdleAcquireState {
-    fn acquire_if_open(
-        state: &Mutex<Self>,
-        tx: &async_channel::Sender<InhibitWork>,
-        wakeup_fd: &OwnedFd,
-        token: String,
-    ) {
-        let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
-        if !guard.closed {
-            let _ = tx.try_send(InhibitWork::AcquireIdle { token });
-            write_wakeup_byte(wakeup_fd);
-            guard.acquired = true;
-        }
-    }
-
-    fn close(
-        state: &Mutex<Self>,
-        tx: &async_channel::Sender<InhibitWork>,
-        wakeup_fd: &OwnedFd,
-        token: String,
-    ) {
-        let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
-        guard.closed = true;
-        if guard.acquired {
-            let _ = tx.try_send(InhibitWork::ReleaseIdle { token });
-            write_wakeup_byte(wakeup_fd);
-        }
-    }
-
     fn acquire_if_open_with(state: &Mutex<Self>, send: &IdleWorkSender, token: String) {
         let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
         if !guard.closed {
@@ -233,142 +92,13 @@ impl IdleAcquireState {
     }
 }
 
-/// D-Bus implementation of `org.freedesktop.impl.portal.Inhibit` (backing frontend v3).
-#[derive(Clone)]
-pub struct InhibitPortal {
-    registry: PortalRegistry,
-    monitor_store: InhibitMonitorStore,
-    idle_target: Option<(async_channel::Sender<InhibitWork>, Arc<OwnedFd>)>,
-}
-
-impl InhibitPortal {
-    /// `idle_target` is `Some((inhibit_tx, wakeup_fd))` when the Wayland worker is available,
-    /// or `None` in headless mode (so `login1` and `CreateMonitor`/`StateChanged` still work).
-    pub fn new(
-        registry: PortalRegistry,
-        monitor_store: InhibitMonitorStore,
-        idle_target: Option<(async_channel::Sender<InhibitWork>, Arc<OwnedFd>)>,
-    ) -> Self {
-        Self { registry, monitor_store, idle_target }
-    }
-
-    /// Returns a reference to the shared monitor store.
-    pub fn monitor_store(&self) -> &InhibitMonitorStore {
-        &self.monitor_store
-    }
-}
-
-#[zbus::interface(name = "org.freedesktop.impl.portal.Inhibit")]
-impl InhibitPortal {
-    async fn inhibit(
-        &self,
-        #[zbus(connection)] conn: &zbus::Connection,
-        handle: OwnedObjectPath,
-        app_id: String,
-        _window: String,
-        flags: u32,
-        options: HashMap<String, OwnedVariant>,
-    ) -> zbus::fdo::Result<()> {
-        let reason = options
-            .get("reason")
-            .and_then(|v| <&str>::try_from(unwrap_variant(v)).ok())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Application requested inhibition")
-            .to_string();
-
-        let login1_fd = if let Some(what) = login1_what_for_flags(flags) {
-            let who = if app_id.is_empty() { "xdg-desktop-portal-tema" } else { &app_id };
-            login1_inhibit(what, who, &reason).await.ok()
-        } else {
-            None
-        };
-
-        let idle_target =
-            if (flags & INHIBIT_FLAG_IDLE) != 0 { self.idle_target.clone() } else { None };
-        let token = handle.as_str().to_string();
-        let idle_state = Arc::new(Mutex::new(IdleAcquireState::default()));
-        let close_state = Arc::clone(&idle_state);
-        let close_idle = idle_target.clone();
-        let close_token = token.clone();
-        let close_cb: CloseCallback = Box::new(move || {
-            drop(login1_fd);
-            if let Some((tx, wakeup_fd)) = close_idle {
-                IdleAcquireState::close(&close_state, &tx, &wakeup_fd, close_token);
-            }
-        });
-
-        self.registry
-            .export_request(conn, handle, close_cb)
-            .await
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-
-        if let Some((tx, wakeup_fd)) = idle_target {
-            IdleAcquireState::acquire_if_open(&idle_state, &tx, &wakeup_fd, token);
-        }
-
-        Ok(())
-    }
-
-    async fn create_monitor(
-        &self,
-        #[zbus(connection)] conn: &zbus::Connection,
-        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-        _handle: OwnedObjectPath,
-        session_handle: OwnedObjectPath,
-        _app_id: String,
-        _window: String,
-    ) -> zbus::fdo::Result<u32> {
-        let close_store = self.monitor_store.clone();
-        let close_session = session_handle.clone();
-        let close_cb: CloseCallback = Box::new(move || {
-            close_store.remove_session(&close_session);
-        });
-
-        self.monitor_store.insert_session(session_handle.clone());
-        if let Err(err) = self
-            .registry
-            .export_session(conn, session_handle.clone(), close_cb)
-            .await
-        {
-            self.monitor_store.remove_session(&session_handle);
-            log::warn!("failed to export Inhibit monitor session at {session_handle}: {err}");
-            return Ok(RESPONSE_OTHER);
-        }
-
-        let screensaver_active = self.monitor_store.screensaver_active();
-        if let Err(err) = Self::state_changed(
-            &emitter,
-            session_handle.as_ref(),
-            build_state_changed_map(screensaver_active),
-        )
-        .await
-        {
-            log::warn!("failed to emit initial Inhibit.StateChanged for {session_handle}: {err}");
-        }
-
-        Ok(RESPONSE_SUCCESS)
-    }
-
-    async fn query_end_response(&self, session_handle: OwnedObjectPath) -> zbus::fdo::Result<()> {
-        log::debug!("Inhibit.QueryEndResponse acknowledged for {session_handle}");
-        Ok(())
-    }
-
-    #[zbus(signal)]
-    pub async fn state_changed(
-        emitter: &SignalEmitter<'_>,
-        session_handle: ObjectPath<'_>,
-        state: HashMap<String, OwnedVariant>,
-    ) -> zbus::Result<()>;
-}
-
 #[derive(Default)]
 struct InhibitMonitorPathState {
     sessions: HashSet<String>,
     screensaver_active: bool,
 }
 
-/// Zero-`zbus` `String`-keyed monitor session store for [`InhibitPortalHandler`].
+/// `String`-keyed monitor session store for [`InhibitPortalHandler`].
 #[derive(Clone, Default)]
 pub struct InhibitMonitorPathStore {
     inner: Arc<Mutex<InhibitMonitorPathState>>,
@@ -426,7 +156,7 @@ pub fn build_state_changed_value(screensaver_active: bool) -> Value {
 
 /// Emits `org.freedesktop.impl.portal.Inhibit.StateChanged` on `/org/freedesktop/portal/desktop`.
 pub fn emit_state_changed(
-    emitter: tema_dbus::server::SignalEmitter<PortalServerState>,
+    emitter: SignalEmitter<PortalServerState>,
     dispatcher: &mut Dispatcher<PortalServerState>,
     session_handle: &str,
     screensaver_active: bool,
@@ -550,7 +280,7 @@ impl InterfaceHandler<PortalServerState> for InhibitPortalHandler {
                     let close_state = Arc::clone(&idle_state);
                     let close_sender = idle_sender.clone();
                     let close_token = token.clone();
-                    let on_close: super::server::CloseCallback = Box::new(move || {
+                    let on_close: CloseCallback = Box::new(move || {
                         if let Some(send) = close_sender {
                             IdleAcquireState::close_with(&close_state, &send, close_token);
                         }
@@ -579,7 +309,7 @@ impl InterfaceHandler<PortalServerState> for InhibitPortalHandler {
 
                 let close_store = self.monitor_store.clone();
                 let close_session = session_handle.to_string();
-                let on_close: super::server::CloseCallback = Box::new(move || {
+                let on_close: CloseCallback = Box::new(move || {
                     close_store.remove_session(&close_session);
                 });
 
@@ -632,7 +362,7 @@ pub fn complete_inhibit_with_login1_fd(
     let idle_pair = pending.idle_token.zip(idle_sender.cloned());
     let close_state = Arc::clone(&idle_state);
     let close_idle = idle_pair.clone();
-    let on_close: super::server::CloseCallback = Box::new(move || {
+    let on_close: CloseCallback = Box::new(move || {
         drop(login1_fd);
         if let Some((token, send)) = close_idle {
             IdleAcquireState::close_with(&close_state, &send, token);
@@ -670,7 +400,7 @@ fn sleep_interruptible(duration: Duration, stop_flag: &AtomicBool) {
 
 fn process_watcher_lines(
     read_buf: &mut LineBuffer,
-    lock_tx: &async_channel::Sender<bool>,
+    on_lock: &impl Fn(bool) -> bool,
     saw_traffic: &mut bool,
 ) -> Result<bool, String> {
     while let Some(line) = read_buf
@@ -679,7 +409,7 @@ fn process_watcher_lines(
     {
         if let Ok(Event::SessionLock { locked }) = serde_json::from_str::<Event>(&line) {
             *saw_traffic = true;
-            if lock_tx.send_blocking(locked).is_err() {
+            if !on_lock(locked) {
                 return Ok(false);
             }
             continue;
@@ -704,7 +434,7 @@ fn process_watcher_lines(
 
 fn watch_session_lock_connection(
     sock_path: &Path,
-    lock_tx: &async_channel::Sender<bool>,
+    on_lock: &impl Fn(bool) -> bool,
     stop_flag: &AtomicBool,
 ) -> Result<WatchConnectionOutcome, String> {
     let mut stream =
@@ -747,7 +477,7 @@ fn watch_session_lock_connection(
                 }
                 Ok(n) => {
                     read_buf.push(&buf[..n]);
-                    match process_watcher_lines(&mut read_buf, lock_tx, &mut saw_traffic) {
+                    match process_watcher_lines(&mut read_buf, on_lock, &mut saw_traffic) {
                         Ok(true) => {}
                         Ok(false) => return Ok(WatchConnectionOutcome::ChannelClosed),
                         Err(err) => {
@@ -771,12 +501,12 @@ fn watch_session_lock_connection(
 
 fn run_session_lock_watcher_loop(
     sock_path: &Path,
-    lock_tx: &async_channel::Sender<bool>,
+    on_lock: &impl Fn(bool) -> bool,
     stop_flag: &AtomicBool,
 ) {
     let mut backoff_ms = WATCHER_INITIAL_BACKOFF_MS;
     while !stop_flag.load(Ordering::Acquire) {
-        match watch_session_lock_connection(sock_path, lock_tx, stop_flag) {
+        match watch_session_lock_connection(sock_path, on_lock, stop_flag) {
             Ok(WatchConnectionOutcome::ChannelClosed) => break,
             Ok(WatchConnectionOutcome::Disconnected { saw_traffic }) => {
                 if saw_traffic {
@@ -797,15 +527,15 @@ fn run_session_lock_watcher_loop(
 }
 
 /// Spawns a background thread subscribing to `tema-ipc` `Topic::SessionLock` and forwarding
-/// lock/unlock transitions to `lock_tx` until `stop_flag` is raised or `lock_tx` closes.
+/// lock/unlock transitions to `on_lock` until `stop_flag` is raised or `on_lock` returns `false`.
 pub fn spawn_session_lock_watcher(
-    lock_tx: async_channel::Sender<bool>,
+    on_lock: impl Fn(bool) -> bool + Send + 'static,
     stop_flag: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("portal-session-lock".to_string())
         .spawn(move || {
-            run_session_lock_watcher_loop(&socket_path(), &lock_tx, &stop_flag);
+            run_session_lock_watcher_loop(&socket_path(), &on_lock, &stop_flag);
         })
         .expect("spawn portal-session-lock watcher thread")
 }
@@ -814,7 +544,7 @@ pub fn spawn_session_lock_watcher(
 mod tests {
     use std::{
         io::{BufRead, BufReader},
-        os::unix::net::UnixListener,
+        os::{fd::AsRawFd, unix::net::UnixListener},
         path::PathBuf,
     };
 
@@ -848,26 +578,31 @@ mod tests {
     }
 
     #[test]
-    fn build_state_changed_map_contains_screensaver_active_and_running_state() {
-        let unlocked = build_state_changed_map(false);
-        assert_eq!(unlocked.len(), 2);
-        assert!(!bool::try_from(&unlocked["screensaver-active"]).unwrap());
-        assert_eq!(u32::try_from(&unlocked["session-state"]).unwrap(), SESSION_STATE_RUNNING);
-
-        let locked = build_state_changed_map(true);
-        assert_eq!(locked.len(), 2);
-        assert!(bool::try_from(&locked["screensaver-active"]).unwrap());
-        assert_eq!(u32::try_from(&locked["session-state"]).unwrap(), SESSION_STATE_RUNNING);
+    fn build_state_changed_value_contains_screensaver_active_and_running_state() {
+        assert_eq!(
+            build_state_changed_value(false),
+            Value::dict_sv(vec![
+                ("screensaver-active".into(), Value::Boolean(false)),
+                ("session-state".into(), Value::Uint32(SESSION_STATE_RUNNING)),
+            ])
+        );
+        assert_eq!(
+            build_state_changed_value(true),
+            Value::dict_sv(vec![
+                ("screensaver-active".into(), Value::Boolean(true)),
+                ("session-state".into(), Value::Uint32(SESSION_STATE_RUNNING)),
+            ])
+        );
     }
 
     #[test]
     fn monitor_store_tracks_sessions_and_screensaver_state() {
-        let store = InhibitMonitorStore::new();
+        let store = InhibitMonitorPathStore::new();
         assert!(!store.screensaver_active());
         assert!(store.active_sessions().is_empty());
 
-        let s1 = OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/1/s1").unwrap();
-        let s2 = OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/1/s2").unwrap();
+        let s1 = "/org/freedesktop/portal/desktop/session/1/s1".to_string();
+        let s2 = "/org/freedesktop/portal/desktop/session/1/s2".to_string();
         store.insert_session(s1.clone());
         store.insert_session(s2.clone());
         assert_eq!(store.active_sessions().len(), 2);
@@ -929,16 +664,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(250));
         });
 
-        let (lock_tx, lock_rx) = async_channel::unbounded();
+        let (lock_tx, lock_rx) = std::sync::mpsc::channel();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
         let sock_bg = sock_path.clone();
         let watcher = std::thread::spawn(move || {
-            run_session_lock_watcher_loop(&sock_bg, &lock_tx, &stop_bg);
+            run_session_lock_watcher_loop(
+                &sock_bg,
+                &move |locked| lock_tx.send(locked).is_ok(),
+                &stop_bg,
+            );
         });
 
-        assert!(lock_rx.recv_blocking().unwrap());
-        assert!(!lock_rx.recv_blocking().unwrap());
+        assert!(lock_rx.recv().unwrap());
+        assert!(!lock_rx.recv().unwrap());
 
         stop_flag.store(true, Ordering::Release);
         watcher.join().unwrap();
@@ -946,56 +685,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
+    #[test]
+    fn idle_acquire_state_normal_acquire_then_close() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sender: IdleWorkSender = Arc::new(move |work| {
+            let _ = tx.send(work);
+        });
+        let state = Mutex::new(IdleAcquireState::default());
+
+        IdleAcquireState::acquire_if_open_with(&state, &sender, "req-1".to_string());
+        assert!(
+            matches!(rx.try_recv(), Ok(InhibitWork::AcquireIdle { ref token }) if token == "req-1")
+        );
+
+        IdleAcquireState::close_with(&state, &sender, "req-1".to_string());
+        assert!(
+            matches!(rx.try_recv(), Ok(InhibitWork::ReleaseIdle { ref token }) if token == "req-1")
+        );
+    }
+
+    #[test]
+    fn idle_acquire_state_close_before_acquire_drops_both_messages() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sender: IdleWorkSender = Arc::new(move |work| {
+            let _ = tx.send(work);
+        });
+        let state = Mutex::new(IdleAcquireState::default());
+
+        // Close arrives before acquire_if_open: neither ReleaseIdle nor AcquireIdle is sent.
+        IdleAcquireState::close_with(&state, &sender, "req-2".to_string());
+        assert!(rx.try_recv().is_err());
+
+        IdleAcquireState::acquire_if_open_with(&state, &sender, "req-2".to_string());
+        assert!(rx.try_recv().is_err());
+    }
+
     fn make_wakeup_pipe() -> (OwnedFd, OwnedFd) {
         let mut fds = [0i32; 2];
         assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) }, 0);
         use std::os::fd::FromRawFd;
         unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
-    }
-
-    fn drain_wakeup_bytes(read_fd: &OwnedFd) -> usize {
-        let mut buf = [0u8; 16];
-        let n = unsafe { libc::read(read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-        if n < 0 {
-            0
-        } else {
-            n as usize
-        }
-    }
-
-    #[test]
-    fn idle_acquire_state_normal_acquire_then_close() {
-        let (tx, rx) = async_channel::unbounded();
-        let (read_fd, write_fd) = make_wakeup_pipe();
-        let state = Mutex::new(IdleAcquireState::default());
-
-        IdleAcquireState::acquire_if_open(&state, &tx, &write_fd, "req-1".to_string());
-        assert!(
-            matches!(rx.try_recv(), Ok(InhibitWork::AcquireIdle { ref token }) if token == "req-1")
-        );
-        assert_eq!(drain_wakeup_bytes(&read_fd), 1);
-
-        IdleAcquireState::close(&state, &tx, &write_fd, "req-1".to_string());
-        assert!(
-            matches!(rx.try_recv(), Ok(InhibitWork::ReleaseIdle { ref token }) if token == "req-1")
-        );
-        assert_eq!(drain_wakeup_bytes(&read_fd), 1);
-    }
-
-    #[test]
-    fn idle_acquire_state_close_before_acquire_drops_both_messages() {
-        let (tx, rx) = async_channel::unbounded();
-        let (read_fd, write_fd) = make_wakeup_pipe();
-        let state = Mutex::new(IdleAcquireState::default());
-
-        // Close arrives before acquire_if_open: neither ReleaseIdle nor AcquireIdle is sent.
-        IdleAcquireState::close(&state, &tx, &write_fd, "req-2".to_string());
-        assert!(rx.try_recv().is_err());
-        assert_eq!(drain_wakeup_bytes(&read_fd), 0);
-
-        IdleAcquireState::acquire_if_open(&state, &tx, &write_fd, "req-2".to_string());
-        assert!(rx.try_recv().is_err());
-        assert_eq!(drain_wakeup_bytes(&read_fd), 0);
     }
 
     fn received_inhibit_call(

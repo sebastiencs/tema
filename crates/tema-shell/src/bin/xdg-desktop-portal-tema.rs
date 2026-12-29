@@ -8,43 +8,75 @@ use std::{
     process::ExitCode,
     sync::{
         atomic::{AtomicBool, AtomicI32, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread,
+    time::Duration,
 };
 
 use {
-    futures_lite::{future, StreamExt},
     nix::{
         poll::{poll, PollFd, PollFlags, PollTimeout},
         sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal},
     },
+    tema_dbus::{
+        address::BusKind,
+        bridge::{command_bridge, CommandBridgeAction, CommandSender},
+        bus,
+        connection::{CallResult, DbusAction, DbusCallbacks, DbusConnection, DbusConnectionId},
+        server::ObjectServer,
+        wire::{Message, Value},
+        DbusError, ReceivedMessage,
+    },
+    tema_runner::{
+        io_uring::model::IoUringState, Dispatcher, Model, ModelAction, ModelFailure, Redispatcher,
+        Runner, ShutdownReason,
+    },
     tema_shell::{
         config::{self, ConfigWatcher, ShellConfig},
         portal::{
+            eis_client::{EisControlClient, EisSessionMode},
             global_shortcuts::{
-                self, GlobalShortcutSignalEvent, GlobalShortcutsPortal, GlobalShortcutsStore,
+                self, GlobalShortcutPathEvent, GlobalShortcutsPathStore,
+                GlobalShortcutsPortalHandler,
             },
-            inhibit::{self, build_state_changed_map, InhibitMonitorStore, InhibitPortal},
+            inhibit::{self, IdleWorkSender, InhibitMonitorPathStore, InhibitPortalHandler},
             input_capture::{
-                self, build_activated_options, build_deactivated_options, InputCaptureEvent,
-                InputCapturePortal, InputCaptureStore,
+                self, EisReceiverConnectFn, InputCapturePathEvent, InputCapturePathStore,
+                InputCapturePortalHandler,
             },
-            remote_desktop::RemoteDesktopPortal,
-            request::PortalRegistry,
-            screencast::{ScreenCastPortal, ScreenCastSessionStore},
-            screenshot::ScreenshotPortal,
-            settings::{AppearanceSettings, SettingsPortal, APPEARANCE_NAMESPACE},
-            wayland_worker::PortalWaylandHandle,
+            remote_desktop::{
+                self, EisSenderConnectFn, RemoteDesktopPathStore, RemoteDesktopPortalHandler,
+            },
+            screencast::{
+                self, ScreenCastCancelFn, ScreenCastPathStore, ScreenCastPortalHandler,
+                ScreenCastReplyFn, ScreenCastStartFn, ScreenCastStartReply, ScreenCastStopFn,
+                ScreenCastWork,
+            },
+            screenshot::{
+                self, ScreenshotCancelFn, ScreenshotDispatchFn, ScreenshotPortalHandler,
+                ScreenshotReply, ScreenshotReplyFn, ScreenshotWork,
+            },
+            server::{
+                ConsentCancelFn, ConsentDispatchFn, PendingLogin1Inhibit, PortalServerState,
+                GLOBAL_SHORTCUTS_IFACE, INHIBIT_IFACE, INPUT_CAPTURE_IFACE, REMOTE_DESKTOP_IFACE,
+                SCREENCAST_IFACE, SCREENSHOT_IFACE, SETTINGS_IFACE,
+            },
+            settings::{AppearanceSettings, SettingsPortalHandler},
+            wayland_worker::{
+                ConsentReply, ConsentReplyFn, ConsentWork, PortalWaylandHandle, PortalWaylandSender,
+            },
             FRONTEND_BUS_NAME, PORTAL_BUS_NAME, PORTAL_OBJECT_PATH,
         },
-    },
-    zbus::{
-        fdo::{DBusProxy, NameOwnerChanged, RequestNameFlags, RequestNameReply},
-        object_server::SignalEmitter,
-        Connection, ObjectPath, OwnedObjectPath,
+        system::{LOGIN1_DEST, LOGIN1_MANAGER_IFACE, LOGIN1_MANAGER_PATH},
     },
 };
+
+const SESSION_CONN_ID: DbusConnectionId<PortalServerState> = DbusConnectionId::new(1);
+const SYSTEM_CONN_ID: DbusConnectionId<PortalServerState> = DbusConnectionId::new(2);
+const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+const NAME_OWNER_CHANGED_MATCH: &str =
+    "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
 
 static SIGNAL_PIPE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
@@ -204,8 +236,7 @@ fn install_signal_handlers(write_fd: BorrowedFd<'_>) -> Result<(), String> {
 fn spawn_watcher_thread(
     config_path: PathBuf,
     sig_read_fd: OwnedFd,
-    config_tx: async_channel::Sender<ShellConfig>,
-    shutdown_tx: async_channel::Sender<()>,
+    cmd_tx: CommandSender<PortalCommand>,
 ) -> Result<thread::JoinHandle<()>, String> {
     thread::Builder::new()
         .name("portal-config-watcher".to_string())
@@ -235,7 +266,7 @@ fn spawn_watcher_thread(
                     Err(nix::errno::Errno::EINTR) => continue,
                     Err(err) => {
                         log::warn!("watcher poll failed: {err}");
-                        let _ = shutdown_tx.try_send(());
+                        let _ = cmd_tx.send(PortalCommand::Shutdown);
                         break;
                     }
                 }
@@ -251,7 +282,7 @@ fn spawn_watcher_thread(
                     .intersects(PollFlags::POLLIN | PollFlags::POLLERR | PollFlags::POLLHUP)
                 {
                     drain_pipe(sig_read_fd.as_fd());
-                    let _ = shutdown_tx.try_send(());
+                    let _ = cmd_tx.send(PortalCommand::Shutdown);
                     break;
                 }
 
@@ -259,7 +290,10 @@ fn spawn_watcher_thread(
                     if watcher.as_mut().is_some_and(ConfigWatcher::drain_changed) {
                         match config::load_from_path(&config_path) {
                             Ok(next_config) => {
-                                if config_tx.send_blocking(next_config).is_err() {
+                                if cmd_tx
+                                    .send(PortalCommand::ConfigReloaded(next_config))
+                                    .is_err()
+                                {
                                     break;
                                 }
                             }
@@ -284,394 +318,716 @@ fn spawn_watcher_thread(
         .map_err(|e| format!("failed to spawn config watcher thread: {e}"))
 }
 
-enum DaemonEvent {
+enum PortalCommand {
     Shutdown,
-    ConfigClosed,
-    ConfigReloaded(Box<ShellConfig>),
-    BusDisconnected,
-    NameOwnerChanged(NameOwnerChanged),
+    ConfigReloaded(ShellConfig),
     SessionClosed(String),
     SessionLockChanged(bool),
-    InputCaptureEvent(InputCaptureEvent),
-    GlobalShortcutEvent(GlobalShortcutSignalEvent),
     OutputsChanged(Vec<tema_ipc::Output>),
+    InputCaptureEvent(InputCapturePathEvent),
+    GlobalShortcutEvent(GlobalShortcutPathEvent),
+    ScreenshotFinished { handle: String, reply: ScreenshotReply },
+    ScreenCastFinished { handle: String, reply: ScreenCastStartReply },
+    RemoteDesktopConsentFinished { handle: String, reply: ConsentReply },
+    RemoteDesktopScreenCastFinished { handle: String, reply: ScreenCastStartReply },
+    InputCaptureConsentFinished { handle: String, reply: ConsentReply },
+    GlobalShortcutsConsentFinished { key: String, reply: ConsentReply },
 }
 
-struct PortalServices {
-    settings: SettingsPortal,
-    inhibit: InhibitPortal,
-    screenshot: Option<ScreenshotPortal>,
-    screencast: Option<ScreenCastPortal>,
-    remote_desktop: RemoteDesktopPortal,
-    input_capture: InputCapturePortal,
-    global_shortcuts: GlobalShortcutsPortal,
+enum PortalDaemonAction {
+    Start,
+    Command(PortalCommand),
+    InboundMethodCall(ReceivedMessage),
+    InboundSignal(ReceivedMessage),
+    SessionDisconnected(DbusError),
+    SystemDisconnected(DbusError),
+    MatchRuleReply(CallResult),
+    RequestNameReply(CallResult),
+    Login1InhibitReply { pending_id: u64, result: CallResult },
+    Stop,
 }
 
-struct DaemonChannels {
-    config_rx: async_channel::Receiver<ShellConfig>,
-    lock_rx: async_channel::Receiver<bool>,
-    ic_event_rx: async_channel::Receiver<InputCaptureEvent>,
-    gs_event_rx: async_channel::Receiver<GlobalShortcutSignalEvent>,
-    outputs_rx: async_channel::Receiver<Vec<tema_ipc::Output>>,
-    shutdown_rx: async_channel::Receiver<()>,
+impl ModelAction for PortalDaemonAction {}
+
+struct PortalDaemonModel {
+    server: ObjectServer<PortalServerState>,
+    session_unique_name: String,
+    system_connected: bool,
+    replace: bool,
+    wayland_sender: Option<PortalWaylandSender>,
+    settings: SettingsPortalHandler,
+    inhibit_store: InhibitMonitorPathStore,
+    idle_sender: Option<IdleWorkSender>,
+    screencast_store: ScreenCastPathStore,
+    rd_handler: RemoteDesktopPortalHandler,
+    ic_store: InputCapturePathStore,
+    ic_handler: InputCapturePortalHandler,
+    gs_handler: GlobalShortcutsPortalHandler,
+    in_flight_login1: HashMap<u64, PendingLogin1Inhibit>,
+    next_login1_id: u64,
+    exit_error: Arc<Mutex<Option<String>>>,
+    stopped: bool,
 }
 
-async fn emit_zones_changed(emitter: &SignalEmitter<'_>, session_handle: ObjectPath<'_>) {
-    if let Err(err) =
-        InputCapturePortal::zones_changed(emitter, session_handle.clone(), HashMap::new()).await
-    {
-        log::warn!("failed to emit InputCapture.ZonesChanged for {session_handle}: {err}");
-    }
-}
+impl PortalDaemonModel {
+    fn new(
+        initial_config: &ShellConfig,
+        session_unique_name: String,
+        system_connected: bool,
+        replace: bool,
+        wayland_sender: Option<PortalWaylandSender>,
+        cmd_tx: &CommandSender<PortalCommand>,
+        exit_error: Arc<Mutex<Option<String>>>,
+    ) -> (Self, GlobalShortcutsPathStore) {
+        let mut server = ObjectServer::new(SESSION_CONN_ID);
 
-async fn run_dbus_daemon(
-    opts: &CliOptions,
-    portals: PortalServices,
-    wayland_handle: Option<&PortalWaylandHandle>,
-    registry: PortalRegistry,
-    channels: DaemonChannels,
-) -> Result<(), String> {
-    let monitor_store = portals.inhibit.monitor_store().clone();
-    let ic_store = portals.input_capture.store().clone();
-    let conn = Connection::session()
-        .await
-        .map_err(|e| format!("failed to connect to session D-Bus: {e}"))?;
+        let settings =
+            SettingsPortalHandler::new(AppearanceSettings::from_shell_config(initial_config));
+        server.at(PORTAL_OBJECT_PATH, SETTINGS_IFACE, settings.clone());
 
-    conn.object_server()
-        .at(PORTAL_OBJECT_PATH, portals.settings)
-        .await
-        .map_err(|e| format!("failed to export Settings at {PORTAL_OBJECT_PATH}: {e}"))?;
+        let inhibit_store = InhibitMonitorPathStore::new();
+        let idle_sender: Option<IdleWorkSender> = wayland_sender.as_ref().map(|ws| {
+            let ws = ws.clone();
+            Arc::new(move |work| {
+                let _ = ws.send_inhibit(work);
+            }) as IdleWorkSender
+        });
+        let inhibit_handler = InhibitPortalHandler::new(inhibit_store.clone(), idle_sender.clone());
+        server.at(PORTAL_OBJECT_PATH, INHIBIT_IFACE, inhibit_handler);
 
-    conn.object_server()
-        .at(PORTAL_OBJECT_PATH, portals.inhibit)
-        .await
-        .map_err(|e| format!("failed to export Inhibit at {PORTAL_OBJECT_PATH}: {e}"))?;
+        let screencast_store = ScreenCastPathStore::new();
+        if let Some(ws) = wayland_sender.as_ref() {
+            let ws_dispatch = ws.clone();
+            let cmd_dispatch = cmd_tx.clone();
+            let screenshot_dispatch: ScreenshotDispatchFn = Arc::new(move |handle, kind| {
+                let reply_handle = handle.clone();
+                let reply_tx = cmd_dispatch.clone();
+                let on_reply: ScreenshotReplyFn = Arc::new(move |reply| {
+                    let _ = reply_tx.send(PortalCommand::ScreenshotFinished {
+                        handle: reply_handle.clone(),
+                        reply,
+                    });
+                });
+                ws_dispatch.send_screenshot(ScreenshotWork::Start { handle, kind, on_reply })
+            });
+            let ws_cancel = ws.clone();
+            let screenshot_cancel: ScreenshotCancelFn = Arc::new(move |handle| {
+                let _ = ws_cancel.send_screenshot(ScreenshotWork::Cancel { handle });
+            });
+            server.at(
+                PORTAL_OBJECT_PATH,
+                SCREENSHOT_IFACE,
+                ScreenshotPortalHandler::new(screenshot_dispatch, screenshot_cancel),
+            );
 
-    if let Some(screenshot_portal) = portals.screenshot {
-        conn.object_server()
-            .at(PORTAL_OBJECT_PATH, screenshot_portal)
-            .await
-            .map_err(|e| format!("failed to export Screenshot at {PORTAL_OBJECT_PATH}: {e}"))?;
-    }
-
-    if let Some(screencast_portal) = portals.screencast {
-        conn.object_server()
-            .at(PORTAL_OBJECT_PATH, screencast_portal)
-            .await
-            .map_err(|e| format!("failed to export ScreenCast at {PORTAL_OBJECT_PATH}: {e}"))?;
-    }
-
-    conn.object_server()
-        .at(PORTAL_OBJECT_PATH, portals.remote_desktop)
-        .await
-        .map_err(|e| format!("failed to export RemoteDesktop at {PORTAL_OBJECT_PATH}: {e}"))?;
-
-    conn.object_server()
-        .at(PORTAL_OBJECT_PATH, portals.input_capture)
-        .await
-        .map_err(|e| format!("failed to export InputCapture at {PORTAL_OBJECT_PATH}: {e}"))?;
-
-    conn.object_server()
-        .at(PORTAL_OBJECT_PATH, portals.global_shortcuts)
-        .await
-        .map_err(|e| format!("failed to export GlobalShortcuts at {PORTAL_OBJECT_PATH}: {e}"))?;
-
-    let iface_ref = conn
-        .object_server()
-        .interface::<_, SettingsPortal>(PORTAL_OBJECT_PATH)
-        .await
-        .map_err(|e| format!("failed to look up exported Settings interface: {e}"))?;
-
-    let inhibit_iface_ref = conn
-        .object_server()
-        .interface::<_, InhibitPortal>(PORTAL_OBJECT_PATH)
-        .await
-        .map_err(|e| format!("failed to look up exported Inhibit interface: {e}"))?;
-
-    let ic_iface_ref = conn
-        .object_server()
-        .interface::<_, InputCapturePortal>(PORTAL_OBJECT_PATH)
-        .await
-        .map_err(|e| format!("failed to look up exported InputCapture interface: {e}"))?;
-
-    let gs_iface_ref = conn
-        .object_server()
-        .interface::<_, GlobalShortcutsPortal>(PORTAL_OBJECT_PATH)
-        .await
-        .map_err(|e| format!("failed to look up exported GlobalShortcuts interface: {e}"))?;
-
-    let dbus_proxy = DBusProxy::new(&conn)
-        .await
-        .map_err(|e| format!("failed to create org.freedesktop.DBus proxy: {e}"))?;
-    let mut name_owner_stream = dbus_proxy
-        .receive_name_owner_changed()
-        .await
-        .map_err(|e| format!("failed to subscribe to NameOwnerChanged: {e}"))?;
-
-    let mut flags = RequestNameFlags::ALLOW_REPLACEMENT | RequestNameFlags::DO_NOT_QUEUE;
-    if opts.replace {
-        flags |= RequestNameFlags::REPLACE_EXISTING;
-    }
-
-    let reply = conn
-        .request_name_with_flags(PORTAL_BUS_NAME, flags)
-        .await
-        .map_err(|e| format!("failed to request D-Bus name {PORTAL_BUS_NAME}: {e}"))?;
-
-    match reply {
-        RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner => {
-            log::info!("acquired D-Bus name {PORTAL_BUS_NAME}");
+            let ws_start = ws.clone();
+            let cmd_start = cmd_tx.clone();
+            let sc_start: ScreenCastStartFn =
+                Arc::new(move |handle: String, session_handle, app_id, options| {
+                    let reply_handle = handle.clone();
+                    let reply_tx = cmd_start.clone();
+                    let on_reply: ScreenCastReplyFn = Arc::new(move |reply| {
+                        let _ = reply_tx.send(PortalCommand::ScreenCastFinished {
+                            handle: reply_handle.clone(),
+                            reply,
+                        });
+                    });
+                    ws_start.send_screencast(ScreenCastWork::StartSession {
+                        handle,
+                        session_handle,
+                        app_id,
+                        options,
+                        on_reply,
+                    })
+                });
+            let ws_sc_cancel = ws.clone();
+            let sc_cancel: ScreenCastCancelFn = Arc::new(move |handle| {
+                let _ = ws_sc_cancel.send_screencast(ScreenCastWork::CancelRequest { handle });
+            });
+            let ws_sc_stop = ws.clone();
+            let sc_stop: ScreenCastStopFn = Arc::new(move |session_handle| {
+                let _ = ws_sc_stop.send_screencast(ScreenCastWork::StopSession { session_handle });
+            });
+            server.at(
+                PORTAL_OBJECT_PATH,
+                SCREENCAST_IFACE,
+                ScreenCastPortalHandler::new(
+                    screencast_store.clone(),
+                    sc_start,
+                    sc_cancel,
+                    sc_stop,
+                ),
+            );
         }
-        other => {
-            return Err(format!(
-                "could not acquire D-Bus name {PORTAL_BUS_NAME}: {other:?} (pass --replace to replace existing owner)"
-            ));
+
+        let make_consent_cancel = |ws: &PortalWaylandSender| -> ConsentCancelFn {
+            let ws = ws.clone();
+            Arc::new(move |handle| {
+                let _ = ws.send_consent(ConsentWork::Cancel { handle });
+            })
+        };
+
+        let rd_consent_dispatch: Option<ConsentDispatchFn> = wayland_sender.as_ref().map(|ws| {
+            let ws = ws.clone();
+            let tx = cmd_tx.clone();
+            Arc::new(move |handle: String, request| {
+                let reply_handle = handle.clone();
+                let reply_tx = tx.clone();
+                let on_reply: ConsentReplyFn = Arc::new(move |reply| {
+                    let _ = reply_tx.send(PortalCommand::RemoteDesktopConsentFinished {
+                        handle: reply_handle.clone(),
+                        reply,
+                    });
+                });
+                ws.send_consent(ConsentWork::Prompt { handle, request, on_reply })
+            }) as ConsentDispatchFn
+        });
+        let rd_consent_cancel = wayland_sender.as_ref().map(make_consent_cancel);
+        let rd_sc_start: Option<ScreenCastStartFn> = wayland_sender.as_ref().map(|ws| {
+            let ws = ws.clone();
+            let tx = cmd_tx.clone();
+            Arc::new(move |handle: String, session_handle, app_id, options| {
+                let reply_handle = handle.clone();
+                let reply_tx = tx.clone();
+                let on_reply: ScreenCastReplyFn = Arc::new(move |reply| {
+                    let _ = reply_tx.send(PortalCommand::RemoteDesktopScreenCastFinished {
+                        handle: reply_handle.clone(),
+                        reply,
+                    });
+                });
+                ws.send_screencast(ScreenCastWork::StartSession {
+                    handle,
+                    session_handle,
+                    app_id,
+                    options,
+                    on_reply,
+                })
+            }) as ScreenCastStartFn
+        });
+        let rd_sc_cancel: Option<ScreenCastCancelFn> = wayland_sender.as_ref().map(|ws| {
+            let ws = ws.clone();
+            Arc::new(move |handle| {
+                let _ = ws.send_screencast(ScreenCastWork::CancelRequest { handle });
+            }) as ScreenCastCancelFn
+        });
+        let rd_sc_stop: Option<ScreenCastStopFn> = wayland_sender.as_ref().map(|ws| {
+            let ws = ws.clone();
+            Arc::new(move |session_handle| {
+                let _ = ws.send_screencast(ScreenCastWork::StopSession { session_handle });
+            }) as ScreenCastStopFn
+        });
+        let rd_eis_connect: EisSenderConnectFn = Arc::new(|pointer, keyboard| {
+            let (client, fd) = EisControlClient::connect_default(
+                EisSessionMode::Sender,
+                pointer,
+                keyboard,
+                true,
+                None,
+            )?;
+            Ok((Box::new(client), fd))
+        });
+        let rd_handler = RemoteDesktopPortalHandler::new(
+            RemoteDesktopPathStore::new(),
+            screencast_store.clone(),
+            rd_consent_dispatch,
+            rd_consent_cancel,
+            rd_sc_start,
+            rd_sc_cancel,
+            rd_sc_stop,
+            rd_eis_connect,
+        );
+        server.at(PORTAL_OBJECT_PATH, REMOTE_DESKTOP_IFACE, rd_handler.clone());
+
+        let ic_store = InputCapturePathStore::new();
+        let ic_tx = cmd_tx.clone();
+        let ic_event_sink = Arc::new(move |ev| {
+            let _ = ic_tx.send(PortalCommand::InputCaptureEvent(ev));
+        });
+        let ic_consent_dispatch: Option<ConsentDispatchFn> = wayland_sender.as_ref().map(|ws| {
+            let ws = ws.clone();
+            let tx = cmd_tx.clone();
+            Arc::new(move |handle: String, request| {
+                let reply_handle = handle.clone();
+                let reply_tx = tx.clone();
+                let on_reply: ConsentReplyFn = Arc::new(move |reply| {
+                    let _ = reply_tx.send(PortalCommand::InputCaptureConsentFinished {
+                        handle: reply_handle.clone(),
+                        reply,
+                    });
+                });
+                ws.send_consent(ConsentWork::Prompt { handle, request, on_reply })
+            }) as ConsentDispatchFn
+        });
+        let ic_consent_cancel = wayland_sender.as_ref().map(make_consent_cancel);
+        let ic_eis_connect: EisReceiverConnectFn = Arc::new(|pointer, keyboard| {
+            let (eis_tx, eis_rx) = std::sync::mpsc::channel();
+            let (client, fd) = EisControlClient::connect_default(
+                EisSessionMode::Receiver,
+                pointer,
+                keyboard,
+                false,
+                Some(eis_tx),
+            )?;
+            Ok((Box::new(client), fd, Some(eis_rx)))
+        });
+        let ic_handler = InputCapturePortalHandler::new(
+            ic_store.clone(),
+            ic_event_sink,
+            ic_consent_dispatch,
+            ic_consent_cancel,
+            ic_eis_connect,
+            Arc::new(input_capture::query_ipc_outputs),
+        );
+        server.at(PORTAL_OBJECT_PATH, INPUT_CAPTURE_IFACE, ic_handler.clone());
+
+        let gs_store = GlobalShortcutsPathStore::load_default();
+        let gs_consent_dispatch: Option<ConsentDispatchFn> = wayland_sender.as_ref().map(|ws| {
+            let ws = ws.clone();
+            let tx = cmd_tx.clone();
+            Arc::new(move |key: String, request| {
+                let reply_key = key.clone();
+                let reply_tx = tx.clone();
+                let on_reply: ConsentReplyFn = Arc::new(move |reply| {
+                    let _ = reply_tx.send(PortalCommand::GlobalShortcutsConsentFinished {
+                        key: reply_key.clone(),
+                        reply,
+                    });
+                });
+                ws.send_consent(ConsentWork::Prompt { handle: key, request, on_reply })
+            }) as ConsentDispatchFn
+        });
+        let gs_consent_cancel = wayland_sender.as_ref().map(make_consent_cancel);
+        let gs_handler = GlobalShortcutsPortalHandler::new(
+            gs_store.clone(),
+            gs_consent_dispatch,
+            gs_consent_cancel,
+            Arc::new(global_shortcuts::ipc_register_shortcuts),
+            Arc::new(global_shortcuts::ipc_unregister_shortcuts),
+        );
+        server.at(PORTAL_OBJECT_PATH, GLOBAL_SHORTCUTS_IFACE, gs_handler.clone());
+
+        let model = Self {
+            server,
+            session_unique_name,
+            system_connected,
+            replace,
+            wayland_sender,
+            settings,
+            inhibit_store,
+            idle_sender,
+            screencast_store,
+            rd_handler,
+            ic_store,
+            ic_handler,
+            gs_handler,
+            in_flight_login1: HashMap::new(),
+            next_login1_id: 1,
+            exit_error,
+            stopped: false,
+        };
+        (model, gs_store)
+    }
+
+    fn set_exit_error(&self, message: String) {
+        let mut guard = self.exit_error.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_none() {
+            *guard = Some(message);
         }
     }
 
-    loop {
-        let event = future::or(
-            async {
-                let _ = channels.shutdown_rx.recv().await;
-                DaemonEvent::Shutdown
-            },
-            future::or(
-                async {
-                    match channels.config_rx.recv().await {
-                        Ok(cfg) => DaemonEvent::ConfigReloaded(Box::new(cfg)),
-                        Err(_) => DaemonEvent::ConfigClosed,
+    fn shutdown_daemon(
+        &mut self,
+        state: &mut PortalServerState,
+        dispatcher: &mut Dispatcher<PortalServerState>,
+    ) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        self.in_flight_login1.clear();
+        state.close_all(&mut self.server);
+        dispatcher.dispatch_to(SESSION_CONN_ID, DbusAction::Stop);
+        if self.system_connected {
+            dispatcher.dispatch_to(SYSTEM_CONN_ID, DbusAction::Stop);
+        }
+        dispatcher.dispatch(CommandBridgeAction::<PortalCommand>::Stop);
+        dispatcher.request_shutdown(ShutdownReason::Quit);
+    }
+
+    fn dispatch_pending_login1_inhibits(
+        &mut self,
+        state: &mut PortalServerState,
+        dispatcher: &mut Dispatcher<PortalServerState>,
+    ) {
+        while let Some(pending) = state.pending_login1_inhibits.pop_front() {
+            if self.system_connected {
+                let msg = Message::method_call(
+                    LOGIN1_DEST,
+                    LOGIN1_MANAGER_PATH,
+                    LOGIN1_MANAGER_IFACE,
+                    "Inhibit",
+                )
+                .arg(pending.what)
+                .arg(pending.who.as_str())
+                .arg(pending.why.as_str())
+                .arg("block");
+                let pending_id = self.next_login1_id;
+                self.next_login1_id = self.next_login1_id.wrapping_add(1);
+                self.in_flight_login1.insert(pending_id, pending);
+                dispatcher.dispatch_to(
+                    SYSTEM_CONN_ID,
+                    DbusAction::Call {
+                        msg,
+                        fds: Vec::new(),
+                        timeout: DBUS_CALL_TIMEOUT,
+                        dispatch_to: Redispatcher::to::<PortalDaemonModel>(move |result| {
+                            PortalDaemonAction::Login1InhibitReply { pending_id, result }
+                        }),
+                    },
+                );
+            } else {
+                inhibit::complete_inhibit_with_login1_fd(
+                    state,
+                    &mut self.server,
+                    dispatcher,
+                    pending,
+                    None,
+                    self.idle_sender.as_ref(),
+                );
+            }
+        }
+    }
+
+    fn handle_command(
+        &mut self,
+        state: &mut PortalServerState,
+        dispatcher: &mut Dispatcher<PortalServerState>,
+        cmd: PortalCommand,
+    ) {
+        match cmd {
+            PortalCommand::Shutdown => {
+                log::info!("shutting down on signal");
+                self.shutdown_daemon(state, dispatcher);
+            }
+            PortalCommand::ConfigReloaded(cfg) => {
+                if let Some(sender) = &self.wayland_sender {
+                    sender.update_config(cfg.clone());
+                }
+                self.settings.update_and_emit(
+                    AppearanceSettings::from_shell_config(&cfg),
+                    self.server.signal_emitter(),
+                    dispatcher,
+                );
+            }
+            PortalCommand::SessionClosed(path) => {
+                log::info!("closing ScreenCast session from backend: {path}");
+                state.close_session_from_backend(&mut self.server, dispatcher, &path);
+            }
+            PortalCommand::SessionLockChanged(locked) => {
+                if let Some(sessions) = self.inhibit_store.set_screensaver_active(locked) {
+                    let emitter = self.server.signal_emitter();
+                    for session in sessions {
+                        inhibit::emit_state_changed(emitter, dispatcher, &session, locked);
                     }
-                },
-                future::or(
-                    async {
-                        match name_owner_stream.next().await {
-                            Some(sig) => DaemonEvent::NameOwnerChanged(sig),
-                            None => DaemonEvent::BusDisconnected,
+                }
+            }
+            PortalCommand::OutputsChanged(outputs) => {
+                let zones = input_capture::zones_from_ipc_outputs(&outputs);
+                let emitter = self.server.signal_emitter();
+                for session_handle in self.ic_store.update_zones(zones) {
+                    input_capture::emit_input_capture_event(
+                        emitter,
+                        dispatcher,
+                        &InputCapturePathEvent::ZonesChanged { session_handle },
+                    );
+                }
+            }
+            PortalCommand::InputCaptureEvent(ev) => {
+                input_capture::emit_input_capture_event(
+                    self.server.signal_emitter(),
+                    dispatcher,
+                    &ev,
+                );
+            }
+            PortalCommand::GlobalShortcutEvent(ev) => {
+                global_shortcuts::emit_global_shortcut_event(
+                    self.server.signal_emitter(),
+                    dispatcher,
+                    &ev.session_handle,
+                    &ev.shortcut_id,
+                    ev.timestamp,
+                    ev.activated,
+                );
+            }
+            PortalCommand::ScreenshotFinished { handle, reply } => {
+                screenshot::complete_screenshot_request(
+                    state,
+                    &mut self.server,
+                    dispatcher,
+                    &handle,
+                    Some(reply),
+                );
+            }
+            PortalCommand::ScreenCastFinished { handle, reply } => {
+                screencast::complete_screencast_start(
+                    state,
+                    &mut self.server,
+                    dispatcher,
+                    &self.screencast_store,
+                    &handle,
+                    Some(reply),
+                );
+            }
+            PortalCommand::RemoteDesktopConsentFinished { handle, reply } => {
+                remote_desktop::complete_remote_desktop_consent(
+                    state,
+                    &mut self.server,
+                    dispatcher,
+                    &self.rd_handler,
+                    &handle,
+                    Some(reply),
+                );
+                state.apply_pending_ops(&mut self.server);
+            }
+            PortalCommand::RemoteDesktopScreenCastFinished { handle, reply } => {
+                remote_desktop::complete_remote_desktop_screencast(
+                    state,
+                    &mut self.server,
+                    dispatcher,
+                    &self.rd_handler,
+                    &handle,
+                    Some(reply),
+                );
+                state.apply_pending_ops(&mut self.server);
+            }
+            PortalCommand::InputCaptureConsentFinished { handle, reply } => {
+                input_capture::complete_input_capture_consent(
+                    state,
+                    &mut self.server,
+                    dispatcher,
+                    &self.ic_handler,
+                    &handle,
+                    Some(reply),
+                );
+                state.apply_pending_ops(&mut self.server);
+            }
+            PortalCommand::GlobalShortcutsConsentFinished { key, reply } => {
+                if state.pending_gs_binds.contains_key(&key) {
+                    global_shortcuts::complete_global_shortcuts_bind(
+                        state,
+                        &mut self.server,
+                        dispatcher,
+                        &self.gs_handler,
+                        &key,
+                        Some(reply),
+                    );
+                } else if state.pending_gs_configures.contains_key(&key) {
+                    global_shortcuts::complete_global_shortcuts_configure(
+                        state,
+                        &mut self.server,
+                        dispatcher,
+                        &self.gs_handler,
+                        &key,
+                        Some(reply),
+                    );
+                }
+                state.apply_pending_ops(&mut self.server);
+            }
+        }
+    }
+}
+
+impl Model for PortalDaemonModel {
+    type State = PortalServerState;
+    type Action = PortalDaemonAction;
+    const START: Option<Self::Action> = Some(PortalDaemonAction::Start);
+    const STOP: Option<Self::Action> = Some(PortalDaemonAction::Stop);
+
+    fn process(
+        &mut self,
+        state: &mut PortalServerState,
+        action: Self::Action,
+        dispatcher: &mut Dispatcher<PortalServerState>,
+    ) -> Result<(), ModelFailure> {
+        match action {
+            PortalDaemonAction::Start => {
+                if self.stopped {
+                    return Ok(());
+                }
+                dispatcher.dispatch_to(
+                    SESSION_CONN_ID,
+                    DbusAction::Call {
+                        msg: bus::add_match(NAME_OWNER_CHANGED_MATCH),
+                        fds: Vec::new(),
+                        timeout: DBUS_CALL_TIMEOUT,
+                        dispatch_to: Redispatcher::to::<PortalDaemonModel>(
+                            PortalDaemonAction::MatchRuleReply,
+                        ),
+                    },
+                );
+                let flags = bus::NAME_FLAG_ALLOW_REPLACEMENT
+                    | bus::NAME_FLAG_DO_NOT_QUEUE
+                    | if self.replace { bus::NAME_FLAG_REPLACE_EXISTING } else { 0 };
+                dispatcher.dispatch_to(
+                    SESSION_CONN_ID,
+                    DbusAction::Call {
+                        msg: bus::request_name(PORTAL_BUS_NAME, flags),
+                        fds: Vec::new(),
+                        timeout: DBUS_CALL_TIMEOUT,
+                        dispatch_to: Redispatcher::to::<PortalDaemonModel>(
+                            PortalDaemonAction::RequestNameReply,
+                        ),
+                    },
+                );
+            }
+            PortalDaemonAction::MatchRuleReply(result) => {
+                if let Err(err) = result {
+                    log::warn!("failed to subscribe to NameOwnerChanged: {err}");
+                }
+            }
+            PortalDaemonAction::RequestNameReply(result) => {
+                if self.stopped {
+                    return Ok(());
+                }
+                match result {
+                    Ok(reply) => match bus::decode_u32_reply(&reply.msg) {
+                        Ok(code)
+                            if code == bus::REQUEST_NAME_REPLY_PRIMARY_OWNER
+                                || code == bus::REQUEST_NAME_REPLY_ALREADY_OWNER =>
+                        {
+                            log::info!("acquired D-Bus name {PORTAL_BUS_NAME}");
+                        }
+                        Ok(code) => {
+                            let msg = format!(
+                                "could not acquire D-Bus name {PORTAL_BUS_NAME}: reply code {code} (pass --replace to replace existing owner)"
+                            );
+                            self.set_exit_error(msg);
+                            self.shutdown_daemon(state, dispatcher);
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "failed to decode RequestName({PORTAL_BUS_NAME}) reply: {err}"
+                            );
+                            self.set_exit_error(msg);
+                            self.shutdown_daemon(state, dispatcher);
                         }
                     },
-                    future::or(
-                        async {
-                            match wayland_handle {
-                                Some(handle) => match handle.session_closed_rx.recv().await {
-                                    Ok(path) => DaemonEvent::SessionClosed(path),
-                                    Err(_) => future::pending().await,
-                                },
-                                None => future::pending().await,
-                            }
-                        },
-                        future::or(
-                            async {
-                                match channels.lock_rx.recv().await {
-                                    Ok(locked) => DaemonEvent::SessionLockChanged(locked),
-                                    Err(_) => future::pending().await,
-                                }
-                            },
-                            future::or(
-                                async {
-                                    match channels.ic_event_rx.recv().await {
-                                        Ok(ev) => DaemonEvent::InputCaptureEvent(ev),
-                                        Err(_) => future::pending().await,
-                                    }
-                                },
-                                future::or(
-                                    async {
-                                        match channels.gs_event_rx.recv().await {
-                                            Ok(ev) => DaemonEvent::GlobalShortcutEvent(ev),
-                                            Err(_) => future::pending().await,
-                                        }
-                                    },
-                                    async {
-                                        match channels.outputs_rx.recv().await {
-                                            Ok(outputs) => DaemonEvent::OutputsChanged(outputs),
-                                            Err(_) => future::pending().await,
-                                        }
-                                    },
-                                ),
-                            ),
-                        ),
-                    ),
-                ),
-            ),
-        )
-        .await;
-
-        match event {
-            DaemonEvent::Shutdown => {
-                log::info!("shutting down on signal");
-                registry.close_all(&conn).await;
-                break;
+                    Err(err) => {
+                        let msg = format!("failed to request D-Bus name {PORTAL_BUS_NAME}: {err}");
+                        self.set_exit_error(msg);
+                        self.shutdown_daemon(state, dispatcher);
+                    }
+                }
             }
-            DaemonEvent::ConfigClosed => {
-                log::info!("config watcher exited; shutting down");
-                registry.close_all(&conn).await;
-                break;
+            PortalDaemonAction::InboundMethodCall(received) => {
+                if self.stopped {
+                    return Ok(());
+                }
+                self.server
+                    .dispatch_method_call(state, received, dispatcher);
+                state.apply_pending_ops(&mut self.server);
+                self.dispatch_pending_login1_inhibits(state, dispatcher);
             }
-            DaemonEvent::BusDisconnected => {
-                log::info!("session D-Bus disconnected; shutting down");
-                registry.close_all(&conn).await;
-                break;
-            }
-            DaemonEvent::NameOwnerChanged(sig) => {
-                let Ok(args) = sig.args() else {
-                    continue;
+            PortalDaemonAction::Login1InhibitReply { pending_id, result } => {
+                let Some(pending) = self.in_flight_login1.remove(&pending_id) else {
+                    return Ok(());
                 };
-                let name = args.name().as_str();
-                if name == FRONTEND_BUS_NAME && args.new_owner().is_none() {
-                    log::info!(
-                        "{FRONTEND_BUS_NAME} lost its D-Bus owner; closing active portal objects"
-                    );
-                    registry.close_all(&conn).await;
-                } else if name == PORTAL_BUS_NAME
-                    && args.new_owner().as_ref().map(|u| u.as_str())
-                        != conn.unique_name().map(|u| u.as_str())
-                {
-                    log::info!(
-                        "lost ownership of {PORTAL_BUS_NAME}; closing portal registry and exiting"
-                    );
-                    registry.close_all(&conn).await;
-                    break;
+                if self.stopped {
+                    return Ok(());
                 }
-            }
-            DaemonEvent::SessionClosed(path) => match OwnedObjectPath::try_from(path) {
-                Ok(path) => {
-                    log::info!("closing ScreenCast session from backend: {path}");
-                    registry.close_session_from_backend(&conn, &path).await;
-                }
-                Err(err) => {
-                    log::warn!("ignoring invalid SessionClosed object path from backend: {err}");
-                }
-            },
-            DaemonEvent::SessionLockChanged(locked) => {
-                if let Some(sessions) = monitor_store.set_screensaver_active(locked) {
-                    for session in sessions {
-                        if let Err(err) = InhibitPortal::state_changed(
-                            inhibit_iface_ref.signal_emitter(),
-                            session.as_ref(),
-                            build_state_changed_map(locked),
-                        )
-                        .await
-                        {
-                            log::warn!("failed to emit Inhibit.StateChanged for {session}: {err}");
+                let login1_fd = match result {
+                    Ok(mut reply) => match reply.msg.body() {
+                        [Value::UnixFd(idx)] if (*idx as usize) < reply.fds.len() => {
+                            let idx = *idx as usize;
+                            Some(reply.fds.swap_remove(idx))
                         }
+                        _ => {
+                            log::warn!(
+                                "login1 Manager.Inhibit({}) returned invalid FD reply",
+                                pending.what
+                            );
+                            None
+                        }
+                    },
+                    Err(err) => {
+                        log::warn!("login1 Manager.Inhibit({}) failed: {err}", pending.what);
+                        None
+                    }
+                };
+                inhibit::complete_inhibit_with_login1_fd(
+                    state,
+                    &mut self.server,
+                    dispatcher,
+                    pending,
+                    login1_fd,
+                    self.idle_sender.as_ref(),
+                );
+            }
+            PortalDaemonAction::InboundSignal(received) => {
+                if self.stopped {
+                    return Ok(());
+                }
+                if let Some(noc) = bus::decode_name_owner_changed(&received.msg) {
+                    if noc.name == FRONTEND_BUS_NAME && noc.new_owner.is_empty() {
+                        log::info!(
+                            "{FRONTEND_BUS_NAME} lost its D-Bus owner; closing active portal objects"
+                        );
+                        state.close_all(&mut self.server);
+                    } else if noc.name == PORTAL_BUS_NAME
+                        && noc.new_owner != self.session_unique_name
+                    {
+                        log::info!(
+                            "lost ownership of {PORTAL_BUS_NAME}; closing portal registry and exiting"
+                        );
+                        self.shutdown_daemon(state, dispatcher);
                     }
                 }
             }
-            DaemonEvent::InputCaptureEvent(ev) => match ev {
-                InputCaptureEvent::Activated {
-                    session_handle,
-                    activation_id,
-                    barrier_id,
-                    cursor_pos,
-                } => {
-                    if let Err(err) = InputCapturePortal::activated(
-                        ic_iface_ref.signal_emitter(),
-                        session_handle.as_ref(),
-                        build_activated_options(activation_id, barrier_id, cursor_pos),
-                    )
-                    .await
-                    {
-                        log::warn!(
-                            "failed to emit InputCapture.Activated for {session_handle}: {err}"
-                        );
-                    }
-                }
-                InputCaptureEvent::Deactivated { session_handle, activation_id, cursor_pos } => {
-                    if let Err(err) = InputCapturePortal::deactivated(
-                        ic_iface_ref.signal_emitter(),
-                        session_handle.as_ref(),
-                        build_deactivated_options(activation_id, cursor_pos),
-                    )
-                    .await
-                    {
-                        log::warn!(
-                            "failed to emit InputCapture.Deactivated for {session_handle}: {err}"
-                        );
-                    }
-                }
-                InputCaptureEvent::Disabled { session_handle } => {
-                    if let Err(err) = InputCapturePortal::disabled(
-                        ic_iface_ref.signal_emitter(),
-                        session_handle.as_ref(),
-                        HashMap::new(),
-                    )
-                    .await
-                    {
-                        log::warn!(
-                            "failed to emit InputCapture.Disabled for {session_handle}: {err}"
-                        );
-                    }
-                }
-                InputCaptureEvent::ZonesChanged { session_handle } => {
-                    emit_zones_changed(ic_iface_ref.signal_emitter(), session_handle.as_ref())
-                        .await;
-                }
-            },
-            DaemonEvent::GlobalShortcutEvent(ev) => match ev {
-                GlobalShortcutSignalEvent::Activated { session_handle, shortcut_id, timestamp } => {
-                    if let Err(err) = GlobalShortcutsPortal::activated(
-                        gs_iface_ref.signal_emitter(),
-                        session_handle.as_ref(),
-                        &shortcut_id,
-                        timestamp,
-                        HashMap::new(),
-                    )
-                    .await
-                    {
-                        log::warn!(
-                            "failed to emit GlobalShortcuts.Activated for {session_handle}: {err}"
-                        );
-                    }
-                }
-                GlobalShortcutSignalEvent::Deactivated {
-                    session_handle,
-                    shortcut_id,
-                    timestamp,
-                } => {
-                    if let Err(err) = GlobalShortcutsPortal::deactivated(
-                        gs_iface_ref.signal_emitter(),
-                        session_handle.as_ref(),
-                        &shortcut_id,
-                        timestamp,
-                        HashMap::new(),
-                    )
-                    .await
-                    {
-                        log::warn!(
-                            "failed to emit GlobalShortcuts.Deactivated for {session_handle}: {err}"
-                        );
-                    }
-                }
-            },
-            DaemonEvent::OutputsChanged(outputs) => {
-                for session in ic_store.update_zones(&outputs) {
-                    emit_zones_changed(ic_iface_ref.signal_emitter(), session.as_ref()).await;
+            PortalDaemonAction::SessionDisconnected(err) => {
+                log::info!("session D-Bus disconnected ({err}); shutting down");
+                self.shutdown_daemon(state, dispatcher);
+            }
+            PortalDaemonAction::SystemDisconnected(err) => {
+                log::warn!("system D-Bus disconnected ({err}); disabling login1 inhibitors");
+                self.system_connected = false;
+            }
+            PortalDaemonAction::Command(cmd) => {
+                if !self.stopped {
+                    self.handle_command(state, dispatcher, cmd);
                 }
             }
-            DaemonEvent::ConfigReloaded(next_config) => {
-                if let Some(handle) = wayland_handle {
-                    handle.update_config((*next_config).clone());
-                }
-                let changed = iface_ref
-                    .get()
-                    .await
-                    .update_and_diff(AppearanceSettings::from_shell_config(&next_config));
-                for (key, val) in changed {
-                    if let Err(err) = SettingsPortal::setting_changed(
-                        iface_ref.signal_emitter(),
-                        APPEARANCE_NAMESPACE,
-                        key,
-                        zbus::Variant::from(val),
-                    )
-                    .await
-                    {
-                        log::warn!("failed to emit SettingChanged({key}): {err}");
-                    }
+            PortalDaemonAction::Stop => {
+                if !self.stopped {
+                    self.stopped = true;
+                    self.in_flight_login1.clear();
+                    state.close_all(&mut self.server);
                 }
             }
         }
+        Ok(())
     }
+}
 
-    Ok(())
+fn session_callbacks() -> DbusCallbacks {
+    DbusCallbacks {
+        on_signal: Redispatcher::to::<PortalDaemonModel>(PortalDaemonAction::InboundSignal),
+        on_method_call: Redispatcher::to::<PortalDaemonModel>(
+            PortalDaemonAction::InboundMethodCall,
+        ),
+        on_disconnect: Redispatcher::to::<PortalDaemonModel>(
+            PortalDaemonAction::SessionDisconnected,
+        ),
+    }
+}
+
+fn system_callbacks() -> DbusCallbacks {
+    DbusCallbacks {
+        on_signal: Redispatcher::None,
+        on_method_call: Redispatcher::None,
+        on_disconnect: Redispatcher::to::<PortalDaemonModel>(
+            PortalDaemonAction::SystemDisconnected,
+        ),
+    }
 }
 
 fn run() -> Result<(), String> {
@@ -694,11 +1050,44 @@ fn run() -> Result<(), String> {
         }
     };
 
-    let settings_portal =
-        SettingsPortal::new(AppearanceSettings::from_shell_config(&initial_config));
-    let registry = PortalRegistry::new();
+    let ring = IoUringState::<PortalServerState>::try_new()
+        .map_err(|e| format!("failed to initialize io_uring: {e}"))?;
 
-    let mut wayland_handle = match PortalWaylandHandle::spawn(initial_config.clone()) {
+    let session_conn = DbusConnection::connect(
+        SESSION_CONN_ID,
+        BusKind::Session,
+        DBUS_CALL_TIMEOUT,
+        session_callbacks(),
+    )
+    .map_err(|e| format!("failed to connect to session D-Bus: {e}"))?;
+    let session_unique_name = session_conn.unique_name().to_string();
+
+    let system_conn = match DbusConnection::connect(
+        SYSTEM_CONN_ID,
+        BusKind::System,
+        DBUS_CALL_TIMEOUT,
+        system_callbacks(),
+    ) {
+        Ok(conn) => Some(conn),
+        Err(err) => {
+            log::debug!("system D-Bus unavailable for login1 inhibit: {err}");
+            None
+        }
+    };
+    let system_connected = system_conn.is_some();
+
+    let (cmd_tx, bridge_model) = command_bridge::<PortalServerState, PortalCommand>(
+        Redispatcher::to::<PortalDaemonModel>(PortalDaemonAction::Command),
+    )
+    .map_err(|e| format!("failed to create command bridge: {e}"))?;
+
+    let session_closed_tx = cmd_tx.clone();
+    let mut wayland_handle = match PortalWaylandHandle::spawn(
+        initial_config.clone(),
+        Arc::new(move |path| {
+            let _ = session_closed_tx.send(PortalCommand::SessionClosed(path));
+        }),
+    ) {
         Ok(handle) => Some(handle),
         Err(err) => {
             log::warn!(
@@ -707,94 +1096,82 @@ fn run() -> Result<(), String> {
             None
         }
     };
-    let monitor_store = InhibitMonitorStore::new();
-    let inhibit_portal = InhibitPortal::new(
-        registry.clone(),
-        monitor_store.clone(),
-        wayland_handle
-            .as_ref()
-            .map(|handle| (handle.inhibit_tx.clone(), Arc::clone(&handle.wakeup_fd))),
+    let wayland_sender = wayland_handle.as_ref().map(|handle| handle.sender());
+
+    let exit_error = Arc::new(Mutex::new(None));
+    let (model, gs_store) = PortalDaemonModel::new(
+        &initial_config,
+        session_unique_name,
+        system_connected,
+        opts.replace,
+        wayland_sender,
+        &cmd_tx,
+        Arc::clone(&exit_error),
     );
-    let screencast_store = ScreenCastSessionStore::new();
-    let screenshot_portal = wayland_handle.as_ref().map(|handle| {
-        ScreenshotPortal::new(
-            registry.clone(),
-            handle.work_tx.clone(),
-            Arc::clone(&handle.wakeup_fd),
-        )
-    });
-    let screencast_portal = wayland_handle.as_ref().map(|handle| {
-        ScreenCastPortal::new(
-            registry.clone(),
-            screencast_store.clone(),
-            handle.screencast_tx.clone(),
-            Arc::clone(&handle.wakeup_fd),
-        )
-    });
-    let screencast_target = wayland_handle
-        .as_ref()
-        .map(|handle| (handle.screencast_tx.clone(), Arc::clone(&handle.wakeup_fd)));
-    let consent_target = wayland_handle
-        .as_ref()
-        .map(|handle| (handle.consent_tx.clone(), Arc::clone(&handle.wakeup_fd)));
-    let remote_desktop_portal = RemoteDesktopPortal::new(
-        registry.clone(),
-        screencast_store,
-        screencast_target,
-        consent_target.clone(),
-    );
-    let ic_store = InputCaptureStore::new();
-    let (ic_event_tx, ic_event_rx) = async_channel::unbounded();
-    let input_capture_portal =
-        InputCapturePortal::new(registry.clone(), ic_store, consent_target.clone(), ic_event_tx);
-    let gs_store = GlobalShortcutsStore::load_default();
-    let global_shortcuts_portal =
-        GlobalShortcutsPortal::new(registry.clone(), gs_store.clone(), consent_target);
 
     let (sig_read_fd, sig_write_fd) = create_signal_pipe()?;
-    install_signal_handlers(sig_write_fd.as_fd())?;
+    if let Err(err) = install_signal_handlers(sig_write_fd.as_fd()) {
+        if let Some(handle) = wayland_handle.as_mut() {
+            handle.shutdown();
+        }
+        return Err(err);
+    }
 
-    let (config_tx, config_rx) = async_channel::unbounded();
-    let (shutdown_tx, shutdown_rx) = async_channel::bounded(1);
-    let watcher_handle =
-        spawn_watcher_thread(opts.config_path.clone(), sig_read_fd, config_tx, shutdown_tx)?;
+    let watcher_handle = match spawn_watcher_thread(opts.config_path, sig_read_fd, cmd_tx.clone()) {
+        Ok(handle) => handle,
+        Err(err) => {
+            SIGNAL_PIPE_WRITE_FD.store(-1, Ordering::Release);
+            if let Some(handle) = wayland_handle.as_mut() {
+                handle.shutdown();
+            }
+            return Err(err);
+        }
+    };
 
-    let (lock_tx, lock_rx) = async_channel::unbounded();
     let lock_stop_flag = Arc::new(AtomicBool::new(false));
-    let lock_watcher_handle =
-        inhibit::spawn_session_lock_watcher(lock_tx, Arc::clone(&lock_stop_flag));
-    let (outputs_tx, outputs_rx) = async_channel::unbounded();
-    let outputs_watcher_handle =
-        input_capture::spawn_outputs_watcher(outputs_tx, Arc::clone(&lock_stop_flag));
-    let (gs_event_tx, gs_event_rx) = async_channel::unbounded();
-    let gs_watcher_handle = global_shortcuts::spawn_global_shortcuts_watcher(
+    let lock_tx = cmd_tx.clone();
+    let lock_watcher_handle = inhibit::spawn_session_lock_watcher(
+        move |locked| {
+            lock_tx
+                .send(PortalCommand::SessionLockChanged(locked))
+                .is_ok()
+        },
+        Arc::clone(&lock_stop_flag),
+    );
+    let outputs_tx = cmd_tx.clone();
+    let outputs_watcher_handle = input_capture::spawn_outputs_watcher(
+        move |outputs| {
+            outputs_tx
+                .send(PortalCommand::OutputsChanged(outputs))
+                .is_ok()
+        },
+        Arc::clone(&lock_stop_flag),
+    );
+    let gs_tx = cmd_tx.clone();
+    let gs_watcher_handle = global_shortcuts::spawn_global_shortcuts_path_watcher(
         gs_store,
-        gs_event_tx,
+        move |ev| gs_tx.send(PortalCommand::GlobalShortcutEvent(ev)).is_ok(),
         Arc::clone(&lock_stop_flag),
     );
 
-    let result = zbus::block_on(run_dbus_daemon(
-        &opts,
-        PortalServices {
-            settings: settings_portal,
-            inhibit: inhibit_portal,
-            screenshot: screenshot_portal,
-            screencast: screencast_portal,
-            remote_desktop: remote_desktop_portal,
-            input_capture: input_capture_portal,
-            global_shortcuts: global_shortcuts_portal,
-        },
-        wayland_handle.as_ref(),
-        registry,
-        DaemonChannels {
-            config_rx,
-            lock_rx,
-            ic_event_rx,
-            gs_event_rx,
-            outputs_rx,
-            shutdown_rx,
-        },
-    ));
+    let mut runner = Runner::with_state(PortalServerState::new());
+    runner.add_model(Box::new(ring));
+    runner.add_model(Box::new(model));
+    runner.add_model(Box::new(bridge_model));
+    runner.add_instance(SESSION_CONN_ID, session_conn);
+    if let Some(sys_conn) = system_conn {
+        runner.add_instance(SYSTEM_CONN_ID, sys_conn);
+    }
+
+    let mut dispatcher = Dispatcher::default();
+    dispatcher.dispatch(PortalDaemonAction::Start);
+    dispatcher.dispatch(CommandBridgeAction::<PortalCommand>::Start);
+    dispatcher.dispatch_to(SESSION_CONN_ID, DbusAction::Start);
+    if system_connected {
+        dispatcher.dispatch_to(SYSTEM_CONN_ID, DbusAction::Start);
+    }
+
+    let outcome = runner.run(dispatcher);
 
     lock_stop_flag.store(true, Ordering::Release);
     SIGNAL_PIPE_WRITE_FD.store(-1, Ordering::Release);
@@ -807,7 +1184,13 @@ fn run() -> Result<(), String> {
         handle.shutdown();
     }
 
-    result
+    if let Some(err) = exit_error.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        return Err(err);
+    }
+    if outcome.code != 0 {
+        return Err(format!("portal runner exited with {outcome}"));
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -820,7 +1203,62 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use {
+        tema_dbus::{bridge::command_bridge, bus::DBUS_INTERFACE, wire::MessageType},
+        tema_shell::portal::{
+            inhibit::INHIBIT_FLAG_SUSPEND,
+            server::{REQUEST_IFACE, SESSION_IFACE},
+        },
+    };
+
     use super::*;
+
+    fn test_model(
+        system_connected: bool,
+        replace: bool,
+    ) -> (PortalDaemonModel, Arc<Mutex<Option<String>>>, CommandSender<PortalCommand>) {
+        let (cmd_tx, _bridge) = command_bridge::<PortalServerState, PortalCommand>(
+            Redispatcher::to::<PortalDaemonModel>(PortalDaemonAction::Command),
+        )
+        .unwrap();
+        let exit_error = Arc::new(Mutex::new(None));
+        let (model, _gs_store) = PortalDaemonModel::new(
+            &ShellConfig::default(),
+            ":1.42".to_string(),
+            system_connected,
+            replace,
+            None,
+            &cmd_tx,
+            Arc::clone(&exit_error),
+        );
+        (model, exit_error, cmd_tx)
+    }
+
+    fn name_owner_changed_signal(name: &str, old_owner: &str, new_owner: &str) -> ReceivedMessage {
+        let msg = Message::signal("/org/freedesktop/DBus", DBUS_INTERFACE, "NameOwnerChanged")
+            .arg(name)
+            .arg(old_owner)
+            .arg(new_owner);
+        ReceivedMessage { msg, fds: Vec::new() }
+    }
+
+    fn inhibit_method_call(serial: u32, handle: &str, flags: u32) -> ReceivedMessage {
+        let mut msg =
+            Message::method_call(PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, INHIBIT_IFACE, "Inhibit")
+                .arg(Value::ObjectPath(handle.to_string()))
+                .arg("org.example.App")
+                .arg("")
+                .arg(flags)
+                .arg(Value::dict_sv(vec![(
+                    "reason".to_string(),
+                    Value::String("Playing media".to_string()),
+                )]));
+        msg.serial = serial;
+        msg.sender = Some(":1.10".to_string());
+        ReceivedMessage { msg, fds: Vec::new() }
+    }
 
     #[test]
     fn cli_parses_default_config_replace_and_help() {
@@ -849,5 +1287,287 @@ mod tests {
 
         assert!(parse_cli_args_from([OsString::from("--unknown")]).is_err());
         assert!(parse_cli_args_from([OsString::from("--config")]).is_err());
+    }
+
+    #[test]
+    fn frontend_name_loss_closes_all_without_quitting() {
+        let (mut model, exit_error, _cmd_tx) = test_model(false, false);
+        let mut state = PortalServerState::new();
+        let mut dispatcher = Dispatcher::<PortalServerState>::default();
+
+        let closed = Arc::new(AtomicUsize::new(0));
+        let closed_cb = Arc::clone(&closed);
+        let req_path = "/org/freedesktop/portal/desktop/request/1/r1";
+        let sess_path = "/org/freedesktop/portal/desktop/session/1/s1";
+        state
+            .queue_export_request(
+                req_path.to_string(),
+                Box::new(move || {
+                    closed_cb.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .unwrap();
+        let closed_cb2 = Arc::clone(&closed);
+        state
+            .queue_export_session(
+                sess_path.to_string(),
+                Box::new(move || {
+                    closed_cb2.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .unwrap();
+        state.apply_pending_ops(&mut model.server);
+        assert!(model.server.has_interface(req_path, REQUEST_IFACE));
+        assert!(model.server.has_interface(sess_path, SESSION_IFACE));
+
+        model
+            .process(
+                &mut state,
+                PortalDaemonAction::InboundSignal(name_owner_changed_signal(
+                    FRONTEND_BUS_NAME,
+                    ":1.99",
+                    "",
+                )),
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        assert_eq!(closed.load(Ordering::SeqCst), 2);
+        assert!(!model.server.has_path(req_path));
+        assert!(!model.server.has_path(sess_path));
+        assert!(!model.stopped);
+        assert!(!dispatcher.shutdown_requested());
+        assert!(exit_error.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn portal_bus_name_loss_triggers_shutdown_but_self_acquisition_does_not() {
+        let (mut model, exit_error, _cmd_tx) = test_model(false, false);
+        let mut state = PortalServerState::new();
+        let mut dispatcher = Dispatcher::<PortalServerState>::default();
+
+        // Acquiring PORTAL_BUS_NAME ourselves should NOT shut down.
+        model
+            .process(
+                &mut state,
+                PortalDaemonAction::InboundSignal(name_owner_changed_signal(
+                    PORTAL_BUS_NAME,
+                    "",
+                    ":1.42",
+                )),
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(!model.stopped);
+        assert!(!dispatcher.shutdown_requested());
+
+        // Losing PORTAL_BUS_NAME to empty or another owner triggers shutdown.
+        model
+            .process(
+                &mut state,
+                PortalDaemonAction::InboundSignal(name_owner_changed_signal(
+                    PORTAL_BUS_NAME,
+                    ":1.42",
+                    ":1.77",
+                )),
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        assert!(model.stopped);
+        assert!(dispatcher.shutdown_requested());
+        assert!(exit_error.lock().unwrap().is_none());
+        let session_actions = dispatcher.test_take_actions_for::<DbusAction, _>(SESSION_CONN_ID);
+        assert!(session_actions
+            .iter()
+            .any(|a| matches!(a, DbusAction::Stop)));
+        assert!(dispatcher.test_has_queued_action::<CommandBridgeAction<PortalCommand>>(|a| {
+            matches!(a, CommandBridgeAction::Stop)
+        }));
+    }
+
+    #[test]
+    fn request_name_unexpected_code_records_error_and_shuts_down() {
+        let (mut model, exit_error, _cmd_tx) = test_model(false, false);
+        let mut state = PortalServerState::new();
+        let mut dispatcher = Dispatcher::<PortalServerState>::default();
+
+        // Primary owner succeeds.
+        let ok_reply = ReceivedMessage {
+            msg: Message::method_return(1, Some(":1.42".to_string()))
+                .arg(bus::REQUEST_NAME_REPLY_PRIMARY_OWNER),
+            fds: Vec::new(),
+        };
+        model
+            .process(
+                &mut state,
+                PortalDaemonAction::RequestNameReply(Ok(ok_reply)),
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(!model.stopped);
+        assert!(!dispatcher.shutdown_requested());
+        assert!(exit_error.lock().unwrap().is_none());
+
+        // Unexpected reply code (EXISTS = 3) records error and shuts down.
+        let exists_reply = ReceivedMessage {
+            msg: Message::method_return(2, Some(":1.42".to_string()))
+                .arg(bus::REQUEST_NAME_REPLY_EXISTS),
+            fds: Vec::new(),
+        };
+        model
+            .process(
+                &mut state,
+                PortalDaemonAction::RequestNameReply(Ok(exists_reply)),
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(model.stopped);
+        assert!(dispatcher.shutdown_requested());
+        let recorded = exit_error
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("recorded exit error");
+        assert!(recorded.contains(PORTAL_BUS_NAME));
+        assert!(recorded.contains("--replace"));
+    }
+
+    #[test]
+    fn pending_login1_inhibit_without_system_bus_completes_cleanly_with_none() {
+        let (mut model, _exit_error, _cmd_tx) = test_model(false, false);
+        let mut state = PortalServerState::new();
+        let mut dispatcher = Dispatcher::<PortalServerState>::default();
+
+        let req_path = "/org/freedesktop/portal/desktop/request/1/inhibit1";
+        model
+            .process(
+                &mut state,
+                PortalDaemonAction::InboundMethodCall(inhibit_method_call(
+                    10,
+                    req_path,
+                    INHIBIT_FLAG_SUSPEND,
+                )),
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        assert!(state.pending_login1_inhibits.is_empty());
+        assert!(model.in_flight_login1.is_empty());
+        assert!(model.server.has_interface(req_path, REQUEST_IFACE));
+
+        let sent = dispatcher.test_take_actions_for::<DbusAction, _>(SESSION_CONN_ID);
+        assert_eq!(sent.len(), 1);
+        match &sent[0] {
+            DbusAction::Send { msg, .. } => {
+                assert_eq!(msg.kind, MessageType::MethodReturn);
+                assert_eq!(msg.reply_serial, Some(10));
+            }
+            other => panic!("unexpected DbusAction: {:?}", std::mem::discriminant(other)),
+        }
+    }
+
+    #[test]
+    fn pending_login1_inhibit_with_system_bus_handles_reply_and_disconnect() {
+        let (mut model, _exit_error, _cmd_tx) = test_model(true, false);
+        let mut state = PortalServerState::new();
+        let mut dispatcher = Dispatcher::<PortalServerState>::default();
+
+        let req_path = "/org/freedesktop/portal/desktop/request/1/inhibit2";
+        model
+            .process(
+                &mut state,
+                PortalDaemonAction::InboundMethodCall(inhibit_method_call(
+                    20,
+                    req_path,
+                    INHIBIT_FLAG_SUSPEND,
+                )),
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        assert!(state.pending_login1_inhibits.is_empty());
+        assert_eq!(model.in_flight_login1.len(), 1);
+        assert!(!model.server.has_interface(req_path, REQUEST_IFACE));
+
+        let sys_actions = dispatcher.test_take_actions_for::<DbusAction, _>(SYSTEM_CONN_ID);
+        assert_eq!(sys_actions.len(), 1);
+        match &sys_actions[0] {
+            DbusAction::Call { msg, .. } => {
+                assert_eq!(msg.destination(), Some(LOGIN1_DEST));
+                assert_eq!(msg.path(), Some(LOGIN1_MANAGER_PATH));
+                assert_eq!(msg.interface(), Some(LOGIN1_MANAGER_IFACE));
+                assert_eq!(msg.member(), Some("Inhibit"));
+            }
+            other => panic!("unexpected system DbusAction: {:?}", std::mem::discriminant(other)),
+        }
+
+        // Simulate login1 returning an error — still completes Inhibit call cleanly.
+        model
+            .process(
+                &mut state,
+                PortalDaemonAction::Login1InhibitReply {
+                    pending_id: 1,
+                    result: Err(DbusError::RemoteError {
+                        name: "org.freedesktop.DBus.Error.ServiceUnknown".to_string(),
+                        message: "no login1".to_string(),
+                    }),
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        assert!(model.in_flight_login1.is_empty());
+        assert!(model.server.has_interface(req_path, REQUEST_IFACE));
+        let sent = dispatcher.test_take_actions_for::<DbusAction, _>(SESSION_CONN_ID);
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(&sent[0], DbusAction::Send { msg, .. } if msg.reply_serial == Some(20)));
+
+        // Also test a valid UnixFd reply and an out-of-bounds UnixFd index.
+        let req_path_fd = "/org/freedesktop/portal/desktop/request/1/inhibit3";
+        model
+            .process(
+                &mut state,
+                PortalDaemonAction::InboundMethodCall(inhibit_method_call(
+                    21,
+                    req_path_fd,
+                    INHIBIT_FLAG_SUSPEND,
+                )),
+                &mut dispatcher,
+            )
+            .unwrap();
+        let (_r, fd) = create_signal_pipe().unwrap();
+        model
+            .process(
+                &mut state,
+                PortalDaemonAction::Login1InhibitReply {
+                    pending_id: 2,
+                    result: Ok(ReceivedMessage {
+                        msg: Message::method_return(1, Some(":1.42".to_string()))
+                            .arg(Value::UnixFd(0)),
+                        fds: vec![fd],
+                    }),
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(model.server.has_interface(req_path_fd, REQUEST_IFACE));
+        let sent_fd = dispatcher.test_take_actions_for::<DbusAction, _>(SESSION_CONN_ID);
+        assert_eq!(sent_fd.len(), 1);
+        assert!(
+            matches!(&sent_fd[0], DbusAction::Send { msg, .. } if msg.reply_serial == Some(21))
+        );
+
+        // System disconnect disables system_connected without shutting down the daemon.
+        model
+            .process(
+                &mut state,
+                PortalDaemonAction::SystemDisconnected(DbusError::Closed),
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(!model.system_connected);
+        assert!(!model.stopped);
+        assert!(!dispatcher.shutdown_requested());
     }
 }

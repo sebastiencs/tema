@@ -5,7 +5,7 @@ use std::{
     fs::{DirBuilder, OpenOptions},
     io::{ErrorKind, Write as _},
     os::{
-        fd::{AsRawFd, OwnedFd},
+        fd::OwnedFd,
         unix::{
             ffi::OsStrExt,
             fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -24,17 +24,15 @@ use {
         wire::Value,
     },
     tema_runner::Dispatcher,
-    zbus::OwnedVariant,
 };
 
 use {
     super::{
-        request::{CloseCallback, PortalRegistry},
         server::{
-            arg_object_path, arg_str, arg_vardict, portal_response_body,
-            CloseCallback as ServerCloseCallback, PortalServerState,
+            arg_object_path, arg_str, arg_vardict, portal_response_body, CloseCallback,
+            PortalServerState,
         },
-        PortalResponse, RESPONSE_CANCELLED, RESPONSE_OTHER, RESPONSE_SUCCESS,
+        RESPONSE_CANCELLED, RESPONSE_OTHER, RESPONSE_SUCCESS,
     },
     crate::{screenshot, wayland::proto},
 };
@@ -57,10 +55,24 @@ pub enum ScreenshotReply {
     Error(String),
 }
 
-#[derive(Debug)]
+pub type ScreenshotReplyFn = Arc<dyn Fn(ScreenshotReply) + Send + Sync>;
+
 pub enum ScreenshotWork {
-    Start { handle: String, kind: ScreenshotKind, reply_tx: async_channel::Sender<ScreenshotReply> },
+    Start { handle: String, kind: ScreenshotKind, on_reply: ScreenshotReplyFn },
     Cancel { handle: String },
+}
+
+impl std::fmt::Debug for ScreenshotWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Start { handle, kind, .. } => f
+                .debug_struct("Start")
+                .field("handle", handle)
+                .field("kind", kind)
+                .finish_non_exhaustive(),
+            Self::Cancel { handle } => f.debug_struct("Cancel").field("handle", handle).finish(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -316,143 +328,6 @@ pub fn save_portal_screenshot_png(
     write_unique_portal_png(base_path, png_bytes)
 }
 
-/// Parse `interactive` boolean from `Screenshot` options vardict (defaults to `false`).
-pub fn parse_interactive_option(options: &HashMap<String, OwnedVariant>) -> bool {
-    options
-        .get("interactive")
-        .and_then(|v| bool::try_from(v).ok())
-        .unwrap_or(false)
-}
-
-fn write_wakeup_byte(write_fd: &OwnedFd) {
-    let byte = [1u8; 1];
-    loop {
-        let n = unsafe { libc::write(write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
-        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        break;
-    }
-}
-
-fn map_screenshot_reply(
-    reply: Result<ScreenshotReply, async_channel::RecvError>,
-) -> PortalResponse {
-    match reply {
-        Ok(ScreenshotReply::Uri(uri)) => (
-            RESPONSE_SUCCESS,
-            HashMap::from([("uri".to_string(), OwnedVariant::from(zbus::Str::from(uri)))]),
-        ),
-        Ok(ScreenshotReply::Color(rgb)) => (
-            RESPONSE_SUCCESS,
-            HashMap::from([(
-                "color".to_string(),
-                OwnedVariant::try_from(zbus::Structure::from(rgb)).expect("valid color"),
-            )]),
-        ),
-        Ok(ScreenshotReply::Cancelled) => (RESPONSE_CANCELLED, HashMap::new()),
-        Ok(ScreenshotReply::Error(err)) => {
-            log::warn!("portal screenshot failed: {err}");
-            (RESPONSE_OTHER, HashMap::new())
-        }
-        Err(_) => (RESPONSE_OTHER, HashMap::new()),
-    }
-}
-
-#[derive(Clone)]
-pub struct ScreenshotPortal {
-    registry: PortalRegistry,
-    work_tx: async_channel::Sender<ScreenshotWork>,
-    wakeup_fd: Arc<OwnedFd>,
-}
-
-impl ScreenshotPortal {
-    pub fn new(
-        registry: PortalRegistry,
-        work_tx: async_channel::Sender<ScreenshotWork>,
-        wakeup_fd: Arc<OwnedFd>,
-    ) -> Self {
-        Self { registry, work_tx, wakeup_fd }
-    }
-
-    async fn dispatch_request(
-        &self,
-        conn: &zbus::Connection,
-        handle: zbus::OwnedObjectPath,
-        kind: ScreenshotKind,
-    ) -> PortalResponse {
-        let (reply_tx, reply_rx) = async_channel::bounded::<ScreenshotReply>(1);
-
-        let cancel_tx = self.work_tx.clone();
-        let cancel_wakeup = Arc::clone(&self.wakeup_fd);
-        let cancel_handle = handle.to_string();
-        let on_close: CloseCallback = Box::new(move || {
-            let _ = cancel_tx.try_send(ScreenshotWork::Cancel { handle: cancel_handle });
-            write_wakeup_byte(&cancel_wakeup);
-        });
-
-        if self
-            .registry
-            .export_request(conn, handle.clone(), on_close)
-            .await
-            .is_err()
-        {
-            return (RESPONSE_OTHER, HashMap::new());
-        }
-
-        if self
-            .work_tx
-            .send(ScreenshotWork::Start { handle: handle.to_string(), kind, reply_tx })
-            .await
-            .is_err()
-        {
-            self.registry.remove_request(conn, &handle).await;
-            return (RESPONSE_OTHER, HashMap::new());
-        }
-        write_wakeup_byte(&self.wakeup_fd);
-
-        let reply = reply_rx.recv().await;
-        self.registry.remove_request(conn, &handle).await;
-        map_screenshot_reply(reply)
-    }
-}
-
-#[zbus::interface(name = "org.freedesktop.impl.portal.Screenshot")]
-impl ScreenshotPortal {
-    #[zbus(property, name = "version")]
-    fn version(&self) -> u32 {
-        2
-    }
-
-    async fn screenshot(
-        &self,
-        #[zbus(connection)] conn: &zbus::Connection,
-        handle: zbus::OwnedObjectPath,
-        _app_id: String,
-        _parent_window: String,
-        options: HashMap<String, OwnedVariant>,
-    ) -> PortalResponse {
-        let kind = if parse_interactive_option(&options) {
-            ScreenshotKind::Interactive
-        } else {
-            ScreenshotKind::Fullscreen
-        };
-        self.dispatch_request(conn, handle, kind).await
-    }
-
-    async fn pick_color(
-        &self,
-        #[zbus(connection)] conn: &zbus::Connection,
-        handle: zbus::OwnedObjectPath,
-        _app_id: String,
-        _parent_window: String,
-        _options: HashMap<String, OwnedVariant>,
-    ) -> PortalResponse {
-        self.dispatch_request(conn, handle, ScreenshotKind::PickColor)
-            .await
-    }
-}
-
 pub type ScreenshotDispatchFn = Arc<dyn Fn(String, ScreenshotKind) -> bool + Send + Sync>;
 pub type ScreenshotCancelFn = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -557,7 +432,7 @@ impl InterfaceHandler<PortalServerState> for ScreenshotPortalHandler {
 
                 let cancel_work = Arc::clone(&self.cancel_work);
                 let cancel_handle = handle.to_string();
-                let on_close: ServerCloseCallback = Box::new(move || {
+                let on_close: CloseCallback = Box::new(move || {
                     cancel_work(cancel_handle);
                 });
                 if state
@@ -746,17 +621,20 @@ mod tests {
 
     #[test]
     fn parse_interactive_option_defaults_false_and_reads_bool() {
-        let mut opts = HashMap::new();
-        assert!(!parse_interactive_option(&opts));
+        let empty = HashMap::new();
+        assert!(!parse_interactive_option_value(&empty));
 
-        opts.insert("interactive".to_string(), OwnedVariant::from(true));
-        assert!(parse_interactive_option(&opts));
+        let v_true = Value::Boolean(true);
+        let opts_true = HashMap::from([("interactive", &v_true)]);
+        assert!(parse_interactive_option_value(&opts_true));
 
-        opts.insert("interactive".to_string(), OwnedVariant::from(false));
-        assert!(!parse_interactive_option(&opts));
+        let v_false = Value::Boolean(false);
+        let opts_false = HashMap::from([("interactive", &v_false)]);
+        assert!(!parse_interactive_option_value(&opts_false));
 
-        opts.insert("interactive".to_string(), OwnedVariant::from(1u32));
-        assert!(!parse_interactive_option(&opts));
+        let v_num = Value::Uint32(1);
+        let opts_num = HashMap::from([("interactive", &v_num)]);
+        assert!(!parse_interactive_option_value(&opts_num));
     }
 
     #[test]
@@ -806,39 +684,39 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_portal_reply_mapping_and_version() {
-        let (work_tx, _work_rx) = async_channel::unbounded();
-        let mut fds = [0 as libc::c_int; 2];
-        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
-        let read_fd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fds[0]) };
-        let write_fd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fds[1]) };
-        let portal = ScreenshotPortal::new(PortalRegistry::new(), work_tx, Arc::new(write_fd));
-        assert_eq!(portal.version(), 2);
-        drop(read_fd);
-
-        let (code, res) =
-            map_screenshot_reply(Ok(ScreenshotReply::Uri("file:///tmp/shot.png".to_string())));
-        assert_eq!(code, RESPONSE_SUCCESS);
-        let uri_var: &zbus::Variant<'_> = res.get("uri").unwrap();
-        assert_eq!(String::try_from(uri_var).unwrap(), "file:///tmp/shot.png");
-
-        let (code, res) = map_screenshot_reply(Ok(ScreenshotReply::Color((0.25, 0.5, 0.75))));
-        assert_eq!(code, RESPONSE_SUCCESS);
-        let color_var: &zbus::Variant<'_> = res.get("color").unwrap();
-        assert_eq!(color_var.value_signature().to_string(), "(ddd)");
-        assert_eq!(<(f64, f64, f64)>::try_from(color_var).unwrap(), (0.25, 0.5, 0.75));
-
-        let (code, res) = map_screenshot_reply(Ok(ScreenshotReply::Cancelled));
-        assert_eq!(code, RESPONSE_CANCELLED);
-        assert!(res.is_empty());
-
-        let (code, res) = map_screenshot_reply(Ok(ScreenshotReply::Error("boom".to_string())));
-        assert_eq!(code, RESPONSE_OTHER);
-        assert!(res.is_empty());
-
-        let (code, res) = map_screenshot_reply(Err(async_channel::RecvError));
-        assert_eq!(code, RESPONSE_OTHER);
-        assert!(res.is_empty());
+    fn screenshot_reply_value_mapping() {
+        assert_eq!(
+            map_screenshot_reply_value(Some(ScreenshotReply::Uri(
+                "file:///tmp/shot.png".to_string()
+            ))),
+            portal_response_body(
+                RESPONSE_SUCCESS,
+                vec![("uri".into(), Value::String("file:///tmp/shot.png".into()))],
+            )
+        );
+        assert_eq!(
+            map_screenshot_reply_value(Some(ScreenshotReply::Color((0.25, 0.5, 0.75)))),
+            portal_response_body(
+                RESPONSE_SUCCESS,
+                vec![(
+                    "color".into(),
+                    Value::Struct(vec![
+                        Value::Double(0.25),
+                        Value::Double(0.5),
+                        Value::Double(0.75)
+                    ]),
+                )],
+            )
+        );
+        assert_eq!(
+            map_screenshot_reply_value(Some(ScreenshotReply::Cancelled)),
+            portal_response_body(RESPONSE_CANCELLED, vec![])
+        );
+        assert_eq!(
+            map_screenshot_reply_value(Some(ScreenshotReply::Error("boom".to_string()))),
+            portal_response_body(RESPONSE_OTHER, vec![])
+        );
+        assert_eq!(map_screenshot_reply_value(None), portal_response_body(RESPONSE_OTHER, vec![]));
     }
 
     fn received_screenshot_call(
