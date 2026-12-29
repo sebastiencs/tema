@@ -125,8 +125,6 @@ pub struct DbusSnapshot {
 
 enum RuntimeCommand {
     Bluetooth(BluetoothCommand),
-    Printers(PrinterCommand),
-    Vpn(VpnCommand),
     Fingerprint(FingerprintCommand),
     Permissions(PermissionCommand),
     Firmware(FirmwareCommand),
@@ -491,12 +489,24 @@ impl DbusRuntime {
 
     /// Queue a CUPS / `cups-pk-helper` printer command (handled in `SettingsClient` mode).
     pub fn send_printer(&self, cmd: PrinterCommand) {
-        let _ = self.cmd_tx.try_send(RuntimeCommand::Printers(cmd));
+        if !self.mode.supports_printers() {
+            log::debug!("ignoring printer command in daemon mode");
+        } else {
+            printers::spawn_printer_command(
+                Arc::clone(&self.snapshot),
+                self.wakeup_write_fd(),
+                cmd,
+            );
+        }
     }
 
     /// Queue a standalone VPN command (handled in `SettingsClient` mode).
     pub fn send_vpn(&self, cmd: VpnCommand) {
-        let _ = self.cmd_tx.try_send(RuntimeCommand::Vpn(cmd));
+        if !self.mode.supports_vpn() {
+            log::debug!("ignoring vpn command in daemon mode");
+        } else {
+            vpn::spawn_vpn_command(Arc::clone(&self.snapshot), self.wakeup_write_fd(), cmd);
+        }
     }
 
     /// Queue a lazy locale / IME command (handled in `SettingsClient` mode).
@@ -765,29 +775,6 @@ async fn run_dbus_loop(
                         bt_cmd,
                     );
                 }
-                RuntimeCommand::Printers(printer_cmd) => {
-                    if !mode.supports_printers() {
-                        log::debug!("ignoring printer command in daemon mode");
-                    } else {
-                        printers::spawn_printer_command(
-                            system_interactive_conn.clone(),
-                            Arc::clone(&snapshot),
-                            wakeup_write_fd.clone(),
-                            printer_cmd,
-                        );
-                    }
-                }
-                RuntimeCommand::Vpn(vpn_cmd) => {
-                    if !mode.supports_vpn() {
-                        log::debug!("ignoring vpn command in daemon mode");
-                    } else {
-                        vpn::spawn_vpn_command(
-                            Arc::clone(&snapshot),
-                            wakeup_write_fd.clone(),
-                            vpn_cmd,
-                        );
-                    }
-                }
                 RuntimeCommand::Fingerprint(fprint_cmd) => {
                     dispatch_fingerprint_command(
                         mode,
@@ -876,25 +863,6 @@ async fn run_dbus_loop(
                     &bt_op_state,
                     bt_cmd,
                 );
-            }
-            LoopEvent::Cmd(Ok(RuntimeCommand::Printers(printer_cmd))) => {
-                if !mode.supports_printers() {
-                    log::debug!("ignoring printer command in daemon mode");
-                } else {
-                    printers::spawn_printer_command(
-                        system_interactive_conn.clone(),
-                        Arc::clone(&snapshot),
-                        wakeup_write_fd.clone(),
-                        printer_cmd,
-                    );
-                }
-            }
-            LoopEvent::Cmd(Ok(RuntimeCommand::Vpn(vpn_cmd))) => {
-                if !mode.supports_vpn() {
-                    log::debug!("ignoring vpn command in daemon mode");
-                } else {
-                    vpn::spawn_vpn_command(Arc::clone(&snapshot), wakeup_write_fd.clone(), vpn_cmd);
-                }
             }
             LoopEvent::Cmd(Ok(RuntimeCommand::Fingerprint(fprint_cmd))) => {
                 dispatch_fingerprint_command(

@@ -3,6 +3,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
     thread,
+    time::Duration,
 };
 
 use {
@@ -11,9 +12,37 @@ use {
         helper, ipp, PpdCatalog, PrinterCommand, PrinterOptions, PrintersError,
         PrintersServiceStatus, CUPS_SOCKET_PATH,
     },
+    tema_dbus::blocking::BlockingClient,
 };
 
+const PRINTER_DBUS_TIMEOUT: Duration = Duration::from_secs(120);
+
 static PRINTER_OP_LOCK: Mutex<()> = Mutex::new(());
+
+fn command_needs_dbus(cmd: &PrinterCommand) -> bool {
+    match cmd {
+        PrinterCommand::Refresh
+        | PrinterCommand::DiscoverDevices
+        | PrinterCommand::AddPrinter { .. }
+        | PrinterCommand::DeletePrinter { .. }
+        | PrinterCommand::SetDefault { .. }
+        | PrinterCommand::SetEnabled { .. }
+        | PrinterCommand::SetAcceptJobs { .. }
+        | PrinterCommand::ResumePrinter { .. }
+        | PrinterCommand::SetShared { .. }
+        | PrinterCommand::UpdateDetails { .. }
+        | PrinterCommand::SaveOptions { .. }
+        | PrinterCommand::CancelJob { .. }
+        | PrinterCommand::HoldJob { .. }
+        | PrinterCommand::ResumeJob { .. }
+        | PrinterCommand::RestartJob { .. } => true,
+        PrinterCommand::RefreshJobs
+        | PrinterCommand::LoadPpds
+        | PrinterCommand::LoadPrinterOptions { .. }
+        | PrinterCommand::PrintTestPage { .. }
+        | PrinterCommand::ClearFeedback => false,
+    }
+}
 
 fn is_printer_mutation(cmd: &PrinterCommand) -> bool {
     match cmd {
@@ -43,7 +72,6 @@ fn is_printer_mutation(cmd: &PrinterCommand) -> bool {
 /// Spawns a detached worker thread (`"tema-printers-op"`) to run a printer command
 /// without blocking the D-Bus runtime loop or `DbusRuntime::drop()`.
 pub(super) fn spawn_printer_command(
-    system_conn: Option<zbus::Connection>,
     snapshot: Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
     cmd: PrinterCommand,
@@ -122,13 +150,18 @@ pub(super) fn spawn_printer_command(
             let _guard = PRINTER_OP_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            zbus::block_on(execute_printer_command(
-                system_conn,
+            let mut system_client = if command_needs_dbus(&cmd) {
+                BlockingClient::connect_system(PRINTER_DBUS_TIMEOUT).ok()
+            } else {
+                None
+            };
+            execute_printer_command(
+                system_client.as_mut(),
                 Path::new(CUPS_SOCKET_PATH),
                 &snapshot_for_thread,
                 wakeup_for_thread.as_deref(),
                 cmd,
-            ));
+            );
         })
     {
         log::warn!("failed to spawn tema-printers-op thread: {err}");
@@ -195,8 +228,8 @@ fn apply_refreshed_printers_and_jobs(
 }
 
 /// Executes a [`PrinterCommand`] against CUPS IPP and `cups-pk-helper`, updating [`DbusSnapshot`].
-pub(super) async fn execute_printer_command(
-    system_conn: Option<zbus::Connection>,
+pub(super) fn execute_printer_command(
+    system_client: Option<&mut BlockingClient>,
     socket_path: &Path,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
@@ -204,8 +237,8 @@ pub(super) async fn execute_printer_command(
 ) {
     match cmd {
         PrinterCommand::Refresh => {
-            let helper_available = match system_conn.as_ref() {
-                Some(conn) => helper::check_helper_available(conn).await,
+            let helper_available = match system_client {
+                Some(client) => helper::check_helper_available(client),
                 None => false,
             };
             apply_refreshed_printers_and_jobs(
@@ -258,7 +291,7 @@ pub(super) async fn execute_printer_command(
             }
         }
         PrinterCommand::DiscoverDevices => {
-            let Some(conn) = system_conn.as_ref() else {
+            let Some(client) = system_client else {
                 update_snapshot(snapshot, wakeup_write_fd, |snap| {
                     snap.printers.discovering = false;
                     snap.printers.discovery_error = Some("System D-Bus unavailable".to_string());
@@ -273,7 +306,7 @@ pub(super) async fn execute_printer_command(
                 true
             });
 
-            match helper::devices_get(conn, 10).await {
+            match helper::devices_get(client, 10) {
                 Ok(devices) => {
                     update_snapshot(snapshot, wakeup_write_fd, |snap| {
                         snap.printers.discovering = false;
@@ -399,20 +432,25 @@ pub(super) async fn execute_printer_command(
             });
         }
         mutation => {
-            execute_helper_mutation(system_conn, socket_path, snapshot, wakeup_write_fd, mutation)
-                .await;
+            execute_helper_mutation(
+                system_client,
+                socket_path,
+                snapshot,
+                wakeup_write_fd,
+                mutation,
+            );
         }
     }
 }
 
-async fn execute_helper_mutation(
-    system_conn: Option<zbus::Connection>,
+fn execute_helper_mutation(
+    system_client: Option<&mut BlockingClient>,
     socket_path: &Path,
     snapshot: &Arc<Mutex<DbusSnapshot>>,
     wakeup_write_fd: Option<&OwnedFd>,
     cmd: PrinterCommand,
 ) {
-    let Some(conn) = system_conn.as_ref() else {
+    let Some(client) = system_client else {
         update_snapshot(snapshot, wakeup_write_fd, |snap| {
             snap.printers.busy = false;
             snap.printers.last_error = Some("System D-Bus unavailable".to_string());
@@ -436,14 +474,14 @@ async fn execute_helper_mutation(
 
     let res = match cmd {
         PrinterCommand::AddPrinter { name, uri, ppd, info, location } => {
-            let r = helper::printer_add_and_enable(conn, &name, &uri, &ppd, &info, &location).await;
+            let r = helper::printer_add_and_enable(client, &name, &uri, &ppd, &info, &location);
             if r.is_ok() {
                 notice = Some(format!("Added printer {name}"));
             }
             r
         }
         PrinterCommand::DeletePrinter { name } => {
-            let r = helper::printer_delete(conn, &name).await;
+            let r = helper::printer_delete(client, &name);
             if r.is_ok() {
                 notice = Some(format!("Removed printer {name}"));
                 deleted_name = Some(name);
@@ -451,14 +489,14 @@ async fn execute_helper_mutation(
             r
         }
         PrinterCommand::SetDefault { name } => {
-            let r = helper::printer_set_default(conn, &name).await;
+            let r = helper::printer_set_default(client, &name);
             if r.is_ok() {
                 notice = Some(format!("Set {name} as default printer"));
             }
             r
         }
         PrinterCommand::SetEnabled { name, enabled } => {
-            let r = helper::printer_set_enabled(conn, &name, enabled).await;
+            let r = helper::printer_set_enabled(client, &name, enabled);
             if r.is_ok() {
                 notice = Some(if enabled {
                     format!("Enabled printer {name}")
@@ -469,7 +507,7 @@ async fn execute_helper_mutation(
             r
         }
         PrinterCommand::SetAcceptJobs { name, accepting } => {
-            let r = helper::printer_set_accept_jobs(conn, &name, accepting).await;
+            let r = helper::printer_set_accept_jobs(client, &name, accepting);
             if r.is_ok() {
                 notice = Some(if accepting {
                     format!("{name} is now accepting jobs")
@@ -480,8 +518,8 @@ async fn execute_helper_mutation(
             r
         }
         PrinterCommand::ResumePrinter { name } => {
-            let r = match helper::printer_set_enabled(conn, &name, true).await {
-                Ok(()) => helper::printer_set_accept_jobs(conn, &name, true).await,
+            let r = match helper::printer_set_enabled(client, &name, true) {
+                Ok(()) => helper::printer_set_accept_jobs(client, &name, true),
                 Err(err) => Err(err),
             };
             if r.is_ok() {
@@ -490,7 +528,7 @@ async fn execute_helper_mutation(
             r
         }
         PrinterCommand::SetShared { name, shared } => {
-            let r = helper::printer_set_shared(conn, &name, shared).await;
+            let r = helper::printer_set_shared(client, &name, shared);
             if r.is_ok() {
                 notice = Some(if shared {
                     format!("Shared printer {name}")
@@ -503,15 +541,14 @@ async fn execute_helper_mutation(
         PrinterCommand::UpdateDetails { name, info, location, device_uri, shared, new_ppd } => {
             needs_options_reload_on_error = Some(name.clone());
             let r = helper::printer_update_details(
-                conn,
+                client,
                 &name,
                 &info,
                 &location,
                 &device_uri,
                 shared,
                 new_ppd.as_deref(),
-            )
-            .await;
+            );
             if r.is_ok() {
                 notice = Some(format!("Updated printer {name}"));
                 reload_options_for = Some(name);
@@ -520,7 +557,7 @@ async fn execute_helper_mutation(
         }
         PrinterCommand::SaveOptions { name, changes } => {
             needs_options_reload_on_error = Some(name.clone());
-            let r = helper::printer_save_options(conn, &name, &changes).await;
+            let r = helper::printer_save_options(client, &name, &changes);
             if r.is_ok() {
                 notice = Some(format!("Saved printing options for {name}"));
                 reload_options_for = Some(name);
@@ -528,28 +565,28 @@ async fn execute_helper_mutation(
             r
         }
         PrinterCommand::CancelJob { job_id } => {
-            let r = helper::job_cancel(conn, job_id).await;
+            let r = helper::job_cancel(client, job_id);
             if r.is_ok() {
                 notice = Some(format!("Canceled job #{job_id}"));
             }
             r
         }
         PrinterCommand::HoldJob { job_id } => {
-            let r = helper::job_hold(conn, job_id).await;
+            let r = helper::job_hold(client, job_id);
             if r.is_ok() {
                 notice = Some(format!("Held job #{job_id}"));
             }
             r
         }
         PrinterCommand::ResumeJob { job_id } => {
-            let r = helper::job_resume(conn, job_id).await;
+            let r = helper::job_resume(client, job_id);
             if r.is_ok() {
                 notice = Some(format!("Resumed job #{job_id}"));
             }
             r
         }
         PrinterCommand::RestartJob { job_id } => {
-            let r = helper::job_restart(conn, job_id).await;
+            let r = helper::job_restart(client, job_id);
             if r.is_ok() {
                 notice = Some(format!("Restarted job #{job_id}"));
             }
@@ -654,13 +691,13 @@ mod tests {
         }
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
-        zbus::block_on(execute_printer_command(
+        execute_printer_command(
             None,
             Path::new("/nonexistent/cups.sock"),
             &snapshot,
             Some(&write_fd),
             PrinterCommand::ClearFeedback,
-        ));
+        );
 
         let snap = snapshot.lock().unwrap();
         assert_eq!(snap.printers.last_error, None);
@@ -677,13 +714,13 @@ mod tests {
             std::env::temp_dir().join(format!("tema-printers-missing-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&missing);
 
-        zbus::block_on(execute_printer_command(
+        execute_printer_command(
             None,
             &missing,
             &snapshot,
             Some(&write_fd),
             PrinterCommand::Refresh,
-        ));
+        );
 
         let snap = snapshot.lock().unwrap();
         assert_eq!(snap.printers.service_status, PrintersServiceStatus::CupsUnavailable);
@@ -698,26 +735,20 @@ mod tests {
         let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
         let missing = Path::new("/nonexistent/cups.sock");
 
-        zbus::block_on(execute_printer_command(
-            None,
-            missing,
-            &snapshot,
-            None,
-            PrinterCommand::DiscoverDevices,
-        ));
+        execute_printer_command(None, missing, &snapshot, None, PrinterCommand::DiscoverDevices);
         {
             let snap = snapshot.lock().unwrap();
             assert!(!snap.printers.discovering);
             assert_eq!(snap.printers.discovery_error.as_deref(), Some("System D-Bus unavailable"));
         }
 
-        zbus::block_on(execute_printer_command(
+        execute_printer_command(
             None,
             missing,
             &snapshot,
             None,
             PrinterCommand::SetDefault { name: "hp".to_string() },
-        ));
+        );
         {
             let snap = snapshot.lock().unwrap();
             assert!(!snap.printers.busy);
@@ -734,13 +765,13 @@ mod tests {
         }
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
-        zbus::block_on(execute_printer_command(
+        execute_printer_command(
             None,
             Path::new("/nonexistent/cups.sock"),
             &snapshot,
             Some(&write_fd),
             PrinterCommand::LoadPpds,
-        ));
+        );
         assert_eq!(drain_fd(&read_fd), 0);
         assert!(snapshot.lock().unwrap().printers.ppds_loading);
         assert_eq!(snapshot.lock().unwrap().printers.ppds_error, None);
@@ -823,7 +854,6 @@ mod tests {
 
         // ClearFeedback runs synchronously even while busy == true.
         spawn_printer_command(
-            None,
             Arc::clone(&snapshot),
             Some(Arc::clone(&write_fd)),
             PrinterCommand::ClearFeedback,
@@ -843,13 +873,11 @@ mod tests {
             snap.printers.last_notice = Some("Keep notice".to_string());
         }
         spawn_printer_command(
-            None,
             Arc::clone(&snapshot),
             Some(Arc::clone(&write_fd)),
             PrinterCommand::ResumePrinter { name: "Office".to_string() },
         );
         spawn_printer_command(
-            None,
             Arc::clone(&snapshot),
             Some(Arc::clone(&write_fd)),
             PrinterCommand::RefreshJobs,
@@ -870,13 +898,11 @@ mod tests {
             snap.printers.discovery_error = Some("Keep discovery error".to_string());
         }
         spawn_printer_command(
-            None,
             Arc::clone(&snapshot),
             Some(Arc::clone(&write_fd)),
             PrinterCommand::DiscoverDevices,
         );
         spawn_printer_command(
-            None,
             Arc::clone(&snapshot),
             Some(Arc::clone(&write_fd)),
             PrinterCommand::RefreshJobs,
@@ -992,13 +1018,13 @@ mod tests {
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         // First RefreshJobs: count stays at 1 -> does NOT call get_printers.
-        zbus::block_on(execute_printer_command(
+        execute_printer_command(
             None,
             &sock_path,
             &snapshot,
             Some(&write_fd),
             PrinterCommand::RefreshJobs,
-        ));
+        );
         {
             let snap = snapshot.lock().unwrap();
             assert_eq!(snap.printers.jobs.len(), 1);
@@ -1007,13 +1033,13 @@ mod tests {
         let _ = drain_fd(&read_fd);
 
         // Second RefreshJobs: job count drops 1 -> 0 -> calls get_printers and updates state to Idle.
-        zbus::block_on(execute_printer_command(
+        execute_printer_command(
             None,
             &sock_path,
             &snapshot,
             Some(&write_fd),
             PrinterCommand::RefreshJobs,
-        ));
+        );
         server.join().unwrap();
 
         {

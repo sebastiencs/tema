@@ -1,10 +1,20 @@
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Duration,
+};
+
+use tema_dbus::{
+    blocking::BlockingClient,
+    wire::{Message, Value},
+};
 
 use super::{DiscoveredDevice, PrintersError};
 
 pub const CUPS_PK_HELPER_DEST: &str = "org.opensuse.CupsPkHelper.Mechanism";
 pub const CUPS_PK_HELPER_PATH: &str = "/";
 pub const CUPS_PK_HELPER_IFACE: &str = "org.opensuse.CupsPkHelper.Mechanism";
+
+const HELPER_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Parses the flat `a{ss}` device map returned by `DevicesGet` (`"device-uri:0"`, etc.)
 /// into sorted [`DiscoveredDevice`] entries, skipping file-pseudo and empty-URI entries.
@@ -81,133 +91,173 @@ fn check_reply_error(err_str: String) -> Result<(), PrintersError> {
     }
 }
 
-async fn call_helper_with_auth<B, R>(
-    conn: &zbus::Connection,
+fn call_helper_with_auth(
+    client: &mut BlockingClient,
     method: &str,
-    body: &B,
-) -> Result<R, PrintersError>
-where
-    B: serde::ser::Serialize + zbus::zvariant::DynamicType,
-    R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
-{
-    let proxy = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(conn)
-        .destination(CUPS_PK_HELPER_DEST)
-        .path(CUPS_PK_HELPER_PATH)
-        .interface(CUPS_PK_HELPER_IFACE)
-        .cache_properties(zbus::proxy::CacheProperties::No)
-        .build()
-        .await
+    args: Vec<Value>,
+) -> Result<Message, PrintersError> {
+    let mut msg = Message::method_call(
+        CUPS_PK_HELPER_DEST,
+        CUPS_PK_HELPER_PATH,
+        CUPS_PK_HELPER_IFACE,
+        method,
+    )
+    .allow_interactive_auth();
+    for arg in args {
+        msg.add_value(arg);
+    }
+    let reply = client
+        .call(msg, &[], HELPER_CALL_TIMEOUT)
         .map_err(|err| classify_helper_error(&err.to_string()))?;
-    let reply: Option<R> = proxy
-        .call_with_flags(method, zbus::proxy::MethodFlags::ALLOW_INTERACTIVE_AUTH, body)
-        .await
-        .map_err(|err| classify_helper_error(&err.to_string()))?;
-    reply.ok_or_else(|| {
-        PrintersError::OperationFailed(format!("cups-pk-helper {method} returned no reply"))
-    })
+    Ok(reply.msg)
 }
 
-async fn call_helper_status<B>(
-    conn: &zbus::Connection,
+fn call_helper_status(
+    client: &mut BlockingClient,
     method: &str,
-    body: &B,
-) -> Result<(), PrintersError>
-where
-    B: serde::ser::Serialize + zbus::zvariant::DynamicType,
-{
-    let err_str: String = call_helper_with_auth(conn, method, body).await?;
+    args: Vec<Value>,
+) -> Result<(), PrintersError> {
+    let reply = call_helper_with_auth(client, method, args)?;
+    let err_str = tema_dbus::bus::decode_string_reply(&reply).map_err(|err| {
+        PrintersError::OperationFailed(format!(
+            "cups-pk-helper {method} returned invalid reply: {err}"
+        ))
+    })?;
     check_reply_error(err_str)
+}
+
+fn decode_devices_get_reply(
+    reply: &Message,
+) -> Result<(String, HashMap<String, String>), PrintersError> {
+    let [Value::String(err_str), Value::Array { elem_sig, items }] = reply.body() else {
+        return Err(PrintersError::OperationFailed(
+            "cups-pk-helper DevicesGet returned invalid reply".to_string(),
+        ));
+    };
+    if elem_sig != "{ss}" {
+        return Err(PrintersError::OperationFailed(
+            "cups-pk-helper DevicesGet returned invalid reply".to_string(),
+        ));
+    }
+    let mut raw_map = HashMap::with_capacity(items.len());
+    for item in items {
+        let Value::DictEntry(k, v) = item else {
+            return Err(PrintersError::OperationFailed(
+                "cups-pk-helper DevicesGet returned invalid reply".to_string(),
+            ));
+        };
+        let (Value::String(key), Value::String(val)) = (k.as_ref(), v.as_ref()) else {
+            return Err(PrintersError::OperationFailed(
+                "cups-pk-helper DevicesGet returned invalid reply".to_string(),
+            ));
+        };
+        raw_map.insert(key.clone(), val.clone());
+    }
+    Ok((err_str.clone(), raw_map))
 }
 
 /// Checks whether `org.opensuse.CupsPkHelper.Mechanism` is currently owned or D-Bus-activatable
 /// without invoking any Polkit-gated method.
-pub async fn check_helper_available(conn: &zbus::Connection) -> bool {
-    let Ok(bus_name) = zbus::names::BusName::try_from(CUPS_PK_HELPER_DEST) else {
-        return false;
-    };
-    let Ok(dbus) = zbus::fdo::DBusProxy::new(conn).await else {
-        return false;
-    };
-    if matches!(dbus.name_has_owner(bus_name).await, Ok(true)) {
-        return true;
+pub fn check_helper_available(client: &mut BlockingClient) -> bool {
+    if let Ok(reply) =
+        client.call(tema_dbus::bus::name_has_owner(CUPS_PK_HELPER_DEST), &[], HELPER_CALL_TIMEOUT)
+    {
+        if matches!(tema_dbus::bus::decode_bool_reply(&reply.msg), Ok(true)) {
+            return true;
+        }
     }
-    match dbus.list_activatable_names().await {
-        Ok(names) => names
-            .iter()
-            .any(|name| name.as_str() == CUPS_PK_HELPER_DEST),
+    let Ok(reply) = client.call(tema_dbus::bus::list_activatable_names(), &[], HELPER_CALL_TIMEOUT)
+    else {
+        return false;
+    };
+    match tema_dbus::bus::decode_string_array_reply(&reply.msg) {
+        Ok(names) => names.iter().any(|name| name == CUPS_PK_HELPER_DEST),
         Err(_) => false,
     }
 }
 
 /// Discovers local and network printers via `DevicesGet`.
-pub async fn devices_get(
-    conn: &zbus::Connection,
+pub fn devices_get(
+    client: &mut BlockingClient,
     timeout_secs: i32,
 ) -> Result<Vec<DiscoveredDevice>, PrintersError> {
-    let (err_str, raw_map): (String, HashMap<String, String>) = call_helper_with_auth(
-        conn,
+    let reply = call_helper_with_auth(
+        client,
         "DevicesGet",
-        &(timeout_secs, 0i32, Vec::<String>::new(), Vec::<String>::new()),
-    )
-    .await?;
+        vec![
+            Value::Int32(timeout_secs),
+            Value::Int32(0),
+            Value::string_array(Vec::new()),
+            Value::string_array(Vec::new()),
+        ],
+    )?;
+    let (err_str, raw_map) = decode_devices_get_reply(&reply)?;
     check_reply_error(err_str)?;
     Ok(parse_devices_map(&raw_map))
 }
 
 /// Adds a new printer queue and immediately enables it and sets it to accept jobs.
-pub async fn printer_add_and_enable(
-    conn: &zbus::Connection,
+pub fn printer_add_and_enable(
+    client: &mut BlockingClient,
     name: &str,
     uri: &str,
     ppd: &str,
     info: &str,
     location: &str,
 ) -> Result<(), PrintersError> {
-    call_helper_status(conn, "PrinterAdd", &(name, uri, ppd, info, location)).await?;
-    printer_set_enabled(conn, name, true).await?;
-    printer_set_accept_jobs(conn, name, true).await
+    call_helper_status(
+        client,
+        "PrinterAdd",
+        vec![name.into(), uri.into(), ppd.into(), info.into(), location.into()],
+    )?;
+    printer_set_enabled(client, name, true)?;
+    printer_set_accept_jobs(client, name, true)
 }
 
 /// Removes a configured printer queue.
-pub async fn printer_delete(conn: &zbus::Connection, name: &str) -> Result<(), PrintersError> {
-    call_helper_status(conn, "PrinterDelete", &(name,)).await
+pub fn printer_delete(client: &mut BlockingClient, name: &str) -> Result<(), PrintersError> {
+    call_helper_status(client, "PrinterDelete", vec![name.into()])
 }
 
 /// Sets the system-wide default printer queue.
-pub async fn printer_set_default(conn: &zbus::Connection, name: &str) -> Result<(), PrintersError> {
-    call_helper_status(conn, "PrinterSetDefault", &(name,)).await
+pub fn printer_set_default(client: &mut BlockingClient, name: &str) -> Result<(), PrintersError> {
+    call_helper_status(client, "PrinterSetDefault", vec![name.into()])
 }
 
 /// Enables or pauses a printer queue.
-pub async fn printer_set_enabled(
-    conn: &zbus::Connection,
+pub fn printer_set_enabled(
+    client: &mut BlockingClient,
     name: &str,
     enabled: bool,
 ) -> Result<(), PrintersError> {
-    call_helper_status(conn, "PrinterSetEnabled", &(name, enabled)).await
+    call_helper_status(client, "PrinterSetEnabled", vec![name.into(), enabled.into()])
 }
 
 /// Sets whether a printer queue accepts incoming print jobs.
-pub async fn printer_set_accept_jobs(
-    conn: &zbus::Connection,
+pub fn printer_set_accept_jobs(
+    client: &mut BlockingClient,
     name: &str,
     accepting: bool,
 ) -> Result<(), PrintersError> {
-    call_helper_status(conn, "PrinterSetAcceptJobs", &(name, accepting, "")).await
+    call_helper_status(
+        client,
+        "PrinterSetAcceptJobs",
+        vec![name.into(), accepting.into(), "".into()],
+    )
 }
 
 /// Sets whether a printer queue is shared on the network.
-pub async fn printer_set_shared(
-    conn: &zbus::Connection,
+pub fn printer_set_shared(
+    client: &mut BlockingClient,
     name: &str,
     shared: bool,
 ) -> Result<(), PrintersError> {
-    call_helper_status(conn, "PrinterSetShared", &(name, shared)).await
+    call_helper_status(client, "PrinterSetShared", vec![name.into(), shared.into()])
 }
 
 /// Updates printer metadata, device URI, sharing state, and optionally replaces its PPD/driver.
-pub async fn printer_update_details(
-    conn: &zbus::Connection,
+pub fn printer_update_details(
+    client: &mut BlockingClient,
     name: &str,
     info: &str,
     location: &str,
@@ -216,25 +266,29 @@ pub async fn printer_update_details(
     new_ppd: Option<&str>,
 ) -> Result<(), PrintersError> {
     if let Some(ppd) = new_ppd {
-        call_helper_status(conn, "PrinterAdd", &(name, device_uri, ppd, info, location)).await?;
+        call_helper_status(
+            client,
+            "PrinterAdd",
+            vec![name.into(), device_uri.into(), ppd.into(), info.into(), location.into()],
+        )?;
         if info.is_empty() {
-            call_helper_status(conn, "PrinterSetInfo", &(name, "")).await?;
+            call_helper_status(client, "PrinterSetInfo", vec![name.into(), "".into()])?;
         }
         if location.is_empty() {
-            call_helper_status(conn, "PrinterSetLocation", &(name, "")).await?;
+            call_helper_status(client, "PrinterSetLocation", vec![name.into(), "".into()])?;
         }
-        printer_set_shared(conn, name, shared).await
+        printer_set_shared(client, name, shared)
     } else {
-        call_helper_status(conn, "PrinterSetInfo", &(name, info)).await?;
-        call_helper_status(conn, "PrinterSetLocation", &(name, location)).await?;
-        call_helper_status(conn, "PrinterSetDevice", &(name, device_uri)).await?;
-        printer_set_shared(conn, name, shared).await
+        call_helper_status(client, "PrinterSetInfo", vec![name.into(), info.into()])?;
+        call_helper_status(client, "PrinterSetLocation", vec![name.into(), location.into()])?;
+        call_helper_status(client, "PrinterSetDevice", vec![name.into(), device_uri.into()])?;
+        printer_set_shared(client, name, shared)
     }
 }
 
 /// Applies per-printer default option updates (`Some(val)`) or removals (`None`).
-pub async fn printer_save_options(
-    conn: &zbus::Connection,
+pub fn printer_save_options(
+    client: &mut BlockingClient,
     name: &str,
     changes: &BTreeMap<String, Option<String>>,
 ) -> Result<(), PrintersError> {
@@ -242,15 +296,21 @@ pub async fn printer_save_options(
         match value {
             Some(val) => {
                 call_helper_status(
-                    conn,
+                    client,
                     "PrinterAddOptionDefault",
-                    &(name, option.as_str(), vec![val.as_str()]),
-                )
-                .await?;
+                    vec![
+                        name.into(),
+                        option.as_str().into(),
+                        Value::string_array(vec![val.clone()]),
+                    ],
+                )?;
             }
             None => {
-                call_helper_status(conn, "PrinterDeleteOptionDefault", &(name, option.as_str()))
-                    .await?;
+                call_helper_status(
+                    client,
+                    "PrinterDeleteOptionDefault",
+                    vec![name.into(), option.as_str().into()],
+                )?;
             }
         }
     }
@@ -258,23 +318,23 @@ pub async fn printer_save_options(
 }
 
 /// Cancels a print job without purging its history.
-pub async fn job_cancel(conn: &zbus::Connection, job_id: i32) -> Result<(), PrintersError> {
-    call_helper_status(conn, "JobCancelPurge", &(job_id, false)).await
+pub fn job_cancel(client: &mut BlockingClient, job_id: i32) -> Result<(), PrintersError> {
+    call_helper_status(client, "JobCancelPurge", vec![job_id.into(), false.into()])
 }
 
 /// Places an indefinite hold on a print job.
-pub async fn job_hold(conn: &zbus::Connection, job_id: i32) -> Result<(), PrintersError> {
-    call_helper_status(conn, "JobSetHoldUntil", &(job_id, "indefinite")).await
+pub fn job_hold(client: &mut BlockingClient, job_id: i32) -> Result<(), PrintersError> {
+    call_helper_status(client, "JobSetHoldUntil", vec![job_id.into(), "indefinite".into()])
 }
 
 /// Releases a held print job.
-pub async fn job_resume(conn: &zbus::Connection, job_id: i32) -> Result<(), PrintersError> {
-    call_helper_status(conn, "JobSetHoldUntil", &(job_id, "no-hold")).await
+pub fn job_resume(client: &mut BlockingClient, job_id: i32) -> Result<(), PrintersError> {
+    call_helper_status(client, "JobSetHoldUntil", vec![job_id.into(), "no-hold".into()])
 }
 
 /// Restarts a stopped print job.
-pub async fn job_restart(conn: &zbus::Connection, job_id: i32) -> Result<(), PrintersError> {
-    call_helper_status(conn, "JobRestart", &(job_id,)).await
+pub fn job_restart(client: &mut BlockingClient, job_id: i32) -> Result<(), PrintersError> {
+    call_helper_status(client, "JobRestart", vec![job_id.into()])
 }
 
 #[cfg(test)]
@@ -400,5 +460,128 @@ mod tests {
             classify_helper_error("server-error-internal-error"),
             PrintersError::OperationFailed(msg) if msg == "server-error-internal-error"
         ));
+    }
+
+    fn read_frame(stream: &mut std::os::unix::net::UnixStream) -> Message {
+        use std::io::Read;
+        let mut hdr = [0u8; 16];
+        stream.read_exact(&mut hdr).unwrap();
+        let frame_len = Message::peek_frame_len(&hdr).unwrap().unwrap();
+        let mut full = vec![0u8; frame_len];
+        full[..16].copy_from_slice(&hdr);
+        stream.read_exact(&mut full[16..]).unwrap();
+        let (msg, consumed) = Message::decode(&full).unwrap();
+        assert_eq!(consumed, frame_len);
+        msg
+    }
+
+    fn mock_client() -> (BlockingClient, std::os::unix::net::UnixStream) {
+        use std::{collections::VecDeque, os::unix::net::UnixStream};
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let client = BlockingClient::from_handshake(tema_dbus::handshake::HandshakeResult {
+            stream: client_stream,
+            unique_name: ":1.99".to_string(),
+            unix_fds_supported: false,
+            buffered_bytes: Vec::new(),
+            buffered_fds: VecDeque::new(),
+        });
+        (client, server_stream)
+    }
+
+    #[test]
+    fn blocking_helper_wire_calls_set_interactive_auth_and_decode_replies() {
+        use {
+            std::{io::Write, thread},
+            tema_dbus::wire::{MessageType, FLAG_ALLOW_INTERACTIVE_AUTHORIZATION},
+        };
+
+        let (mut client, mut server) = mock_client();
+        let server_thread = thread::spawn(move || {
+            // 1. check_helper_available: NameHasOwner -> false, ListActivatableNames -> [CUPS_PK_HELPER_DEST]
+            let req1 = read_frame(&mut server);
+            assert_eq!(req1.member(), Some("NameHasOwner"));
+            assert_eq!(req1.body(), &[Value::String(CUPS_PK_HELPER_DEST.into())]);
+            server
+                .write_all(
+                    &Message::method_return(req1.serial(), Some(":1.99".into()))
+                        .arg(false)
+                        .encode()
+                        .unwrap(),
+                )
+                .unwrap();
+
+            let req2 = read_frame(&mut server);
+            assert_eq!(req2.member(), Some("ListActivatableNames"));
+            server
+                .write_all(
+                    &Message::method_return(req2.serial(), Some(":1.99".into()))
+                        .arg(Value::string_array(vec![CUPS_PK_HELPER_DEST.to_string()]))
+                        .encode()
+                        .unwrap(),
+                )
+                .unwrap();
+
+            // 2. devices_get: sets ALLOW_INTERACTIVE_AUTH and returns (s, a{ss})
+            let req3 = read_frame(&mut server);
+            assert_eq!(req3.kind, MessageType::MethodCall);
+            assert_ne!(req3.flags & FLAG_ALLOW_INTERACTIVE_AUTHORIZATION, 0);
+            assert_eq!(req3.destination(), Some(CUPS_PK_HELPER_DEST));
+            assert_eq!(req3.path(), Some(CUPS_PK_HELPER_PATH));
+            assert_eq!(req3.interface(), Some(CUPS_PK_HELPER_IFACE));
+            assert_eq!(req3.member(), Some("DevicesGet"));
+            assert_eq!(
+                req3.body(),
+                &[
+                    Value::Int32(10),
+                    Value::Int32(0),
+                    Value::string_array(Vec::new()),
+                    Value::string_array(Vec::new()),
+                ]
+            );
+            let devices_map = Value::Array {
+                elem_sig: "{ss}".to_string(),
+                items: vec![
+                    Value::DictEntry(
+                        Box::new(Value::String("device-uri:0".into())),
+                        Box::new(Value::String("ipp://printer.local/ipp/print".into())),
+                    ),
+                    Value::DictEntry(
+                        Box::new(Value::String("device-info:0".into())),
+                        Box::new(Value::String("Office Printer".into())),
+                    ),
+                ],
+            };
+            server
+                .write_all(
+                    &Message::method_return(req3.serial(), Some(":1.99".into()))
+                        .arg("")
+                        .arg(devices_map)
+                        .encode()
+                        .unwrap(),
+                )
+                .unwrap();
+
+            // 3. printer_set_enabled: sets ALLOW_INTERACTIVE_AUTH and checks empty error string
+            let req4 = read_frame(&mut server);
+            assert_ne!(req4.flags & FLAG_ALLOW_INTERACTIVE_AUTHORIZATION, 0);
+            assert_eq!(req4.member(), Some("PrinterSetEnabled"));
+            assert_eq!(req4.body(), &[Value::String("Office".into()), Value::Boolean(true)]);
+            server
+                .write_all(
+                    &Message::method_return(req4.serial(), Some(":1.99".into()))
+                        .arg("")
+                        .encode()
+                        .unwrap(),
+                )
+                .unwrap();
+        });
+
+        assert!(check_helper_available(&mut client));
+        let devices = devices_get(&mut client, 10).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].uri, "ipp://printer.local/ipp/print");
+        assert_eq!(devices[0].info, "Office Printer");
+        printer_set_enabled(&mut client, "Office", true).unwrap();
+        server_thread.join().unwrap();
     }
 }
