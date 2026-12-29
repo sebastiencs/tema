@@ -5,10 +5,8 @@ edition = "2021"
 license = "BSD-3-Clause"
 
 [dependencies]
-async-channel = "2.5.0"
 bitflags = "2.3"
 cosmic-text = "0.19.0"
-futures-lite = "2.7.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 inotify = { version = "0.11.1", default-features = false }
 kdl = "6.7.1"
@@ -31,7 +29,6 @@ tiny-skia = "0.12.0"
 udev = "0.8"
 ureq = "3.6.0"
 xkbcommon = { version = "0.7", default-features = false }
-zbus = "6.8.0"
 
 [dev-dependencies]
 tema-runner = { path = "../tema-runner", features = ["test-support"] }

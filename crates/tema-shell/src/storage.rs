@@ -230,7 +230,7 @@ impl fmt::Debug for StorageCommand {
     }
 }
 
-/// Raw D-Bus property snapshot of a UDisks2 Drive object (decoupled from zbus for unit testing).
+/// Raw D-Bus property snapshot of a UDisks2 Drive object (decoupled from wire decoding for unit testing).
 #[derive(Clone, Debug, Default)]
 pub struct RawUdisksDrive {
     pub object_path: String,

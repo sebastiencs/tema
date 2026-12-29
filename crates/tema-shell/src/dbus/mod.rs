@@ -4,14 +4,8 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    thread::{self, JoinHandle},
     time::Instant,
 };
-
-#[cfg(test)]
-use std::time::Duration;
-#[cfg(test)]
-use zbus::Connection;
 
 use crate::{
     battery::BatteryState,
@@ -120,10 +114,6 @@ pub struct DbusSnapshot {
     pub network_reconnect_seq: u64,
 }
 
-enum RuntimeCommand {
-    Shutdown,
-}
-
 /// Operating mode for [`DbusRuntime`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DbusMode {
@@ -183,16 +173,14 @@ impl DbusMode {
     }
 }
 
-/// Shared single-thread `zbus` async D-Bus runtime with a non-blocking `poll()` wakeup pipe.
+/// Shared single-thread D-Bus runtime with a non-blocking `poll()` wakeup pipe.
 pub struct DbusRuntime {
     mode: DbusMode,
     snapshot: Arc<Mutex<DbusSnapshot>>,
     wakeup_read_fd: Option<OwnedFd>,
     wakeup_write_fd: Option<std::sync::Weak<OwnedFd>>,
     wakeup_closed: AtomicBool,
-    cmd_tx: async_channel::Sender<RuntimeCommand>,
     session_worker: Option<session_worker::SessionWorkerHandle>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl DbusRuntime {
@@ -226,28 +214,11 @@ impl DbusRuntime {
             }
         };
         let wakeup_write_weak = wakeup_write_fd.as_ref().map(Arc::downgrade);
-        let (cmd_tx, cmd_rx) = async_channel::unbounded();
 
         let session_worker =
             session_worker::start_session_worker(mode, Arc::clone(&snapshot), wakeup_write_fd);
 
-        let thread_name = match mode {
-            DbusMode::Daemon => "tema-dbus",
-            DbusMode::SettingsClient => "tema-settings-dbus",
-        };
-        let thread = match thread::Builder::new()
-            .name(thread_name.to_string())
-            .spawn(move || {
-                zbus::block_on(run_dbus_loop(cmd_rx));
-            }) {
-            Ok(handle) => Some(handle),
-            Err(err) => {
-                log::warn!("failed to spawn {thread_name} thread: {err}");
-                None
-            }
-        };
-
-        let wakeup_closed = AtomicBool::new(thread.is_none() && session_worker.is_none());
+        let wakeup_closed = AtomicBool::new(session_worker.is_none());
 
         Self {
             mode,
@@ -255,9 +226,7 @@ impl DbusRuntime {
             wakeup_read_fd,
             wakeup_write_fd: wakeup_write_weak,
             wakeup_closed,
-            cmd_tx,
             session_worker,
-            thread,
         }
     }
 
@@ -540,10 +509,6 @@ impl Drop for DbusRuntime {
         if let Some(mut worker) = self.session_worker.take() {
             worker.shutdown_and_join();
         }
-        let _ = self.cmd_tx.try_send(RuntimeCommand::Shutdown);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -587,47 +552,6 @@ fn update_snapshot(
     };
     if changed {
         notify_wakeup(write_fd);
-    }
-}
-
-/// Upper bound on any outbound D-Bus method call made on `tema-dbus` connections
-/// so a hung peer (e.g. a frozen MPRIS player or tray app) cannot stall the loop.
-#[cfg(test)]
-const DBUS_METHOD_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Upper bound on interactive/long-running system D-Bus method calls (Polkit
-/// prompts, `cups-pk-helper` device discovery, cold `fwupd` probes, `UDisks2`
-/// unlock/unmount flush, `fprintd` claim/enroll). Never `.await`ed inline on
-/// `Daemon`'s `run_dbus_loop`.
-#[cfg(test)]
-const DBUS_INTERACTIVE_METHOD_TIMEOUT: Duration = Duration::from_secs(120);
-
-#[cfg(test)]
-async fn connect_system_interactive_bus() -> zbus::Result<Connection> {
-    zbus::connection::Builder::system()
-        .method_timeout(DBUS_INTERACTIVE_METHOD_TIMEOUT)
-        .build()
-        .await
-}
-
-#[cfg(test)]
-async fn connect_session_bus() -> zbus::Result<Connection> {
-    zbus::connection::Builder::session()
-        .method_timeout(DBUS_METHOD_TIMEOUT)
-        .build()
-        .await
-}
-
-async fn run_dbus_loop(cmd_rx: async_channel::Receiver<RuntimeCommand>) {
-    loop {
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                RuntimeCommand::Shutdown => return,
-            }
-        }
-        match cmd_rx.recv().await {
-            Ok(RuntimeCommand::Shutdown) | Err(_) => return,
-        }
     }
 }
 
@@ -723,9 +647,7 @@ mod tests {
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: None,
             wakeup_closed: AtomicBool::new(false),
-            cmd_tx: async_channel::unbounded().0,
             session_worker: None,
-            thread: None,
         };
         assert!(!runtime_stub.drain_wakeup());
         notify_wakeup(Some(&write_fd));
@@ -743,9 +665,7 @@ mod tests {
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: None,
             wakeup_closed: AtomicBool::new(false),
-            cmd_tx: async_channel::unbounded().0,
             session_worker: None,
-            thread: None,
         };
         assert!(runtime_stub.wakeup_fd().is_some());
         notify_wakeup(Some(&write_fd));
@@ -765,9 +685,7 @@ mod tests {
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: None,
             wakeup_closed: AtomicBool::new(false),
-            cmd_tx: async_channel::unbounded().0,
             session_worker: None,
-            thread: None,
         };
         assert!(runtime_stub.wakeup_fd().is_some());
         drop(write_fd);
@@ -940,9 +858,7 @@ mod tests {
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: Some(Arc::downgrade(&write_arc)),
             wakeup_closed: AtomicBool::new(false),
-            cmd_tx: async_channel::unbounded().0,
             session_worker: Some(session_worker::SessionWorkerHandle::new_for_test(session_tx)),
-            thread: None,
         };
 
         // Matching request_id clears pending_pairing synchronously, wakes UI, and forwards RespondPairing.
@@ -1021,9 +937,7 @@ mod tests {
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: Some(Arc::downgrade(&write_arc)),
             wakeup_closed: AtomicBool::new(false),
-            cmd_tx: async_channel::unbounded().0,
             session_worker: None,
-            thread: None,
         };
 
         let make_spec =
@@ -1082,23 +996,6 @@ mod tests {
     }
 
     #[test]
-    fn dbus_connections_configure_bounded_method_timeout() {
-        assert_eq!(DBUS_METHOD_TIMEOUT, Duration::from_secs(5));
-        if let Ok(conn) = zbus::block_on(connect_session_bus()) {
-            assert_eq!(conn.method_timeout(), Some(DBUS_METHOD_TIMEOUT));
-        }
-    }
-
-    #[test]
-    fn dbus_interactive_connection_configures_120s_method_timeout() {
-        assert_eq!(DBUS_INTERACTIVE_METHOD_TIMEOUT, Duration::from_secs(120));
-        assert!(DBUS_INTERACTIVE_METHOD_TIMEOUT > DBUS_METHOD_TIMEOUT);
-        if let Ok(conn) = zbus::block_on(connect_system_interactive_bus()) {
-            assert_eq!(conn.method_timeout(), Some(DBUS_INTERACTIVE_METHOD_TIMEOUT));
-        }
-    }
-
-    #[test]
     fn send_notification_dismiss_updates_snapshot_synchronously_and_queues_emit_closed() {
         use {
             tema_dbus::bridge::{command_bridge, CommandBridgeAction},
@@ -1126,9 +1023,7 @@ mod tests {
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: Some(Arc::downgrade(&write_arc)),
             wakeup_closed: AtomicBool::new(false),
-            cmd_tx: async_channel::unbounded().0,
             session_worker: Some(session_worker::SessionWorkerHandle::new_for_test(session_tx)),
-            thread: None,
         };
 
         // External notification: Dismiss removes it synchronously, wakes UI, and queues EmitClosed.
