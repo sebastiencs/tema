@@ -102,7 +102,7 @@ impl SystemdHealthModel {
                     SYSTEMD_DEST,
                     SYSTEMD_PATH,
                     SYSTEMD_MANAGER_IFACE,
-                    "ListUnitsByStates",
+                    "ListUnitsFiltered",
                 )
                 .arg(Value::string_array(vec!["failed".to_string()])),
                 fds: Vec::new(),
@@ -302,13 +302,13 @@ impl Model for SystemdHealthModel {
                         }
                         Err(err) => {
                             log::debug!(
-                                "systemd1 ({}) ListUnitsByStates decode failed: {err}",
+                                "systemd1 ({}) ListUnitsFiltered decode failed: {err}",
                                 scope.label()
                             );
                         }
                     },
                     Err(err) => {
-                        log::debug!("systemd1 ({}) ListUnitsByStates failed: {err}", scope.label());
+                        log::debug!("systemd1 ({}) ListUnitsFiltered failed: {err}", scope.label());
                     }
                 }
 

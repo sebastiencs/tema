@@ -26,10 +26,10 @@ const SECTION_GAP_LOGICAL: f32 = 8.0;
 const HEADER_H_LOGICAL: f32 = 26.0;
 const SCOPE_ROW_H_LOGICAL: f32 = 26.0;
 const EMPTY_CARD_H_LOGICAL: f32 = 40.0;
-const UNIT_ROW_H_LOGICAL: f32 = 42.0;
-const UNIT_ROW_GAP_LOGICAL: f32 = 4.0;
+const UNIT_ROW_H_LOGICAL: f32 = 46.0;
+const UNIT_ROW_GAP_LOGICAL: f32 = 6.0;
 const OVERFLOW_H_LOGICAL: f32 = 20.0;
-const FOOTER_H_LOGICAL: f32 = 30.0;
+const FOOTER_H_LOGICAL: f32 = 28.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SystemdPopupAction {
@@ -116,7 +116,7 @@ impl SystemdPopupView {
         let header = self.build_header(theme, state, &mut next_hit_id, s, border_w);
         let scopes = build_scope_summary_row(theme, state, s, border_w);
         let body = self.build_units_body(theme, state, &mut next_hit_id, s, border_w);
-        let footer = self.build_footer(theme, &mut next_hit_id, s, border_w);
+        let footer = self.build_footer(theme, &mut next_hit_id, s);
 
         let root = UiNode {
             style: Style {
@@ -201,15 +201,27 @@ impl SystemdPopupView {
         s: f32,
         border_w: f32,
     ) -> UiNode {
-        let mut children = vec![text_node("Systemd Health", theme, 13.5 * s, true, theme.text)];
+        let title_icon = match state.severity() {
+            SystemdSeverity::Critical => "\u{f0026} ",
+            SystemdSeverity::Degraded => "\u{f0026} ",
+            SystemdSeverity::Starting => "\u{f04e6} ",
+            SystemdSeverity::Healthy => "",
+        };
+        let mut children = vec![text_node(
+            format!("{title_icon}Systemd Health"),
+            theme,
+            13.0 * s,
+            true,
+            theme.text,
+        )];
 
         if state.failed_count() > 0 {
             let hit_id = self.alloc_hit(next_hit_id, SystemdPopupAction::ResetAllFailed);
             let hovered = self.hovered == Some(SystemdPopupAction::ResetAllFailed);
             let (fill, border, fg) = if hovered {
-                (fade_rgba(theme.danger, 0.28), theme.danger, theme.text)
+                (fade_rgba(theme.danger, 0.22), fade_rgba(theme.danger, 0.70), theme.text)
             } else {
-                (fade_rgba(theme.danger, 0.14), fade_rgba(theme.danger, 0.65), theme.danger)
+                (fade_rgba(theme.surface, 0.85), fade_rgba(theme.accent, 0.75), theme.text)
             };
             children.push(UiNode {
                 style: Style {
@@ -390,13 +402,62 @@ impl SystemdPopupView {
         s: f32,
         border_w: f32,
     ) -> UiNode {
-        let unit_name = truncate_with_ellipsis(&unit.name, 28);
-        let sub = if unit.sub_state.trim().is_empty() {
-            "failed".to_string()
+        let unit_name = truncate_with_ellipsis(&unit.name, 22);
+        let subtitle = if !unit.description.trim().is_empty() {
+            truncate_with_ellipsis(unit.description.trim(), 34)
+        } else if !unit.sub_state.trim().is_empty() {
+            format!("failed ({})", truncate_with_ellipsis(unit.sub_state.trim(), 22))
         } else {
-            truncate_with_ellipsis(unit.sub_state.trim(), 18)
+            "failed".to_string()
         };
-        let meta = format!("[{}] · {sub}", unit.scope.label());
+        let scope_badge = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                justify_content: JustifyContent::CENTER,
+                flex_shrink: 0.0,
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(5.0 * s),
+                    right: LengthPercentage::length(5.0 * s),
+                    top: LengthPercentage::length(1.0 * s),
+                    bottom: LengthPercentage::length(1.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                fade_rgba(theme.text, 0.08),
+                4.0 * s,
+                0.0,
+                Rgba::new(0, 0, 0, 0),
+            )),
+            hit_id: None,
+            content: UiContent::Container(vec![text_node(
+                unit.scope.label().to_ascii_uppercase(),
+                theme,
+                8.5 * s,
+                true,
+                theme.secondary_text,
+            )]),
+        };
+        let title_row = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                gap: Size {
+                    width: LengthPercentage::length(6.0 * s),
+                    height: LengthPercentage::ZERO,
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![
+                text_node(unit_name, theme, 11.0 * s, true, theme.text),
+                scope_badge,
+            ]),
+        };
 
         let info_col = UiNode {
             style: Style {
@@ -411,15 +472,15 @@ impl SystemdPopupView {
                 },
                 gap: Size {
                     width: LengthPercentage::ZERO,
-                    height: LengthPercentage::length(2.0 * s),
+                    height: LengthPercentage::length(3.0 * s),
                 },
                 ..Default::default()
             },
             background: UiBackground::None,
             hit_id: None,
             content: UiContent::Container(vec![
-                text_node(unit_name, theme, 11.0 * s, true, theme.text),
-                text_node(meta, theme, 9.5 * s, false, theme.secondary_text),
+                title_row,
+                text_node(subtitle, theme, 9.5 * s, false, theme.secondary_text),
             ]),
         };
 
@@ -504,45 +565,101 @@ impl SystemdPopupView {
         }
     }
 
-    fn build_footer(
-        &mut self,
-        theme: &ThemeConfig,
-        next_hit_id: &mut u64,
-        s: f32,
-        border_w: f32,
-    ) -> UiNode {
+    fn build_footer(&mut self, theme: &ThemeConfig, next_hit_id: &mut u64, s: f32) -> UiNode {
         let hit_id = self.alloc_hit(next_hit_id, SystemdPopupAction::OpenSystemMonitor);
         let hovered = self.hovered == Some(SystemdPopupAction::OpenSystemMonitor);
-        let (fill, border, text_color) = if hovered {
-            (fade_rgba(theme.accent, 0.85), theme.highlight, theme.text)
-        } else {
-            (theme.surface, theme.accent, theme.secondary_text)
-        };
+        let link_fill =
+            if hovered { fade_rgba(theme.highlight, 0.14) } else { Rgba::new(0, 0, 0, 0) };
+        let link_color = if hovered { theme.text } else { theme.highlight };
 
-        UiNode {
+        let link_btn = UiNode {
             style: Style {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::CENTER,
                 justify_content: JustifyContent::CENTER,
                 flex_shrink: 0.0,
-                box_sizing: BoxSizing::BorderBox,
-                size: Size {
-                    width: Dimension::percent(1.0),
-                    height: Dimension::length(FOOTER_H_LOGICAL * s),
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(8.0 * s),
+                    right: LengthPercentage::length(6.0 * s),
+                    top: LengthPercentage::length(3.0 * s),
+                    bottom: LengthPercentage::length(3.0 * s),
                 },
-                border: uniform_padding(border_w),
                 ..Default::default()
             },
-            background: UiBackground::RoundedRect(rounded_style(fill, 8.0 * s, border_w, border)),
+            background: UiBackground::RoundedRect(rounded_style(
+                link_fill,
+                6.0 * s,
+                0.0,
+                Rgba::new(0, 0, 0, 0),
+            )),
             hit_id: Some(hit_id),
             content: UiContent::Container(vec![text_node(
                 "Open System Monitor →",
                 theme,
-                11.0 * s,
+                10.5 * s,
                 true,
-                text_color,
+                link_color,
             )]),
+        };
+
+        let divider = UiNode {
+            style: Style {
+                flex_shrink: 0.0,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length((1.0 * s).max(1.0)),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                fade_rgba(theme.accent, 0.35),
+                0.0,
+                0.0,
+                Rgba::new(0, 0, 0, 0),
+            )),
+            hit_id: None,
+            content: UiContent::Container(Vec::new()),
+        };
+
+        let row = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                justify_content: JustifyContent::SPACE_BETWEEN,
+                flex_grow: 1.0,
+                size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(2.0 * s),
+                    right: LengthPercentage::ZERO,
+                    top: LengthPercentage::length(4.0 * s),
+                    bottom: LengthPercentage::ZERO,
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![
+                text_node("Event-driven D-Bus · 0 polling", theme, 9.5 * s, false, theme.muted),
+                link_btn,
+            ]),
+        };
+
+        UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                flex_shrink: 0.0,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(FOOTER_H_LOGICAL * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![divider, row]),
         }
     }
 }
@@ -553,8 +670,22 @@ fn build_scope_summary_row(
     s: f32,
     border_w: f32,
 ) -> UiNode {
-    let sys_chip = build_scope_chip(theme, SystemdScope::System, state.system_state, s, border_w);
-    let user_chip = build_scope_chip(theme, SystemdScope::User, state.user_state, s, border_w);
+    let sys_chip = build_scope_chip(
+        theme,
+        SystemdScope::System,
+        state.system_state,
+        state.failed_count_for(SystemdScope::System),
+        s,
+        border_w,
+    );
+    let user_chip = build_scope_chip(
+        theme,
+        SystemdScope::User,
+        state.user_state,
+        state.failed_count_for(SystemdScope::User),
+        s,
+        border_w,
+    );
 
     UiNode {
         style: Style {
@@ -592,44 +723,29 @@ fn build_scope_chip(
     theme: &ThemeConfig,
     scope: SystemdScope,
     state: SystemdManagerState,
+    failed_count: usize,
     s: f32,
     border_w: f32,
 ) -> UiNode {
     let color = scope_state_color(theme, state);
-    let dot_size = (6.0 * s).max(4.0);
-    let dot = UiNode {
-        style: Style {
-            flex_shrink: 0.0,
-            size: Size {
-                width: Dimension::length(dot_size),
-                height: Dimension::length(dot_size),
-            },
-            ..Default::default()
-        },
-        background: UiBackground::RoundedRect(rounded_style(
-            color,
-            dot_size * 0.5,
-            0.0,
-            Rgba::new(0, 0, 0, 0),
-        )),
-        hit_id: None,
-        content: UiContent::Container(Vec::new()),
+    let status_text = if failed_count > 0 {
+        format!("{} ({failed_count})", state.label())
+    } else {
+        state.label().to_string()
     };
-
-    let label = format!("{}: {}", scope.label(), state.label());
     UiNode {
         style: Style {
             display: Display::Flex,
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::CENTER,
-            justify_content: JustifyContent::CENTER,
+            justify_content: JustifyContent::SPACE_BETWEEN,
             flex_grow: 1.0,
             flex_basis: Dimension::length(0.0),
             box_sizing: BoxSizing::BorderBox,
             size: Size { width: Dimension::auto(), height: Dimension::percent(1.0) },
             padding: taffy::Rect {
-                left: LengthPercentage::length(8.0 * s),
-                right: LengthPercentage::length(8.0 * s),
+                left: LengthPercentage::length(9.0 * s),
+                right: LengthPercentage::length(9.0 * s),
                 top: LengthPercentage::ZERO,
                 bottom: LengthPercentage::ZERO,
             },
@@ -641,13 +757,16 @@ fn build_scope_chip(
             ..Default::default()
         },
         background: UiBackground::RoundedRect(rounded_style(
-            fade_rgba(color, 0.10),
-            7.0 * s,
+            fade_rgba(theme.surface, 0.55),
+            8.0 * s,
             border_w,
-            fade_rgba(color, 0.45),
+            fade_rgba(theme.accent, 0.45),
         )),
         hit_id: None,
-        content: UiContent::Container(vec![dot, text_node(label, theme, 10.0 * s, true, color)]),
+        content: UiContent::Container(vec![
+            text_node(scope.label(), theme, 10.0 * s, false, theme.secondary_text),
+            text_node(status_text, theme, 10.0 * s, true, color),
+        ]),
     }
 }
 

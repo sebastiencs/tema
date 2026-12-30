@@ -809,7 +809,7 @@ mod tests {
                     Message::method_return(req.serial, req.sender)
                         .arg(Value::Variant(Box::new(Value::String("running".into()))))
                 }
-                Some("ListUnitsByStates") => {
+                Some("ListUnitsFiltered") => {
                     list_units += 1;
                     Message::method_return(req.serial, req.sender)
                         .arg(Value::Array { elem_sig: "(ssssssouso)".into(), items: Vec::new() })
