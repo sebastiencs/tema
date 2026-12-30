@@ -992,8 +992,6 @@ impl IoUring {
             Submit::None => 0,
         };
 
-        dbg!(to_submit);
-
         if to_submit > 0 {
             tail_ref.store(tail, Release);
             io_uring_enter(&self.fd, to_submit, 0, EnterFlags::empty())?;
