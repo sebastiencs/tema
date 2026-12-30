@@ -23,8 +23,8 @@ use crate::{
     ui::{
         anim::{lerp_rgba, MotionFloat},
         layout::{
-            compute_layout, fade_rgba, x11_badge_node, HitId, LayoutOutput, TextSpec, UiBackground,
-            UiContent, UiNode,
+            compute_layout, fade_rgba, sandbox_badge_label, sandbox_badge_node, x11_badge_node,
+            HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode,
         },
     },
     weather::{format_temp, wmo_icon_and_label, WeatherSnapshot},
@@ -54,6 +54,7 @@ struct CachedFocusedWindow {
     id: u64,
     title: String,
     xwayland: bool,
+    sandbox_badge: Option<String>,
 }
 
 /// Stateful styled bar view owning per-pill hover animations and the latest `taffy` layout.
@@ -287,6 +288,7 @@ impl BarView {
                     id: w.id,
                     title: truncate_title(raw),
                     xwayland: w.xwayland,
+                    sandbox_badge: w.sandbox.as_ref().map(sandbox_badge_label),
                 });
             } else if let Some(cached) = &self.last_focused_window {
                 if tema.windows.iter().all(|win| win.id != cached.id) {
@@ -1354,7 +1356,7 @@ impl BarView {
                 })
             }
             BarModule::Title => {
-                let (label, color, xwayland) =
+                let (label, color, xwayland, sandbox_badge) =
                     title_spec(config, tema, self.last_focused_window.as_ref());
                 let text_node = UiNode {
                     style: Style::default(),
@@ -1368,7 +1370,15 @@ impl BarView {
                         color,
                     }),
                 };
-                if xwayland {
+                if xwayland || sandbox_badge.is_some() {
+                    let mut children = Vec::with_capacity(3);
+                    if let Some(badge) = sandbox_badge {
+                        children.push(sandbox_badge_node(&config.theme, &badge, scale));
+                    }
+                    if xwayland {
+                        children.push(x11_badge_node(&config.theme, scale));
+                    }
+                    children.push(text_node);
                     Some(UiNode {
                         style: Style {
                             display: Display::Flex,
@@ -1382,10 +1392,7 @@ impl BarView {
                         },
                         background: UiBackground::None,
                         hit_id: None,
-                        content: UiContent::Container(vec![
-                            x11_badge_node(&config.theme, scale),
-                            text_node,
-                        ]),
+                        content: UiContent::Container(children),
                     })
                 } else {
                     Some(text_node)
@@ -1595,17 +1602,27 @@ fn title_spec(
     config: &ShellConfig,
     tema: &TemaState,
     last_focused_window: Option<&CachedFocusedWindow>,
-) -> (String, Rgba, bool) {
+) -> (String, Rgba, bool, Option<String>) {
     if let Some(w) = &tema.focused_window {
         let raw = if !w.title.is_empty() { w.title.as_str() } else { w.app_id.as_str() };
         if !raw.is_empty() {
-            return (truncate_title(raw), config.theme.text, w.xwayland);
+            return (
+                truncate_title(raw),
+                config.theme.text,
+                w.xwayland,
+                w.sandbox.as_ref().map(sandbox_badge_label),
+            );
         }
     }
     if let Some(cached) = last_focused_window {
-        return (cached.title.clone(), config.theme.text, cached.xwayland);
+        return (
+            cached.title.clone(),
+            config.theme.text,
+            cached.xwayland,
+            cached.sandbox_badge.clone(),
+        );
     }
-    ("Desktop".to_string(), config.theme.muted, false)
+    ("Desktop".to_string(), config.theme.muted, false, None)
 }
 
 #[cfg(test)]
@@ -1614,7 +1631,7 @@ fn title_text_and_color(
     tema: &TemaState,
     last_focused_window: Option<&CachedFocusedWindow>,
 ) -> (String, Rgba) {
-    let (title, color, _) = title_spec(config, tema, last_focused_window);
+    let (title, color, _, _) = title_spec(config, tema, last_focused_window);
     (title, color)
 }
 
@@ -1696,7 +1713,7 @@ fn module_text_spec(
 ) -> Option<(String, Rgba, bool)> {
     match module {
         BarModule::Title => {
-            let (title, color, _) = title_spec(config, tema, last_focused_window);
+            let (title, color, _, _) = title_spec(config, tema, last_focused_window);
             Some((title, color, false))
         }
         BarModule::Media => {
