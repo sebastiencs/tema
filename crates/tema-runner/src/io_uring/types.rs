@@ -304,13 +304,7 @@ pub(super) struct io_uring_getevents_arg {
 }
 
 pub fn empty_msghdr() -> libc::msghdr {
-    libc::msghdr {
-        msg_name: std::ptr::null_mut(),
-        msg_namelen: 0,
-        msg_iov: std::ptr::null_mut(),
-        msg_iovlen: 0,
-        msg_control: std::ptr::null_mut(),
-        msg_controllen: 0,
-        msg_flags: 0,
-    }
+    // SAFETY: All-zeroes is a valid empty `msghdr` on both glibc and musl
+    // (musl defines private padding fields that cannot be initialized via struct literal).
+    unsafe { std::mem::zeroed() }
 }

@@ -7,7 +7,7 @@ use std::{
     rc::Rc,
 };
 
-use {libc::cmsghdr, log::error};
+use log::error;
 
 use crate::{
     io_uring::ring::{Operation, PollCompleted, SendmsgData},
@@ -282,7 +282,7 @@ impl<S: RunnerState> Model for IoUringState<S> {
                 data.msghdr.msg_iov = &data.iovec as *const _ as *mut _;
                 data.msghdr.msg_iovlen = 1;
                 data.msghdr.msg_control = data.buffer_aux.as_ptr() as *mut _;
-                data.msghdr.msg_controllen = data.buffer_aux.len();
+                data.msghdr.msg_controllen = data.buffer_aux.len() as _;
                 self.push_op(Operation::Recvmsg { id, fd, data, dispatch_to });
             }
             IoUringAction::Sendmsg { id, fd, buffer, fds, dispatch_to } => {
@@ -308,7 +308,7 @@ impl<S: RunnerState> Model for IoUringState<S> {
                 data.msghdr.msg_iovlen = 1;
                 if !data.buffer_aux.is_empty() {
                     data.msghdr.msg_control = data.buffer_aux.as_ptr() as *mut _;
-                    data.msghdr.msg_controllen = data.buffer_aux.len();
+                    data.msghdr.msg_controllen = data.buffer_aux.len() as _;
                 }
                 self.push_op(Operation::Sendmsg { id, fd, data, dispatch_to });
             }
@@ -569,8 +569,8 @@ impl<S: RunnerState> IoUringState<S> {
             Operation::Recvmsg { id: _, fd, data, dispatch_to: to } => {
                 let nbytes = result as usize;
                 let buffer = Box::from(&data.buffer_read[..nbytes]);
-                let fds =
-                    read_fds(&data.buffer_aux[..data.msghdr.msg_controllen]).unwrap_or_default();
+                let fds = read_fds(&data.buffer_aux[..data.msghdr.msg_controllen as usize])
+                    .unwrap_or_default();
                 dispatcher.redispatch_to(to, Ok(RecvmsgCompleted { fd, buffer, fds }));
             }
             Operation::ReadSome { id: _, fd, offset, buffer, dispatch_to: to } => {
@@ -667,6 +667,13 @@ fn align(size: usize) -> usize {
     size.next_multiple_of(std::mem::size_of::<usize>())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct KernelCmsgHdr {
+    cmsg_len: usize,
+    cmsg_level: i32,
+    cmsg_type: i32,
+}
+
 pub fn write_fds(fds: &[impl AsRawFd]) -> Box<[u8]> {
     if fds.is_empty() {
         return Box::new([]);
@@ -679,14 +686,14 @@ pub fn write_fds(fds: &[impl AsRawFd]) -> Box<[u8]> {
     // right fd, and the next fd event (a clipboard send) would take the stale
     // leftover.
     let data_len = fds.len() * std::mem::size_of::<RawFd>();
-    let header = cmsghdr {
+    let header = KernelCmsgHdr {
         cmsg_len: CMSG_HEADER_LENGTH + data_len,
         cmsg_level: libc::SOL_SOCKET,
         cmsg_type: libc::SCM_RIGHTS,
     };
     let mut bytes = Vec::with_capacity(align(header.cmsg_len));
 
-    // Write header
+    // Write kernel cmsghdr (on 64-bit Linux, cmsg_len is always 8-byte size_t regardless of glibc vs musl).
     bytes.extend(header.cmsg_len.to_ne_bytes());
     bytes.extend(header.cmsg_level.to_ne_bytes());
     bytes.extend(header.cmsg_type.to_ne_bytes());
@@ -730,7 +737,7 @@ fn read_fds(mut data: &[u8]) -> std::io::Result<Vec<OwnedFd>> {
     Ok(fds)
 }
 
-fn read_cmsg(data: &[u8]) -> std::io::Result<(cmsghdr, &[u8])> {
+fn read_cmsg(data: &[u8]) -> std::io::Result<(KernelCmsgHdr, &[u8])> {
     use std::io::ErrorKind::InvalidData;
 
     static_assertions::assert_eq_size!(usize, libc::size_t);
@@ -742,7 +749,7 @@ fn read_cmsg(data: &[u8]) -> std::io::Result<(cmsghdr, &[u8])> {
     if data.len() < CMSG_HEADER_LENGTH {
         return Err(InvalidData.into());
     }
-    let header = cmsghdr {
+    let header = KernelCmsgHdr {
         cmsg_len: usize::from_ne_bytes(read_n(0..8)?.try_into().unwrap()),
         cmsg_level: i32::from_ne_bytes(read_n(8..12)?.try_into().unwrap()),
         cmsg_type: i32::from_ne_bytes(read_n(12..16)?.try_into().unwrap()),
@@ -1064,7 +1071,7 @@ mod write_fds_tests {
         msghdr.msg_iov = &mut iovec;
         msghdr.msg_iovlen = 1;
         msghdr.msg_control = control.as_mut_ptr() as *mut _;
-        msghdr.msg_controllen = control.len();
+        msghdr.msg_controllen = control.len() as _;
         let size = unsafe { libc::recvmsg(receiver.as_raw_fd(), &mut msghdr, 0) };
         assert_eq!(size, 5, "the sent message did not arrive");
         assert_eq!(&data[..size as usize], b"hello");
@@ -1266,7 +1273,7 @@ mod write_fds_tests {
         msghdr.msg_iov = &mut iovec;
         msghdr.msg_iovlen = 1;
         msghdr.msg_control = control.as_mut_ptr() as *mut _;
-        msghdr.msg_controllen = control.len();
+        msghdr.msg_controllen = control.len() as _;
         let size = unsafe { libc::recvmsg(receiver.as_raw_fd(), &mut msghdr, 0) };
         assert_eq!(size, 6);
         let fds = read_fds(&control[..msghdr.msg_controllen as usize]).unwrap();
@@ -1381,7 +1388,7 @@ mod write_fds_tests {
                 msghdr.msg_iov = &mut iovec;
                 msghdr.msg_iovlen = 1;
                 msghdr.msg_control = control.as_mut_ptr().cast();
-                msghdr.msg_controllen = control.len();
+                msghdr.msg_controllen = control.len() as _;
 
                 let n = unsafe { libc::recvmsg(receiver.as_raw_fd(), &mut msghdr, 0) };
                 if n < 0 {
