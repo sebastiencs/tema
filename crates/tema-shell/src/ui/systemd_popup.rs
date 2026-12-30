@@ -16,7 +16,7 @@ use crate::{
     },
 };
 
-pub const SYSTEMD_POPUP_LOGICAL_W: u32 = 376;
+pub const SYSTEMD_POPUP_LOGICAL_W: u32 = 468;
 pub const SYSTEMD_POPUP_MAX_VISIBLE_UNITS: usize = 8;
 
 const AMBER: Rgba = Rgba::rgb(245, 169, 58);
@@ -116,7 +116,7 @@ impl SystemdPopupView {
         let header = self.build_header(theme, state, &mut next_hit_id, s, border_w);
         let scopes = build_scope_summary_row(theme, state, s, border_w);
         let body = self.build_units_body(theme, state, &mut next_hit_id, s, border_w);
-        let footer = self.build_footer(theme, &mut next_hit_id, s);
+        let footer = self.build_footer(theme, state, &mut next_hit_id, s);
 
         let root = UiNode {
             style: Style {
@@ -402,9 +402,9 @@ impl SystemdPopupView {
         s: f32,
         border_w: f32,
     ) -> UiNode {
-        let unit_name = truncate_with_ellipsis(&unit.name, 22);
+        let unit_name = truncate_with_ellipsis(&unit.name, 28);
         let subtitle = if !unit.description.trim().is_empty() {
-            truncate_with_ellipsis(unit.description.trim(), 34)
+            truncate_with_ellipsis(unit.description.trim(), 38)
         } else if !unit.sub_state.trim().is_empty() {
             format!("failed ({})", truncate_with_ellipsis(unit.sub_state.trim(), 22))
         } else {
@@ -490,10 +490,10 @@ impl SystemdPopupView {
         let restart_hit = self.alloc_hit(next_hit_id, restart_action);
         let restart_btn = build_action_button(
             theme,
-            "↻",
+            "↻ Restart",
             restart_hit,
             restart_hovered,
-            Some(26.0 * s),
+            false,
             s,
             border_w,
         );
@@ -503,14 +503,14 @@ impl SystemdPopupView {
         let reset_hovered = self.hovered.as_ref() == Some(&reset_action);
         let reset_hit = self.alloc_hit(next_hit_id, reset_action);
         let reset_btn =
-            build_action_button(theme, "✕", reset_hit, reset_hovered, Some(26.0 * s), s, border_w);
+            build_action_button(theme, "✕ Reset", reset_hit, reset_hovered, true, s, border_w);
 
         let logs_action =
             SystemdPopupAction::ViewLogs { scope: unit.scope, unit: unit.name.clone() };
         let logs_hovered = self.hovered.as_ref() == Some(&logs_action);
         let logs_hit = self.alloc_hit(next_hit_id, logs_action);
         let logs_btn =
-            build_action_button(theme, "Logs", logs_hit, logs_hovered, Some(42.0 * s), s, border_w);
+            build_action_button(theme, "Logs", logs_hit, logs_hovered, false, s, border_w);
 
         let actions_row = UiNode {
             style: Style {
@@ -565,12 +565,19 @@ impl SystemdPopupView {
         }
     }
 
-    fn build_footer(&mut self, theme: &ThemeConfig, next_hit_id: &mut u64, s: f32) -> UiNode {
+    fn build_footer(
+        &mut self,
+        theme: &ThemeConfig,
+        state: &SystemdHealthState,
+        next_hit_id: &mut u64,
+        s: f32,
+    ) -> UiNode {
         let hit_id = self.alloc_hit(next_hit_id, SystemdPopupAction::OpenSystemMonitor);
         let hovered = self.hovered == Some(SystemdPopupAction::OpenSystemMonitor);
         let link_fill =
             if hovered { fade_rgba(theme.highlight, 0.14) } else { Rgba::new(0, 0, 0, 0) };
         let link_color = if hovered { theme.text } else { theme.highlight };
+        let (hint_text, hint_color) = footer_hint(theme, state, self.hovered.as_ref());
 
         let link_btn = UiNode {
             style: Style {
@@ -641,7 +648,7 @@ impl SystemdPopupView {
             background: UiBackground::None,
             hit_id: None,
             content: UiContent::Container(vec![
-                text_node("Event-driven D-Bus · 0 polling", theme, 9.5 * s, false, theme.muted),
+                text_node(hint_text, theme, 9.5 * s, false, hint_color),
                 link_btn,
             ]),
         };
@@ -770,21 +777,58 @@ fn build_scope_chip(
     }
 }
 
+fn footer_hint(
+    theme: &ThemeConfig,
+    state: &SystemdHealthState,
+    hovered: Option<&SystemdPopupAction>,
+) -> (String, Rgba) {
+    match hovered {
+        Some(SystemdPopupAction::RestartUnit { .. }) => {
+            ("Restart unit via systemd".to_string(), theme.text)
+        }
+        Some(SystemdPopupAction::ResetFailedUnit { .. }) => {
+            ("Clear failed state without restarting".to_string(), AMBER)
+        }
+        Some(SystemdPopupAction::ResetAllFailed) => {
+            ("Clear all failed unit flags".to_string(), theme.danger)
+        }
+        Some(SystemdPopupAction::ViewLogs { .. }) => {
+            ("Open journalctl logs in terminal".to_string(), theme.text)
+        }
+        Some(SystemdPopupAction::OpenSystemMonitor) => {
+            ("Inspect all services in System Monitor".to_string(), theme.secondary_text)
+        }
+        None => {
+            let count = state.failed_count();
+            if count == 1 {
+                ("1 failed unit".to_string(), theme.muted)
+            } else if count > 1 {
+                (format!("{count} failed units"), theme.muted)
+            } else if state.severity() == SystemdSeverity::Starting {
+                ("Boot jobs starting…".to_string(), theme.highlight)
+            } else {
+                ("All units healthy".to_string(), theme.muted)
+            }
+        }
+    }
+}
+
 fn build_action_button(
     theme: &ThemeConfig,
     label: &str,
     hit_id: HitId,
     hovered: bool,
-    width_px: Option<f32>,
+    danger_hover: bool,
     s: f32,
     border_w: f32,
 ) -> UiNode {
-    let (fill, border, text_color) = if hovered {
+    let (fill, border, text_color) = if hovered && danger_hover {
+        (fade_rgba(theme.danger, 0.22), fade_rgba(theme.danger, 0.70), theme.text)
+    } else if hovered {
         (fade_rgba(theme.accent, 0.85), theme.highlight, theme.text)
     } else {
         (fade_rgba(theme.background, 0.55), theme.accent, theme.secondary_text)
     };
-    let width = width_px.map(Dimension::length).unwrap_or(Dimension::auto());
     UiNode {
         style: Style {
             display: Display::Flex,
@@ -793,13 +837,22 @@ fn build_action_button(
             justify_content: JustifyContent::CENTER,
             flex_shrink: 0.0,
             box_sizing: BoxSizing::BorderBox,
-            size: Size { width, height: Dimension::length(26.0 * s) },
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(26.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(7.0 * s),
+                right: LengthPercentage::length(7.0 * s),
+                top: LengthPercentage::ZERO,
+                bottom: LengthPercentage::ZERO,
+            },
             border: uniform_padding(border_w),
             ..Default::default()
         },
         background: UiBackground::RoundedRect(rounded_style(fill, 6.0 * s, border_w, border)),
         hit_id: Some(hit_id),
-        content: UiContent::Container(vec![text_node(label, theme, 10.0 * s, false, text_color)]),
+        content: UiContent::Container(vec![text_node(label, theme, 9.5 * s, false, text_color)]),
     }
 }
 
