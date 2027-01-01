@@ -45,10 +45,11 @@ pub(super) fn io_uring_enter(
         };
 
         if res < 0 {
-            if let libc::EAGAIN | libc::EINTR = res.abs() {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) {
                 continue;
-            };
-            return Err(std::io::Error::last_os_error());
+            }
+            return Err(err);
         }
 
         return Ok(res);
