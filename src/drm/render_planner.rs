@@ -141,6 +141,7 @@ pub(super) fn build_frame_plan_with_core(
     let mut frame_elements = frame_elements;
     super::commit_visible_scene_state(&mut items);
     super::commit_visible_scene_state(&mut software_cursor_items);
+    core.set_planned_software_cursor(cursor_plane.is_none() && !software_cursor_items.is_empty());
     incorporate_software_cursor(
         &mut items,
         &mut software_cursor_items,

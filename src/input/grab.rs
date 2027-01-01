@@ -5,7 +5,7 @@ use crate::{
     cursor::CursorSourceRef,
     drm::{
         kick_visual_animation_pump, request_active_output, request_active_output_for_seat,
-        request_outputs_for_points, request_outputs_for_rects,
+        request_cursor_outputs_for_points, request_outputs_for_points, request_outputs_for_rects,
     },
     protocol_generated::{xdg_toplevel::ResizeEdge, WlSurfaceId},
     region::RectI,
@@ -1040,7 +1040,12 @@ fn update_visible_cursor_for_grab_change(
         dispatch_client_action(dispatcher, client_id, ClientAction::RefreshSurfaceOutputs);
     }
     refresh_visible_cursor_surface_outputs(state, dispatcher, seat);
-    request_outputs_for_points(state, [state.seats[seat].pointer_position()], dispatcher);
+    let pos = state.seats[seat].pointer_position();
+    if seat == crate::seats::SeatId::SEAT0 {
+        request_cursor_outputs_for_points(state, [pos], dispatcher);
+    } else {
+        request_outputs_for_points(state, [pos], dispatcher);
+    }
 }
 
 fn begin_compositor_pointer_grab(

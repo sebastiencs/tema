@@ -17,7 +17,10 @@ use {
 use crate::{
     animation_config::{compile as compile_animations, AnimationsConfig, AnimationsConfigFile},
     clients::{ClientManagerAction, Resolved},
-    drm::{kick_visual_animation_pump, request_outputs, request_outputs_for_points},
+    drm::{
+        kick_visual_animation_pump, request_cursor_outputs_for_points, request_outputs,
+        request_outputs_for_points,
+    },
     io_uring::{
         model::IoUringAction,
         ring::{PollCompleted, RingId},
@@ -3639,7 +3642,11 @@ pub fn apply_general_settings(state: &mut State, dispatcher: &mut Dispatcher) {
         }
         if changed && state.seats[seat].cursor_is_visible() {
             let position = state.seats[seat].pointer_position();
-            request_outputs_for_points(state, [position], dispatcher);
+            if seat == SeatId::SEAT0 {
+                request_cursor_outputs_for_points(state, [position], dispatcher);
+            } else {
+                request_outputs_for_points(state, [position], dispatcher);
+            }
         }
     }
     if changed_seat0 {

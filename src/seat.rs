@@ -11,7 +11,7 @@ use crate::{
     },
     config,
     cursor::{CursorSourceRef, CursorState},
-    drm::request_outputs_for_points,
+    drm::{request_cursor_outputs_for_points, request_outputs_for_points},
     input::{
         apply_pointer_press_keyboard_focus, maybe_dismiss_popup_grab_on_button,
         popup_keyboard_focus, refresh_drag_focus, set_keyboard_focus, ActiveGrabState, ImeState,
@@ -2074,7 +2074,15 @@ pub(crate) fn finish_pointer_motion_batch(
             if state.seats[seat].cursor_is_visible()
                 || visible_dnd_icon_owner_client(state, seat).is_some()
             {
-                request_outputs_for_points(state, traversed_points.iter().copied(), dispatcher);
+                if seat == SeatId::SEAT0 && visible_dnd_icon_owner_client(state, seat).is_none() {
+                    request_cursor_outputs_for_points(
+                        state,
+                        traversed_points.iter().copied(),
+                        dispatcher,
+                    );
+                } else {
+                    request_outputs_for_points(state, traversed_points.iter().copied(), dispatcher);
+                }
             }
             return;
         }
@@ -2087,7 +2095,11 @@ pub(crate) fn finish_pointer_motion_batch(
     refresh_visible_dnd_icon_surface_outputs(state, dispatcher, seat);
     if state.seats[seat].cursor_is_visible() || visible_dnd_icon_owner_client(state, seat).is_some()
     {
-        request_outputs_for_points(state, traversed_points.iter().copied(), dispatcher);
+        if seat == SeatId::SEAT0 && visible_dnd_icon_owner_client(state, seat).is_none() {
+            request_cursor_outputs_for_points(state, traversed_points.iter().copied(), dispatcher);
+        } else {
+            request_outputs_for_points(state, traversed_points.iter().copied(), dispatcher);
+        }
     }
 }
 
@@ -2402,7 +2414,15 @@ pub fn handle_pointer_motion_absolute_at(
         if state.seats[seat].cursor_is_visible()
             || visible_dnd_icon_owner_client(state, seat).is_some()
         {
-            request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
+            if seat == SeatId::SEAT0 && visible_dnd_icon_owner_client(state, seat).is_none() {
+                request_cursor_outputs_for_points(
+                    state,
+                    [old_pointer_pos, new_pointer_pos],
+                    dispatcher,
+                );
+            } else {
+                request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
+            }
         }
         return;
     }
@@ -2415,7 +2435,15 @@ pub fn handle_pointer_motion_absolute_at(
     refresh_visible_dnd_icon_surface_outputs(state, dispatcher, seat);
     if state.seats[seat].cursor_is_visible() || visible_dnd_icon_owner_client(state, seat).is_some()
     {
-        request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
+        if seat == SeatId::SEAT0 && visible_dnd_icon_owner_client(state, seat).is_none() {
+            request_cursor_outputs_for_points(
+                state,
+                [old_pointer_pos, new_pointer_pos],
+                dispatcher,
+            );
+        } else {
+            request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
+        }
     }
 }
 
@@ -3086,7 +3114,12 @@ fn update_idle_pointer_cursor(
     if let Some(client_id) = previous_cursor_owner {
         dispatch_client_action(dispatcher, client_id, ClientAction::RefreshSurfaceOutputs);
     }
-    request_outputs_for_points(state, [state.seats[seat].pointer_position()], dispatcher);
+    let pos = state.seats[seat].pointer_position();
+    if seat == SeatId::SEAT0 {
+        request_cursor_outputs_for_points(state, [pos], dispatcher);
+    } else {
+        request_outputs_for_points(state, [pos], dispatcher);
+    }
 }
 
 /// Apply or clear the compositor ANR busy cursor for `seat` based on whether its
@@ -3112,7 +3145,12 @@ pub(crate) fn sync_anr_pointer_cursor(
             if let Some(prev) = previous_cursor_owner {
                 dispatch_client_action(dispatcher, prev, ClientAction::RefreshSurfaceOutputs);
             }
-            request_outputs_for_points(state, [state.seats[seat].pointer_position()], dispatcher);
+            let pos = state.seats[seat].pointer_position();
+            if seat == SeatId::SEAT0 {
+                request_cursor_outputs_for_points(state, [pos], dispatcher);
+            } else {
+                request_outputs_for_points(state, [pos], dispatcher);
+            }
         }
         return;
     }
@@ -3132,7 +3170,12 @@ pub(crate) fn sync_anr_pointer_cursor(
         } else {
             state.seats[seat].reset_default_cursor();
         }
-        request_outputs_for_points(state, [state.seats[seat].pointer_position()], dispatcher);
+        let pos = state.seats[seat].pointer_position();
+        if seat == SeatId::SEAT0 {
+            request_cursor_outputs_for_points(state, [pos], dispatcher);
+        } else {
+            request_outputs_for_points(state, [pos], dispatcher);
+        }
     }
 }
 
@@ -3240,7 +3283,15 @@ pub(crate) fn after_pointer_warp(
     refresh_visible_cursor_surface_outputs(state, dispatcher, seat);
     if state.seats[seat].cursor_is_visible() {
         let new_pointer_pos = state.seats[seat].pointer_position();
-        request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
+        if seat == SeatId::SEAT0 && visible_dnd_icon_owner_client(state, seat).is_none() {
+            request_cursor_outputs_for_points(
+                state,
+                [old_pointer_pos, new_pointer_pos],
+                dispatcher,
+            );
+        } else {
+            request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
+        }
     }
 }
 
@@ -11950,7 +12001,7 @@ mod tests {
             |action| {
                 if matches!(
                     action,
-                    OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage }
+                    OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::CursorOnly }
                 ) {
                     request_count += 1;
                 }
@@ -12053,7 +12104,9 @@ mod tests {
                 |action| {
                     if matches!(
                         action,
-                        OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage }
+                        OutputSchedulerAction::RequestFrame {
+                            reason: RequestFrameReason::CursorOnly
+                        }
                     ) {
                         request_count += 1;
                     }
@@ -12061,5 +12114,113 @@ mod tests {
             );
             assert_eq!(request_count, 1, "expected RequestFrame on traversed output {output:?}");
         }
+    }
+
+    #[test]
+    fn seat0_cursor_motion_does_not_bump_scene_dirty_gen_while_dnd_and_damage_do() {
+        use {
+            super::{finish_pointer_motion_batch, InputTime},
+            crate::{
+                clients::{Client, ClientId, Resolved},
+                drm::request_outputs_for_points,
+                protocol_generated::WlSurfaceId,
+                runner::Dispatcher,
+                scheduler::{output_scheduler_id, OutputSchedulerAction, RequestFrameReason},
+                seats::{create_seat, SeatId, SeatOrigin},
+                state::{DragPhase, DragSource, DragState, ObjectId},
+                test_support::{state_for_tests, test_output_drm0_wh},
+                wayland_objects::wl_surface::WlSurface,
+            },
+        };
+
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output_drm0_wh(400, 300));
+        let mut dispatcher = Dispatcher::default();
+        let gen0 = state.outputs[output_id].scene_dirty_gen();
+        assert_eq!(gen0, 1);
+
+        // Pure seat0 cursor motion dispatches CursorOnly and leaves scene_dirty_gen unchanged.
+        state.seats.seat0.pointer_pos = (10.0, 10.0);
+        state.seats.seat0.set_default_cursor();
+        finish_pointer_motion_batch(
+            &mut state,
+            &mut dispatcher,
+            SeatId::SEAT0,
+            InputTime::from_msec(100),
+            &[(10.0, 10.0), (20.0, 20.0)],
+        );
+        assert_eq!(state.outputs[output_id].scene_dirty_gen(), gen0);
+        let actions = dispatcher
+            .test_take_actions_for::<OutputSchedulerAction, _>(output_scheduler_id(output_id));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::CursorOnly }
+        )));
+        assert!(!actions.iter().any(|action| matches!(
+            action,
+            OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage }
+        )));
+
+        // Seat0 motion while dragging a DnD icon must bump scene_dirty_gen and request Damage.
+        let client_id = ClientId::from_raw(60);
+        let mut client = Client::new_for_tests(client_id);
+        let (icon, _) =
+            client.insert_object(&mut state, WlSurface::new(WlSurfaceId::from(31), client_id, 6));
+        icon.ref_mut(&mut state)
+            .test_map(ObjectId::from(531usize), 0, 0, 20, 20);
+        state.seats.seat0.set_active_drag(DragState {
+            source: DragSource::None { initiator_client_id: client_id },
+            origin_surface: Resolved::new(
+                client_id,
+                WlSurfaceId::from(30),
+                ObjectId::from(30usize),
+            ),
+            icon_surface: Some(icon),
+            target: None,
+            negotiation: Default::default(),
+            phase: DragPhase::Dragging,
+        });
+        finish_pointer_motion_batch(
+            &mut state,
+            &mut dispatcher,
+            SeatId::SEAT0,
+            InputTime::from_msec(110),
+            &[(20.0, 20.0), (30.0, 30.0)],
+        );
+        let gen1 = state.outputs[output_id].scene_dirty_gen();
+        assert!(gen1 > gen0);
+        let actions = dispatcher
+            .test_take_actions_for::<OutputSchedulerAction, _>(output_scheduler_id(output_id));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage }
+        )));
+
+        // Secondary-seat cursor motion must bump scene_dirty_gen and request Damage.
+        let seat1 = create_seat(&mut state, &mut dispatcher, "seat1", SeatOrigin::Config).unwrap();
+        state.seats[seat1].pointer_pos = (40.0, 40.0);
+        state.seats[seat1].set_default_cursor();
+        finish_pointer_motion_batch(
+            &mut state,
+            &mut dispatcher,
+            seat1,
+            InputTime::from_msec(120),
+            &[(40.0, 40.0), (50.0, 50.0)],
+        );
+        let gen2 = state.outputs[output_id].scene_dirty_gen();
+        assert!(gen2 > gen1);
+        let actions = dispatcher
+            .test_take_actions_for::<OutputSchedulerAction, _>(output_scheduler_id(output_id));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage }
+        )));
+
+        // Explicit damage and force_output_redraw both advance scene_dirty_gen.
+        request_outputs_for_points(&state, [(60.0, 60.0)], &mut dispatcher);
+        let gen3 = state.outputs[output_id].scene_dirty_gen();
+        assert!(gen3 > gen2);
+        state.force_output_redraw(output_id);
+        assert!(state.outputs[output_id].scene_dirty_gen() > gen3);
     }
 }

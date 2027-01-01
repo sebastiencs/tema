@@ -26,7 +26,7 @@ use std::collections::BTreeSet;
 
 use crate::{
     clients::{ClientAction, ClientManagerAction},
-    drm::request_outputs_for_points,
+    drm::{request_cursor_outputs_for_points, request_outputs_for_points},
 };
 
 use crate::{config::InputDeviceInfo, state::InputId};
@@ -477,7 +477,11 @@ pub(crate) fn note_virtual_pointer(
         if seat != SeatId::SEAT0 && !seat_state.has_pointer() {
             crate::seat::clear_pointer_focus(state, dispatcher, seat);
         }
-        crate::drm::request_outputs_for_points(state, [position], dispatcher);
+        if seat == SeatId::SEAT0 {
+            request_cursor_outputs_for_points(state, [position], dispatcher);
+        } else {
+            request_outputs_for_points(state, [position], dispatcher);
+        }
     }
 }
 
@@ -852,11 +856,19 @@ pub(crate) fn move_input_to_seat(
         if state.seats.contains(old) {
             pointer_device_removed(state, dispatcher, old);
             let position = state.seats[old].pointer_position();
-            request_outputs_for_points(state, [position], dispatcher);
+            if old == SeatId::SEAT0 {
+                request_cursor_outputs_for_points(state, [position], dispatcher);
+            } else {
+                request_outputs_for_points(state, [position], dispatcher);
+            }
         }
         state.seats[seat].pointer_devices += 1;
         let position = state.seats[seat].pointer_position();
-        request_outputs_for_points(state, [position], dispatcher);
+        if seat == SeatId::SEAT0 {
+            request_cursor_outputs_for_points(state, [position], dispatcher);
+        } else {
+            request_outputs_for_points(state, [position], dispatcher);
+        }
     }
     if let Some(input) = state.inputs.try_get_mut(input) {
         input.set_seat(seat);

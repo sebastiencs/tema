@@ -248,7 +248,11 @@ pub(crate) fn check_barrier_crossing(
         if let Some(prev_owner) = previous_cursor_owner {
             dispatcher.dispatch_to(prev_owner, ClientAction::RefreshSurfaceOutputs);
         }
-        crate::drm::request_outputs_for_points(state, [old_pos, clamp_pos], dispatcher);
+        if seat == SeatId::SEAT0 {
+            crate::drm::request_cursor_outputs_for_points(state, [old_pos, clamp_pos], dispatcher);
+        } else {
+            crate::drm::request_outputs_for_points(state, [old_pos, clamp_pos], dispatcher);
+        }
     }
 
     dispatcher.dispatch_to(eis_client, EisClientAction::StartEmulating { sequence });
@@ -418,7 +422,11 @@ pub(crate) fn release_capture(
         );
         crate::seat::after_pointer_warp(state, dispatcher, active.seat, old_pos);
         // `after_pointer_warp` skips repainting when cursor is still hidden (e.g. test without theme).
-        crate::drm::request_outputs_for_points(state, [old_pos, new_pos], dispatcher);
+        if active.seat == SeatId::SEAT0 {
+            crate::drm::request_cursor_outputs_for_points(state, [old_pos, new_pos], dispatcher);
+        } else {
+            crate::drm::request_outputs_for_points(state, [old_pos, new_pos], dispatcher);
+        }
     }
 }
 

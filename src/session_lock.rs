@@ -271,6 +271,18 @@ impl SessionLock {
         order
     }
 
+    /// Non-consuming check matching [`Self::consume_full_damage`]: whether `output_id`
+    /// still owes at least one full-damage frame under the current coverage epoch.
+    pub(crate) fn needs_full_damage(&self, output_id: OutputId) -> bool {
+        let epoch = self.coverage_epoch;
+        if let Some(&(applied_epoch, remaining)) = self.coverage_applied.get(&output_id) {
+            if applied_epoch == epoch {
+                return remaining > 0;
+            }
+        }
+        epoch > 0
+    }
+
     /// The next rendered frames of `output_id` must repaint every pixel.
     ///
     /// Two frames cover the pair of render buffers, so a buffer that still holds the desktop
@@ -430,5 +442,52 @@ fn append_paint_order(
             StackEntry::Child(child) => append_paint_order(state, child, order),
             StackEntry::Parent => order.push(surface),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_full_damage_peeks_without_consuming() {
+        let mut lock = SessionLock::default();
+        let out1 = OutputId::from(1usize);
+        let out2 = OutputId::from(2usize);
+
+        assert!(!lock.needs_full_damage(out1));
+        assert!(!lock.consume_full_damage(out1));
+        assert!(!lock.needs_full_damage(out1));
+
+        let client = ClientId::from_raw(1);
+        let lock_id = Resolved::new(
+            client,
+            ExtSessionLockV1Id::from(1),
+            crate::state::ObjectId::from(1usize),
+        );
+        lock.install(client, lock_id, false, PreLockFocus::default(), [out1, out2]);
+
+        // Peeking does not consume the 2 owed full-damage frames.
+        assert!(lock.needs_full_damage(out1));
+        assert!(lock.needs_full_damage(out1));
+        assert!(lock.needs_full_damage(out2));
+
+        // First consume leaves 1 frame remaining.
+        assert!(lock.consume_full_damage(out1));
+        assert!(lock.needs_full_damage(out1));
+        assert!(lock.needs_full_damage(out1));
+
+        // Second consume exhausts full damage for out1, leaving out2 untouched.
+        assert!(lock.consume_full_damage(out1));
+        assert!(!lock.needs_full_damage(out1));
+        assert!(!lock.consume_full_damage(out1));
+        assert!(!lock.needs_full_damage(out1));
+        assert!(lock.needs_full_damage(out2));
+
+        // Bumping coverage epoch restores full damage requirement for both outputs.
+        lock.mark_locked_for_tests();
+        lock.abandon();
+        assert!(lock.needs_full_damage(out1));
+        assert!(lock.needs_full_damage(out2));
     }
 }

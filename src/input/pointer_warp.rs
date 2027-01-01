@@ -428,7 +428,7 @@ mod tests {
             |action| {
                 matches!(
                     action,
-                    OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage }
+                    OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::CursorOnly }
                 )
             },
         )

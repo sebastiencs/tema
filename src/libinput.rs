@@ -100,7 +100,11 @@ fn push_pointer_motion_step(
             // Do NOT call `finish_pointer_motion_batch` — EIS capture has already cleared
             // focus/cursor; only request redraws on previously traversed outputs.
             if let Some(batch) = pending_motion.take() {
-                crate::drm::request_outputs_for_points(state, batch.points, dispatcher);
+                if batch.seat == crate::seats::SeatId::SEAT0 {
+                    crate::drm::request_cursor_outputs_for_points(state, batch.points, dispatcher);
+                } else {
+                    crate::drm::request_outputs_for_points(state, batch.points, dispatcher);
+                }
             }
         }
         crate::seat::PointerMotionStepOutcome::Consumed => {}
@@ -251,7 +255,15 @@ impl Libinput {
                 if crate::seats::pointer_device_removed(state, dispatcher, input.seat) {
                     // Its cursor disappears (Phase 12 stops drawing it): repaint there.
                     let position = state.seats[input.seat].pointer_position();
-                    crate::drm::request_outputs_for_points(state, [position], dispatcher);
+                    if input.seat == crate::seats::SeatId::SEAT0 {
+                        crate::drm::request_cursor_outputs_for_points(
+                            state,
+                            [position],
+                            dispatcher,
+                        );
+                    } else {
+                        crate::drm::request_outputs_for_points(state, [position], dispatcher);
+                    }
                 }
             }
             if let Some(device) = input.device {
@@ -311,7 +323,11 @@ impl Libinput {
             state.seats[seat].pointer_devices += 1;
             if state.seats[seat].pointer_devices == 1 {
                 let position = state.seats[seat].pointer_position();
-                crate::drm::request_outputs_for_points(state, [position], dispatcher);
+                if seat == crate::seats::SeatId::SEAT0 {
+                    crate::drm::request_cursor_outputs_for_points(state, [position], dispatcher);
+                } else {
+                    crate::drm::request_outputs_for_points(state, [position], dispatcher);
+                }
             }
         }
         let input_id = state.inputs.insert(Input {
@@ -1761,7 +1777,9 @@ mod tests {
                 |action| {
                     matches!(
                         action,
-                        OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage }
+                        OutputSchedulerAction::RequestFrame {
+                            reason: RequestFrameReason::CursorOnly
+                        }
                     )
                 },
             )

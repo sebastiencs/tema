@@ -19,6 +19,7 @@ pub enum RequestFrameReason {
     Damage,
     Animation,
     Input,
+    CursorOnly,
     SurfaceCommit,
     ModeChange,
     RetryAfterPresent,
@@ -412,7 +413,7 @@ impl FrameClock {
                 cadence_hint: Some(self.nominal_interval()),
                 ..TimingHints::default()
             },
-            RequestFrameReason::Input => {
+            RequestFrameReason::Input | RequestFrameReason::CursorOnly => {
                 TimingHints { wants_low_latency: true, ..TimingHints::default() }
             }
             RequestFrameReason::ModeChange => {
