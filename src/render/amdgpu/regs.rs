@@ -156,6 +156,7 @@ pub enum BlendMode {
     None,
     Premultiplied,
     SrcOver,
+    DstOut,
 }
 
 impl BlendMode {
@@ -164,6 +165,7 @@ impl BlendMode {
             Self::None => 0x0000_0000,
             Self::Premultiplied => 0x6501_0501,
             Self::SrcOver => 0x6501_0504,
+            Self::DstOut => 0x6500_0500,
         }
     }
 }
