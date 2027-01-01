@@ -89,6 +89,11 @@ pub(super) const IORING_POLL_UPDATE_USER_DATA: u32 = 1 << 2;
 pub(super) const IORING_ASYNC_CANCEL_ALL: u32 = 1 << 0;
 pub(super) const IORING_ASYNC_CANCEL_ANY: u32 = 1 << 2;
 
+pub(super) const IORING_SETUP_COOP_TASKRUN: u32 = 1 << 8;
+pub(super) const IORING_SETUP_TASKRUN_FLAG: u32 = 1 << 9;
+pub(super) const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
+pub(super) const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
+
 bitflags! {
     pub(super) struct EnterFlags: u32 {
         const IORING_ENTER_GETEVENTS = 1 << 0;
@@ -139,6 +144,8 @@ bitflags! {
         const IORING_SQ_NEED_WAKEUP = 1 << 0;
         /// CQ ring is overflown
         const IORING_SQ_CQ_OVERFLOW = 1 << 1;
+        /// task_work pending; requires `IORING_ENTER_GETEVENTS` to run
+        const IORING_SQ_TASKRUN = 1 << 2;
     }
 }
 

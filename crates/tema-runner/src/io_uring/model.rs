@@ -478,6 +478,7 @@ impl<S: RunnerState> IoUringState<S> {
                 && self.to_push.is_empty()
                 && self.ring.sq_pending() == 0
                 && self.ring.cq_pending() == 0
+                && !self.ring.sq_has_taskrun()
             {
                 break;
             }
@@ -488,6 +489,9 @@ impl<S: RunnerState> IoUringState<S> {
                     self.pending.len()
                 );
                 break;
+            }
+            if self.ring.sq_has_taskrun() {
+                continue;
             }
             let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 log::warn!(
