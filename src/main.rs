@@ -363,8 +363,6 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
     // egl.bind_api(khronos_egl::OPENGL_ES_API)
     //    .expect("unable to select OpenGL API");
 
-    render::gles::init().map_err(StartupError::Egl)?;
-
     // egl.get_platform_display(EGL_PLATFORM_GBM_KHR, native_display, &[]);
 
     // let get_platform_display_ext = egl.get_proc_address("eglGetPlatformDisplayEXT").unwrap();
@@ -551,7 +549,6 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
 }
 
 enum StartupError {
-    Egl(String),
     Xkb(String),
     Dbus(dbus::DbusError),
     Udev(std::io::Error),
@@ -567,7 +564,6 @@ enum StartupError {
 impl std::fmt::Display for StartupError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Egl(error) => write!(formatter, "egl: {error}"),
             Self::Xkb(error) => write!(formatter, "xkb: {error}"),
             Self::Dbus(error) => write!(formatter, "dbus: {error}"),
             Self::Udev(error) => write!(formatter, "udev: {error}"),

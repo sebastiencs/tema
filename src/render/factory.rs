@@ -10,7 +10,7 @@ use crate::{
 /// platform display. Vulkan matches that same file description. The KMS primary
 /// file description is not a renderer input.
 ///
-/// `auto` tries OpenGL and then Vulkan. An explicit choice that cannot be
+/// `auto` tries Vulkan and then OpenGL. An explicit choice that cannot be
 /// created fails this device.
 pub fn create_renderer(
     selection: RendererSelection,
@@ -20,12 +20,12 @@ pub fn create_renderer(
         RendererSelection::OpenGl => open_gl(selection, gbm),
         RendererSelection::Vulkan => vulkan(selection, gbm),
         RendererSelection::AmdGpu => amdgpu(selection, gbm),
-        RendererSelection::Auto => match open_gl(selection, gbm) {
+        RendererSelection::Auto => match vulkan(selection, gbm) {
             Ok(renderer) => Ok(renderer),
-            Err(opengl_error) => {
-                log::info!("opengl renderer failed ({opengl_error}); trying vulkan");
-                vulkan(selection, gbm)
-                    .map_err(|vulkan_error| format!("{opengl_error}; {vulkan_error}"))
+            Err(vulkan_error) => {
+                log::info!("vulkan renderer failed ({vulkan_error}); trying opengl");
+                open_gl(selection, gbm)
+                    .map_err(|opengl_error| format!("{vulkan_error}; {opengl_error}"))
             }
         },
     }

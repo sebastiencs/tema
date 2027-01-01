@@ -408,22 +408,19 @@ impl EGL {
 static EGL_INSTANCE: Mutex<Option<EGL>> = Mutex::new(None);
 
 pub fn init() -> Result<(), String> {
-    let mut slot = EGL_INSTANCE.lock().expect("EGL init lock");
-    if slot.is_none() {
-        let egl = EGL::new()?;
-        egl.bind_api(egl::OPENGL_ES_API)
-            .map_err(|error| format!("eglBindAPI: {error:?}"))?;
-        *slot = Some(egl);
-    }
-    Ok(())
+    ensure_initialized_egl().map(|_| ())
 }
 
-pub(super) fn initialized_egl() -> Result<EGL, String> {
-    EGL_INSTANCE
-        .lock()
-        .expect("EGL init lock")
-        .clone()
-        .ok_or_else(|| "EGL is not initialized".to_string())
+pub(super) fn ensure_initialized_egl() -> Result<EGL, String> {
+    let mut slot = EGL_INSTANCE.lock().expect("EGL init lock");
+    if let Some(egl) = slot.as_ref() {
+        return Ok(egl.clone());
+    }
+    let egl = EGL::new()?;
+    egl.bind_api(egl::OPENGL_ES_API)
+        .map_err(|error| format!("eglBindAPI: {error:?}"))?;
+    *slot = Some(egl.clone());
+    Ok(egl)
 }
 
 #[derive(Copy, Clone, Debug)]

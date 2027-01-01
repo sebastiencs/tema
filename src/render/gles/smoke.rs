@@ -58,7 +58,6 @@ fn open_render_node() -> Option<OwnedFd> {
 }
 
 fn device() -> Option<Device> {
-    crate::render::gles::init().ok()?;
     let fd = open_render_node()?;
     let drm = DrmFd::from_owned(fd);
     let gbm = GbmDevice::new(&drm).ok()?;
@@ -508,27 +507,30 @@ fn fullscreen_client_buffer_can_be_composited() {
 }
 
 #[test]
-fn factory_prefers_opengl_and_constructs_vulkan_when_the_device_can() {
+fn factory_prefers_vulkan_and_falls_back_to_opengl_in_auto() {
     let Some(device) = device() else {
         eprintln!("skipping GLES smoke: no DRM render node");
         return;
     };
     let opengl = create_renderer(RendererSelection::OpenGl, &device.gbm).expect("opengl renderer");
     assert_eq!(opengl.api(), GraphicsApi::OpenGl);
-    let auto = create_renderer(RendererSelection::Auto, &device.gbm).expect("auto renderer");
-    assert_eq!(auto.api(), GraphicsApi::OpenGl);
-    match create_renderer(RendererSelection::Vulkan, &device.gbm) {
+    let vulkan_ok = match create_renderer(RendererSelection::Vulkan, &device.gbm) {
         Ok(vulkan) => {
             assert_eq!(vulkan.api(), GraphicsApi::Vulkan);
             assert!(vulkan.capabilities().explicit_sync);
+            true
         }
         Err(error) => {
             assert!(
                 !error.contains("not implemented"),
                 "vulkan startup should name the missing capability: {error}"
             );
+            false
         }
-    }
+    };
+    let auto = create_renderer(RendererSelection::Auto, &device.gbm).expect("auto renderer");
+    let expected_auto = if vulkan_ok { GraphicsApi::Vulkan } else { GraphicsApi::OpenGl };
+    assert_eq!(auto.api(), expected_auto);
 }
 
 fn linear_cursor_bo(gbm: &GbmDevice, size: u32) -> Option<crate::gbm::BufferObject> {
