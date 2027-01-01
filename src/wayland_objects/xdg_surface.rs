@@ -902,6 +902,9 @@ impl Resolved<XdgSurfaceId> {
                             );
                             session_restored.then_some(session).flatten()
                         });
+                    if let Some(toplevel) = id.try_ref_mut(state) {
+                        toplevel.set_session_restored_on_initial_commit(session_restored);
+                    }
                     // xdg-dialog & window-rule: apply initial workspace, floating, center, and size
                     // only on the first map when neither session restore nor toplevel drag already
                     // placed the window.
@@ -1067,9 +1070,23 @@ impl Resolved<XdgSurfaceId> {
 
         if !capture.reset_on_unmap {
             if let Some(window) = size_constraints_changed {
-                xdg_toplevel::XdgToplevel::relayout_after_constraint_change(
-                    window, state, dispatcher,
+                let floated = matches!(
+                    role_object,
+                    RoleObject::Toplevel(id)
+                        if id.maybe_float_late_fixed_size(
+                            state,
+                            self,
+                            surface_id,
+                            window,
+                            configure_bounds,
+                            dispatcher,
+                        )
                 );
+                if !floated {
+                    xdg_toplevel::XdgToplevel::relayout_after_constraint_change(
+                        window, state, dispatcher,
+                    );
+                }
             }
         }
 
@@ -1411,6 +1428,7 @@ pub mod xdg_toplevel {
         pending_icon: Option<Option<Rc<crate::toplevel_icon::ToplevelIcon>>>,
         session: Option<Resolved<XdgToplevelSessionV1Id>>,
         pending_session_restore: Option<(String, crate::session_store::ToplevelRecord)>,
+        session_restored_on_initial_commit: bool,
         toplevel_drag: Option<Resolved<XdgToplevelDragV1Id>>,
         /// Live `xdg_dialog_v1` for this toplevel.
         dialog: Option<Resolved<XdgDialogV1Id>>,
@@ -1482,6 +1500,7 @@ pub mod xdg_toplevel {
                 pending_icon: None,
                 session: None,
                 pending_session_restore: None,
+                session_restored_on_initial_commit: false,
                 toplevel_drag: None,
                 dialog: None,
                 dialog_modal: false,
@@ -1838,9 +1857,21 @@ pub mod xdg_toplevel {
             }
         }
 
-        /// A live `xdg_dialog_v1` and a parent: floats at the first initial commit.
+        /// True when the client committed equal, non-zero minimum and maximum sizes.
+        pub(crate) fn is_fixed_size(&self) -> bool {
+            matches!(
+                (self.min_size, self.max_size),
+                (Some((min_w, min_h)), Some((max_w, max_h)))
+                    if min_w > 0 && min_h > 0 && min_w == max_w && min_h == max_h
+            )
+        }
+
+        /// A live `xdg_dialog_v1`, a live parent toplevel, or equal non-zero min/max size:
+        /// floats at the first initial commit unless overridden by a `window-rule`.
         pub(crate) fn floats_as_dialog(&self) -> bool {
-            self.dialog.is_some() && self.parent.is_some() && self.parent_window.is_some()
+            self.dialog.is_some()
+                || (self.parent.is_some() && self.parent_window.is_some())
+                || self.is_fixed_size()
         }
 
         /// Parent window, `None` once `set_parent(null)` or an unmap cleared `parent`.
@@ -1850,6 +1881,14 @@ pub mod xdg_toplevel {
 
         pub(crate) fn has_mapped_once(&self) -> bool {
             self.mapped_once
+        }
+
+        pub(crate) fn set_session_restored_on_initial_commit(&mut self, restored: bool) {
+            self.session_restored_on_initial_commit = restored;
+        }
+
+        pub(crate) fn session_restored_on_initial_commit(&self) -> bool {
+            self.session_restored_on_initial_commit
         }
 
         pub(crate) fn set_center_on_map(&mut self, center: bool) {
@@ -2104,6 +2143,7 @@ pub mod xdg_toplevel {
             self.window_geometry = None;
             self.pending_min_size = None;
             self.pending_max_size = None;
+            self.session_restored_on_initial_commit = false;
         }
 
         /// Set the compositor activation flag. The next configure carries it.
@@ -2400,6 +2440,69 @@ pub mod xdg_toplevel {
                 return;
             }
             self.schedule_configure(state, configure_bounds, xdg_surface, dispatcher);
+        }
+
+        pub(super) fn maybe_float_late_fixed_size(
+            self,
+            state: &mut State,
+            xdg_surface: Resolved<super::XdgSurfaceId>,
+            surface_id: Resolved<crate::protocol_generated::WlSurfaceId>,
+            window: WindowId,
+            configure_bounds: Option<(i32, i32)>,
+            dispatcher: &mut ClientDispatcher,
+        ) -> bool {
+            if crate::input::toplevel_drag::tracks_root(state, surface_id) {
+                return false;
+            }
+            let Some((app_id, title)) = self
+                .try_ref(state)
+                .filter(|toplevel| {
+                    !toplevel.has_mapped_once()
+                        && !toplevel.session_restored_on_initial_commit()
+                        && !toplevel.is_fullscreen()
+                        && toplevel.is_fixed_size()
+                })
+                .map(|toplevel| (toplevel.app_id().to_string(), toplevel.title().to_string()))
+            else {
+                return false;
+            };
+            let rule = crate::window_rules::resolve_window_rules(
+                &state.config.window_rules,
+                &app_id,
+                &title,
+            );
+            if rule.mode.is_some() {
+                return false;
+            }
+            let Some(workspace_id) = state
+                .managed_window_state(window)
+                .filter(|managed| {
+                    managed.mode == crate::state::ManagedWindowMode::Tiled
+                        && !managed.fullscreen
+                        && !managed.maximized
+                })
+                .map(|managed| managed.workspace_id)
+            else {
+                return false;
+            };
+            state.set_window_floating(window, true);
+            if rule.center.unwrap_or(true) {
+                if let Some(toplevel) = self.try_ref_mut(state) {
+                    toplevel.set_center_on_map(true);
+                }
+            }
+            self.send_interactive_resize_configure(
+                state,
+                configure_bounds,
+                xdg_surface,
+                0,
+                0,
+                false,
+                dispatcher,
+            );
+            let affected_outputs = state.workspace_output_ids(workspace_id);
+            state.schedule_workspace_publish(dispatcher, affected_outputs);
+            true
         }
 
         pub fn send_initial_configure(
@@ -6320,5 +6423,200 @@ mod tests {
 
         assert!(!state.workspaces.get(workspaces[1]).layout.monocle);
         assert_eq!(state.active_workspace_for_output(output_id), Some(workspaces[0]));
+    }
+
+    fn setup_late_fixed_size_toplevel(
+        state: &mut State,
+        client: &mut Client,
+        dispatcher: &mut Dispatcher,
+        app_id: &str,
+    ) -> (
+        crate::state::OutputId,
+        Resolved<XdgSurfaceId>,
+        Resolved<XdgToplevelId>,
+        crate::window::WindowId,
+    ) {
+        let output_id = state.insert_output(test_output_drm0_wh(1920, 1080));
+        let mut client_dispatcher = client.test_dispatcher(dispatcher);
+        let (xdg_surface, toplevel) =
+            setup_size_limit_toplevel(state, client, &mut client_dispatcher);
+        let window = toplevel.rref(state).window();
+        toplevel.ref_mut(state).test_set_identity("", app_id);
+        xdg_surface
+            .test_commit(client, state, &mut client_dispatcher, false, false, None)
+            .expect("initial commit should succeed");
+        (output_id, xdg_surface, toplevel, window)
+    }
+
+    fn commit_fixed_size_limits(
+        state: &mut State,
+        client: &mut Client,
+        dispatcher: &mut Dispatcher,
+        xdg_surface: Resolved<XdgSurfaceId>,
+        toplevel: Resolved<XdgToplevelId>,
+        width: i32,
+        height: i32,
+    ) {
+        xdg_surface.ref_mut(state).test_commit_answered_configure();
+        let toplevel_id = toplevel.wayland_id();
+        let mut client_dispatcher = client.test_dispatcher(dispatcher);
+        client
+            .dispatch_request_for_tests(
+                toplevel_id,
+                state,
+                size_limit_request(toplevel_id, 8, width, height),
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        client
+            .dispatch_request_for_tests(
+                toplevel_id,
+                state,
+                size_limit_request(toplevel_id, 7, width, height),
+                &mut client_dispatcher,
+            )
+            .unwrap();
+        xdg_surface
+            .test_commit(client, state, &mut client_dispatcher, true, false, None)
+            .expect("subsequent commit should succeed");
+    }
+
+    #[test]
+    fn late_fixed_size_commit_before_first_map_floats_and_centers() {
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        let (output_id, xdg_surface, toplevel, window) =
+            setup_late_fixed_size_toplevel(&mut state, &mut client, &mut dispatcher, "late-fixed");
+
+        assert_eq!(
+            state.managed_window_state(window).unwrap().mode,
+            crate::state::ManagedWindowMode::Tiled
+        );
+        assert!(!toplevel.rref(&state).test_center_on_map());
+
+        commit_fixed_size_limits(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            xdg_surface,
+            toplevel,
+            300,
+            109,
+        );
+
+        assert_eq!(
+            state.managed_window_state(window).unwrap().mode,
+            crate::state::ManagedWindowMode::Floating
+        );
+        assert!(toplevel.rref(&state).test_center_on_map());
+        assert_eq!(
+            xdg_surface
+                .rref(&state)
+                .test_latest_toplevel_configure_size(),
+            Some((300, 109))
+        );
+        assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
+            matches!(action, ClientManagerAction::ReconcileLayout)
+        }));
+        assert!(state.pending_layout.workspace);
+        assert_eq!(state.pending_layout.affected_outputs, vec![output_id]);
+    }
+
+    #[test]
+    fn late_fixed_size_commit_respects_window_rule_tiled() {
+        let mut state = state_for_tests();
+        state
+            .config
+            .window_rules
+            .push(crate::window_rules::WindowRule {
+                app_id: Some("my-tiled".to_string()),
+                title: None,
+                mode: Some(crate::window_rules::WindowRuleMode::Tiled),
+                center: None,
+                size: None,
+                workspace: None,
+                workspace_layout: None,
+            });
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        let (_output_id, xdg_surface, toplevel, window) =
+            setup_late_fixed_size_toplevel(&mut state, &mut client, &mut dispatcher, "my-tiled");
+
+        commit_fixed_size_limits(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            xdg_surface,
+            toplevel,
+            300,
+            109,
+        );
+
+        assert_eq!(
+            state.managed_window_state(window).unwrap().mode,
+            crate::state::ManagedWindowMode::Tiled
+        );
+        assert!(!toplevel.rref(&state).test_center_on_map());
+    }
+
+    #[test]
+    fn post_map_fixed_size_commit_does_not_float_mapped_tiled_window() {
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        let (_output_id, xdg_surface, toplevel, window) =
+            setup_late_fixed_size_toplevel(&mut state, &mut client, &mut dispatcher, "mapped-app");
+
+        toplevel.ref_mut(&mut state).note_mapped();
+
+        commit_fixed_size_limits(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            xdg_surface,
+            toplevel,
+            300,
+            109,
+        );
+
+        assert_eq!(
+            state.managed_window_state(window).unwrap().mode,
+            crate::state::ManagedWindowMode::Tiled
+        );
+        assert!(!toplevel.rref(&state).test_center_on_map());
+    }
+
+    #[test]
+    fn session_restored_toplevel_does_not_auto_float_on_late_fixed_size_commit() {
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        let (_output_id, xdg_surface, toplevel, window) = setup_late_fixed_size_toplevel(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            "restored-app",
+        );
+
+        toplevel
+            .ref_mut(&mut state)
+            .set_session_restored_on_initial_commit(true);
+
+        commit_fixed_size_limits(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            xdg_surface,
+            toplevel,
+            300,
+            109,
+        );
+
+        assert_eq!(
+            state.managed_window_state(window).unwrap().mode,
+            crate::state::ManagedWindowMode::Tiled
+        );
+        assert!(!toplevel.rref(&state).test_center_on_map());
     }
 }
