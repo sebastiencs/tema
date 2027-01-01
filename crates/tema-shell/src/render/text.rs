@@ -119,6 +119,9 @@ pub fn clearstem_swash_embolden_strength(ppem: f32, weight_class: f32) -> f32 {
     }
 }
 
+pub const INITIAL_ATLAS_SIZE: u32 = 512;
+pub const COMPACT_ATLAS_SIZE: u32 = 256;
+pub const MAX_ATLAS_SIZE: u32 = 1024;
 const ATLAS_GUTTER_PX: u32 = 1;
 const DEFAULT_ATLAS_WIDTH: u32 = 1024;
 const DEFAULT_ATLAS_HEIGHT: u32 = 1024;
@@ -213,6 +216,8 @@ struct AtlasEntry {
 pub struct GlyphAtlas {
     width: u32,
     height: u32,
+    max_width: u32,
+    max_height: u32,
     pixels: Vec<u8>,
     generation: u64,
     cursor_x: u32,
@@ -223,14 +228,31 @@ pub struct GlyphAtlas {
 }
 
 impl GlyphAtlas {
-    /// Create a zeroed RGBA8 atlas of `width x height` pixels.
+    /// Create a fixed-size zeroed RGBA8 atlas of `width x height` pixels.
     pub fn new(width: u32, height: u32) -> Self {
-        let byte_len = (width as usize)
-            .saturating_mul(height as usize)
+        Self::new_growable(width, height, width, height)
+    }
+
+    /// Create a zeroed RGBA8 atlas starting at `initial_width x initial_height` pixels
+    /// that can double up to `max_width x max_height` on overflow.
+    pub fn new_growable(
+        initial_width: u32,
+        initial_height: u32,
+        max_width: u32,
+        max_height: u32,
+    ) -> Self {
+        let initial_width = initial_width.max(1);
+        let initial_height = initial_height.max(1);
+        let max_width = max_width.max(initial_width);
+        let max_height = max_height.max(initial_height);
+        let byte_len = (initial_width as usize)
+            .saturating_mul(initial_height as usize)
             .saturating_mul(4);
         Self {
-            width,
-            height,
+            width: initial_width,
+            height: initial_height,
+            max_width,
+            max_height,
             pixels: vec![0; byte_len],
             generation: 1,
             cursor_x: 0,
@@ -275,6 +297,49 @@ impl GlyphAtlas {
         self.generation = self.generation.saturating_add(1);
     }
 
+    #[cfg(test)]
+    pub(crate) fn reset_for_test(&mut self) {
+        self.reset();
+    }
+
+    fn try_grow(&mut self, min_width: u32, min_height: u32) -> bool {
+        if self.width >= self.max_width && self.height >= self.max_height {
+            return false;
+        }
+        let mut new_w = self.width.max(1);
+        let mut new_h = self.height.max(1);
+        // Always perform at least one doubling step when growing on shelf overflow,
+        // and continue doubling until both axes fit the incoming glyph (up to max).
+        loop {
+            let next_w = new_w.saturating_mul(2).min(self.max_width);
+            let next_h = new_h.saturating_mul(2).min(self.max_height);
+            if next_w == new_w && next_h == new_h {
+                break;
+            }
+            new_w = next_w;
+            new_h = next_h;
+            if new_w >= min_width && new_h >= min_height {
+                break;
+            }
+        }
+        if (new_w, new_h) == (self.width, self.height) || new_w < min_width || new_h < min_height {
+            return false;
+        }
+        let byte_len = (new_w as usize)
+            .saturating_mul(new_h as usize)
+            .saturating_mul(4);
+        self.width = new_w;
+        self.height = new_h;
+        self.pixels = vec![0; byte_len];
+        self.entries.clear();
+        self.cursor_x = 0;
+        self.cursor_y = 0;
+        self.shelf_height = 0;
+        self.dirty = None;
+        self.generation = self.generation.saturating_add(1);
+        true
+    }
+
     fn fits_at(&self, x: u32, y: u32, width: u32, height: u32) -> bool {
         x.checked_add(width)
             .is_some_and(|end_x| end_x <= self.width)
@@ -283,11 +348,15 @@ impl GlyphAtlas {
     }
 
     fn allocate(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
-        if width == 0 || height == 0 || width > self.width || height > self.height {
+        if width == 0 || height == 0 || width > self.max_width || height > self.max_height {
             return None;
         }
 
-        if !self.fits_at(self.cursor_x, self.cursor_y, width, height) {
+        if width > self.width || height > self.height {
+            if !self.try_grow(width, height) {
+                return None;
+            }
+        } else if !self.fits_at(self.cursor_x, self.cursor_y, width, height) {
             if self.shelf_height > 0 {
                 self.cursor_y = self
                     .cursor_y
@@ -297,7 +366,9 @@ impl GlyphAtlas {
                 self.shelf_height = 0;
             }
             if !self.fits_at(self.cursor_x, self.cursor_y, width, height) {
-                self.reset();
+                if !self.try_grow(width, height) {
+                    self.reset();
+                }
             }
         }
 
@@ -762,8 +833,9 @@ impl TextEngine {
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
 
-        // Retry once if the atlas resets mid-line so no returned quad references stale UVs.
-        let mut retried = false;
+        // Retry up to 3 times if the atlas grows or resets mid-line so no returned quad
+        // references stale UVs.
+        let mut retries = 0u8;
         let (width, height, quads) = loop {
             let pass_gen = self.atlas.generation();
             let mut quads = Vec::new();
@@ -795,7 +867,7 @@ impl TextEngine {
                         None
                     };
 
-                    if reset_occurred && !retried {
+                    if reset_occurred && retries < 3 {
                         break;
                     }
 
@@ -815,13 +887,13 @@ impl TextEngine {
                     }
                 }
 
-                if reset_occurred && !retried {
+                if reset_occurred && retries < 3 {
                     break;
                 }
             }
 
-            if reset_occurred && !retried {
-                retried = true;
+            if reset_occurred && retries < 3 {
+                retries += 1;
                 continue;
             }
 
@@ -848,6 +920,13 @@ impl TextEngine {
     /// Mutably borrow the underlying glyph atlas (for draining dirty rects on upload).
     pub fn atlas_mut(&mut self) -> &mut GlyphAtlas {
         &mut self.atlas
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_atlas_for_test(&mut self, atlas: GlyphAtlas) {
+        self.atlas = atlas;
+        self.shape_cache.clear();
+        self.shape_cache_generation = self.atlas.generation();
     }
 
     /// Drop transient shaping and swash caches (keeps glyph atlas intact).
@@ -1222,5 +1301,95 @@ mod tests {
         text.trim_caches();
         assert!(text.swash_cache.image_cache.is_empty());
         assert!(text.shape_cache.is_empty());
+    }
+
+    #[test]
+    fn growable_glyph_atlas_doubles_on_overflow_up_to_max_then_resets() {
+        let mut atlas = GlyphAtlas::new_growable(16, 16, 32, 32);
+        assert_eq!(atlas.dimensions(), (16, 16));
+        assert_eq!(atlas.generation(), 1);
+
+        let full_row = vec![200_u8; 16 * 8];
+        let e1 = atlas
+            .insert_raw(None, 16, 8, SwashContent::Mask, &full_row, 0, 0)
+            .expect("first glyph fits in 16x16");
+        assert_eq!((e1.x, e1.y), (0, 0));
+        assert_eq!(atlas.dimensions(), (16, 16));
+        assert_eq!(atlas.generation(), 1);
+
+        // Next shelf starts at y = 9; an 8x9 glyph overflows 16x16 and grows to 32x32.
+        let tall = vec![150_u8; 8 * 9];
+        let e2 = atlas
+            .insert_raw(None, 8, 9, SwashContent::Mask, &tall, 0, 0)
+            .expect("grows to 32x32");
+        assert_eq!(atlas.dimensions(), (32, 32));
+        assert_eq!(atlas.generation(), 2);
+        assert_eq!((e2.x, e2.y), (0, 0));
+
+        // Fill remaining space in 32x32: shelf 2 at y = 10 with 32x16 fits.
+        let wide = vec![180_u8; 32 * 16];
+        let e3 = atlas
+            .insert_raw(None, 32, 16, SwashContent::Mask, &wide, 0, 0)
+            .expect("wide glyph fits on shelf 2 of 32x32");
+        assert_eq!((e3.x, e3.y), (0, 10));
+        assert_eq!(atlas.generation(), 2);
+
+        // Next shelf at y = 27; an 8x9 glyph overflows 32x32 at max and resets in place.
+        let e4 = atlas
+            .insert_raw(None, 8, 9, SwashContent::Mask, &tall, 0, 0)
+            .expect("resets at max size 32x32");
+        assert_eq!(atlas.dimensions(), (32, 32));
+        assert_eq!(atlas.generation(), 3);
+        assert_eq!((e4.x, e4.y), (0, 0));
+
+        atlas.reset_for_test();
+        assert_eq!(atlas.generation(), 4);
+
+        let too_wide = vec![255_u8; 33 * 4];
+        assert!(atlas
+            .insert_raw(None, 33, 4, SwashContent::Mask, &too_wide, 0, 0)
+            .is_none());
+        assert_eq!(atlas.generation(), 4);
+    }
+
+    #[test]
+    fn growable_glyph_atlas_grows_directly_for_oversized_glyph_within_max() {
+        let mut atlas = GlyphAtlas::new_growable(16, 16, 64, 64);
+        assert_eq!(atlas.dimensions(), (16, 16));
+        assert_eq!(atlas.generation(), 1);
+
+        let glyph = vec![220_u8; 20 * 4];
+        let entry = atlas
+            .insert_raw(None, 20, 4, SwashContent::Mask, &glyph, 0, 0)
+            .expect("20x4 glyph grows 16x16 -> 32x32 directly");
+        assert_eq!(atlas.dimensions(), (32, 32));
+        assert_eq!(atlas.generation(), 2);
+        assert_eq!((entry.x, entry.y), (0, 0));
+    }
+
+    #[test]
+    fn shape_line_retries_across_multiple_atlas_doublings() {
+        let mut engine = TextEngine::new();
+        engine.set_atlas_for_test(GlyphAtlas::new_growable(32, 32, MAX_ATLAS_SIZE, MAX_ATLAS_SIZE));
+        let sample = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()";
+        let first = engine.shape_line(sample, "sans-serif", 24.0, false, None);
+        assert!(!first.quads.is_empty());
+        assert!(
+            engine.atlas().generation() >= 3,
+            "expected >= 2 doublings (generation >= 3), got {}",
+            engine.atlas().generation()
+        );
+        assert!(
+            engine.atlas().dimensions().0 >= 128,
+            "expected atlas width >= 128, got {:?}",
+            engine.atlas().dimensions()
+        );
+
+        engine.trim_caches();
+        let second = engine.shape_line(sample, "sans-serif", 24.0, false, None);
+        assert_eq!(first.quads.len(), second.quads.len());
+        for (q1, q2) in first.quads.iter().zip(second.quads.iter()) {
+            assert_eq!((q1.u0, q1.v0, q1.u1, q1.v1), (q2.u0, q2.v0, q2.u1, q2.v1));
+        }
     }
 }
