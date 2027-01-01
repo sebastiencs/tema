@@ -675,6 +675,9 @@ impl std::fmt::Display for LineError {
 
 impl std::error::Error for LineError {}
 
+/// Retain at most this many bytes of spare capacity in `LineBuffer` once drained empty.
+const LINE_BUFFER_SHRINK_THRESHOLD: usize = 4 * 1024;
+
 /// Bytes pushed from a stream socket, split into lines.
 ///
 /// A `\r` immediately before `\n` is dropped. Unlike the Xwayland stderr
@@ -699,6 +702,9 @@ impl LineBuffer {
         };
 
         let mut line: Vec<u8> = self.pending.drain(..=newline).collect();
+        if self.pending.is_empty() && self.pending.capacity() > LINE_BUFFER_SHRINK_THRESHOLD {
+            self.pending.shrink_to(LINE_BUFFER_SHRINK_THRESHOLD);
+        }
         line.pop();
         if line.last() == Some(&b'\r') {
             line.pop();
@@ -1286,6 +1292,19 @@ mod tests {
         buffer.push(b"\xff\nok\n");
         assert_eq!(buffer.next_line().unwrap_err(), LineError::InvalidUtf8);
         assert_eq!(buffer.next_line().unwrap().as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn line_buffer_shrinks_capacity_after_large_line() {
+        let mut buffer = LineBuffer::default();
+        let mut large = vec![b'x'; 16 * 1024];
+        large.push(b'\n');
+        buffer.push(&large);
+        assert!(buffer.pending.capacity() > LINE_BUFFER_SHRINK_THRESHOLD);
+        let line = buffer.next_line().unwrap().unwrap();
+        assert_eq!(line.len(), 16 * 1024);
+        assert!(buffer.pending.is_empty());
+        assert!(buffer.pending.capacity() <= LINE_BUFFER_SHRINK_THRESHOLD);
     }
 
     struct EnvRestore {

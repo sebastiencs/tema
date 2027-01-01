@@ -42,7 +42,6 @@ model_instance_id!(pub(crate) IpcConnectionId => IpcConnection);
 pub(crate) struct IpcConnection {
     id: IpcConnectionId,
     fd: OwnedFd,
-    read_buf: Box<[u8]>,
     lines: proto::LineBuffer,
     out_queue: VecDeque<u8>,
     write_in_flight: bool,
@@ -81,7 +80,6 @@ impl IpcConnection {
         Self {
             id,
             fd,
-            read_buf: vec![0; READ_LEN].into_boxed_slice(),
             lines: proto::LineBuffer::default(),
             out_queue: VecDeque::new(),
             write_in_flight: false,
@@ -104,7 +102,7 @@ impl IpcConnection {
             id: Some(read_op_id),
             fd: self.fd.as_raw_fd(),
             offset: 0,
-            length: self.read_buf.len(),
+            length: READ_LEN,
             dispatch_to: Redispatcher::to_instance(id, |result| match result {
                 Ok(ReadWriteCompleted { buffer, .. }) => IpcConnectionAction::Read { buffer },
                 Err(error) => IpcConnectionAction::ReadFailed { error },
@@ -192,186 +190,174 @@ impl IpcConnection {
                 "connection is subscribed".to_string(),
             )));
         }
-        if let Ok(Request::Subscribe { events }) = serde_json::from_str::<Request>(line) {
-            return self.subscribe(state, &events, dispatcher);
-        }
-        if let Ok(Request::SetOutputPower { output, on }) = serde_json::from_str::<Request>(line) {
-            let reply = match crate::output_power::outputs_by_name(state, output.as_deref()) {
-                Ok(_) => {
-                    dispatcher.dispatch(IpcServerAction::SetOutputPower { output, on });
+        match serde_json::from_str::<Request>(line) {
+            Ok(Request::Subscribe { events }) => self.subscribe(state, &events, dispatcher),
+            Ok(Request::SetOutputPower { output, on }) => {
+                let reply = match crate::output_power::outputs_by_name(state, output.as_deref()) {
+                    Ok(_) => {
+                        dispatcher.dispatch(IpcServerAction::SetOutputPower { output, on });
+                        Reply::Ok(Response::Done)
+                    }
+                    Err(error) => Reply::Error(error),
+                };
+                self.enqueue_or_close(&proto::encode_line(&reply))
+            }
+            Ok(Request::MoveDevice { device, seat }) => {
+                let reply = match crate::seats::check_move_device(state, &device, &seat) {
+                    Ok(()) => {
+                        dispatcher.dispatch(IpcServerAction::MoveDevice { device, seat });
+                        Reply::Ok(Response::Done)
+                    }
+                    Err(error) => Reply::Error(error),
+                };
+                self.enqueue_or_close(&proto::encode_line(&reply))
+            }
+            Ok(Request::SetNightLight { enabled, temperature, brightness }) => {
+                let validated_temp = match temperature {
+                    Some(temp) => crate::night_light::validate_temperature(temp).map(Some),
+                    None => Ok(None),
+                };
+                let validated_brightness = match brightness {
+                    Some(b) => crate::night_light::NightBrightness::from_f32(b).map(Some),
+                    None => Ok(None),
+                };
+                let reply = match (validated_temp, validated_brightness) {
+                    (Ok(temperature), Ok(brightness)) => {
+                        dispatcher.dispatch(IpcServerAction::SetNightLight {
+                            enabled,
+                            temperature,
+                            brightness,
+                        });
+                        Reply::Ok(Response::Done)
+                    }
+                    (Err(error), _) | (_, Err(error)) => Reply::Error(error),
+                };
+                self.enqueue_or_close(&proto::encode_line(&reply))
+            }
+            Ok(Request::ToggleNightLight) => {
+                dispatcher.dispatch(IpcServerAction::ToggleNightLight);
+                self.enqueue_or_close(&proto::encode_line(&Reply::Ok(Response::Done)))
+            }
+            Ok(Request::SwitchWorkspace { index }) => {
+                let reply = if index == 0 {
+                    Reply::Error("workspace index must be >= 1".to_string())
+                } else {
+                    dispatcher.dispatch(IpcServerAction::SwitchWorkspace { index });
                     Reply::Ok(Response::Done)
-                }
-                Err(error) => Reply::Error(error),
-            };
-            return self.enqueue_or_close(&proto::encode_line(&reply));
-        }
-        if let Ok(Request::MoveDevice { device, seat }) = serde_json::from_str::<Request>(line) {
-            let reply = match crate::seats::check_move_device(state, &device, &seat) {
-                Ok(()) => {
-                    dispatcher.dispatch(IpcServerAction::MoveDevice { device, seat });
-                    Reply::Ok(Response::Done)
-                }
-                Err(error) => Reply::Error(error),
-            };
-            return self.enqueue_or_close(&proto::encode_line(&reply));
-        }
-        if let Ok(Request::SetNightLight { enabled, temperature, brightness }) =
-            serde_json::from_str::<Request>(line)
-        {
-            let validated_temp = match temperature {
-                Some(temp) => crate::night_light::validate_temperature(temp).map(Some),
-                None => Ok(None),
-            };
-            let validated_brightness = match brightness {
-                Some(b) => crate::night_light::NightBrightness::from_f32(b).map(Some),
-                None => Ok(None),
-            };
-            let reply = match (validated_temp, validated_brightness) {
-                (Ok(temperature), Ok(brightness)) => {
-                    dispatcher.dispatch(IpcServerAction::SetNightLight {
-                        enabled,
-                        temperature,
-                        brightness,
-                    });
-                    Reply::Ok(Response::Done)
-                }
-                (Err(error), _) | (_, Err(error)) => Reply::Error(error),
-            };
-            return self.enqueue_or_close(&proto::encode_line(&reply));
-        }
-        if let Ok(Request::ToggleNightLight) = serde_json::from_str::<Request>(line) {
-            dispatcher.dispatch(IpcServerAction::ToggleNightLight);
-            return self.enqueue_or_close(&proto::encode_line(&Reply::Ok(Response::Done)));
-        }
-        if let Ok(Request::SwitchWorkspace { index }) = serde_json::from_str::<Request>(line) {
-            let reply = if index == 0 {
-                Reply::Error("workspace index must be >= 1".to_string())
-            } else {
-                dispatcher.dispatch(IpcServerAction::SwitchWorkspace { index });
-                Reply::Ok(Response::Done)
-            };
-            return self.enqueue_or_close(&proto::encode_line(&reply));
-        }
-        if let Ok(Request::FocusWindow { id }) = serde_json::from_str::<Request>(line) {
-            let reply = match state
-                .window_from_ipc_id(id)
-                .and_then(|window| crate::capture::toplevel_key_for_window(state, window))
-            {
-                Some(_) => {
-                    dispatcher.dispatch(IpcServerAction::FocusWindow { id });
-                    Reply::Ok(Response::Done)
-                }
-                None => Reply::Error("no such window".to_string()),
-            };
-            return self.enqueue_or_close(&proto::encode_line(&reply));
-        }
-        if let Ok(Request::WaitWindow { id }) = serde_json::from_str::<Request>(line) {
-            return self.dispatch_window_action(
+                };
+                self.enqueue_or_close(&proto::encode_line(&reply))
+            }
+            Ok(Request::FocusWindow { id }) => {
+                let reply = match state
+                    .window_from_ipc_id(id)
+                    .and_then(|window| crate::capture::toplevel_key_for_window(state, window))
+                {
+                    Some(_) => {
+                        dispatcher.dispatch(IpcServerAction::FocusWindow { id });
+                        Reply::Ok(Response::Done)
+                    }
+                    None => Reply::Error("no such window".to_string()),
+                };
+                self.enqueue_or_close(&proto::encode_line(&reply))
+            }
+            Ok(Request::WaitWindow { id }) => self.dispatch_window_action(
                 state,
                 id,
                 IpcServerAction::WaitWindow { id },
                 dispatcher,
-            );
-        }
-        if let Ok(Request::KillWindow { id }) = serde_json::from_str::<Request>(line) {
-            return self.dispatch_window_action(
+            ),
+            Ok(Request::KillWindow { id }) => self.dispatch_window_action(
                 state,
                 id,
                 IpcServerAction::KillWindow { id },
                 dispatcher,
-            );
+            ),
+            Ok(Request::CreateVirtualOutput { name, width, height, refresh_mhz, scale }) => {
+                let reply = match crate::virtual_output::create_virtual_output(
+                    state,
+                    dispatcher,
+                    name,
+                    width,
+                    height,
+                    refresh_mhz.unwrap_or(60_000),
+                    scale,
+                    None,
+                ) {
+                    Ok((_, created_name)) => {
+                        dispatcher.dispatch(IpcServerAction::Refresh);
+                        Reply::Ok(Response::VirtualOutputCreated { name: created_name })
+                    }
+                    Err(msg) => Reply::Error(msg),
+                };
+                self.enqueue_or_close(&proto::encode_line(&reply))
+            }
+            Ok(Request::RemoveVirtualOutput { name }) => {
+                let reply =
+                    match crate::virtual_output::remove_virtual_output(state, dispatcher, &name) {
+                        Ok(()) => {
+                            dispatcher.dispatch(IpcServerAction::Refresh);
+                            Reply::Ok(Response::Done)
+                        }
+                        Err(msg) => Reply::Error(msg),
+                    };
+                self.enqueue_or_close(&proto::encode_line(&reply))
+            }
+            Ok(Request::SetOutputMirror { output, source }) => {
+                let reply = match state.set_output_mirror(&output, source.as_deref(), dispatcher) {
+                    Ok(()) => {
+                        dispatcher.dispatch(IpcServerAction::Refresh);
+                        Reply::Ok(Response::Done)
+                    }
+                    Err(msg) => Reply::Error(msg),
+                };
+                self.enqueue_or_close(&proto::encode_line(&reply))
+            }
+            Ok(Request::SetOutputEnabled { output, enabled }) => {
+                let reply = match crate::output_management::set_output_enabled_transient(
+                    state, dispatcher, &output, enabled,
+                ) {
+                    Ok(()) => Reply::Ok(Response::Done),
+                    Err(msg) => Reply::Error(msg),
+                };
+                self.enqueue_or_close(&proto::encode_line(&reply))
+            }
+            Ok(Request::RegisterGlobalShortcuts { session_id, shortcuts }) => {
+                state
+                    .global_shortcuts
+                    .register_session(session_id, shortcuts);
+                self.enqueue_or_close(&proto::encode_line(&Reply::Ok(Response::Done)))
+            }
+            Ok(Request::UnregisterGlobalShortcuts { session_id }) => {
+                state.global_shortcuts.unregister_session(&session_id);
+                self.enqueue_or_close(&proto::encode_line(&Reply::Ok(Response::Done)))
+            }
+            Ok(Request::ToggleMonocle { output }) => {
+                let reply = match crate::output_power::outputs_by_name(state, output.as_deref()) {
+                    Ok(_) => {
+                        dispatcher.dispatch(IpcServerAction::ToggleMonocle { output });
+                        Reply::Ok(Response::Done)
+                    }
+                    Err(error) => Reply::Error(error),
+                };
+                self.enqueue_or_close(&proto::encode_line(&reply))
+            }
+            Ok(Request::CycleMonocle { output, reverse }) => {
+                let reply = match crate::output_power::outputs_by_name(state, output.as_deref()) {
+                    Ok(_) => {
+                        dispatcher.dispatch(IpcServerAction::CycleMonocle { output, reverse });
+                        Reply::Ok(Response::Done)
+                    }
+                    Err(error) => Reply::Error(error),
+                };
+                self.enqueue_or_close(&proto::encode_line(&reply))
+            }
+            Ok(request) => {
+                self.enqueue_or_close(&proto::encode_line(&handle_request(state, request)))
+            }
+            Err(_) => {
+                self.enqueue_or_close(&proto::encode_line(&Reply::Error(request_error(line))))
+            }
         }
-        if let Ok(Request::CreateVirtualOutput { name, width, height, refresh_mhz, scale }) =
-            serde_json::from_str::<Request>(line)
-        {
-            let reply = match crate::virtual_output::create_virtual_output(
-                state,
-                dispatcher,
-                name,
-                width,
-                height,
-                refresh_mhz.unwrap_or(60_000),
-                scale,
-                None,
-            ) {
-                Ok((_, created_name)) => {
-                    dispatcher.dispatch(IpcServerAction::Refresh);
-                    Reply::Ok(Response::VirtualOutputCreated { name: created_name })
-                }
-                Err(msg) => Reply::Error(msg),
-            };
-            return self.enqueue_or_close(&proto::encode_line(&reply));
-        }
-        if let Ok(Request::RemoveVirtualOutput { name }) = serde_json::from_str::<Request>(line) {
-            let reply = match crate::virtual_output::remove_virtual_output(state, dispatcher, &name)
-            {
-                Ok(()) => {
-                    dispatcher.dispatch(IpcServerAction::Refresh);
-                    Reply::Ok(Response::Done)
-                }
-                Err(msg) => Reply::Error(msg),
-            };
-            return self.enqueue_or_close(&proto::encode_line(&reply));
-        }
-        if let Ok(Request::SetOutputMirror { output, source }) =
-            serde_json::from_str::<Request>(line)
-        {
-            let reply = match state.set_output_mirror(&output, source.as_deref(), dispatcher) {
-                Ok(()) => {
-                    dispatcher.dispatch(IpcServerAction::Refresh);
-                    Reply::Ok(Response::Done)
-                }
-                Err(msg) => Reply::Error(msg),
-            };
-            return self.enqueue_or_close(&proto::encode_line(&reply));
-        }
-        if let Ok(Request::SetOutputEnabled { output, enabled }) =
-            serde_json::from_str::<Request>(line)
-        {
-            let reply = match crate::output_management::set_output_enabled_transient(
-                state, dispatcher, &output, enabled,
-            ) {
-                Ok(()) => Reply::Ok(Response::Done),
-                Err(msg) => Reply::Error(msg),
-            };
-            return self.enqueue_or_close(&proto::encode_line(&reply));
-        }
-        if let Ok(Request::RegisterGlobalShortcuts { session_id, shortcuts }) =
-            serde_json::from_str::<Request>(line)
-        {
-            state
-                .global_shortcuts
-                .register_session(session_id, shortcuts);
-            return self.enqueue_or_close(&proto::encode_line(&Reply::Ok(Response::Done)));
-        }
-        if let Ok(Request::UnregisterGlobalShortcuts { session_id }) =
-            serde_json::from_str::<Request>(line)
-        {
-            state.global_shortcuts.unregister_session(&session_id);
-            return self.enqueue_or_close(&proto::encode_line(&Reply::Ok(Response::Done)));
-        }
-        if let Ok(Request::ToggleMonocle { output }) = serde_json::from_str::<Request>(line) {
-            let reply = match crate::output_power::outputs_by_name(state, output.as_deref()) {
-                Ok(_) => {
-                    dispatcher.dispatch(IpcServerAction::ToggleMonocle { output });
-                    Reply::Ok(Response::Done)
-                }
-                Err(error) => Reply::Error(error),
-            };
-            return self.enqueue_or_close(&proto::encode_line(&reply));
-        }
-        if let Ok(Request::CycleMonocle { output, reverse }) = serde_json::from_str::<Request>(line)
-        {
-            let reply = match crate::output_power::outputs_by_name(state, output.as_deref()) {
-                Ok(_) => {
-                    dispatcher.dispatch(IpcServerAction::CycleMonocle { output, reverse });
-                    Reply::Ok(Response::Done)
-                }
-                Err(error) => Reply::Error(error),
-            };
-            return self.enqueue_or_close(&proto::encode_line(&reply));
-        }
-        self.enqueue_or_close(&handle_line(state, line))
     }
 
     fn dispatch_window_action(
@@ -458,90 +444,88 @@ impl IpcConnection {
     }
 }
 
-/// One request line, encoded as the reply line. A parse failure stays on the
-/// connection; [`proto::LineError::TooLong`] and [`proto::LineError::InvalidUtf8`]
-/// never reach this function.
-pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
-    let reply = match serde_json::from_str::<Request>(line) {
-        Ok(Request::Version) => Reply::Ok(Response::Version(Version {
+/// Handle a parsed read-only request (preserving `handle_line`'s exact
+/// behavior for all `Request` variants, including `Subscribe` returning
+/// `Reply::Ok(Response::Subscribed)` and other connection-requiring variants
+/// returning `Reply::Error`).
+fn handle_request(state: &State, request: Request) -> Reply {
+    match request {
+        Request::Version => Reply::Ok(Response::Version(Version {
             compositor: env!("CARGO_PKG_VERSION").to_string(),
             protocol: PROTOCOL_VERSION,
         })),
-        Ok(Request::Info) => Reply::Ok(Response::Info(snapshot::system_info(state))),
-        Ok(Request::Outputs) => Reply::Ok(Response::Outputs(snapshot::build(state).outputs)),
-        Ok(Request::Workspaces) => {
-            Reply::Ok(Response::Workspaces(snapshot::build(state).workspaces))
-        }
-        Ok(Request::Windows) => Reply::Ok(Response::Windows(snapshot::build(state).windows)),
-        Ok(Request::FocusedWindow { seat: None }) => {
+        Request::Info => Reply::Ok(Response::Info(snapshot::system_info(state))),
+        Request::Outputs => Reply::Ok(Response::Outputs(snapshot::build(state).outputs)),
+        Request::Workspaces => Reply::Ok(Response::Workspaces(snapshot::build(state).workspaces)),
+        Request::Windows => Reply::Ok(Response::Windows(snapshot::build(state).windows)),
+        Request::FocusedWindow { seat: None } => {
             Reply::Ok(Response::FocusedWindow(snapshot::build(state).focused_window))
         }
-        Ok(Request::FocusedWindow { seat: Some(seat) }) => {
+        Request::FocusedWindow { seat: Some(seat) } => {
             match snapshot::focused_window_on(state, &seat) {
                 Ok(window) => Reply::Ok(Response::FocusedWindow(window)),
                 Err(error) => Reply::Error(error),
             }
         }
-        Ok(Request::Seats) => Reply::Ok(Response::Seats(snapshot::seats(state))),
-        Ok(Request::MoveDevice { .. }) => {
-            Reply::Error("move_device needs a connection".to_string())
-        }
-        Ok(Request::Subscribe { .. }) => Reply::Ok(Response::Subscribed),
-        Ok(Request::SetOutputPower { .. }) => {
+        Request::Seats => Reply::Ok(Response::Seats(snapshot::seats(state))),
+        Request::MoveDevice { .. } => Reply::Error("move_device needs a connection".to_string()),
+        Request::Subscribe { .. } => Reply::Ok(Response::Subscribed),
+        Request::SetOutputPower { .. } => {
             Reply::Error("set_output_power needs a connection".to_string())
         }
-        Ok(Request::WindowIcon { id, size, scale }) => {
+        Request::WindowIcon { id, size, scale } => {
             match snapshot::window_icon(state, id, size, scale) {
                 Ok(icon) => Reply::Ok(Response::WindowIcon(icon)),
                 Err(error) => Reply::Error(error),
             }
         }
-        Ok(Request::GetNightLight) => Reply::Ok(Response::NightLight(snapshot::night_light(state))),
-        Ok(Request::SetNightLight { .. }) => {
+        Request::GetNightLight => Reply::Ok(Response::NightLight(snapshot::night_light(state))),
+        Request::SetNightLight { .. } => {
             Reply::Error("set_night_light needs a connection".to_string())
         }
-        Ok(Request::ToggleNightLight) => {
+        Request::ToggleNightLight => {
             Reply::Error("toggle_night_light needs a connection".to_string())
         }
-        Ok(Request::SwitchWorkspace { .. }) => {
+        Request::SwitchWorkspace { .. } => {
             Reply::Error("switch_workspace needs a connection".to_string())
         }
-        Ok(Request::FocusWindow { .. }) => {
-            Reply::Error("focus_window needs a connection".to_string())
-        }
-        Ok(Request::WaitWindow { .. }) => {
-            Reply::Error("wait_window needs a connection".to_string())
-        }
-        Ok(Request::KillWindow { .. }) => {
-            Reply::Error("kill_window needs a connection".to_string())
-        }
-        Ok(Request::ConfigErrors) => {
-            Reply::Ok(Response::ConfigErrors(snapshot::config_errors(state)))
-        }
-        Ok(Request::CreateVirtualOutput { .. }) => {
+        Request::FocusWindow { .. } => Reply::Error("focus_window needs a connection".to_string()),
+        Request::WaitWindow { .. } => Reply::Error("wait_window needs a connection".to_string()),
+        Request::KillWindow { .. } => Reply::Error("kill_window needs a connection".to_string()),
+        Request::ConfigErrors => Reply::Ok(Response::ConfigErrors(snapshot::config_errors(state))),
+        Request::CreateVirtualOutput { .. } => {
             Reply::Error("create_virtual_output needs a connection".to_string())
         }
-        Ok(Request::RemoveVirtualOutput { .. }) => {
+        Request::RemoveVirtualOutput { .. } => {
             Reply::Error("remove_virtual_output needs a connection".to_string())
         }
-        Ok(Request::SetOutputMirror { .. }) => {
+        Request::SetOutputMirror { .. } => {
             Reply::Error("set_output_mirror needs a connection".to_string())
         }
-        Ok(Request::SetOutputEnabled { .. }) => {
+        Request::SetOutputEnabled { .. } => {
             Reply::Error("set_output_enabled needs a connection".to_string())
         }
-        Ok(Request::RegisterGlobalShortcuts { .. }) => {
+        Request::RegisterGlobalShortcuts { .. } => {
             Reply::Error("register_global_shortcuts needs a connection".to_string())
         }
-        Ok(Request::UnregisterGlobalShortcuts { .. }) => {
+        Request::UnregisterGlobalShortcuts { .. } => {
             Reply::Error("unregister_global_shortcuts needs a connection".to_string())
         }
-        Ok(Request::ToggleMonocle { .. }) => {
+        Request::ToggleMonocle { .. } => {
             Reply::Error("toggle_monocle needs a connection".to_string())
         }
-        Ok(Request::CycleMonocle { .. }) => {
+        Request::CycleMonocle { .. } => {
             Reply::Error("cycle_monocle needs a connection".to_string())
         }
+    }
+}
+
+/// One request line, encoded as the reply line. A parse failure stays on the
+/// connection; [`proto::LineError::TooLong`] and [`proto::LineError::InvalidUtf8`]
+/// never reach this function.
+pub(crate) fn handle_line(state: &State, line: &str) -> Vec<u8> {
+    let reply = match serde_json::from_str::<Request>(line) {
+        Ok(request) => handle_request(state, request),
         Err(_) => Reply::Error(request_error(line)),
     };
     proto::encode_line(&reply)

@@ -389,11 +389,10 @@ fn monocle_target_workspace(
 impl IpcServer {
     fn refresh(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
         state.ipc_dirty = false;
-        let next = snapshot::build(state);
         if self.subscribers.is_empty() {
-            self.last = next;
             return;
         }
+        let next = snapshot::build(state);
         let topics = changed_topics(&self.last, &next);
         self.last = next;
         for topic in topics {
@@ -1314,6 +1313,59 @@ mod tests {
             )
             .unwrap();
         assert!(state.workspaces[ws_b].layout.monocle);
+    }
+
+    #[test]
+    fn refresh_with_no_subscribers_clears_dirty_without_updating_last() {
+        let dir = TempDir::new();
+        let mut server = IpcServer::bind(dir.path.join("ipc")).unwrap();
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+
+        let initial_last = server.last.clone();
+        assert!(server.subscribers.is_empty());
+
+        insert_named_output(&mut state, "DP-1");
+        state.night_light.enabled = true;
+        state.ipc_dirty = true;
+
+        server
+            .process(&mut state, IpcServerAction::Refresh, &mut dispatcher)
+            .unwrap();
+        assert!(!state.ipc_dirty);
+        assert_eq!(server.last, initial_last);
+        assert_ne!(server.last, snapshot::build(&state));
+
+        let id = IpcConnectionId::from(1);
+        server.connections.insert(id);
+        let mut connection =
+            IpcConnection::new(id, std::fs::File::open("/dev/null").unwrap().into());
+        assert!(connection
+            .process(
+                &mut state,
+                IpcConnectionAction::Read {
+                    buffer: b"{\"request\":\"subscribe\",\"events\":[]}\n"
+                        .to_vec()
+                        .into_boxed_slice(),
+                },
+                &mut dispatcher,
+            )
+            .is_ok());
+        for action in dispatcher.test_take_queued_actions::<IpcServerAction>() {
+            server.process(&mut state, action, &mut dispatcher).unwrap();
+        }
+        assert_eq!(server.last, snapshot::build(&state));
+
+        state.night_light.enabled = false;
+        state.ipc_dirty = true;
+        server
+            .process(&mut state, IpcServerAction::Refresh, &mut dispatcher)
+            .unwrap();
+        assert!(!state.ipc_dirty);
+        assert_eq!(
+            sent_lines(&mut dispatcher, id),
+            vec!["{\"event\":\"night_light\",\"enabled\":false,\"temperature\":3500,\"brightness\":1.0}\n"]
+        );
     }
 
     fn insert_named_output(state: &mut State, name: &str) -> crate::state::OutputId {
