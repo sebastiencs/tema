@@ -74,7 +74,7 @@ const SESSION_CONN_ID: DbusConnectionId<PortalServerState> = DbusConnectionId::n
 const SYSTEM_CONN_ID: DbusConnectionId<PortalServerState> = DbusConnectionId::new(2);
 const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const NAME_OWNER_CHANGED_MATCH: &str =
-    "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
+    "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.portal.Desktop'";
 
 static SIGNAL_PIPE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
@@ -347,7 +347,6 @@ impl ModelAction for PortalDaemonAction {}
 
 struct PortalDaemonModel {
     server: ObjectServer<PortalServerState>,
-    session_unique_name: String,
     system_connected: bool,
     replace: bool,
     wayland_sender: Option<PortalWaylandSender>,
@@ -368,7 +367,6 @@ struct PortalDaemonModel {
 impl PortalDaemonModel {
     fn new(
         initial_config: &ShellConfig,
-        session_unique_name: String,
         system_connected: bool,
         replace: bool,
         wayland_sender: Option<PortalWaylandSender>,
@@ -604,7 +602,6 @@ impl PortalDaemonModel {
 
         let model = Self {
             server,
-            session_unique_name,
             system_connected,
             replace,
             wayland_sender,
@@ -973,19 +970,19 @@ impl Model for PortalDaemonModel {
                 if self.stopped {
                     return Ok(());
                 }
-                if let Some(noc) = bus::decode_name_owner_changed(&received.msg) {
+                if let Some(lost_name) = bus::decode_name_lost(&received.msg) {
+                    if lost_name == PORTAL_BUS_NAME {
+                        log::info!(
+                            "lost ownership of {PORTAL_BUS_NAME}; closing portal registry and exiting"
+                        );
+                        self.shutdown_daemon(state, dispatcher);
+                    }
+                } else if let Some(noc) = bus::decode_name_owner_changed(&received.msg) {
                     if noc.name == FRONTEND_BUS_NAME && noc.new_owner.is_empty() {
                         log::info!(
                             "{FRONTEND_BUS_NAME} lost its D-Bus owner; closing active portal objects"
                         );
                         state.close_all(&mut self.server);
-                    } else if noc.name == PORTAL_BUS_NAME
-                        && noc.new_owner != self.session_unique_name
-                    {
-                        log::info!(
-                            "lost ownership of {PORTAL_BUS_NAME}; closing portal registry and exiting"
-                        );
-                        self.shutdown_daemon(state, dispatcher);
                     }
                 }
             }
@@ -1073,7 +1070,6 @@ fn run() -> Result<(), String> {
         session_callbacks(),
     )
     .map_err(|e| format!("failed to connect to session D-Bus: {e}"))?;
-    let session_unique_name = session_conn.unique_name().to_string();
 
     let system_conn = match DbusConnection::connect(
         SYSTEM_CONN_ID,
@@ -1114,7 +1110,6 @@ fn run() -> Result<(), String> {
     let exit_error = Arc::new(Mutex::new(None));
     let (model, gs_store) = PortalDaemonModel::new(
         &initial_config,
-        session_unique_name,
         system_connected,
         opts.replace,
         wayland_sender,
@@ -1215,7 +1210,6 @@ mod tests {
         let exit_error = Arc::new(Mutex::new(None));
         let (model, _gs_store) = PortalDaemonModel::new(
             &ShellConfig::default(),
-            ":1.42".to_string(),
             system_connected,
             replace,
             None,
@@ -1329,28 +1323,46 @@ mod tests {
         assert!(exit_error.lock().unwrap().is_none());
     }
 
+    fn name_lost_signal(name: &str) -> ReceivedMessage {
+        let msg = Message::signal("/org/freedesktop/DBus", DBUS_INTERFACE, "NameLost").arg(name);
+        ReceivedMessage { msg, fds: Vec::new() }
+    }
+
+    fn name_acquired_signal(name: &str) -> ReceivedMessage {
+        let msg =
+            Message::signal("/org/freedesktop/DBus", DBUS_INTERFACE, "NameAcquired").arg(name);
+        ReceivedMessage { msg, fds: Vec::new() }
+    }
+
     #[test]
     fn portal_bus_name_loss_triggers_shutdown_but_self_acquisition_does_not() {
         let (mut model, exit_error, _cmd_tx) = test_model(false, false);
         let mut state = PortalServerState::new();
         let mut dispatcher = Dispatcher::<PortalServerState>::default();
 
-        // Acquiring PORTAL_BUS_NAME ourselves should NOT shut down.
+        // Losing an unrelated name (e.g. our unique name) should NOT shut down.
         model
             .process(
                 &mut state,
-                PortalDaemonAction::InboundSignal(name_owner_changed_signal(
-                    PORTAL_BUS_NAME,
-                    "",
-                    ":1.42",
-                )),
+                PortalDaemonAction::InboundSignal(name_lost_signal(":1.42")),
                 &mut dispatcher,
             )
             .unwrap();
         assert!(!model.stopped);
         assert!(!dispatcher.shutdown_requested());
 
-        // Losing PORTAL_BUS_NAME to empty or another owner triggers shutdown.
+        // Acquiring PORTAL_BUS_NAME ourselves (NameAcquired) should NOT shut down.
+        model
+            .process(
+                &mut state,
+                PortalDaemonAction::InboundSignal(name_acquired_signal(PORTAL_BUS_NAME)),
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(!model.stopped);
+        assert!(!dispatcher.shutdown_requested());
+
+        // NameOwnerChanged for PORTAL_BUS_NAME is ignored (only FRONTEND_BUS_NAME is watched).
         model
             .process(
                 &mut state,
@@ -1359,6 +1371,17 @@ mod tests {
                     ":1.42",
                     ":1.77",
                 )),
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(!model.stopped);
+        assert!(!dispatcher.shutdown_requested());
+
+        // Unicast NameLost(PORTAL_BUS_NAME) triggers shutdown.
+        model
+            .process(
+                &mut state,
+                PortalDaemonAction::InboundSignal(name_lost_signal(PORTAL_BUS_NAME)),
                 &mut dispatcher,
             )
             .unwrap();
