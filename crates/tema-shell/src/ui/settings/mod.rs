@@ -6656,6 +6656,7 @@ mod tests {
                     "balanced".to_string(),
                     "performance".to_string(),
                 ],
+                performance_degraded: None,
             },
             ..Default::default()
         };

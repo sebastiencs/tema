@@ -6,7 +6,7 @@ use std::{
     io::Read as _,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub const HISTORY_LEN: usize = 60;
@@ -35,11 +35,19 @@ impl CpuTicks {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Default)]
 pub enum ProcessSort {
     #[default]
     Cpu,
     Memory,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PsiMetrics {
+    pub cpu_some_avg10: Option<f32>,
+    pub mem_some_avg10: Option<f32>,
+    pub mem_full_avg10: Option<f32>,
+    pub io_some_avg10: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -140,6 +148,9 @@ pub struct TelemetrySnapshot {
     pub ram_cache_gb: f32,
     pub swap_pct: f32,
     pub temp_c: Option<f32>,
+    pub psi: PsiMetrics,
+    pub temp_crit_c: Option<f32>,
+    pub hw_thermal_throttling: bool,
     pub net_rx_bps: u64,
     pub net_tx_bps: u64,
     pub net_iface: String,
@@ -710,6 +721,11 @@ pub struct TelemetryCollector {
     prev_net: Option<(Instant, u64, u64)>,
     prev_disk: Option<(Instant, u64, u64)>,
     prev_proc_time: Option<Instant>,
+    prev_hw_throttle_count: Option<u64>,
+    prev_proc_cpu_total: Option<u64>,
+    last_mem_total_kib: u64,
+    last_top_cpu: Option<ProcessEntry>,
+    last_top_mem: Option<ProcessEntry>,
     per_core_history: Vec<Vec<f32>>,
     ram_cache_history: Vec<f32>,
     swap_history: Vec<f32>,
@@ -749,6 +765,11 @@ impl TelemetryCollector {
             prev_net: None,
             prev_disk: None,
             prev_proc_time: None,
+            prev_hw_throttle_count: None,
+            prev_proc_cpu_total: None,
+            last_mem_total_kib: 0,
+            last_top_cpu: None,
+            last_top_mem: None,
             per_core_history: Vec::new(),
             ram_cache_history: Vec::with_capacity(HISTORY_LEN),
             swap_history: Vec::with_capacity(HISTORY_LEN),
@@ -771,6 +792,9 @@ impl TelemetryCollector {
         self.prev_per_core.clear();
         self.prev_disk = None;
         self.prev_proc_time = None;
+        self.prev_proc_cpu_total = None;
+        self.last_top_cpu = None;
+        self.last_top_mem = None;
         self.proc_slots.clear();
         self.snapshot.cpu_freq_ghz = None;
         self.snapshot.zram_used_gb = 0.0;
@@ -918,7 +942,16 @@ impl TelemetryCollector {
             mem_total_kib = total_kib;
         }
 
-        self.snapshot.temp_c = read_cpu_temp();
+        self.last_mem_total_kib = mem_total_kib;
+
+        let (temp_c, temp_crit_c) = read_cpu_temp_and_crit();
+        self.snapshot.temp_c = temp_c;
+        self.snapshot.temp_crit_c = temp_crit_c;
+        self.snapshot.psi = read_psi_metrics();
+        let hw_throttle_count = read_hw_throttle_count();
+        self.snapshot.hw_thermal_throttling =
+            hw_throttle_increased(self.prev_hw_throttle_count, hw_throttle_count);
+        self.prev_hw_throttle_count = hw_throttle_count;
 
         if read_file_into("/proc/net/dev", &mut self.proc_buf) {
             let net_dt = self
@@ -1138,22 +1171,58 @@ impl TelemetryCollector {
         }
     }
 
-    fn sample_top_processes(
+    pub fn prime_process_baseline(&mut self, now: Instant) {
+        if self
+            .prev_proc_time
+            .is_none_or(|t| now.saturating_duration_since(t) > Duration::from_secs(60))
+        {
+            let mem_total_kib = self.last_mem_total_kib;
+            let _ = self.scan_proc_entries(now, 0, mem_total_kib, false);
+        }
+    }
+
+    pub fn sample_top_process_for(
+        &mut self,
+        sort: ProcessSort,
+        now: Instant,
+    ) -> Option<ProcessEntry> {
+        if self.full_mode || self.monitor_mode {
+            return match sort {
+                ProcessSort::Cpu => self.last_top_cpu.clone(),
+                ProcessSort::Memory => self.last_top_mem.clone(),
+            };
+        }
+        let delta_total_cpu = self
+            .prev_cpu_agg
+            .map(|a| a.total)
+            .unwrap_or(0)
+            .saturating_sub(self.prev_proc_cpu_total.unwrap_or(0));
+        let mem_total_kib = self.last_mem_total_kib;
+        let entries = self.scan_proc_entries(now, delta_total_cpu, mem_total_kib, false);
+        match sort {
+            ProcessSort::Cpu => entries.into_iter().min_by(cmp_proc_cpu_desc),
+            ProcessSort::Memory => entries.into_iter().min_by(cmp_proc_mem_desc),
+        }
+    }
+
+    fn scan_proc_entries(
         &mut self,
         now: Instant,
         delta_total_cpu: u64,
         mem_total_kib: u64,
+        update_monitor_processes: bool,
     ) -> Vec<ProcessEntry> {
         let proc_dt = self
             .prev_proc_time
             .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
             .unwrap_or(0.0);
         self.prev_proc_time = Some(now);
+        self.prev_proc_cpu_total = self.prev_cpu_agg.map(|a| a.total);
 
         self.proc_generation = self.proc_generation.wrapping_add(1);
         let generation = self.proc_generation;
         let mut entries = Vec::new();
-        if self.monitor_mode {
+        if update_monitor_processes {
             self.monitor_processes.clear();
         }
         let ram_total_bytes = mem_total_kib.saturating_mul(1024);
@@ -1178,7 +1247,7 @@ impl TelemetryCollector {
             };
             self.proc_path_buf.clear();
             let _ = write!(&mut self.proc_path_buf, "/proc/{pid}/stat");
-            let uid = if self.monitor_mode {
+            let uid = if update_monitor_processes {
                 let Some(uid) = read_file_into_with_uid(&self.proc_path_buf, &mut self.proc_buf)
                 else {
                     continue;
@@ -1237,7 +1306,7 @@ impl TelemetryCollector {
                 0.0
             };
 
-            if self.monitor_mode {
+            if update_monitor_processes {
                 let (disk_read_bps, disk_write_bps) =
                     if let Some(slot) = self.proc_slots.get_mut(&pid) {
                         if self.sample_process_io {
@@ -1305,17 +1374,33 @@ impl TelemetryCollector {
         self.proc_slots
             .retain(|_, slot| slot.generation == generation);
 
-        if self.monitor_mode {
+        if update_monitor_processes {
             self.monitor_processes.sort_by_key(|p| p.pid);
         }
 
+        entries
+    }
+
+    fn sample_top_processes(
+        &mut self,
+        now: Instant,
+        delta_total_cpu: u64,
+        mem_total_kib: u64,
+    ) -> Vec<ProcessEntry> {
+        let mut entries =
+            self.scan_proc_entries(now, delta_total_cpu, mem_total_kib, self.monitor_mode);
+
+        self.last_top_cpu = entries
+            .iter()
+            .min_by(|a, b| cmp_proc_cpu_desc(a, b))
+            .cloned();
+        self.last_top_mem = entries
+            .iter()
+            .min_by(|a, b| cmp_proc_mem_desc(a, b))
+            .cloned();
+
         match self.process_sort {
-            ProcessSort::Cpu => entries.sort_by(|a, b| {
-                b.cpu_pct
-                    .total_cmp(&a.cpu_pct)
-                    .then_with(|| b.mem_pct.total_cmp(&a.mem_pct))
-                    .then_with(|| a.pid.cmp(&b.pid))
-            }),
+            ProcessSort::Cpu => entries.sort_by(cmp_proc_cpu_desc),
             ProcessSort::Memory => entries.sort_by(|a, b| {
                 b.mem_pct
                     .total_cmp(&a.mem_pct)
@@ -1327,6 +1412,20 @@ impl TelemetryCollector {
         entries.truncate(6);
         entries
     }
+}
+
+fn cmp_proc_cpu_desc(a: &ProcessEntry, b: &ProcessEntry) -> std::cmp::Ordering {
+    b.cpu_pct
+        .total_cmp(&a.cpu_pct)
+        .then_with(|| b.mem_pct.total_cmp(&a.mem_pct))
+        .then_with(|| a.pid.cmp(&b.pid))
+}
+
+fn cmp_proc_mem_desc(a: &ProcessEntry, b: &ProcessEntry) -> std::cmp::Ordering {
+    b.rss_bytes
+        .cmp(&a.rss_bytes)
+        .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
+        .then_with(|| a.pid.cmp(&b.pid))
 }
 
 fn push_history(history: &mut Vec<f32>, value: f32) {
@@ -1356,7 +1455,106 @@ fn read_millideg_c(path: &Path) -> Option<f32> {
     }
 }
 
-fn read_cpu_temp() -> Option<f32> {
+pub fn parse_psi_file(content: &str) -> (Option<f32>, Option<f32>) {
+    let mut some = None;
+    let mut full = None;
+    for line in content.lines() {
+        let mut tokens = line.split_whitespace();
+        let Some(kind) = tokens.next() else {
+            continue;
+        };
+        let target = match kind {
+            "some" => &mut some,
+            "full" => &mut full,
+            _ => continue,
+        };
+        for tok in tokens {
+            if let Some(raw) = tok.strip_prefix("avg10=") {
+                if let Ok(val) = raw.parse::<f32>() {
+                    if val.is_finite() && val >= 0.0 {
+                        *target = Some(val);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    (some, full)
+}
+
+fn read_psi_metrics() -> PsiMetrics {
+    let (cpu_some_avg10, _) = fs::read_to_string("/proc/pressure/cpu")
+        .map(|s| parse_psi_file(&s))
+        .unwrap_or((None, None));
+    let (mem_some_avg10, mem_full_avg10) = fs::read_to_string("/proc/pressure/memory")
+        .map(|s| parse_psi_file(&s))
+        .unwrap_or((None, None));
+    let (io_some_avg10, _) = fs::read_to_string("/proc/pressure/io")
+        .map(|s| parse_psi_file(&s))
+        .unwrap_or((None, None));
+    PsiMetrics {
+        cpu_some_avg10,
+        mem_some_avg10,
+        mem_full_avg10,
+        io_some_avg10,
+    }
+}
+
+fn hw_throttle_increased(prev: Option<u64>, cur: Option<u64>) -> bool {
+    matches!((prev, cur), (Some(p), Some(c)) if c > p)
+}
+
+fn read_hw_throttle_count() -> Option<u64> {
+    let mut total = 0u64;
+    let mut found = false;
+    for dir in sorted_dir_entries(Path::new("/sys/devices/system/cpu")) {
+        let Some(fname) = dir.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(suffix) = fname.strip_prefix("cpu") else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let throttle_dir = dir.join("thermal_throttle");
+        for file in ["package_throttle_count", "core_throttle_count"] {
+            if let Ok(raw) = fs::read_to_string(throttle_dir.join(file)) {
+                if let Ok(count) = raw.trim().parse::<u64>() {
+                    total = total.saturating_add(count);
+                    found = true;
+                }
+            }
+        }
+    }
+    found.then_some(total)
+}
+
+fn read_thermal_zone_crit(dir: &Path) -> Option<f32> {
+    for entry in sorted_dir_entries(dir) {
+        let Some(fname) = entry.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(prefix) = fname
+            .strip_prefix("trip_point_")
+            .and_then(|s| s.strip_suffix("_type"))
+        else {
+            continue;
+        };
+        let Ok(trip_type) = fs::read_to_string(&entry) else {
+            continue;
+        };
+        if trip_type.trim() == "critical" {
+            let temp_path = dir.join(format!("trip_point_{prefix}_temp"));
+            if let Some(crit) = read_millideg_c(&temp_path) {
+                return Some(crit);
+            }
+        }
+    }
+    None
+}
+
+fn read_cpu_temp_and_crit() -> (Option<f32>, Option<f32>) {
     let hwmon_dirs = sorted_dir_entries(Path::new("/sys/class/hwmon"));
     for preferred in PREFERRED_HWMON_NAMES {
         for dir in &hwmon_dirs {
@@ -1365,7 +1563,9 @@ fn read_cpu_temp() -> Option<f32> {
             };
             if name.trim() == *preferred {
                 if let Some(temp) = read_millideg_c(&dir.join("temp1_input")) {
-                    return Some(temp);
+                    let crit = read_millideg_c(&dir.join("temp1_crit"))
+                        .or_else(|| read_millideg_c(&dir.join("temp1_max")));
+                    return (Some(temp), crit);
                 }
             }
         }
@@ -1379,11 +1579,12 @@ fn read_cpu_temp() -> Option<f32> {
             continue;
         }
         if let Some(temp) = read_millideg_c(&dir.join("temp")) {
-            return Some(temp);
+            let crit = read_thermal_zone_crit(&dir);
+            return (Some(temp), crit);
         }
     }
 
-    None
+    (None, None)
 }
 
 fn parse_cpu_freq_khz(content: &str) -> Option<f32> {
@@ -1982,8 +2183,6 @@ pub fn read_process_details(pid: u32) -> Option<ProcessDetails> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     #[test]
@@ -2783,5 +2982,39 @@ Private_Dirty:       120 kB
         let cleared = collector.monitor_snapshot();
         assert!(cleared.ram_cache_history.is_empty());
         assert!(cleared.swap_history.is_empty());
+    }
+
+    #[test]
+    fn parse_psi_file_extracts_some_and_full_avg10() {
+        let content = "\
+some avg10=12.34 avg60=5.67 avg300=1.23 total=987654
+full avg10=4.56 avg60=2.34 avg300=0.50 total=123456
+";
+        assert_eq!(parse_psi_file(content), (Some(12.34), Some(4.56)));
+    }
+
+    #[test]
+    fn parse_psi_file_handles_cpu_without_full_and_malformed_lines() {
+        let cpu_content = "some avg10=33.25 avg60=10.00 avg300=3.10 total=42000\n";
+        assert_eq!(parse_psi_file(cpu_content), (Some(33.25), None));
+
+        let malformed = "\
+garbage line without key
+other avg10=99.0
+some avg10=not_a_float avg60=1.0
+full avg10=-5.0
+";
+        assert_eq!(parse_psi_file(malformed), (None, None));
+        assert_eq!(parse_psi_file(""), (None, None));
+    }
+
+    #[test]
+    fn hw_throttle_delta_sets_flag_only_on_increase() {
+        assert!(!hw_throttle_increased(None, None));
+        assert!(!hw_throttle_increased(None, Some(10)));
+        assert!(!hw_throttle_increased(Some(10), Some(10)));
+        assert!(!hw_throttle_increased(Some(10), Some(9)));
+        assert!(!hw_throttle_increased(Some(10), None));
+        assert!(hw_throttle_increased(Some(10), Some(11)));
     }
 }

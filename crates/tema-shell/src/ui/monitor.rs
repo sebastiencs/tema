@@ -1565,7 +1565,7 @@ mod tests {
     use {
         super::*,
         crate::{
-            telemetry::{GpuMetrics, MountMetrics, ProcessEntry},
+            telemetry::{GpuMetrics, MountMetrics, ProcessEntry, PsiMetrics},
             ui::layout::DrawOp,
         },
     };
@@ -1580,6 +1580,9 @@ mod tests {
             ram_cache_gb: 2.4,
             swap_pct: 5.0,
             temp_c: Some(58.0),
+            psi: PsiMetrics::default(),
+            temp_crit_c: None,
+            hw_thermal_throttling: false,
             net_rx_bps: 1024 * 120,
             net_tx_bps: 1024 * 30,
             net_iface: "wlan0".to_string(),

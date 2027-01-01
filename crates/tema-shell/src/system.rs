@@ -59,6 +59,7 @@ pub struct PowerProfileState {
     pub available: bool,
     pub active: String,
     pub profiles: Vec<String>,
+    pub performance_degraded: Option<String>,
 }
 
 /// Format a duration in seconds as `"Xh Ym"` or `"Ym"`, returning `None` for `<= 0`.

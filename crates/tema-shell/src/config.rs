@@ -791,6 +791,43 @@ impl Default for RecordingUserConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResourceAlertsConfig {
+    pub enabled: bool,
+    pub notifications: bool,
+    pub cpu_warn_pct: u8,
+    pub cpu_crit_pct: u8,
+    pub cpu_psi_crit_avg10: u8,
+    pub ram_warn_pct: u8,
+    pub ram_crit_pct: u8,
+    pub ram_psi_crit_avg10: u8,
+    pub ram_swap_crit_pct: u8,
+    pub temp_warn_c: u16,
+    pub temp_crit_c: u16,
+    pub sustained_secs: u64,
+    pub cooldown_secs: u64,
+}
+
+impl Default for ResourceAlertsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            notifications: true,
+            cpu_warn_pct: 85,
+            cpu_crit_pct: 95,
+            cpu_psi_crit_avg10: 25,
+            ram_warn_pct: 80,
+            ram_crit_pct: 92,
+            ram_psi_crit_avg10: 20,
+            ram_swap_crit_pct: 40,
+            temp_warn_c: 80,
+            temp_crit_c: 92,
+            sustained_secs: 15,
+            cooldown_secs: 300,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShellConfig {
     pub bar: BarConfig,
@@ -808,6 +845,7 @@ pub struct ShellConfig {
     pub weather: WeatherConfig,
     pub autostart: AutostartConfig,
     pub power: PowerConfig,
+    pub resource_alerts: ResourceAlertsConfig,
     pub recording: RecordingUserConfig,
 }
 
@@ -944,6 +982,7 @@ fn apply_shell_nodes(doc: &KdlDocument, config: &mut ShellConfig) -> Result<(), 
             "weather" => parse_weather_node(node, &mut config.weather)?,
             "autostart" => parse_autostart_node(node, &mut config.autostart)?,
             "power" => parse_power_node(node, &mut config.power)?,
+            "resource_alerts" => parse_resource_alerts_node(node, &mut config.resource_alerts)?,
             "recording" => parse_recording_node(node, &mut config.recording)?,
             _ => {
                 return Err(ConfigError::InvalidValue {
@@ -2873,6 +2912,127 @@ fn parse_power_node(node: &KdlNode, power: &mut PowerConfig) -> Result<(), Confi
                 power.critical_battery_percent,
                 power.critical_action_percent,
             ),
+        ));
+    }
+
+    Ok(())
+}
+
+fn apply_resource_alerts_setting(
+    key: &str,
+    field: &str,
+    value: &KdlValue,
+    cfg: &mut ResourceAlertsConfig,
+    is_property: bool,
+) -> Result<(), ConfigError> {
+    match key {
+        "enabled" => cfg.enabled = expect_bool(field, value)?,
+        "notifications" => cfg.notifications = expect_bool(field, value)?,
+        "cpu_warn_pct" => cfg.cpu_warn_pct = parse_bounded_u32(field, value, 1, 100)? as u8,
+        "cpu_crit_pct" => cfg.cpu_crit_pct = parse_bounded_u32(field, value, 1, 100)? as u8,
+        "cpu_psi_crit_avg10" => {
+            cfg.cpu_psi_crit_avg10 = parse_bounded_u32(field, value, 0, 100)? as u8;
+        }
+        "ram_warn_pct" => cfg.ram_warn_pct = parse_bounded_u32(field, value, 1, 100)? as u8,
+        "ram_crit_pct" => cfg.ram_crit_pct = parse_bounded_u32(field, value, 1, 100)? as u8,
+        "ram_psi_crit_avg10" => {
+            cfg.ram_psi_crit_avg10 = parse_bounded_u32(field, value, 0, 100)? as u8;
+        }
+        "ram_swap_crit_pct" => {
+            cfg.ram_swap_crit_pct = parse_bounded_u32(field, value, 0, 100)? as u8;
+        }
+        "temp_warn_c" => cfg.temp_warn_c = parse_bounded_u32(field, value, 1, 130)? as u16,
+        "temp_crit_c" => cfg.temp_crit_c = parse_bounded_u32(field, value, 1, 130)? as u16,
+        "sustained_secs" => {
+            let secs = expect_u64(field, value)?;
+            if secs < 1 {
+                return Err(invalid(field, format!("expected integer >= 1, got {secs}")));
+            }
+            cfg.sustained_secs = secs;
+        }
+        "cooldown_secs" => {
+            let secs = expect_u64(field, value)?;
+            if secs < 10 {
+                return Err(invalid(field, format!("expected integer >= 10, got {secs}")));
+            }
+            cfg.cooldown_secs = secs;
+        }
+        other => {
+            let kind = if is_property { "property" } else { "child node" };
+            return Err(invalid(field, format!("unknown {kind} `{other}`")));
+        }
+    }
+    Ok(())
+}
+
+fn parse_resource_alerts_node(
+    node: &KdlNode,
+    cfg: &mut ResourceAlertsConfig,
+) -> Result<(), ConfigError> {
+    for entry in node.entries() {
+        let Some(prop) = entry.name() else {
+            return Err(invalid("resource_alerts", "unexpected positional argument"));
+        };
+        let key = normalize_key(prop.value());
+        let field = format!("resource_alerts.{key}");
+        apply_resource_alerts_setting(&key, &field, entry.value(), cfg, true)?;
+    }
+
+    if let Some(children) = node.children() {
+        for child in children.nodes() {
+            let raw_key = child.name().value();
+            let key = normalize_key(raw_key);
+            let field = format!("resource_alerts.{key}");
+            ensure_no_children(child, &field)?;
+
+            let mut arg_iter = child.entries().iter();
+            let Some(first) = arg_iter.next() else {
+                return Err(invalid(&field, "expected value argument"));
+            };
+            if first.name().is_some() || arg_iter.next().is_some() {
+                return Err(invalid(&field, "expected single positional value argument"));
+            }
+            apply_resource_alerts_setting(&key, &field, first.value(), cfg, false)?;
+        }
+    }
+
+    if !(0 < cfg.cpu_warn_pct && cfg.cpu_warn_pct < cfg.cpu_crit_pct && cfg.cpu_crit_pct <= 100) {
+        return Err(invalid(
+            "resource_alerts",
+            format!(
+                "CPU thresholds must satisfy 0 < warn ({}) < crit ({}) <= 100",
+                cfg.cpu_warn_pct, cfg.cpu_crit_pct
+            ),
+        ));
+    }
+    if !(0 < cfg.ram_warn_pct && cfg.ram_warn_pct < cfg.ram_crit_pct && cfg.ram_crit_pct <= 100) {
+        return Err(invalid(
+            "resource_alerts",
+            format!(
+                "RAM thresholds must satisfy 0 < warn ({}) < crit ({}) <= 100",
+                cfg.ram_warn_pct, cfg.ram_crit_pct
+            ),
+        ));
+    }
+    if !(cfg.cpu_psi_crit_avg10 <= 100
+        && cfg.ram_psi_crit_avg10 <= 100
+        && cfg.ram_swap_crit_pct <= 100)
+    {
+        return Err(invalid("resource_alerts", "PSI and swap thresholds must be <= 100"));
+    }
+    if !(0 < cfg.temp_warn_c && cfg.temp_warn_c < cfg.temp_crit_c && cfg.temp_crit_c <= 130) {
+        return Err(invalid(
+            "resource_alerts",
+            format!(
+                "temperature thresholds must satisfy 0 < warn ({}) < crit ({}) <= 130",
+                cfg.temp_warn_c, cfg.temp_crit_c
+            ),
+        ));
+    }
+    if !(cfg.sustained_secs >= 1 && cfg.cooldown_secs >= 10) {
+        return Err(invalid(
+            "resource_alerts",
+            "sustained_secs must be >= 1 and cooldown_secs must be >= 10",
         ));
     }
 
@@ -5602,5 +5762,86 @@ mod tests {
             ..BarConfig::default()
         };
         assert_eq!(absent_from_both.workspaces_position(), BarWorkspacesPosition::Left);
+    }
+
+    #[test]
+    fn parse_resource_alerts_kdl_defaults_and_overrides() {
+        let def_cfg = parse_kdl("").expect("empty kdl parses");
+        assert_eq!(def_cfg.resource_alerts, ResourceAlertsConfig::default());
+
+        let block_kdl = r#"
+            resource-alerts {
+                enabled #false
+                notifications #false
+                cpu-warn-pct 70
+                cpu-crit-pct 90
+                cpu-psi-crit-avg10 30
+                ram-warn-pct 75
+                ram-crit-pct 88
+                ram-psi-crit-avg10 15
+                ram-swap-crit-pct 50
+                temp-warn-c 75
+                temp-crit-c 95
+                sustained-secs 20
+                cooldown-secs 120
+            }
+        "#;
+        let block_cfg = parse_kdl(block_kdl).expect("valid resource-alerts block");
+        assert_eq!(
+            block_cfg.resource_alerts,
+            ResourceAlertsConfig {
+                enabled: false,
+                notifications: false,
+                cpu_warn_pct: 70,
+                cpu_crit_pct: 90,
+                cpu_psi_crit_avg10: 30,
+                ram_warn_pct: 75,
+                ram_crit_pct: 88,
+                ram_psi_crit_avg10: 15,
+                ram_swap_crit_pct: 50,
+                temp_warn_c: 75,
+                temp_crit_c: 95,
+                sustained_secs: 20,
+                cooldown_secs: 120,
+            }
+        );
+
+        let inline_kdl = r#"
+            resource_alerts cpu_warn_pct=80 cpu_crit_pct=96 temp_warn_c=78 temp_crit_c=90 sustained_secs=5 cooldown_secs=60
+        "#;
+        let inline_cfg = parse_kdl(inline_kdl).expect("valid inline resource_alerts");
+        assert_eq!(inline_cfg.resource_alerts.cpu_warn_pct, 80);
+        assert_eq!(inline_cfg.resource_alerts.cpu_crit_pct, 96);
+        assert_eq!(inline_cfg.resource_alerts.temp_warn_c, 78);
+        assert_eq!(inline_cfg.resource_alerts.temp_crit_c, 90);
+        assert_eq!(inline_cfg.resource_alerts.sustained_secs, 5);
+        assert_eq!(inline_cfg.resource_alerts.cooldown_secs, 60);
+    }
+
+    #[test]
+    fn parse_resource_alerts_rejects_invalid_thresholds() {
+        let invalid_cases = [
+            "resource-alerts cpu-warn-pct=0",
+            "resource-alerts cpu-warn-pct=95 cpu-crit-pct=95",
+            "resource-alerts cpu-warn-pct=96 cpu-crit-pct=90",
+            "resource-alerts cpu-crit-pct=101",
+            "resource-alerts ram-warn-pct=0",
+            "resource-alerts ram-warn-pct=92 ram-crit-pct=92",
+            "resource-alerts ram-crit-pct=101",
+            "resource-alerts cpu-psi-crit-avg10=101",
+            "resource-alerts ram-psi-crit-avg10=101",
+            "resource-alerts ram-swap-crit-pct=101",
+            "resource-alerts temp-warn-c=0",
+            "resource-alerts temp-warn-c=92 temp-crit-c=92",
+            "resource-alerts temp-crit-c=131",
+            "resource-alerts sustained-secs=0",
+            "resource-alerts cooldown-secs=9",
+        ];
+        for kdl in invalid_cases {
+            assert!(
+                matches!(parse_kdl(kdl), Err(ConfigError::InvalidValue { .. })),
+                "expected InvalidValue for `{kdl}`"
+            );
+        }
     }
 }

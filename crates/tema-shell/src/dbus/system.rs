@@ -256,7 +256,12 @@ fn parse_power_profile_props(reply: &ReceivedMessage) -> Option<PowerProfileStat
     if profiles.is_empty() {
         profiles = default_ppd_profiles();
     }
-    Some(PowerProfileState { available: true, active, profiles })
+    let performance_degraded = props
+        .iter()
+        .find(|(k, _)| *k == "PerformanceDegraded")
+        .and_then(|(_, v)| extract_str(v))
+        .and_then(|s| if s.trim().is_empty() { None } else { Some(s) });
+    Some(PowerProfileState { available: true, active, profiles, performance_degraded })
 }
 
 fn decode_datetime_props(reply: &ReceivedMessage) -> Option<DateTimeState> {
@@ -1037,15 +1042,26 @@ impl SystemModel {
                                     snap.power_profile.profiles = profiles;
                                     applied = true;
                                 }
+                                "PerformanceDegraded" => {
+                                    if let Some(reason) = extract_str(v) {
+                                        snap.power_profile.performance_degraded =
+                                            if reason.trim().is_empty() {
+                                                None
+                                            } else {
+                                                Some(reason)
+                                            };
+                                        applied = true;
+                                    }
+                                }
                                 _ => {}
                             }
                         }
                         snap.power_profile != before
                     });
                     if !applied
-                        && invalidated
-                            .iter()
-                            .any(|k| *k == "ActiveProfile" || *k == "Profiles")
+                        && invalidated.iter().any(|k| {
+                            *k == "ActiveProfile" || *k == "Profiles" || *k == "PerformanceDegraded"
+                        })
                     {
                         if let Some(cid) = conn_id {
                             self.refresh_power_profile(cid, dispatcher);
@@ -1851,5 +1867,98 @@ mod tests {
             state.snapshot.lock().unwrap().gaming_batteries,
             vec![PeripheralBattery { model: "Pro Mouse".to_string(), percentage: 65 }]
         );
+    }
+
+    #[test]
+    fn ppd_performance_degraded_decodes_getall_and_properties_changed() {
+        let reply = ReceivedMessage {
+            msg: Message::method_return(1, None).arg(Value::dict_sv(vec![
+                ("ActiveProfile".to_string(), Value::String("performance".to_string())),
+                (
+                    "PerformanceDegraded".to_string(),
+                    Value::String("high-operating-temperature".to_string()),
+                ),
+            ])),
+            fds: Vec::new(),
+        };
+        let parsed = parse_power_profile_props(&reply).expect("valid PPD props");
+        assert_eq!(parsed.performance_degraded.as_deref(), Some("high-operating-temperature"));
+
+        let empty_reply = ReceivedMessage {
+            msg: Message::method_return(2, None).arg(Value::dict_sv(vec![
+                ("ActiveProfile".to_string(), Value::String("balanced".to_string())),
+                ("PerformanceDegraded".to_string(), Value::String("   ".to_string())),
+            ])),
+            fds: Vec::new(),
+        };
+        let parsed_empty = parse_power_profile_props(&empty_reply).expect("valid PPD props");
+        assert_eq!(parsed_empty.performance_degraded, None);
+
+        let state = test_state(None);
+        let mut manager = SystemModel::default();
+        let mut dispatcher = Dispatcher::default();
+
+        let degraded_sig = Message::signal(PPD_UPOWER_PATH, PROPERTIES_IFACE, "PropertiesChanged")
+            .arg(PPD_UPOWER_IFACE)
+            .arg(Value::dict_sv(vec![(
+                "PerformanceDegraded".to_string(),
+                Value::String("high-operating-temperature".to_string()),
+            )]))
+            .arg(Value::string_array(Vec::new()));
+        manager.handle_signal(
+            &state,
+            DbusMode::Daemon,
+            Some(SYSTEM_CONN_ID),
+            &mut dispatcher,
+            &degraded_sig,
+        );
+        assert_eq!(
+            state
+                .snapshot
+                .lock()
+                .unwrap()
+                .power_profile
+                .performance_degraded
+                .as_deref(),
+            Some("high-operating-temperature")
+        );
+
+        let cleared_sig = Message::signal(PPD_UPOWER_PATH, PROPERTIES_IFACE, "PropertiesChanged")
+            .arg(PPD_UPOWER_IFACE)
+            .arg(Value::dict_sv(vec![(
+                "PerformanceDegraded".to_string(),
+                Value::String(String::new()),
+            )]))
+            .arg(Value::string_array(Vec::new()));
+        manager.handle_signal(
+            &state,
+            DbusMode::Daemon,
+            Some(SYSTEM_CONN_ID),
+            &mut dispatcher,
+            &cleared_sig,
+        );
+        assert_eq!(
+            state
+                .snapshot
+                .lock()
+                .unwrap()
+                .power_profile
+                .performance_degraded,
+            None
+        );
+
+        let invalidated_sig =
+            Message::signal(PPD_UPOWER_PATH, PROPERTIES_IFACE, "PropertiesChanged")
+                .arg(PPD_UPOWER_IFACE)
+                .arg(Value::dict_sv(Vec::new()))
+                .arg(Value::string_array(vec!["PerformanceDegraded".to_string()]));
+        manager.handle_signal(
+            &state,
+            DbusMode::Daemon,
+            Some(SYSTEM_CONN_ID),
+            &mut dispatcher,
+            &invalidated_sig,
+        );
+        assert_eq!(take_calls(&mut dispatcher).len(), 1);
     }
 }
