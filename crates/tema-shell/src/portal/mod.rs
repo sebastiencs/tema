@@ -2,6 +2,7 @@ pub mod eis_client;
 pub mod global_shortcuts;
 pub mod inhibit;
 pub mod input_capture;
+pub mod ipc_watcher;
 pub mod pipewire_stream;
 pub mod remote_desktop;
 pub mod screencast;
