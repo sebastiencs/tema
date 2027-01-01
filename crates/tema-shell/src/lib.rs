@@ -23,6 +23,7 @@ pub mod ipc;
 pub mod launcher;
 pub mod lock_auth;
 pub mod media_art;
+pub mod mem_hygiene;
 pub mod monitor_dbus;
 pub mod mpris;
 pub mod network;
