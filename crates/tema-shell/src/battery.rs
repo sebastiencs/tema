@@ -80,7 +80,7 @@ where
             ("TimeToEmpty", Value::Int64(secs)) => state.time_to_empty_secs = *secs,
             ("TimeToFull", Value::Int64(secs)) => state.time_to_full_secs = *secs,
             ("EnergyRate", Value::Double(watts)) => {
-                state.energy_rate_watts = (*watts > 0.0).then_some(*watts);
+                state.energy_rate_watts = (watts.is_finite() && *watts > 0.0).then_some(*watts);
             }
             _ => {}
         }
@@ -165,6 +165,14 @@ mod tests {
 
         let v_neg = Value::Double(-2.5);
         assert!(!apply_upower_properties(&mut state, [("EnergyRate", &v_neg)]));
+        assert_eq!(state.energy_rate_watts, None);
+
+        let v_inf = Value::Double(f64::INFINITY);
+        assert!(!apply_upower_properties(&mut state, [("EnergyRate", &v_inf)]));
+        assert_eq!(state.energy_rate_watts, None);
+
+        let v_nan = Value::Double(f64::NAN);
+        assert!(!apply_upower_properties(&mut state, [("EnergyRate", &v_nan)]));
         assert_eq!(state.energy_rate_watts, None);
     }
 }

@@ -335,7 +335,7 @@ pub(super) fn build_frame_plan_with_core(
     // unoccluded `item.damage` to full bounds whenever Primary swapchain is invalidated.
     let mut underlay = None;
     let mut underlay_fallback_reason =
-        if direct_scanout.is_some() || sole_fullscreen { Some("direct_scanout") } else { None };
+        if direct_scanout.is_some() { Some("direct_scanout") } else { None };
     if underlay_allowed && !sole_fullscreen && direct_scanout.is_none() {
         let underlay_feedback_candidate =
             select_underlay_candidate_index(output_bounds, &items, &blurs, core, false)

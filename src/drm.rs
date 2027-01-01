@@ -755,7 +755,8 @@ fn monotonic_now_ns() -> u64 {
         .saturating_add(ts.tv_nsec.max(0) as u64)
 }
 
-const PRESENTATION_TRACKER_CAPACITY: usize = 60;
+const PRESENTATION_SPARKLINE_CAPACITY: usize = 60;
+const PRESENTATION_TRACKER_MAX_SAMPLES: usize = 512;
 const PRESENTATION_FPS_WINDOW_NS: u64 = 1_000_000_000;
 
 #[derive(Clone, Copy, Debug)]
@@ -804,7 +805,16 @@ impl OutputPresentationTracker {
             frametime_ms,
             zero_copy,
         });
-        while self.samples.len() > PRESENTATION_TRACKER_CAPACITY {
+        let window_start = now_ns.saturating_sub(PRESENTATION_FPS_WINDOW_NS);
+        while self.samples.len() > PRESENTATION_SPARKLINE_CAPACITY
+            && self
+                .samples
+                .front()
+                .is_some_and(|s| s.presented_at_ns < window_start)
+        {
+            self.samples.pop_front();
+        }
+        while self.samples.len() > PRESENTATION_TRACKER_MAX_SAMPLES {
             self.samples.pop_front();
         }
         self.mode = mode;
@@ -858,7 +868,16 @@ impl OutputPresentationTracker {
             last_damage_pct: self.last_damage_pct,
             fb_damage_clips,
             active_planes: self.active_planes.clone(),
-            frametimes_ms: self.samples.iter().map(|s| s.frametime_ms).collect(),
+            frametimes_ms: self
+                .samples
+                .iter()
+                .skip(
+                    self.samples
+                        .len()
+                        .saturating_sub(PRESENTATION_SPARKLINE_CAPACITY),
+                )
+                .map(|s| s.frametime_ms)
+                .collect(),
         }
     }
 }
@@ -30752,9 +30771,9 @@ mod tests {
     fn presentation_tracker_caps_frametime_ring_at_60_samples() {
         let mut tracker = super::OutputPresentationTracker::default();
         let t0 = 5_000_000_000u64;
-        for i in 0..75u64 {
-            // Vary frametime slightly (10ms + (i % 5) ms) so we can verify newest-last order.
-            let dt_ns = (10 + (i % 5)) * 1_000_000;
+        for i in 0..120u64 {
+            // Vary frametime (6.0..8.0 ms, avg 7.0 ms) so 120 frames fit within 1.0 s (~834 ms).
+            let dt_ns = 6_000_000 + (i % 5) * 500_000;
             let prev_ns = tracker.samples.back().map_or(t0, |s| s.presented_at_ns);
             let now_ns = if i == 0 { t0 } else { prev_ns + dt_ns };
             tracker.record_flip(
@@ -30772,12 +30791,24 @@ mod tests {
         let now_ns = tracker.samples.back().unwrap().presented_at_ns;
         let snap =
             tracker.snapshot("eDP-1".to_string(), now_ns, 120.0, tema_ipc::SyncMode::Drr, true);
+        assert_eq!(snap.fps, 120.0);
         assert_eq!(snap.frametimes_ms.len(), 60);
-        // Samples 0..15 were evicted; index 15 had i=15 -> 10 + (15 % 5) = 10.0ms.
-        assert!((snap.frametimes_ms[0] - 10.0).abs() < 1e-4);
-        // Last sample had i=74 -> 10 + (74 % 5) = 14.0ms.
-        assert!((snap.frametimes_ms[59] - 14.0).abs() < 1e-4);
-        // All 60 samples are within ~720ms (< 1s), so FPS is 60.0.
-        assert_eq!(snap.fps, 60.0);
+        // Sparkline emits newest 60 samples (indices 60..120): i=60 -> 6.0 ms, i=119 -> 8.0 ms.
+        assert!((snap.frametimes_ms[0] - 6.0).abs() < 1e-4);
+        assert!((snap.frametimes_ms[59] - 8.0).abs() < 1e-4);
+
+        // A later flip past the 1.0 s window prunes expired entries down to 60 sparkline samples.
+        tracker.record_flip(
+            now_ns + 2_000_000_000,
+            tema_ipc::PresentationMode::Composited,
+            None,
+            false,
+            false,
+            0.5,
+            1.0,
+            0.3,
+            5.0,
+        );
+        assert_eq!(tracker.samples.len(), 60);
     }
 }
