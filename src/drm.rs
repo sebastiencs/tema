@@ -2245,6 +2245,11 @@ enum SubmittedFrame {
         cursor_slot: Option<usize>,
         cursor_release_tokens: Vec<BufferReleaseToken>,
     },
+    CursorOnly {
+        submission: OutputSubmission,
+        cursor_slot: Option<usize>,
+        cursor_release_tokens: Vec<BufferReleaseToken>,
+    },
 }
 
 #[derive(Debug)]
@@ -10875,9 +10880,65 @@ impl DrmOutputModel {
                     .set_force_full_redraw(true);
             }
 
-            if damage.is_empty()
-                && cursor_plane.is_none()
-                && !drm.output(drm_crtc_id).unwrap().has_displayed_cursor_slot()
+            let now = Instant::now();
+            let target_cursor = kms_submit::recorded_cursor(cursor_plane.as_ref());
+            let cursor_newly_uploaded = cursor_plane
+                .as_ref()
+                .is_some_and(|c| !c.completion.used_blocking_fallback);
+            let cursor_gate = {
+                let output = drm.output(drm_crtc_id).unwrap();
+                let cursor_changed =
+                    cursor_newly_uploaded || output.committed_cursor != Some(target_cursor);
+                kms_submit::CursorOnlyGate {
+                    history_damage_empty: history_damage.is_empty(),
+                    has_committed_primary: output.committed_primary_geometry.is_some(),
+                    pending_modeset: output.pending_modeset.is_some(),
+                    force_full_redraw: output.pipeline.force_full_redraw(),
+                    color_dirty: output.color_state.gamma_dirty
+                        || output.color_state.degamma_dirty
+                        || output.color_state.ctm_dirty,
+                    hdr_update_pending: output.hdr_update().is_some(),
+                    content_type_update_pending: output.content_type_update(now).is_some(),
+                    vrr_changed: output.committed_vrr_enabled
+                        != Some(output.in_use.crtc.vrr_enabled),
+                    capture_or_mirror_active: capture_pending || has_active_mirrors,
+                    presentation_feedbacks_empty: presentation_feedbacks.is_empty(),
+                    live_workspace_transition,
+                    protected_matches: output.pipeline.last_presented_protected()
+                        == Some(protected),
+                    cursor_changed,
+                    has_cursor_plane: output.in_use.cursor_plane().is_some(),
+                }
+            };
+            let cursor_decision = cursor_gate.decide();
+            let cursor_only_registration = match cursor_decision {
+                kms_submit::CursorOnlyDecision::CursorOnly => {
+                    let cursor_release_tokens = software_cursor_items
+                        .iter()
+                        .filter_map(|item| item.release_token.clone())
+                        .collect();
+                    kms_submit::submit_cursor_only(
+                        drm,
+                        drm_crtc_id,
+                        output_id,
+                        in_frame_surfaces.clone(),
+                        &mut cursor_plane,
+                        cursor_release_tokens,
+                        scene_build_duration,
+                        protected,
+                    )
+                    .ok()
+                }
+                kms_submit::CursorOnlyDecision::NoOp | kms_submit::CursorOnlyDecision::FullPath => {
+                    None
+                }
+            };
+
+            if cursor_decision == kms_submit::CursorOnlyDecision::NoOp
+                || (cursor_decision == kms_submit::CursorOnlyDecision::FullPath
+                    && damage.is_empty()
+                    && cursor_plane.is_none()
+                    && !drm.output(drm_crtc_id).unwrap().has_displayed_cursor_slot())
             {
                 drm.output_mut(drm_crtc_id).unwrap().mark_frame_idle();
                 dispatch_submission_frame_callbacks(
@@ -10913,6 +10974,22 @@ impl DrmOutputModel {
                     );
                 }
                 (false, false)
+            } else if let Some(registration) = cursor_only_registration {
+                record_submitted_frame(
+                    &mut state.outputs,
+                    &mut state.presentation,
+                    &state.commit_gate,
+                    drm,
+                    drm_crtc_id,
+                    self.output_id,
+                    registration,
+                    tearing_decision,
+                    Some(kms_submit::AsyncFlipBlock::Cursor),
+                    target_cursor != kms_submit::RecordedCursor::Hidden,
+                    &captured_frame_callbacks,
+                    frame_time_msec,
+                    dispatcher,
+                )
             } else {
                 let promoted_indices: Vec<usize> = overlays.iter().map(|o| o.item_index).collect();
                 wait_scene_acquires(drm, &items, &promoted_indices);
@@ -11424,54 +11501,21 @@ impl DrmOutputModel {
                     }
                 } else {
                     let registration = submit_result.expect("submit result already checked");
-                    if let Some(output) = state.outputs.try_get_mut(self.output_id) {
-                        note_tearing_submission(
-                            output,
-                            registration.async_flip,
-                            sync_stop_reason(tearing_decision, render_block),
-                        );
-                    }
-                    state.presentation.register_submission(
+                    record_submitted_frame(
+                        &mut state.outputs,
+                        &mut state.presentation,
+                        &state.commit_gate,
+                        drm,
+                        drm_crtc_id,
                         self.output_id,
-                        crate::scheduler::presentation::SubmissionRecord {
-                            submission_id: registration.submission_id,
-                            output_id: registration.output_id,
-                            feedbacks: registration.presentation_feedbacks,
-                            zero_copy: registration.zero_copy,
-                            async_flip: registration.async_flip,
-                        },
-                    );
-                    if submit_had_cursor_plane {
-                        drm.output_mut(drm_crtc_id)
-                            .unwrap()
-                            .note_cursor_plane_success();
-                    }
-                    dispatch_submission_frame_callbacks(
+                        registration,
+                        tearing_decision,
+                        render_block,
+                        submit_had_cursor_plane,
                         &captured_frame_callbacks,
                         frame_time_msec,
                         dispatcher,
-                    );
-                    crate::commit_gate::note_latched(
-                        &state.commit_gate,
-                        self.output_id,
-                        &registration.in_frame_surfaces,
-                        if registration.async_flip {
-                            crate::commit_gate::LatchKind::Soft
-                        } else {
-                            crate::commit_gate::LatchKind::Hard
-                        },
-                        dispatcher,
-                    );
-                    let watchdog_deadline = flip_watchdog_deadline_for_output(
-                        &state.outputs,
-                        self.output_id,
-                        registration.is_modeset,
-                    );
-                    dispatcher.dispatch_to(
-                        output_scheduler_id(self.output_id),
-                        OutputSchedulerAction::PipelineBlocked { watchdog_deadline },
-                    );
-                    (false, registration.hdr_rejected)
+                    )
                 }
             }
         };
@@ -12413,6 +12457,65 @@ fn flip_watchdog_duration(refresh_millihz: u64, is_modeset: bool) -> Duration {
     } else {
         base
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_submitted_frame(
+    outputs: &mut crate::indexmap::IndexMap<OutputId, crate::state::Output>,
+    presentation: &mut PresentationSubsystem,
+    commit_gate: &crate::commit_gate::CommitGate,
+    drm: &mut Drm,
+    drm_crtc_id: u32,
+    output_id: OutputId,
+    registration: SubmittedFrameRegistration,
+    tearing_decision: Result<SurfaceKey, TearingStopReason>,
+    tearing_block: Option<AsyncFlipBlock>,
+    note_cursor_success: bool,
+    captured_frame_callbacks: &[(SurfaceKey, Vec<Resolved<WlCallbackId>>)],
+    frame_time_msec: u32,
+    dispatcher: &mut Dispatcher,
+) -> (bool, bool) {
+    if let Some(output) = outputs.try_get_mut(output_id) {
+        note_tearing_submission(
+            output,
+            registration.async_flip,
+            sync_stop_reason(tearing_decision, tearing_block),
+        );
+    }
+    presentation.register_submission(
+        output_id,
+        crate::scheduler::presentation::SubmissionRecord {
+            submission_id: registration.submission_id,
+            output_id: registration.output_id,
+            feedbacks: registration.presentation_feedbacks,
+            zero_copy: registration.zero_copy,
+            async_flip: registration.async_flip,
+        },
+    );
+    if note_cursor_success {
+        drm.output_mut(drm_crtc_id)
+            .unwrap()
+            .note_cursor_plane_success();
+    }
+    dispatch_submission_frame_callbacks(captured_frame_callbacks, frame_time_msec, dispatcher);
+    crate::commit_gate::note_latched(
+        commit_gate,
+        output_id,
+        &registration.in_frame_surfaces,
+        if registration.async_flip {
+            crate::commit_gate::LatchKind::Soft
+        } else {
+            crate::commit_gate::LatchKind::Hard
+        },
+        dispatcher,
+    );
+    let watchdog_deadline =
+        flip_watchdog_deadline_for_output(outputs, output_id, registration.is_modeset);
+    dispatcher.dispatch_to(
+        output_scheduler_id(output_id),
+        OutputSchedulerAction::PipelineBlocked { watchdog_deadline },
+    );
+    (false, registration.hdr_rejected)
 }
 
 fn flip_watchdog_deadline_for_output(

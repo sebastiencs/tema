@@ -773,6 +773,7 @@ mod tests {
     #[test]
     fn vrr_capable_output_dispatches_variable_mode_render() {
         let mut state = state_for_tests();
+        state.config.general.vrr = crate::config::VrrMode::On;
         let output_id = state.insert_output(test_output(
             BackendOutputRef::new(DrmId::from(0usize)),
             1,

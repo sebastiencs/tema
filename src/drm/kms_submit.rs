@@ -1616,6 +1616,62 @@ impl Drm {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CursorOnlyDecision {
+    /// Scene damage is empty, KMS state is clean, and cursor state is unchanged.
+    NoOp,
+    /// Scene damage is empty, KMS state is clean, and only the hardware cursor changed.
+    CursorOnly,
+    /// Must run normal direct-scanout / composited render path.
+    FullPath,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CursorOnlyGate {
+    pub history_damage_empty: bool,
+    pub has_committed_primary: bool,
+    pub pending_modeset: bool,
+    pub force_full_redraw: bool,
+    pub color_dirty: bool,
+    pub hdr_update_pending: bool,
+    pub content_type_update_pending: bool,
+    pub vrr_changed: bool,
+    pub capture_or_mirror_active: bool,
+    pub presentation_feedbacks_empty: bool,
+    pub live_workspace_transition: bool,
+    pub protected_matches: bool,
+    pub cursor_changed: bool,
+    pub has_cursor_plane: bool,
+}
+
+impl CursorOnlyGate {
+    pub(super) fn decide(self) -> CursorOnlyDecision {
+        if !self.history_damage_empty
+            || !self.has_committed_primary
+            || self.pending_modeset
+            || self.force_full_redraw
+            || self.color_dirty
+            || self.hdr_update_pending
+            || self.content_type_update_pending
+            || self.vrr_changed
+            || self.capture_or_mirror_active
+            || !self.presentation_feedbacks_empty
+            || self.live_workspace_transition
+            || !self.protected_matches
+        {
+            return CursorOnlyDecision::FullPath;
+        }
+        if !self.cursor_changed {
+            return CursorOnlyDecision::NoOp;
+        }
+        if self.has_cursor_plane {
+            CursorOnlyDecision::CursorOnly
+        } else {
+            CursorOnlyDecision::FullPath
+        }
+    }
+}
+
 pub(super) fn submit_render_buffer(
     drm: &mut Drm,
     drm_crtc_id: u32,
@@ -1686,6 +1742,79 @@ pub(super) fn submit_direct_scanout(
         render_started_at,
         async_flip,
     )
+}
+
+pub(super) fn submit_cursor_only(
+    drm: &mut Drm,
+    drm_crtc_id: u32,
+    output_id: Option<OutputId>,
+    in_frame_surfaces: Vec<SurfaceKey>,
+    cursor_plane: &mut Option<CursorPlaneCandidate>,
+    cursor_release_tokens: Vec<BufferReleaseToken>,
+    scene_build_duration: Duration,
+    protected: bool,
+) -> std::io::Result<SubmittedFrameRegistration> {
+    if !drm
+        .output(drm_crtc_id)
+        .is_some_and(|output| output.in_use.cursor_plane().is_some())
+    {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    let mut changes = AtomicReq::new();
+    drm.append_cursor_plane_changes(drm_crtc_id, &mut changes, cursor_plane.as_ref());
+    let submission_id = drm
+        .output_mut(drm_crtc_id)
+        .unwrap()
+        .allocate_submission_id();
+    let commit_start = Instant::now();
+    if let Err(error) = drm.fd.kms().atomic_commit(
+        &changes,
+        AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK,
+        submission_id,
+    ) {
+        log::debug!(
+            "cursor-only atomic commit rejected on {}: {error}",
+            drm.output(drm_crtc_id).unwrap().output_name()
+        );
+        return Err(error);
+    }
+    let submitted_at = Instant::now();
+    let commit_duration = submitted_at.saturating_duration_since(commit_start);
+    let cursor_plane = cursor_plane.take();
+    let committed = recorded_cursor(cursor_plane.as_ref());
+    let output = drm.output_mut(drm_crtc_id).unwrap();
+    output.committed_cursor = Some(committed);
+    let submission = output.build_submission(
+        submission_id,
+        output_id,
+        Vec::new(),
+        in_frame_surfaces.clone(),
+        Vec::new(),
+        Vec::new(),
+        false,
+        Vec::new(),
+        scene_build_duration,
+        Duration::ZERO,
+        commit_duration,
+        submitted_at,
+        protected,
+        false,
+    );
+    output.mark_frame_submitted(SubmittedFrame::CursorOnly {
+        submission,
+        cursor_slot: cursor_plane.map(|c| c.slot),
+        cursor_release_tokens,
+    });
+    Ok(SubmittedFrameRegistration {
+        in_frame_surfaces,
+        submission_id,
+        output_id,
+        zero_copy: false,
+        presentation_feedbacks: Vec::new(),
+        async_flip: false,
+        is_modeset: false,
+        hdr_rejected: false,
+    })
 }
 
 #[cfg(test)]
@@ -1956,5 +2085,66 @@ mod tests {
         assert_eq!(geom.src_width, 5120 << 16);
         assert_eq!(geom.src_height, 2880 << 16);
         assert_eq!(geom.values(), [0, 0, 3840, 2160, 0, 0, 5120 << 16, 2880 << 16]);
+    }
+
+    fn clean_cursor_only_gate() -> CursorOnlyGate {
+        CursorOnlyGate {
+            history_damage_empty: true,
+            has_committed_primary: true,
+            pending_modeset: false,
+            force_full_redraw: false,
+            color_dirty: false,
+            hdr_update_pending: false,
+            content_type_update_pending: false,
+            vrr_changed: false,
+            capture_or_mirror_active: false,
+            presentation_feedbacks_empty: true,
+            live_workspace_transition: false,
+            protected_matches: true,
+            cursor_changed: false,
+            has_cursor_plane: true,
+        }
+    }
+
+    #[test]
+    fn cursor_only_gate_returns_noop_when_clean_and_cursor_unchanged() {
+        let gate = clean_cursor_only_gate();
+        assert_eq!(gate.decide(), CursorOnlyDecision::NoOp);
+
+        let no_plane_gate = CursorOnlyGate { has_cursor_plane: false, ..gate };
+        assert_eq!(no_plane_gate.decide(), CursorOnlyDecision::NoOp);
+    }
+
+    #[test]
+    fn cursor_only_gate_returns_cursor_only_when_only_cursor_changed() {
+        let gate = CursorOnlyGate { cursor_changed: true, ..clean_cursor_only_gate() };
+        assert_eq!(gate.decide(), CursorOnlyDecision::CursorOnly);
+
+        let no_plane_gate = CursorOnlyGate { has_cursor_plane: false, ..gate };
+        assert_eq!(no_plane_gate.decide(), CursorOnlyDecision::FullPath);
+    }
+
+    #[test]
+    fn cursor_only_gate_falls_back_on_any_dirty_kms_flag() {
+        let base = CursorOnlyGate { cursor_changed: true, ..clean_cursor_only_gate() };
+        assert_eq!(base.decide(), CursorOnlyDecision::CursorOnly);
+
+        let dirty_cases = [
+            CursorOnlyGate { history_damage_empty: false, ..base },
+            CursorOnlyGate { has_committed_primary: false, ..base },
+            CursorOnlyGate { pending_modeset: true, ..base },
+            CursorOnlyGate { force_full_redraw: true, ..base },
+            CursorOnlyGate { color_dirty: true, ..base },
+            CursorOnlyGate { hdr_update_pending: true, ..base },
+            CursorOnlyGate { content_type_update_pending: true, ..base },
+            CursorOnlyGate { vrr_changed: true, ..base },
+            CursorOnlyGate { capture_or_mirror_active: true, ..base },
+            CursorOnlyGate { presentation_feedbacks_empty: false, ..base },
+            CursorOnlyGate { live_workspace_transition: true, ..base },
+            CursorOnlyGate { protected_matches: false, ..base },
+        ];
+        for gate in dirty_cases {
+            assert_eq!(gate.decide(), CursorOnlyDecision::FullPath);
+        }
     }
 }

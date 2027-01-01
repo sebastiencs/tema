@@ -381,6 +381,12 @@ impl OutputPipelineCore {
                         cursor_slot.or_else(|| self.retiring_cursor_slot.take());
                 }
             }
+            Some(SubmittedFrame::CursorOnly { cursor_slot, .. }) => {
+                if self.displayed_cursor_slot.is_none() {
+                    self.displayed_cursor_slot =
+                        cursor_slot.or_else(|| self.retiring_cursor_slot.take());
+                }
+            }
             None => {
                 if self.displayed_external_fb.is_none() {
                     self.displayed_external_fb = self.retiring_external_fb.take();
@@ -542,13 +548,19 @@ impl OutputPipelineCore {
         }
         self.in_flight_frame.as_ref().map(|frame| match frame {
             SubmittedFrame::Composited { submission, .. }
-            | SubmittedFrame::DirectScanout { submission, .. } => submission.id,
+            | SubmittedFrame::DirectScanout { submission, .. }
+            | SubmittedFrame::CursorOnly { submission, .. } => submission.id,
         })
     }
 
     pub(super) fn mark_frame_submitted(&mut self, frame: SubmittedFrame) {
         self.phase = PipelinePhase::WaitingForFlip;
         self.waiting_for_flip_since = Some(Instant::now());
+        if matches!(frame, SubmittedFrame::CursorOnly { .. }) {
+            self.retiring_cursor_slot = self.displayed_cursor_slot.take();
+            self.in_flight_frame = Some(frame);
+            return;
+        }
         self.in_flight_frame = Some(frame);
         self.submitted_damage_through = self.planned_damage_through;
         self.submitted_full_redraw_generation = Some(
@@ -570,7 +582,6 @@ impl OutputPipelineCore {
 
         self.phase = PipelinePhase::Idle;
         self.waiting_for_flip_since = None;
-        self.present_count = self.present_count.saturating_add(1);
         let completed_submission = match self.in_flight_frame.take() {
             Some(SubmittedFrame::Composited {
                 buffer_index,
@@ -581,6 +592,7 @@ impl OutputPipelineCore {
                 release_tokens: _,
                 overlay_fbs,
             }) => {
+                self.present_count = self.present_count.saturating_add(1);
                 self.displayed_buffer_index = buffer_index;
                 self.render_buffer_index = if buffer_index == 0 { 1 } else { 0 };
                 self.rendered_buffer_present_id[buffer_index] = Some(self.present_count);
@@ -616,6 +628,7 @@ impl OutputPipelineCore {
                 cursor_slot,
                 cursor_release_tokens: _,
             }) => {
+                self.present_count = self.present_count.saturating_add(1);
                 self.submitted_full_redraw_generation = None;
                 self.planned_full_redraw_generation = None;
                 self.set_force_full_redraw(true);
@@ -631,6 +644,15 @@ impl OutputPipelineCore {
                 self.rendered_buffer_present_id = [None, None];
                 self.damage_history.clear();
                 Some(CompletedSubmission { submission, damage_blob: None })
+            }
+            Some(SubmittedFrame::CursorOnly {
+                submission,
+                cursor_slot,
+                cursor_release_tokens: _,
+            }) => {
+                self.displayed_cursor_slot = cursor_slot;
+                self.retiring_cursor_slot = None;
+                return Some(CompletedSubmission { submission, damage_blob: None });
             }
             None => None,
         };
@@ -687,6 +709,13 @@ impl OutputPipelineCore {
                 if self.displayed_overlay_fbs.is_empty() {
                     self.displayed_overlay_fbs = std::mem::take(&mut self.retiring_overlay_fbs);
                 }
+                if self.displayed_cursor_slot.is_none() {
+                    self.displayed_cursor_slot =
+                        cursor_slot.or_else(|| self.retiring_cursor_slot.take());
+                }
+                (submission.presentation_feedbacks, None)
+            }
+            SubmittedFrame::CursorOnly { submission, cursor_slot, .. } => {
                 if self.displayed_cursor_slot.is_none() {
                     self.displayed_cursor_slot =
                         cursor_slot.or_else(|| self.retiring_cursor_slot.take());
@@ -1456,5 +1485,265 @@ mod tests {
         assert_eq!(core.last_presented_protected, Some(true));
         let _ = core.quiesce();
         assert_eq!(core.last_presented_protected, None);
+    }
+
+    #[test]
+    fn cursor_only_flip_preserves_swapchain_age_and_updates_cursor_slot() {
+        let queue = crate::sync::BufferReleaseQueue::default();
+        let make_token = |buffer_id: u32| {
+            let buffer = crate::clients::Resolved::new(
+                crate::clients::ClientId::from_raw(1),
+                crate::protocol_generated::WlBufferId::from(buffer_id),
+                crate::state::ObjectId::from(buffer_id as usize),
+            );
+            (
+                buffer,
+                crate::sync::BufferReleaseToken::new(
+                    buffer,
+                    crate::sync::ReleasePoint::None,
+                    Vec::new(),
+                    queue.clone(),
+                ),
+            )
+        };
+
+        let mut core = OutputPipelineCore::new();
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        // Establish two composited flips so buffer_age() == Some(2) and damage_history has 2 entries.
+        assert!(core.begin_render());
+        let id1 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::from_rect(rect(0, 0, 10, 10)),
+            submission: test_submission(id1),
+            damage_blob: None,
+            cursor_slot: Some(0),
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id1).is_some());
+
+        assert!(core.begin_render());
+        let id2 = core.allocate_submission_id();
+        let mut sub2 = test_submission(id2);
+        sub2.protected = true;
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::from_rect(rect(10, 0, 10, 10)),
+            submission: sub2,
+            damage_blob: None,
+            cursor_slot: Some(0),
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id2).is_some());
+
+        assert_eq!(core.displayed_buffer_index, 0);
+        assert_eq!(core.render_buffer_index, 1);
+        assert_eq!(core.present_count, 2);
+        assert_eq!(core.buffer_age(), Some(2));
+        assert_eq!(core.damage_history.len(), 2);
+        assert_eq!(core.last_presented_protected, Some(true));
+        assert_eq!(core.displayed_cursor_slot, Some(0));
+
+        // CursorOnly flip: Some(0) -> Some(1).
+        let (cursor_buf, cursor_token) = make_token(40);
+        let id3 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::CursorOnly {
+            submission: test_submission(id3),
+            cursor_slot: Some(1),
+            cursor_release_tokens: vec![cursor_token],
+        });
+        assert_eq!(core.phase(), PipelinePhase::WaitingForFlip);
+        assert_eq!(core.in_flight_submission_id(), Some(id3));
+        assert_eq!(core.displayed_cursor_slot, None);
+        assert_eq!(core.retiring_cursor_slot, Some(0));
+        assert!(queue.is_empty());
+
+        let completed = core
+            .finish_page_flip(id3)
+            .expect("CursorOnly flip must complete");
+        assert_eq!(completed.submission.id, id3);
+        assert!(completed.damage_blob.is_none());
+        assert_eq!(core.phase(), PipelinePhase::Idle);
+        assert_eq!(core.displayed_cursor_slot, Some(1));
+        assert_eq!(core.retiring_cursor_slot, None);
+        assert_eq!(core.displayed_buffer_index, 0);
+        assert_eq!(core.render_buffer_index, 1);
+        assert_eq!(core.present_count, 2);
+        assert_eq!(core.buffer_age(), Some(2));
+        assert_eq!(core.damage_history.len(), 2);
+        assert_eq!(core.last_presented_protected, Some(true));
+        assert!(!queue.is_empty());
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::clients::ClientAction::ReleaseBuffer { buffer }] if *buffer == cursor_buf
+        ));
+
+        // CursorOnly flip: Some(1) -> None (cursor hidden).
+        let id4 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::CursorOnly {
+            submission: test_submission(id4),
+            cursor_slot: None,
+            cursor_release_tokens: Vec::new(),
+        });
+        assert_eq!(core.retiring_cursor_slot, Some(1));
+        assert!(core.finish_page_flip(id4).is_some());
+        assert_eq!(core.displayed_cursor_slot, None);
+        assert_eq!(core.retiring_cursor_slot, None);
+        assert_eq!(core.displayed_buffer_index, 0);
+        assert_eq!(core.render_buffer_index, 1);
+        assert_eq!(core.present_count, 2);
+        assert_eq!(core.buffer_age(), Some(2));
+        assert_eq!(core.damage_history.len(), 2);
+        assert_eq!(core.last_presented_protected, Some(true));
+    }
+
+    #[test]
+    fn cursor_only_flip_preserves_direct_scanout_and_overlay_fbs() {
+        let queue = crate::sync::BufferReleaseQueue::default();
+        let make_token = |buffer_id: u32| {
+            let buffer = crate::clients::Resolved::new(
+                crate::clients::ClientId::from_raw(1),
+                crate::protocol_generated::WlBufferId::from(buffer_id),
+                crate::state::ObjectId::from(buffer_id as usize),
+            );
+            (
+                buffer,
+                crate::sync::BufferReleaseToken::new(
+                    buffer,
+                    crate::sync::ReleasePoint::None,
+                    Vec::new(),
+                    queue.clone(),
+                ),
+            )
+        };
+
+        let mut core = OutputPipelineCore::new();
+
+        // 1. Composited frame with overlay FB, followed by CursorOnly flip, failure, and discard.
+        let (ov_buf, ov_token) = make_token(50);
+        let id1 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: test_submission(id1),
+            damage_blob: None,
+            cursor_slot: Some(0),
+            release_tokens: Vec::new(),
+            overlay_fbs: vec![ExternalScanoutFb::test_dummy(Some(ov_token))],
+        });
+        assert!(core.finish_page_flip(id1).is_some());
+        assert_eq!(core.displayed_overlay_fbs.len(), 1);
+        assert_eq!(core.displayed_cursor_slot, Some(0));
+
+        let id2 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::CursorOnly {
+            submission: test_submission(id2),
+            cursor_slot: Some(1),
+            cursor_release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id2).is_some());
+        assert!(queue.is_empty());
+        assert_eq!(core.displayed_overlay_fbs.len(), 1);
+        assert_eq!(core.displayed_cursor_slot, Some(1));
+
+        // mark_render_failed on in-flight CursorOnly restores retiring_cursor_slot when cursor_slot is None.
+        let id3 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::CursorOnly {
+            submission: test_submission(id3),
+            cursor_slot: None,
+            cursor_release_tokens: Vec::new(),
+        });
+        assert_eq!(core.displayed_cursor_slot, None);
+        assert_eq!(core.retiring_cursor_slot, Some(1));
+        core.mark_render_failed();
+        assert!(queue.is_empty());
+        assert_eq!(core.phase(), PipelinePhase::Idle);
+        assert_eq!(core.displayed_overlay_fbs.len(), 1);
+        assert_eq!(core.displayed_cursor_slot, Some(1));
+        assert_eq!(core.retiring_cursor_slot, None);
+
+        // take_in_flight_presentation_feedbacks_for_discard on in-flight CursorOnly preserves overlays and restores slot.
+        let id4 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::CursorOnly {
+            submission: test_submission(id4),
+            cursor_slot: Some(0),
+            cursor_release_tokens: Vec::new(),
+        });
+        let (feedbacks, blob) = core.take_in_flight_presentation_feedbacks_for_discard();
+        assert!(feedbacks.is_empty());
+        assert!(blob.is_none());
+        assert!(queue.is_empty());
+        assert_eq!(core.phase(), PipelinePhase::Idle);
+        assert_eq!(core.displayed_overlay_fbs.len(), 1);
+        assert_eq!(core.displayed_cursor_slot, Some(0));
+
+        // 2. DirectScanout frame retires ov_buf, then CursorOnly flip, discard, and mark_render_failed preserve scanout_token.
+        let (_, scanout_token) = make_token(51);
+        let id5 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::DirectScanout {
+            submission: test_submission(id5),
+            scanout: ExternalScanoutFb::test_dummy(Some(scanout_token)),
+            cursor_slot: Some(1),
+            cursor_release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id5).is_some());
+        assert!(core.displayed_external_fb.is_some());
+        assert!(core.displayed_overlay_fbs.is_empty());
+        assert_eq!(core.displayed_cursor_slot, Some(1));
+
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::clients::ClientAction::ReleaseBuffer { buffer }] if *buffer == ov_buf
+        ));
+
+        let id6 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::CursorOnly {
+            submission: test_submission(id6),
+            cursor_slot: Some(0),
+            cursor_release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id6).is_some());
+        assert!(queue.is_empty());
+        assert!(core.displayed_external_fb.is_some());
+        assert_eq!(core.displayed_cursor_slot, Some(0));
+
+        let id7 = core.allocate_submission_id();
+        let (cursor_buf, cursor_token) = make_token(52);
+        core.mark_frame_submitted(SubmittedFrame::CursorOnly {
+            submission: test_submission(id7),
+            cursor_slot: Some(1),
+            cursor_release_tokens: vec![cursor_token],
+        });
+        let (_, blob) = core.take_in_flight_presentation_feedbacks_for_discard();
+        assert!(blob.is_none());
+        assert!(core.displayed_external_fb.is_some());
+        assert_eq!(core.displayed_cursor_slot, Some(1));
+
+        // Only cursor_token was released (scanout_token remains pinned).
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::clients::ClientAction::ReleaseBuffer { buffer }] if *buffer == cursor_buf
+        ));
+
+        let id8 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::CursorOnly {
+            submission: test_submission(id8),
+            cursor_slot: None,
+            cursor_release_tokens: Vec::new(),
+        });
+        core.mark_render_failed();
+        assert!(core.displayed_external_fb.is_some());
+        assert_eq!(core.displayed_cursor_slot, Some(1));
+        assert_eq!(core.retiring_cursor_slot, None);
     }
 }
