@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -641,54 +641,99 @@ enum WeatherCmd {
     Shutdown,
 }
 
-pub struct WeatherRuntime {
+struct WeatherWorker {
     cmd_tx: mpsc::Sender<WeatherCmd>,
-    snapshot: Arc<Mutex<Arc<WeatherSnapshot>>>,
-    wakeup_read: Option<OwnedFd>,
-    wakeup_closed: AtomicBool,
     thread: Option<JoinHandle<()>>,
+}
+
+pub struct WeatherRuntime {
+    worker: Mutex<Option<WeatherWorker>>,
+    snapshot: Arc<Mutex<Arc<WeatherSnapshot>>>,
+    wakeup_read: OnceLock<OwnedFd>,
+    wakeup_closed: AtomicBool,
+    #[cfg(test)]
+    skip_network_fetch: bool,
 }
 
 impl WeatherRuntime {
     pub fn start(config: WeatherConfig) -> Self {
+        Self::start_inner(config, false)
+    }
+
+    #[cfg(test)]
+    fn start_for_test(config: WeatherConfig) -> Self {
+        Self::start_inner(config, true)
+    }
+
+    fn start_inner(
+        config: WeatherConfig,
+        #[cfg_attr(not(test), allow(unused_variables))] skip_network_fetch: bool,
+    ) -> Self {
+        let rt = Self {
+            worker: Mutex::new(None),
+            snapshot: Arc::new(Mutex::new(Arc::new(WeatherSnapshot::default()))),
+            wakeup_read: OnceLock::new(),
+            wakeup_closed: AtomicBool::new(false),
+            #[cfg(test)]
+            skip_network_fetch,
+        };
+        if can_fetch(&config) {
+            let mut guard = rt.worker.lock().unwrap_or_else(|p| p.into_inner());
+            rt.spawn_worker_locked(&mut guard, config);
+        }
+        rt
+    }
+
+    fn spawn_worker_locked(&self, guard: &mut Option<WeatherWorker>, config: WeatherConfig) {
         let (wakeup_read, wakeup_write) = match create_nonblocking_pipe() {
             Some((r, w)) => (Some(r), Some(w)),
             None => (None, None),
         };
-        let snapshot = Arc::new(Mutex::new(Arc::new(WeatherSnapshot::default())));
         let (cmd_tx, cmd_rx) = mpsc::channel();
+        let snap_bg = Arc::clone(&self.snapshot);
+        #[cfg(test)]
+        let skip_network_fetch = self.skip_network_fetch;
+        #[cfg(not(test))]
+        let skip_network_fetch = false;
 
-        let snap_bg = Arc::clone(&snapshot);
-        let thread = thread::Builder::new()
+        let handle = match thread::Builder::new()
             .name("tema-weather".into())
-            .spawn(move || run_weather_worker(config, snap_bg, wakeup_write, cmd_rx))
-            .ok();
+            .spawn(move || {
+                run_weather_worker(config, snap_bg, wakeup_write, cmd_rx, skip_network_fetch)
+            }) {
+            Ok(handle) => handle,
+            Err(_) => {
+                log::warn!("failed to spawn tema-weather worker thread");
+                return;
+            }
+        };
 
-        if thread.is_none() {
-            log::warn!("failed to spawn tema-weather worker thread");
+        if let Some(read_fd) = wakeup_read {
+            let _ = self.wakeup_read.set(read_fd);
         }
+        *guard = Some(WeatherWorker { cmd_tx, thread: Some(handle) });
+    }
 
-        Self {
-            cmd_tx,
-            snapshot,
-            wakeup_read,
-            wakeup_closed: AtomicBool::new(false),
-            thread,
-        }
+    #[cfg(test)]
+    pub(crate) fn is_started(&self) -> bool {
+        self.worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
     }
 
     pub fn wakeup_fd(&self) -> Option<BorrowedFd<'_>> {
         if self.wakeup_closed.load(Ordering::Acquire) {
             return None;
         }
-        self.wakeup_read.as_ref().map(AsFd::as_fd)
+        self.wakeup_read.get().map(AsFd::as_fd)
     }
 
     pub fn drain_wakeup(&self) -> bool {
         if self.wakeup_closed.load(Ordering::Acquire) {
             return false;
         }
-        let Some(ref fd) = self.wakeup_read else {
+        let Some(fd) = self.wakeup_read.get() else {
             return false;
         };
         let mut drained = false;
@@ -719,19 +764,30 @@ impl WeatherRuntime {
     }
 
     pub fn set_config(&self, config: WeatherConfig) {
-        let _ = self.cmd_tx.send(WeatherCmd::SetConfig(config));
+        let mut guard = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ref worker) = *guard {
+            let _ = worker.cmd_tx.send(WeatherCmd::SetConfig(config));
+        } else if can_fetch(&config) {
+            self.spawn_worker_locked(&mut guard, config);
+        }
     }
 
     pub fn refresh_now(&self) {
-        let _ = self.cmd_tx.send(WeatherCmd::RefreshNow);
+        let guard = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ref worker) = *guard {
+            let _ = worker.cmd_tx.send(WeatherCmd::RefreshNow);
+        }
     }
 }
 
 impl Drop for WeatherRuntime {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(WeatherCmd::Shutdown);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+        let mut guard = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(mut worker) = guard.take() {
+            let _ = worker.cmd_tx.send(WeatherCmd::Shutdown);
+            if let Some(handle) = worker.thread.take() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -851,9 +907,10 @@ fn run_weather_worker(
     snapshot: Arc<Mutex<Arc<WeatherSnapshot>>>,
     wakeup_write: Option<OwnedFd>,
     cmd_rx: mpsc::Receiver<WeatherCmd>,
+    skip_network_fetch: bool,
 ) {
     let agent = build_http_agent();
-    let cache_path = weather_cache_path();
+    let cache_path = if skip_network_fetch { None } else { weather_cache_path() };
 
     let mut need_fetch = false;
     let mut next_wait = None::<Duration>;
@@ -883,13 +940,15 @@ fn run_weather_worker(
 
     loop {
         if need_fetch && can_fetch(&cfg) {
-            let _ = perform_fetch(
-                &agent,
-                &cfg,
-                cache_path.as_deref(),
-                &snapshot,
-                wakeup_write.as_ref(),
-            );
+            if !skip_network_fetch {
+                let _ = perform_fetch(
+                    &agent,
+                    &cfg,
+                    cache_path.as_deref(),
+                    &snapshot,
+                    wakeup_write.as_ref(),
+                );
+            }
             need_fetch = false;
             next_wait = Some(Duration::from_secs(WEATHER_REFRESH_INTERVAL_SECS));
         }
@@ -1104,5 +1163,33 @@ mod tests {
         drop(rt);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weather_runtime_stays_unstarted_when_disabled_and_starts_on_enable() {
+        let rt = WeatherRuntime::start_for_test(WeatherConfig::default());
+        assert!(!rt.is_started());
+        assert!(rt.wakeup_fd().is_none());
+        assert!(!rt.drain_wakeup());
+
+        rt.refresh_now();
+        assert!(!rt.is_started());
+
+        // Enabled without location or auto_location still cannot fetch, so stays unstarted.
+        rt.set_config(WeatherConfig { enabled: true, ..WeatherConfig::default() });
+        assert!(!rt.is_started());
+        assert!(rt.wakeup_fd().is_none());
+
+        // Enabling with a coordinate lazily spawns the worker (with network/cache skipped in test).
+        rt.set_config(WeatherConfig {
+            enabled: true,
+            location: GeoCoord::from_degrees(48.8566, 2.3522),
+            ..WeatherConfig::default()
+        });
+        assert!(rt.is_started());
+        assert!(rt.wakeup_fd().is_some());
+        assert_eq!(rt.snapshot().data, None);
+
+        drop(rt);
     }
 }

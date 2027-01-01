@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -491,42 +491,66 @@ fn notify_wakeup(write_fd: Option<&OwnedFd>) {
     }
 }
 
+struct DdcWorker {
+    cmd_tx: mpsc::Sender<DdcCommand>,
+    thread: Option<JoinHandle<()>>,
+}
+
 /// Non-blocking background DDC/CI worker with coalesced per-display brightness writes
 /// and a `poll()`-compatible wakeup pipe.
 pub struct DdcRuntime {
     snapshot: Arc<Mutex<DdcSnapshot>>,
-    cmd_tx: mpsc::Sender<DdcCommand>,
-    wakeup_read_fd: Option<OwnedFd>,
+    worker: Mutex<Option<DdcWorker>>,
+    wakeup_read_fd: OnceLock<OwnedFd>,
     wakeup_closed: AtomicBool,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl DdcRuntime {
-    /// Spawns the `"tema-ddc"` background worker thread.
+    /// Creates an idle [`DdcRuntime`] without spawning any pipes or worker threads until needed.
     pub fn start() -> Self {
-        let snapshot = Arc::new(Mutex::new(DdcSnapshot::default()));
-        let (wakeup_read_fd, wakeup_write_fd) = match create_wakeup_pipe() {
-            Ok((r, w)) => (Some(r), Some(w)),
-            Err(err) => {
-                log::warn!("failed to create ddc wakeup pipe2: {err}");
-                (None, None)
-            }
-        };
-        let (cmd_tx, cmd_rx) = mpsc::channel();
-        let snap_bg = Arc::clone(&snapshot);
-        let thread = match thread::Builder::new()
-            .name("tema-ddc".into())
-            .spawn(move || run_ddc_worker(snap_bg, wakeup_write_fd, cmd_rx))
-        {
-            Ok(handle) => Some(handle),
-            Err(err) => {
-                log::warn!("failed to spawn tema-ddc thread: {err}");
-                None
-            }
-        };
-        let wakeup_closed = AtomicBool::new(thread.is_none());
+        Self {
+            snapshot: Arc::new(Mutex::new(DdcSnapshot::default())),
+            worker: Mutex::new(None),
+            wakeup_read_fd: OnceLock::new(),
+            wakeup_closed: AtomicBool::new(false),
+        }
+    }
 
-        Self { snapshot, cmd_tx, wakeup_read_fd, wakeup_closed, thread }
+    fn ensure_worker_locked<'a>(&self, guard: &'a mut Option<DdcWorker>) -> Option<&'a DdcWorker> {
+        if guard.is_none() {
+            let (wakeup_read_fd, wakeup_write_fd) = match create_wakeup_pipe() {
+                Ok((r, w)) => (Some(r), Some(w)),
+                Err(err) => {
+                    log::warn!("failed to create ddc wakeup pipe2: {err}");
+                    (None, None)
+                }
+            };
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let snap_bg = Arc::clone(&self.snapshot);
+            let handle = match thread::Builder::new()
+                .name("tema-ddc".into())
+                .spawn(move || run_ddc_worker(snap_bg, wakeup_write_fd, cmd_rx))
+            {
+                Ok(handle) => handle,
+                Err(err) => {
+                    log::warn!("failed to spawn tema-ddc thread: {err}");
+                    return None;
+                }
+            };
+            if let Some(read_fd) = wakeup_read_fd {
+                let _ = self.wakeup_read_fd.set(read_fd);
+            }
+            *guard = Some(DdcWorker { cmd_tx, thread: Some(handle) });
+        }
+        guard.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_started(&self) -> bool {
+        self.worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
     }
 
     /// Returns a cloned snapshot of discovered external DDC displays and permission state.
@@ -537,12 +561,12 @@ impl DdcRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 
-    /// Returns the read end of the wakeup pipe for `poll()` registration, or `None` if closed.
+    /// Returns the read end of the wakeup pipe for `poll()` registration, or `None` if closed or unstarted.
     pub fn wakeup_fd(&self) -> Option<RawFd> {
         if self.wakeup_closed.load(Ordering::Acquire) {
             return None;
         }
-        self.wakeup_read_fd.as_ref().map(AsRawFd::as_raw_fd)
+        self.wakeup_read_fd.get().map(AsRawFd::as_raw_fd)
     }
 
     /// Drains any pending bytes from the wakeup pipe, returning `true` if data was read.
@@ -550,7 +574,7 @@ impl DdcRuntime {
         if self.wakeup_closed.load(Ordering::Acquire) {
             return false;
         }
-        let Some(fd) = self.wakeup_read_fd.as_ref() else {
+        let Some(fd) = self.wakeup_read_fd.get() else {
             return false;
         };
         let mut buf = [0u8; 64];
@@ -578,22 +602,34 @@ impl DdcRuntime {
 
     /// Triggers asynchronous sysfs discovery and VCP `0x10` probing for `outputs`.
     pub fn rediscover(&self, outputs: Vec<ExternalOutputHint>) {
-        let _ = self.cmd_tx.send(DdcCommand::Rediscover(outputs));
+        let mut guard = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+        if outputs.is_empty() && guard.is_none() {
+            return;
+        }
+        if let Some(worker) = self.ensure_worker_locked(&mut guard) {
+            let _ = worker.cmd_tx.send(DdcCommand::Rediscover(outputs));
+        }
     }
 
     /// Queues a coalesced brightness update (`0..=100`) for `connector`.
     pub fn set_brightness_pct(&self, connector: String, percent: u8) {
-        let _ = self
-            .cmd_tx
-            .send(DdcCommand::SetBrightnessPct { connector, percent: percent.min(100) });
+        let mut guard = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(worker) = self.ensure_worker_locked(&mut guard) {
+            let _ = worker
+                .cmd_tx
+                .send(DdcCommand::SetBrightnessPct { connector, percent: percent.min(100) });
+        }
     }
 }
 
 impl Drop for DdcRuntime {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(DdcCommand::Shutdown);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+        let mut guard = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(mut worker) = guard.take() {
+            let _ = worker.cmd_tx.send(DdcCommand::Shutdown);
+            if let Some(handle) = worker.thread.take() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -1023,5 +1059,30 @@ mod tests {
         assert!(is_external_physical_output(&ext));
         assert_eq!(external_output_label(&ext), "U2723QE");
         assert_eq!(external_output_label(&mk_output("DP-2", "Dell", "")), "DP-2");
+    }
+
+    #[test]
+    fn ddc_runtime_stays_unstarted_until_external_outputs_discovered() {
+        let rt = DdcRuntime::start();
+        assert!(!rt.is_started());
+        assert!(rt.wakeup_fd().is_none());
+        assert!(!rt.drain_wakeup());
+
+        rt.rediscover(Vec::new());
+        assert!(!rt.is_started());
+        assert!(rt.wakeup_fd().is_none());
+
+        rt.rediscover(vec![ExternalOutputHint {
+            connector: "NONEXISTENT-TEST-1".to_string(),
+            label: "Synthetic".to_string(),
+        }]);
+        assert!(rt.is_started());
+        assert!(rt.wakeup_fd().is_some());
+
+        // Sending an empty list once started still forwards to the worker cleanly.
+        rt.rediscover(Vec::new());
+        assert!(rt.is_started());
+
+        drop(rt);
     }
 }

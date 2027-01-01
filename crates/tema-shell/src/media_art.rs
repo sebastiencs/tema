@@ -5,7 +5,7 @@ use std::{
     process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
 };
@@ -55,42 +55,69 @@ impl CacheState {
     }
 }
 
-pub struct MediaArtLoader {
-    cache: Arc<Mutex<CacheState>>,
+struct MediaArtWorker {
     req_tx: mpsc::Sender<Option<String>>,
-    wakeup_read_fd: Option<OwnedFd>,
-    wakeup_closed: AtomicBool,
     thread: Option<JoinHandle<()>>,
 }
 
+pub struct MediaArtLoader {
+    cache: Arc<Mutex<CacheState>>,
+    worker: Mutex<Option<MediaArtWorker>>,
+    wakeup_read_fd: OnceLock<OwnedFd>,
+    wakeup_closed: AtomicBool,
+}
+
 impl MediaArtLoader {
-    /// Start the background album-art worker thread and non-blocking wakeup pipe.
+    /// Create an idle album-art loader without spawning any pipes or worker threads until needed.
     pub fn start() -> Self {
-        let cache = Arc::new(Mutex::new(CacheState::default()));
-        let (wakeup_read_fd, wakeup_write_fd) = match create_wakeup_pipe() {
-            Ok((read_fd, write_fd)) => (Some(read_fd), Some(write_fd)),
-            Err(err) => {
-                log::warn!("failed to create media art wakeup pipe: {err}");
-                (None, None)
+        Self {
+            cache: Arc::new(Mutex::new(CacheState::default())),
+            worker: Mutex::new(None),
+            wakeup_read_fd: OnceLock::new(),
+            wakeup_closed: AtomicBool::new(false),
+        }
+    }
+
+    fn ensure_worker_locked<'a>(
+        &self,
+        guard: &'a mut Option<MediaArtWorker>,
+    ) -> Option<&'a MediaArtWorker> {
+        if guard.is_none() {
+            let (wakeup_read_fd, wakeup_write_fd) = match create_wakeup_pipe() {
+                Ok((read_fd, write_fd)) => (Some(read_fd), Some(write_fd)),
+                Err(err) => {
+                    log::warn!("failed to create media art wakeup pipe: {err}");
+                    (None, None)
+                }
+            };
+
+            let (req_tx, req_rx) = mpsc::channel::<Option<String>>();
+            let cache_bg = Arc::clone(&self.cache);
+            let handle = match thread::Builder::new()
+                .name("tema-media-art".to_string())
+                .spawn(move || run_worker(cache_bg, wakeup_write_fd, req_rx))
+            {
+                Ok(handle) => handle,
+                Err(err) => {
+                    log::warn!("failed to spawn tema-media-art thread: {err}");
+                    return None;
+                }
+            };
+
+            if let Some(read_fd) = wakeup_read_fd {
+                let _ = self.wakeup_read_fd.set(read_fd);
             }
-        };
+            *guard = Some(MediaArtWorker { req_tx, thread: Some(handle) });
+        }
+        guard.as_ref()
+    }
 
-        let (req_tx, req_rx) = mpsc::channel::<Option<String>>();
-        let cache_bg = Arc::clone(&cache);
-        let thread = match thread::Builder::new()
-            .name("tema-media-art".to_string())
-            .spawn(move || run_worker(cache_bg, wakeup_write_fd, req_rx))
-        {
-            Ok(handle) => Some(handle),
-            Err(err) => {
-                log::warn!("failed to spawn tema-media-art thread: {err}");
-                None
-            }
-        };
-
-        let wakeup_closed = AtomicBool::new(thread.is_none());
-
-        Self { cache, req_tx, wakeup_read_fd, wakeup_closed, thread }
+    #[cfg(test)]
+    pub(crate) fn is_started(&self) -> bool {
+        self.worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
     }
 
     /// Return the read end of the wakeup pipe for registration with `poll()`.
@@ -98,7 +125,7 @@ impl MediaArtLoader {
         if self.wakeup_closed.load(Ordering::Acquire) {
             return None;
         }
-        self.wakeup_read_fd.as_ref().map(AsRawFd::as_raw_fd)
+        self.wakeup_read_fd.get().map(AsRawFd::as_raw_fd)
     }
 
     /// Drain all pending bytes from the wakeup pipe, returning `true` if any were read
@@ -107,7 +134,7 @@ impl MediaArtLoader {
         if self.wakeup_closed.load(Ordering::Acquire) {
             return false;
         }
-        let Some(fd) = self.wakeup_read_fd.as_ref() else {
+        let Some(fd) = self.wakeup_read_fd.get() else {
             return false;
         };
         let mut buf = [0u8; 64];
@@ -146,7 +173,13 @@ impl MediaArtLoader {
             guard.insert(url.to_string(), ArtEntry::Loading);
         }
 
-        if self.req_tx.send(Some(url.to_string())).is_err() {
+        let sent = {
+            let mut guard = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+            self.ensure_worker_locked(&mut guard)
+                .is_some_and(|worker| worker.req_tx.send(Some(url.to_string())).is_ok())
+        };
+
+        if !sent {
             let mut guard = match self.cache.lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
@@ -175,9 +208,12 @@ impl MediaArtLoader {
 
     /// Stop the worker thread and wait for it to finish.
     pub fn shutdown(&mut self) {
-        let _ = self.req_tx.send(None);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+        let mut guard = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(mut worker) = guard.take() {
+            let _ = worker.req_tx.send(None);
+            if let Some(handle) = worker.thread.take() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -469,5 +505,29 @@ mod tests {
 
         loader.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_art_loader_stays_unstarted_until_first_request() {
+        let mut loader = MediaArtLoader::start();
+        assert!(!loader.is_started());
+        assert!(loader.wakeup_fd().is_none());
+        assert!(!loader.drain_wakeup());
+        assert!(loader.get_ready("file:///nonexistent.png").is_none());
+        assert!(!loader.is_started());
+
+        // Shutdown on an unstarted loader is a clean no-op.
+        loader.shutdown();
+        assert!(!loader.is_started());
+
+        // First request lazily starts the worker and wakeup pipe.
+        assert!(matches!(loader.request_and_get("unsupported://scheme"), ArtEntry::Loading));
+        assert!(loader.is_started());
+        assert!(loader.wakeup_fd().is_some());
+        assert!(wait_for_wakeup(&loader));
+        assert!(matches!(loader.request_and_get("unsupported://scheme"), ArtEntry::Failed));
+
+        loader.shutdown();
+        assert!(!loader.is_started());
     }
 }
