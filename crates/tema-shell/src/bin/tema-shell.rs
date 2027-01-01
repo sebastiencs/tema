@@ -49,6 +49,9 @@ use tema_shell::{
         denormalize_from_percent, external_output_label, is_external_physical_output, DdcRuntime,
         DdcSnapshot, ExternalOutputHint,
     },
+    debug_hud::{
+        debug_hud_surface_config, render_debug_hud, DebugHudMode, DebugHudState, DebugHudSurface,
+    },
     device_rules::{DeviceEventContext, DeviceRuleEngine},
     emoji::{apply_skin_tone, default_emoji_frecency_path, EmojiDataset, EmojiFrecencyStore},
     hotplug_udev::{
@@ -98,6 +101,7 @@ use tema_shell::{
         SystemdFailureTracker, SystemdHealthCommand, SystemdHealthState, SystemdScope,
     },
     telemetry::{ProcessSort, TelemetryCollector},
+    tema_ipc::{PresentationStatsSnapshot, Topic},
     theme_export,
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem, MAX_DBUSMENU_DEPTH},
     ui::{
@@ -1384,6 +1388,168 @@ fn present_osd(
             osd.paint(renderer, text, &config.theme, scale, phys_w, phys_h);
         },
     )?;
+    Ok(())
+}
+
+fn debug_hud_initial_scale_120(
+    bars: &[BarSurface],
+    tema: &TemaState,
+    client: &WaylandClient,
+) -> u32 {
+    let focused_output_id = tema
+        .focused_window
+        .as_ref()
+        .and_then(|w| w.output.as_deref())
+        .and_then(|name| {
+            client
+                .outputs()
+                .iter()
+                .find(|o| o.name.as_deref() == Some(name))
+                .map(|o| o.wl_output_id)
+        });
+    resolved_output_scale_120(
+        focused_output_id.or_else(|| bars.first().map(|b| b.output_id)),
+        None,
+        bars,
+        tema,
+        client,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_debug_hud(
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    surface: &mut DebugHudSurface,
+    mode: DebugHudMode,
+    snapshot: Option<&PresentationStatsSnapshot>,
+    focused_output: Option<&str>,
+    energy_rate_watts: Option<f64>,
+    config: &ShellConfig,
+    serial: Option<u32>,
+    logical_w: u32,
+    logical_h: u32,
+) -> Result<(), String> {
+    let _ = surface.host.present(
+        client,
+        gpu.map(GpuState::overlay_parts),
+        serial,
+        logical_w,
+        logical_h,
+        false,
+        config.theme.background,
+        |renderer, text, scale, phys_w, phys_h| {
+            render_debug_hud(
+                mode,
+                snapshot,
+                focused_output,
+                energy_rate_watts,
+                &config.theme,
+                scale,
+                phys_w,
+                phys_h,
+                renderer,
+                text,
+            );
+        },
+    )?;
+    Ok(())
+}
+
+fn present_debug_hud_if_mapped(
+    debug_hud: &mut DebugHudState,
+    client: &mut WaylandClient,
+    gpu: Option<&mut GpuState>,
+    tema: &TemaState,
+    energy_rate_watts: Option<f64>,
+    config: &ShellConfig,
+) -> Result<(), String> {
+    if debug_hud.mode == DebugHudMode::Off {
+        return Ok(());
+    }
+    let Some(surface) = debug_hud.surface.as_mut() else {
+        return Ok(());
+    };
+    if !surface.mapped || surface.remap_pending {
+        return Ok(());
+    }
+    let Some((w, h)) = surface.host.configured else {
+        return Ok(());
+    };
+    let snapshot = debug_hud
+        .ipc
+        .as_ref()
+        .and_then(|ipc| ipc.state().presentation_stats.as_ref());
+    let focused_output = tema
+        .focused_window
+        .as_ref()
+        .and_then(|win| win.output.as_deref());
+    present_debug_hud(
+        client,
+        gpu,
+        surface,
+        debug_hud.mode,
+        snapshot,
+        focused_output,
+        energy_rate_watts,
+        config,
+        None,
+        w,
+        h,
+    )
+}
+
+fn toggle_debug_hud(
+    debug_hud: &mut DebugHudState,
+    client: &mut WaylandClient,
+    bars: &[BarSurface],
+    tema: &TemaState,
+) -> Result<(), String> {
+    let next_mode = debug_hud.mode.next();
+    debug_hud.mode = next_mode;
+    match next_mode {
+        DebugHudMode::Compact => {
+            if debug_hud.ipc.is_none() {
+                debug_hud.ipc =
+                    Some(TemaIpcClient::connect_default_topics(vec![Topic::PresentationStats]));
+            }
+            if debug_hud.surface.is_none() {
+                let scale_120 = debug_hud_initial_scale_120(bars, tema, client);
+                let cfg = debug_hud_surface_config(DebugHudMode::Compact, scale_120);
+                let host = OverlaySurfaceHost::create(client, &cfg)
+                    .map_err(|e| format!("create_layer_surface debug-hud: {e}"))?;
+                debug_hud.surface =
+                    Some(DebugHudSurface { host, mapped: false, remap_pending: true });
+            }
+            let _ = client.flush();
+        }
+        DebugHudMode::Full => {
+            if debug_hud.ipc.is_none() {
+                debug_hud.ipc =
+                    Some(TemaIpcClient::connect_default_topics(vec![Topic::PresentationStats]));
+            }
+            if let Some(surface) = debug_hud.surface.as_mut() {
+                let cfg = debug_hud_surface_config(DebugHudMode::Full, surface.host.scale_120);
+                surface.host.request_remap(client, &cfg);
+                surface.remap_pending = true;
+            } else {
+                let scale_120 = debug_hud_initial_scale_120(bars, tema, client);
+                let cfg = debug_hud_surface_config(DebugHudMode::Full, scale_120);
+                let host = OverlaySurfaceHost::create(client, &cfg)
+                    .map_err(|e| format!("create_layer_surface debug-hud: {e}"))?;
+                debug_hud.surface =
+                    Some(DebugHudSurface { host, mapped: false, remap_pending: true });
+            }
+            let _ = client.flush();
+        }
+        DebugHudMode::Off => {
+            if let Some(mut surface) = debug_hud.surface.take() {
+                surface.host.destroy(client);
+                let _ = client.flush();
+            }
+            debug_hud.ipc = None;
+        }
+    }
     Ok(())
 }
 
@@ -16171,6 +16337,7 @@ fn execute_launcher_activation(
     weather: &WeatherRuntime,
     agenda: &AgendaRuntime,
     agenda_snap: &Arc<AgendaSnapshot>,
+    debug_hud: &mut DebugHudState,
 ) -> Result<(), String> {
     if let LauncherItemKind::ShellRun { command } = &item.kind {
         if command.trim().is_empty() {
@@ -16417,6 +16584,9 @@ fn execute_launcher_activation(
                     Instant::now(),
                 )?;
             }
+            ShellActionKind::ToggleDebugHud => {
+                toggle_debug_hud(debug_hud, client, bars, tema_ipc.state())?;
+            }
             ShellActionKind::ReloadConfig => {
                 apply_reload_config(
                     config_path,
@@ -16552,6 +16722,7 @@ fn handle_launcher_key_dispatch(
     weather: &WeatherRuntime,
     agenda: &AgendaRuntime,
     agenda_snap: &Arc<AgendaSnapshot>,
+    debug_hud: &mut DebugHudState,
     now: Instant,
 ) -> Result<(), String> {
     let Some(launcher) = launcher_popup.as_mut().filter(|l| !l.view.is_closing()) else {
@@ -16676,6 +16847,7 @@ fn handle_launcher_key_dispatch(
             weather,
             agenda,
             agenda_snap,
+            debug_hud,
         ),
     }
 }
@@ -18507,6 +18679,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     osd.sync_brightness(&read_system_backlight(), boot_now, config.osd.timeout_ms);
     osd.sync_keyboard(tema_ipc.state().keyboard_state.as_ref(), boot_now, config.osd.timeout_ms);
     let mut osd_surface: Option<OsdSurface> = None;
+    let mut debug_hud = DebugHudState::default();
 
     let desktop_dirs = desktop::xdg_application_dirs();
     let mut desktop_entries: Vec<DesktopEntry> = Vec::new();
@@ -18712,6 +18885,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
             idx
         });
+        let debug_hud_ipc_fd = debug_hud
+            .ipc
+            .as_ref()
+            .and_then(|ipc| ipc.as_raw_fd())
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
+        let debug_hud_ipc_poll_idx = debug_hud_ipc_fd.map(|fd| {
+            let idx = pollfds.len();
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+            idx
+        });
         if let Some(fd) = audio_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
@@ -18824,6 +19007,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(reconnect_ms) = tema_ipc.ms_until_reconnect(now) {
+            min_timeout(&mut timeout_ms, reconnect_ms);
+        }
+        if let Some(reconnect_ms) = debug_hud
+            .ipc
+            .as_ref()
+            .and_then(|ipc| ipc.ms_until_reconnect(now))
+        {
             min_timeout(&mut timeout_ms, reconnect_ms);
         }
         if let Some(close_at) = preview_popup.as_ref().and_then(|p| p.close_at) {
@@ -19051,6 +19241,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             .is_some_and(|flags| {
                 flags.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
             });
+        let debug_hud_ipc_ready = debug_hud_ipc_poll_idx
+            .and_then(|idx| pollfds[idx].revents())
+            .is_some_and(|flags| {
+                flags.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
+            });
         let udev_ready = udev_poll_idx
             .and_then(|idx| pollfds[idx].revents())
             .is_some_and(|flags| flags.intersects(PollFlags::POLLIN));
@@ -19171,6 +19366,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 )?;
                 sync_ddc_outputs(&ddc, &tema_ipc.state().outputs, &mut last_ddc_hints);
             }
+        }
+        let debug_hud_ipc_updated = if let Some(ipc) = debug_hud.ipc.as_mut() {
+            if !ipc.is_connected() {
+                ipc.try_connect(now)
+            } else if debug_hud_ipc_ready {
+                ipc.drain_events(now)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if debug_hud_ipc_updated {
+            present_debug_hud_if_mapped(
+                &mut debug_hud,
+                &mut client,
+                gpu.as_mut(),
+                tema_ipc.state(),
+                dbus_snap.battery.energy_rate_watts,
+                &config,
+            )?;
         }
         let display_paused =
             is_shell_display_paused(tema_ipc.state().session_locked, &tema_ipc.state().outputs);
@@ -19637,6 +19853,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &weather,
                     &agenda,
                     &agenda_snap,
+                    &mut debug_hud,
                     now,
                 )?;
             }
@@ -21154,6 +21371,41 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         } else {
                             hide_osd_surface(&mut osd, Some(surface), &mut client);
                         }
+                    } else if let Some(surface) = debug_hud
+                        .surface
+                        .as_mut()
+                        .filter(|s| s.host.surface_id() == surface_id)
+                    {
+                        surface.remap_pending = false;
+                        if debug_hud.mode != DebugHudMode::Off {
+                            let (default_w, default_h) = debug_hud.mode.logical_size();
+                            let w = if width == 0 { default_w } else { width };
+                            let h = if height == 0 { default_h } else { height };
+                            surface.host.configured = Some((w, h));
+                            surface.mapped = true;
+                            let snapshot = debug_hud
+                                .ipc
+                                .as_ref()
+                                .and_then(|ipc| ipc.state().presentation_stats.as_ref());
+                            let focused_output = tema_ipc
+                                .state()
+                                .focused_window
+                                .as_ref()
+                                .and_then(|win| win.output.as_deref());
+                            present_debug_hud(
+                                &mut client,
+                                gpu.as_mut(),
+                                surface,
+                                debug_hud.mode,
+                                snapshot,
+                                focused_output,
+                                dbus_snap.battery.energy_rate_watts,
+                                &config,
+                                Some(serial),
+                                w,
+                                h,
+                            )?;
+                        }
                     }
                 }
                 ShellEvent::LayerClosed { surface_id } => {
@@ -21604,6 +21856,18 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         if let Some(mut surface) = osd_surface.take() {
                             surface.host.destroy(&mut client);
                         }
+                        continue;
+                    }
+                    if debug_hud
+                        .surface
+                        .as_ref()
+                        .is_some_and(|s| s.host.surface_id() == surface_id)
+                    {
+                        if let Some(mut surface) = debug_hud.surface.take() {
+                            surface.host.destroy(&mut client);
+                        }
+                        debug_hud.mode = DebugHudMode::Off;
+                        debug_hud.ipc = None;
                         continue;
                     }
                     let mut idx = 0;
@@ -22182,6 +22446,20 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 }
                             }
                         }
+                    } else if let Some(surface) = debug_hud
+                        .surface
+                        .as_mut()
+                        .filter(|s| s.host.surface_id() == surface_id)
+                    {
+                        surface.host.set_scale_120(scale_120);
+                        present_debug_hud_if_mapped(
+                            &mut debug_hud,
+                            &mut client,
+                            gpu.as_mut(),
+                            tema_ipc.state(),
+                            dbus_snap.battery.energy_rate_watts,
+                            &config,
+                        )?;
                     }
                 }
                 ShellEvent::BufferReleased { buffer_id } => {
@@ -22570,6 +22848,15 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             ) {
                                 released_osd = true;
                             }
+                        }
+                    }
+                    if !handled {
+                        if let Some(surface) = debug_hud.surface.as_mut() {
+                            let _ = surface.host.handle_buffer_released(
+                                buffer_id,
+                                gpu.is_some(),
+                                &mut client,
+                            );
                         }
                     }
                     if let Some(idx) = released_bar_idx {
@@ -26650,6 +26937,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &weather,
                                                 &agenda,
                                                 &agenda_snap,
+                                                &mut debug_hud,
                                             )?;
                                         }
                                         if selection_changed {
@@ -29454,6 +29742,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &weather,
                             &agenda,
                             &agenda_snap,
+                            &mut debug_hud,
                             key_now,
                         )?;
                         continue;
@@ -31734,6 +32023,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
 
         if dbus.drain_wakeup() {
+            let prev_energy_rate_watts = dbus_snap.battery.energy_rate_watts;
             dbus_snap = dbus.snapshot();
             if dbus_snap.network_reconnect_seq != last_network_reconnect_seq {
                 last_network_reconnect_seq = dbus_snap.network_reconnect_seq;
@@ -31918,6 +32208,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 gpu.as_mut(),
                 wakeup_now,
             )?;
+            if dbus_snap.battery.energy_rate_watts != prev_energy_rate_watts {
+                present_debug_hud_if_mapped(
+                    &mut debug_hud,
+                    &mut client,
+                    gpu.as_mut(),
+                    tema_ipc.state(),
+                    dbus_snap.battery.energy_rate_watts,
+                    &config,
+                )?;
+            }
             sync_polkit_modal(
                 &mut polkit_modal,
                 &mut pinentry_modal,
@@ -32681,6 +32981,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut bars_dirty,
                         Instant::now(),
                     )?;
+                }
+                CtlRequest::ToggleDebugHud => {
+                    toggle_debug_hud(&mut debug_hud, &mut client, &bars, tema_ipc.state())?;
                 }
                 CtlRequest::ToggleClipboard => {
                     if !config.clipboard.enabled {
@@ -34029,6 +34332,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     if let Some(mut surface) = osd_surface.take() {
         surface.host.destroy(&mut client);
     }
+    if let Some(mut surface) = debug_hud.surface.take() {
+        surface.host.destroy(&mut client);
+    }
+    debug_hud.ipc = None;
     launcher_icons.clear();
     tray_icon_textures.clear();
     preview_texture_cache.clear();
@@ -34055,6 +34362,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     drop(screenshot_feedback);
     drop(config_error_banner);
     drop(osd_surface);
+    drop(debug_hud);
     drop(tray_menu_popup);
     drop(polkit_modal);
     drop(pinentry_modal);
