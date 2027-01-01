@@ -1017,8 +1017,10 @@ impl PermissionsModel {
 mod tests {
     use {
         super::*,
-        crate::dbus::{create_wakeup_pipe, DbusSnapshot},
-        std::sync::{Arc, Mutex},
+        crate::dbus::{
+            create_wakeup_pipe, new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot,
+        },
+        std::sync::Arc,
         tema_dbus::ReceivedMessage,
     };
 
@@ -1044,7 +1046,7 @@ mod tests {
     fn make_state() -> SessionState {
         let (_read_fd, write_fd) = create_wakeup_pipe().unwrap();
         SessionState::new_for_test(
-            Arc::new(Mutex::new(DbusSnapshot::default())),
+            new_shared_snapshot(DbusSnapshot::default()),
             Some(Arc::new(write_fd)),
         )
     }
@@ -1316,12 +1318,11 @@ mod tests {
     #[test]
     fn refresh_service_unavailable_clears_state_and_ignores_remaining_replies() {
         let state = make_state();
-        {
-            let mut snap = state.snapshot.lock().unwrap();
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
             snap.permissions.available = true;
             snap.permissions.portal_camera_denied = true;
             snap.permissions.screencast_token_ids = vec!["tok".to_string()];
-        }
+        });
         let mut dispatcher = Dispatcher::default();
         let mut mgr = PermissionsModel::default();
 
@@ -1646,7 +1647,9 @@ mod tests {
 
         // Disconnect clears busy and resets subscribed.
         mgr.subscribed = true;
-        state.snapshot.lock().unwrap().permissions.busy = true;
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.permissions.busy = true;
+        });
         mgr.handle_disconnect(&state);
         assert!(!mgr.subscribed);
         assert!(!state.snapshot.lock().unwrap().permissions.busy);

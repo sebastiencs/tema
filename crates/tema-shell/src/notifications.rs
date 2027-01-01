@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -21,6 +22,10 @@ const DEFAULT_TIMEOUT_LOW_MS: u64 = 4_000;
 const DEFAULT_TIMEOUT_NORMAL_MS: u64 = 5_000;
 const MAX_IMAGE_DIM: i32 = 4096;
 const HINT_ICON_SIZE_PX: u32 = 32;
+
+/// Maximum pixel width or height retained for a notification toast icon
+/// (covers `34` logical px up to 3× HiDPI without upscaling -> at most 64 KiB per active toast).
+pub const MAX_NOTIFICATION_ICON_DIM: u32 = 128;
 
 /// Notification urgency level per Desktop Notifications Specification 1.2.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -70,7 +75,7 @@ pub struct Notification {
     pub urgency: Urgency,
     pub resident: bool,
     pub actions: Vec<NotificationAction>,
-    pub icon_rgba: Option<(u32, u32, Vec<u8>)>,
+    pub icon_rgba: Option<(u32, u32, Arc<[u8]>)>,
     pub internal: bool,
     pub created_at: Instant,
     pub expires_at: Option<Instant>,
@@ -304,7 +309,7 @@ impl NotificationState {
         urgency: Urgency,
         resident: bool,
         actions: Vec<NotificationAction>,
-        icon_rgba: Option<(u32, u32, Vec<u8>)>,
+        icon_rgba: Option<(u32, u32, Arc<[u8]>)>,
         expire_timeout_ms: i32,
         now: Instant,
     ) -> u32 {
@@ -335,7 +340,7 @@ impl NotificationState {
         urgency: Urgency,
         resident: bool,
         actions: Vec<NotificationAction>,
-        icon_rgba: Option<(u32, u32, Vec<u8>)>,
+        icon_rgba: Option<(u32, u32, Arc<[u8]>)>,
         expire_timeout_ms: i32,
         suppress_sound: bool,
         now: Instant,
@@ -648,6 +653,33 @@ fn compute_expiry(
     }
 }
 
+fn bound_notification_icon(
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+) -> Option<(u32, u32, Arc<[u8]>)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if rgba.len() != expected_len {
+        return None;
+    }
+    if width <= MAX_NOTIFICATION_ICON_DIM && height <= MAX_NOTIFICATION_ICON_DIM {
+        return Some((width, height, Arc::from(rgba)));
+    }
+    let scale = (f64::from(MAX_NOTIFICATION_ICON_DIM) / f64::from(width))
+        .min(f64::from(MAX_NOTIFICATION_ICON_DIM) / f64::from(height));
+    let dst_w = ((f64::from(width) * scale).round() as u32).clamp(1, MAX_NOTIFICATION_ICON_DIM);
+    let dst_h = ((f64::from(height) * scale).round() as u32).clamp(1, MAX_NOTIFICATION_ICON_DIM);
+    let img = image::RgbaImage::from_raw(width, height, rgba)?;
+    let resized =
+        image::imageops::resize(&img, dst_w, dst_h, image::imageops::FilterType::Triangle);
+    Some((dst_w, dst_h, Arc::from(resized.into_raw())))
+}
+
 /// Decode a Desktop Notifications `iiibiiay` (`image-data` / `icon_data`) payload into straight `RGBA8`.
 ///
 /// Supports 3-channel RGB, 4-channel RGBA, and 4-channel RGBX (ignoring padding alpha and forcing `255`),
@@ -660,7 +692,7 @@ pub fn decode_image_data_hint(
     bits_per_sample: i32,
     channels: i32,
     data: &[u8],
-) -> Option<(u32, u32, Vec<u8>)> {
+) -> Option<(u32, u32, Arc<[u8]>)> {
     if width <= 0
         || height <= 0
         || width > MAX_IMAGE_DIM
@@ -710,7 +742,7 @@ pub fn decode_image_data_hint(
         }
     }
 
-    Some((width as u32, height as u32, rgba))
+    bound_notification_icon(width as u32, height as u32, rgba)
 }
 
 fn unwrap_value(mut v: &Value) -> &Value {
@@ -720,7 +752,7 @@ fn unwrap_value(mut v: &Value) -> &Value {
     v
 }
 
-fn decode_image_data_value(v: &Value) -> Option<(u32, u32, Vec<u8>)> {
+fn decode_image_data_value(v: &Value) -> Option<(u32, u32, Arc<[u8]>)> {
     let Value::Struct(fields) = unwrap_value(v) else {
         return None;
     };
@@ -754,7 +786,7 @@ fn decode_image_data_value(v: &Value) -> Option<(u32, u32, Vec<u8>)> {
     decode_image_data_hint(width, height, rowstride, has_alpha, bits_per_sample, channels, data)
 }
 
-fn load_icon_hint(raw: &str) -> Option<(u32, u32, Vec<u8>)> {
+fn load_icon_hint(raw: &str) -> Option<(u32, u32, Arc<[u8]>)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -765,7 +797,7 @@ fn load_icon_hint(raw: &str) -> Option<(u32, u32, Vec<u8>)> {
         .or_else(|| trimmed.strip_prefix("file://"))
         .unwrap_or(trimmed);
     let decoded = crate::icons::load_icon(name_or_path, HINT_ICON_SIZE_PX, None)?;
-    Some((decoded.width, decoded.height, decoded.rgba))
+    bound_notification_icon(decoded.width, decoded.height, decoded.rgba)
 }
 
 /// Synthesize a mono 48 kHz `f32` PCM notification chime for built-in presets.
@@ -831,7 +863,7 @@ pub fn synthesize_notification_chime(preset: NotificationSoundPreset, volume_pct
 pub fn extract_hints(
     hints: &HashMap<String, Value>,
     app_icon: &str,
-) -> (Urgency, bool, bool, Option<(u32, u32, Vec<u8>)>) {
+) -> (Urgency, bool, bool, Option<(u32, u32, Arc<[u8]>)>) {
     let urgency = hints
         .get("urgency")
         .and_then(|v| match *unwrap_value(v) {
@@ -933,7 +965,7 @@ mod tests {
             Urgency::Normal,
             false,
             vec![],
-            Some((1, 1, vec![255, 0, 0, 255])),
+            Some((1, 1, Arc::from(vec![255, 0, 0, 255]))),
             -1,
             t0,
         );
@@ -1088,18 +1120,24 @@ mod tests {
             decode_image_data_hint(2, 2, 8, false, 8, 3, &rgb_unpadded).expect("valid RGB");
         assert_eq!(
             decoded_rgb,
-            (2, 2, vec![10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255])
+            (
+                2,
+                2,
+                Arc::from(vec![
+                    10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+                ]),
+            )
         );
 
         // 4-channel RGBA and 4-channel RGBX (!has_alpha forces alpha=255).
         let rgba_bytes = [1, 2, 3, 128];
         assert_eq!(
             decode_image_data_hint(1, 1, 4, true, 8, 4, &rgba_bytes),
-            Some((1, 1, vec![1, 2, 3, 128]))
+            Some((1, 1, Arc::from(vec![1, 2, 3, 128])))
         );
         assert_eq!(
             decode_image_data_hint(1, 1, 4, false, 8, 4, &rgba_bytes),
-            Some((1, 1, vec![1, 2, 3, 255]))
+            Some((1, 1, Arc::from(vec![1, 2, 3, 255])))
         );
 
         // Reject invalid geometry, channel/alpha combos, bits_per_sample, and short buffers.
@@ -1141,7 +1179,7 @@ mod tests {
         assert_eq!(urg, Urgency::Critical);
         assert!(res);
         assert!(suppress_sound);
-        assert_eq!(icon, Some((1, 1, vec![9, 8, 7, 255])));
+        assert_eq!(icon, Some((1, 1, Arc::from(vec![9, 8, 7, 255]))));
 
         // Removing image-data falls back to image-path (file:// stripped).
         hints.remove("image-data");
@@ -1157,7 +1195,7 @@ mod tests {
 
         // Empty app_icon falls back to icon_data.
         let (_, _, _, icon) = extract_hints(&hints, "");
-        assert_eq!(icon, Some((1, 1, vec![5, 5, 5, 255])));
+        assert_eq!(icon, Some((1, 1, Arc::from(vec![5, 5, 5, 255]))));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -2196,5 +2234,69 @@ mod tests {
         assert_eq!(state.active[0].diagnostic.as_ref(), Some(&diag));
         assert_eq!(state.history.len(), 1);
         assert_eq!(state.history[0].diagnostic.as_ref(), Some(&diag));
+    }
+
+    #[test]
+    fn decode_image_data_hint_downscales_oversized_images_to_128px_arc() {
+        // Oversized rectangular image (256x128) downscales preserving aspect ratio -> 128x64.
+        let wide_rgba: Vec<u8> = [12u8, 34, 56, 200].repeat(256 * 128);
+        let (w, h, rgba) = decode_image_data_hint(256, 128, 256 * 4, true, 8, 4, &wide_rgba)
+            .expect("oversized 256x128 image should decode and downscale");
+        assert_eq!((w, h), (128, 64));
+        assert_eq!(rgba.len(), 128 * 64 * 4);
+        assert_eq!(&rgba[..4], &[12, 34, 56, 200]);
+
+        // Small image (32x32) passes through unchanged without resizing.
+        let small_rgba: Vec<u8> = [99u8, 88, 77, 255].repeat(32 * 32);
+        let (sw, sh, srgba) = decode_image_data_hint(32, 32, 32 * 4, true, 8, 4, &small_rgba)
+            .expect("32x32 image should pass through");
+        assert_eq!((sw, sh), (32, 32));
+        assert_eq!(&*srgba, small_rgba.as_slice());
+
+        // Cloning Notification shares the underlying Arc<[u8]> pixel buffer.
+        let t0 = Instant::now();
+        let mut state = NotificationState::default();
+        state.push_or_replace(
+            0,
+            "img-app".to_string(),
+            "Icon".to_string(),
+            String::new(),
+            Urgency::Normal,
+            false,
+            vec![],
+            Some((w, h, Arc::clone(&rgba))),
+            -1,
+            t0,
+        );
+        let cloned = state.active[0].clone();
+        let orig_buf = &state.active[0].icon_rgba.as_ref().unwrap().2;
+        let cloned_buf = &cloned.icon_rgba.as_ref().unwrap().2;
+        assert!(Arc::ptr_eq(orig_buf, cloned_buf));
+        assert!(Arc::ptr_eq(orig_buf, &rgba));
+    }
+
+    #[test]
+    fn load_icon_hint_downscales_oversized_raster_file_to_128px() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("tema-notif-icon-cap-test-{nanos}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let big_png = tmp_dir.join("big.png");
+        ImageBuffer::from_pixel(256, 256, Rgba([10u8, 20, 30, 255]))
+            .save(&big_png)
+            .unwrap();
+
+        let uri = format!("file://{}", big_png.display());
+        let (w, h, rgba) = load_icon_hint(&uri).expect("oversized PNG should load and downscale");
+        assert_eq!((w, h), (MAX_NOTIFICATION_ICON_DIM, MAX_NOTIFICATION_ICON_DIM));
+        assert_eq!(
+            rgba.len(),
+            (MAX_NOTIFICATION_ICON_DIM as usize) * (MAX_NOTIFICATION_ICON_DIM as usize) * 4
+        );
+        assert_eq!(&rgba[..4], &[10, 20, 30, 255]);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

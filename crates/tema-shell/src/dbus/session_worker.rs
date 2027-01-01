@@ -1,6 +1,6 @@
 use std::{
     os::fd::OwnedFd,
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -24,7 +24,7 @@ use {
 use {
     super::{
         bluetooth, fprintd, fwupd, mpris, network, notifications, permissions, polkit, storage,
-        system, systemd_health, tray, DbusMode, DbusSnapshot,
+        system, systemd_health, tray, DbusMode, SharedDbusSnapshot,
     },
     crate::{
         bluetooth::BluetoothCommand,
@@ -43,12 +43,11 @@ pub(super) const SESSION_CONN_ID: DbusConnectionId<SessionState> = DbusConnectio
 pub(super) const SYSTEM_CONN_ID: DbusConnectionId<SessionState> = DbusConnectionId::new(2);
 pub(super) const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const DBUS_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
-const NAME_OWNER_CHANGED_MATCH: &str =
-    "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
+const NAME_OWNER_CHANGED_MATCH: &str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'";
 
 pub(super) struct SessionState {
     pub(super) mode: DbusMode,
-    pub(super) snapshot: Arc<Mutex<DbusSnapshot>>,
+    pub(super) snapshot: SharedDbusSnapshot,
     pub(super) wakeup_write_fd: Option<Arc<OwnedFd>>,
     pub(super) session_connected: bool,
     pub(super) system_connected: bool,
@@ -99,7 +98,7 @@ impl SessionState {
 
     #[cfg(test)]
     pub(super) fn new_for_test(
-        snapshot: Arc<Mutex<DbusSnapshot>>,
+        snapshot: SharedDbusSnapshot,
         wakeup_write_fd: Option<Arc<OwnedFd>>,
     ) -> Self {
         Self {
@@ -534,7 +533,7 @@ fn system_callbacks() -> DbusCallbacks {
 
 pub(super) fn start_session_worker(
     mode: DbusMode,
-    snapshot: Arc<Mutex<DbusSnapshot>>,
+    snapshot: SharedDbusSnapshot,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
 ) -> Option<SessionWorkerHandle> {
     // `CommandBridgeModel` holds a `!Send` `Redispatcher` (`Rc`), so it must be
@@ -571,7 +570,7 @@ pub(super) fn start_session_worker(
 
 fn run_session_worker(
     mode: DbusMode,
-    snapshot: Arc<Mutex<DbusSnapshot>>,
+    snapshot: SharedDbusSnapshot,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
     cmd_tx: CommandSender<SessionCommand>,
     bridge_model: CommandBridgeModel<SessionState, SessionCommand>,
@@ -613,7 +612,7 @@ fn run_session_worker(
 
 fn run_session_worker_with_conn(
     mode: DbusMode,
-    snapshot: Arc<Mutex<DbusSnapshot>>,
+    snapshot: SharedDbusSnapshot,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
     cmd_tx: CommandSender<SessionCommand>,
     bridge_model: CommandBridgeModel<SessionState, SessionCommand>,
@@ -711,7 +710,10 @@ mod tests {
         wire::{Message, MessageType, Value},
     };
 
-    use super::*;
+    use super::{
+        super::{new_shared_snapshot, DbusSnapshot},
+        *,
+    };
 
     fn read_frame(stream: &mut UnixStream) -> Message {
         let mut hdr = [0u8; 16];
@@ -745,7 +747,7 @@ mod tests {
         };
 
         let (tx, rx) = mpsc::sync_channel(1);
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
 
         let handle = thread::spawn(move || {
             let conn =
@@ -771,13 +773,13 @@ mod tests {
         let cmd_tx = rx.recv().unwrap();
 
         let mut req_names = 0usize;
-        let mut add_matches = 0usize;
+        let mut add_match_rules: Vec<String> = Vec::new();
         let mut list_names = 0usize;
         let mut subscribe = 0usize;
         let mut get_state = 0usize;
         let mut list_units = 0usize;
         while !(req_names == 2
-            && add_matches == 4
+            && add_match_rules.len() == 4
             && list_names == 1
             && subscribe == 1
             && get_state == 1
@@ -792,7 +794,9 @@ mod tests {
                         .arg(bus::REQUEST_NAME_REPLY_PRIMARY_OWNER)
                 }
                 Some("AddMatch") => {
-                    add_matches += 1;
+                    if let Some(Value::String(rule)) = req.body.first() {
+                        add_match_rules.push(rule.clone());
+                    }
                     Message::method_return(req.serial, req.sender)
                 }
                 Some("ListNames") => {
@@ -818,6 +822,9 @@ mod tests {
             };
             peer_stream.write_all(&reply.encode().unwrap()).unwrap();
         }
+        assert!(add_match_rules
+            .iter()
+            .any(|r| r == NAME_OWNER_CHANGED_MATCH));
 
         let ping = Message::method_call(":1.50", "/", "org.freedesktop.DBus.Peer", "Ping")
             .with_serial(10)
@@ -842,7 +849,7 @@ mod tests {
         }
 
         let (tx, rx) = mpsc::sync_channel(1);
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
 
         let handle = thread::spawn(move || {
             let (cmd_tx, bridge_model) =
@@ -891,7 +898,7 @@ mod tests {
         };
 
         let (tx, rx) = mpsc::sync_channel(1);
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
 
         let handle = thread::spawn(move || {
             let sys_conn =
@@ -974,7 +981,7 @@ mod tests {
         };
 
         let (tx, rx) = mpsc::sync_channel(1);
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
 
         let handle = thread::spawn(move || {
             let sys_conn =
@@ -1094,7 +1101,7 @@ mod tests {
         };
 
         let (tx, rx) = mpsc::sync_channel(1);
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
         let snapshot_check = Arc::clone(&snapshot);
 
         let handle = thread::spawn(move || {
@@ -1306,7 +1313,7 @@ mod tests {
         };
 
         let (tx, rx) = mpsc::sync_channel(1);
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
         let snapshot_check = Arc::clone(&snapshot);
 
         let handle = thread::spawn(move || {
@@ -1438,7 +1445,7 @@ mod tests {
         };
 
         let (tx, rx) = mpsc::sync_channel(1);
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
         let snapshot_check = Arc::clone(&snapshot);
 
         let handle = thread::spawn(move || {

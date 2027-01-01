@@ -1,7 +1,7 @@
 use std::{
     os::fd::OwnedFd,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -13,7 +13,7 @@ use tema_dbus::{
     DbusError,
 };
 
-use super::{notify_wakeup, update_snapshot, DbusSnapshot};
+use super::{notify_wakeup, update_snapshot, SharedDbusSnapshot};
 
 pub const SYSTEMD1_DEST: &str = "org.freedesktop.systemd1";
 pub const SYSTEMD1_PATH: &str = "/org/freedesktop/systemd1";
@@ -393,7 +393,7 @@ fn wait_for_unit_settled(client: &mut BlockingClient, unit_name: &str, timeout: 
 
 fn refresh_sharing(
     mut system_client: Option<&mut BlockingClient>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     keep_busy: bool,
     preserved_error: Option<String>,
@@ -514,7 +514,7 @@ fn call_systemd_unit_action(
 }
 
 fn apply_bus_unavailable(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     bus_label: &str,
 ) {
@@ -527,7 +527,7 @@ fn apply_bus_unavailable(
 
 fn set_service_active(
     mut system_client: Option<&mut BlockingClient>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     scope: SharingUnitScope,
     unit_name: &str,
@@ -599,17 +599,18 @@ fn set_service_active(
 /// Spawns a detached worker thread (`"tema-sharing-op"`) to execute a sharing command
 /// without blocking the D-Bus runtime loop or `DbusRuntime::drop()`.
 pub(super) fn spawn_sharing_command(
-    snapshot: Arc<Mutex<DbusSnapshot>>,
+    snapshot: SharedDbusSnapshot,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
     cmd: SharingCommand,
 ) {
     {
-        let mut snap = snapshot
+        let mut guard = snapshot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if snap.sharing.busy {
+        if guard.sharing.busy {
             return;
         }
+        let snap = Arc::make_mut(&mut *guard);
         snap.sharing.busy = true;
         snap.sharing.last_error = None;
     }
@@ -635,7 +636,7 @@ pub(super) fn spawn_sharing_command(
 
 fn execute_sharing_command(
     system_client: Option<&mut BlockingClient>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     cmd: SharingCommand,
 ) {

@@ -1,12 +1,6 @@
 #[cfg(test)]
 use std::process::Output;
-use std::{
-    collections::HashMap,
-    os::fd::OwnedFd,
-    sync::{Arc, Mutex},
-    thread,
-    time::Duration,
-};
+use std::{collections::HashMap, os::fd::OwnedFd, sync::Arc, thread, time::Duration};
 
 use {
     tema_dbus::{
@@ -22,7 +16,7 @@ use {
 use super::{
     notify_wakeup,
     session_worker::{SessionState, DBUS_CALL_TIMEOUT},
-    update_snapshot, DbusSnapshot,
+    update_snapshot, SharedDbusSnapshot,
 };
 
 pub const FWUPD_DEST: &str = "org.freedesktop.fwupd";
@@ -422,7 +416,7 @@ impl FwupdModel {
 /// Spawns a detached worker thread (`"tema-fwupd-op"`) to execute a firmware command
 /// without blocking the D-Bus runtime loop or `DbusRuntime::drop()`.
 pub(super) fn spawn_fwupd_command(
-    snapshot: Arc<Mutex<DbusSnapshot>>,
+    snapshot: SharedDbusSnapshot,
     wakeup_fd: Option<Arc<OwnedFd>>,
     cmd: FirmwareCommand,
 ) {
@@ -433,10 +427,11 @@ pub(super) fn spawn_fwupd_command(
         if guard.firmware.busy {
             false
         } else {
-            guard.firmware.busy = true;
-            guard.firmware.last_error = None;
-            guard.firmware.percentage = 0;
-            guard.firmware.status_label.clear();
+            let snap = Arc::make_mut(&mut *guard);
+            snap.firmware.busy = true;
+            snap.firmware.last_error = None;
+            snap.firmware.percentage = 0;
+            snap.firmware.status_label.clear();
             true
         }
     };
@@ -482,7 +477,7 @@ fn fetch_fwupd_devices(client: &mut BlockingClient) -> Result<Vec<FirmwareDevice
 }
 
 fn apply_fwupd_devices_error(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_fd: Option<&OwnedFd>,
     cmd: &FirmwareCommand,
     op_error: Option<String>,
@@ -517,7 +512,7 @@ fn query_pending_reboot(client: &mut BlockingClient) -> bool {
 }
 
 pub(super) fn execute_fwupd_command(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_fd: Option<&OwnedFd>,
     cmd: FirmwareCommand,
 ) {
@@ -570,7 +565,7 @@ pub(super) fn execute_fwupd_command(
 
 fn execute_fwupd_with_client(
     client: &mut BlockingClient,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_fd: Option<&OwnedFd>,
     cmd: &FirmwareCommand,
     op_error: Option<String>,
@@ -891,14 +886,14 @@ mod tests {
 
     #[test]
     fn get_devices_error_resets_busy_and_preserves_op_error_and_reboot() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot};
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.firmware.available = true;
             snap.firmware.busy = true;
             snap.firmware.percentage = 75;
             snap.firmware.status_label = "Writing".to_string();
-        }
+        });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         apply_fwupd_devices_error(
@@ -922,8 +917,11 @@ mod tests {
 
     #[test]
     fn spawn_fwupd_command_ignores_overlapping_calls_when_busy() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        snapshot.lock().unwrap().firmware.busy = true;
+        use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot};
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
+            snap.firmware.busy = true;
+        });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let write_arc = Arc::new(unsafe { OwnedFd::from_raw_fd(write_fd.as_raw_fd()) });
         std::mem::forget(write_fd);
@@ -936,13 +934,16 @@ mod tests {
 
     #[test]
     fn fwupd_manager_subscribes_lazily_handles_signal_and_resets_on_disconnect() {
+        use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot};
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let state = SessionState::new_for_test(
-            Arc::new(Mutex::new(DbusSnapshot::default())),
+            new_shared_snapshot(DbusSnapshot::default()),
             Some(Arc::new(write_fd)),
         );
         // Mark busy so handle_command tests lazy AddMatch without spawning a background bus probe.
-        state.snapshot.lock().unwrap().firmware.busy = true;
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.firmware.busy = true;
+        });
         let conn_id = DbusConnectionId::new(2);
         let mut dispatcher = Dispatcher::default();
         let mut mgr = FwupdModel::default();
@@ -1110,7 +1111,8 @@ mod tests {
                 .unwrap();
         });
 
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        use crate::dbus::{new_shared_snapshot, DbusSnapshot};
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         execute_fwupd_with_client(
             &mut client,

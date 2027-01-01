@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -36,7 +36,7 @@ use {
         },
         session_worker::{SessionState, DBUS_CALL_TIMEOUT, DBUS_INTERACTIVE_TIMEOUT},
         system::SystemAction,
-        update_snapshot, DbusMode, DbusSnapshot,
+        update_snapshot, DbusMode, SharedDbusSnapshot,
     },
     crate::bluetooth::{
         BluetoothBusyOp, BluetoothCommand, BluetoothPairingKind, BluetoothPairingPrompt,
@@ -451,7 +451,7 @@ impl BluetoothModel {
         let Some(cid) = conn_id else {
             update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
                 if snap.bluetooth.available {
-                    snap.bluetooth.available = false;
+                    snap.bluetooth_mut().available = false;
                     true
                 } else {
                     false
@@ -603,14 +603,14 @@ impl BluetoothModel {
                 );
                 let prompt = BluetoothPairingPrompt { request_id, device_path, device_name, kind };
                 update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                    snap.bluetooth.pending_pairing = Some(prompt);
+                    snap.bluetooth_mut().pending_pairing = Some(prompt);
                     true
                 });
             }
             BluetoothAction::AgentDisplayPasskey { device_path, passkey, entered } => {
                 let mut updated_in_place = false;
                 update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                    if let Some(existing) = snap.bluetooth.pending_pairing.as_mut() {
+                    if let Some(existing) = snap.bluetooth.pending_pairing.as_ref() {
                         if existing.device_path == device_path
                             && matches!(
                                 existing.kind,
@@ -621,9 +621,15 @@ impl BluetoothModel {
                             updated_in_place = true;
                             let next_kind =
                                 BluetoothPairingKind::DisplayPasskey { passkey, entered };
-                            let changed = existing.kind != next_kind;
-                            existing.kind = next_kind;
-                            return changed;
+                            if existing.kind == next_kind {
+                                return false;
+                            }
+                            if let Some(existing_mut) =
+                                snap.bluetooth_mut().pending_pairing.as_mut()
+                            {
+                                existing_mut.kind = next_kind;
+                            }
+                            return true;
                         }
                     }
                     false
@@ -639,7 +645,7 @@ impl BluetoothModel {
                         kind: BluetoothPairingKind::DisplayPasskey { passkey, entered },
                     };
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.pending_pairing = Some(prompt);
+                        snap.bluetooth_mut().pending_pairing = Some(prompt);
                         true
                     });
                 }
@@ -655,7 +661,7 @@ impl BluetoothModel {
                     kind: BluetoothPairingKind::DisplayPinCode(pincode),
                 };
                 update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                    snap.bluetooth.pending_pairing = Some(prompt);
+                    snap.bluetooth_mut().pending_pairing = Some(prompt);
                     true
                 });
             }
@@ -672,12 +678,13 @@ impl BluetoothModel {
                     self.discovery_starting = false;
                 }
                 update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                    snap.bluetooth.power_busy = false;
+                    let bt = snap.bluetooth_mut();
+                    bt.power_busy = false;
                     if !powered && cmd_error.is_none() {
-                        snap.bluetooth.discovery_owned = false;
+                        bt.discovery_owned = false;
                     }
                     if let Some(err) = cmd_error {
-                        snap.bluetooth.last_error = Some(err);
+                        bt.last_error = Some(err);
                     }
                     true
                 });
@@ -701,7 +708,7 @@ impl BluetoothModel {
                 };
                 update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
                     if snap.bluetooth.last_error != cmd_error {
-                        snap.bluetooth.last_error = cmd_error;
+                        snap.bluetooth_mut().last_error = cmd_error;
                         true
                     } else {
                         false
@@ -726,7 +733,7 @@ impl BluetoothModel {
                 };
                 if let Some(err) = cmd_error {
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.last_error = Some(err);
+                        snap.bluetooth_mut().last_error = Some(err);
                         true
                     });
                 }
@@ -741,7 +748,7 @@ impl BluetoothModel {
                 });
                 update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
                     if snap.bluetooth.last_error != cmd_error {
-                        snap.bluetooth.last_error = cmd_error;
+                        snap.bluetooth_mut().last_error = cmd_error;
                         true
                     } else {
                         false
@@ -758,16 +765,19 @@ impl BluetoothModel {
                 });
                 if seq == self.op_seq {
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        let mut changed = false;
-                        if snap.bluetooth.busy_device.is_some() {
-                            snap.bluetooth.busy_device = None;
-                            changed = true;
+                        let clear_busy = snap.bluetooth.busy_device.is_some();
+                        let err_changed = snap.bluetooth.last_error != cmd_error;
+                        if !clear_busy && !err_changed {
+                            return false;
                         }
-                        if snap.bluetooth.last_error != cmd_error {
-                            snap.bluetooth.last_error = cmd_error;
-                            changed = true;
+                        let bt = snap.bluetooth_mut();
+                        if clear_busy {
+                            bt.busy_device = None;
                         }
-                        changed
+                        if err_changed {
+                            bt.last_error = cmd_error;
+                        }
+                        true
                     });
                 }
                 if let Some(cid) = conn_id {
@@ -810,7 +820,7 @@ impl BluetoothModel {
                                 state.wakeup_write_fd.as_deref(),
                                 |snap| {
                                     if snap.bluetooth.busy_device.is_some() {
-                                        snap.bluetooth.busy_device = None;
+                                        snap.bluetooth_mut().busy_device = None;
                                         true
                                     } else {
                                         false
@@ -827,16 +837,19 @@ impl BluetoothModel {
                             &state.snapshot,
                             state.wakeup_write_fd.as_deref(),
                             |snap| {
-                                let mut changed = false;
-                                if snap.bluetooth.busy_device.is_some() {
-                                    snap.bluetooth.busy_device = None;
-                                    changed = true;
+                                let clear_busy = snap.bluetooth.busy_device.is_some();
+                                let err_changed = snap.bluetooth.last_error != cmd_error;
+                                if !clear_busy && !err_changed {
+                                    return false;
                                 }
-                                if snap.bluetooth.last_error != cmd_error {
-                                    snap.bluetooth.last_error = cmd_error;
-                                    changed = true;
+                                let bt = snap.bluetooth_mut();
+                                if clear_busy {
+                                    bt.busy_device = None;
                                 }
-                                changed
+                                if err_changed {
+                                    bt.last_error = cmd_error;
+                                }
+                                true
                             },
                         );
                         if let Some(cid) = conn_id {
@@ -880,7 +893,7 @@ impl BluetoothModel {
                 } else {
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
                         if snap.bluetooth.busy_device.is_some() {
-                            snap.bluetooth.busy_device = None;
+                            snap.bluetooth_mut().busy_device = None;
                             true
                         } else {
                             false
@@ -895,7 +908,7 @@ impl BluetoothModel {
                 if seq == self.op_seq {
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
                         if snap.bluetooth.busy_device.is_some() {
-                            snap.bluetooth.busy_device = None;
+                            snap.bluetooth_mut().busy_device = None;
                             true
                         } else {
                             false
@@ -915,16 +928,19 @@ impl BluetoothModel {
                 });
                 if seq == self.op_seq {
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        let mut changed = false;
-                        if snap.bluetooth.busy_device.is_some() {
-                            snap.bluetooth.busy_device = None;
-                            changed = true;
+                        let clear_busy = snap.bluetooth.busy_device.is_some();
+                        let err_changed = snap.bluetooth.last_error != cmd_error;
+                        if !clear_busy && !err_changed {
+                            return false;
                         }
-                        if snap.bluetooth.last_error != cmd_error {
-                            snap.bluetooth.last_error = cmd_error;
-                            changed = true;
+                        let bt = snap.bluetooth_mut();
+                        if clear_busy {
+                            bt.busy_device = None;
                         }
-                        changed
+                        if err_changed {
+                            bt.last_error = cmd_error;
+                        }
+                        true
                     });
                 }
                 if let Some(cid) = conn_id {
@@ -966,7 +982,7 @@ impl BluetoothModel {
             BluetoothCommand::ClearError => {
                 update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
                     if snap.bluetooth.last_error.is_some() {
-                        snap.bluetooth.last_error = None;
+                        snap.bluetooth_mut().last_error = None;
                         true
                     } else {
                         false
@@ -996,13 +1012,13 @@ impl BluetoothModel {
                         self.discovery_starting = false;
                     }
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                        let bt = snap.bluetooth_mut();
                         if !powered {
-                            snap.bluetooth.busy_device = None;
-                            snap.bluetooth.discovery_owned = false;
+                            bt.busy_device = None;
+                            bt.discovery_owned = false;
                         }
-                        snap.bluetooth.power_busy = false;
-                        snap.bluetooth.last_error =
-                            Some("Bluetooth adapter unavailable".to_string());
+                        bt.power_busy = false;
+                        bt.last_error = Some("Bluetooth adapter unavailable".to_string());
                         true
                     });
                     return;
@@ -1010,21 +1026,23 @@ impl BluetoothModel {
                 if !is_valid_object_path(&path) {
                     log::warn!("invalid BlueZ adapter object path {path:?}");
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                        let bt = snap.bluetooth_mut();
                         if !powered {
-                            snap.bluetooth.busy_device = None;
+                            bt.busy_device = None;
                         }
-                        snap.bluetooth.power_busy = false;
-                        snap.bluetooth.last_error = Some(format!("Invalid device path: {path}"));
+                        bt.power_busy = false;
+                        bt.last_error = Some(format!("Invalid device path: {path}"));
                         true
                     });
                     return;
                 }
                 update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
+                    let bt = snap.bluetooth_mut();
                     if !powered {
-                        snap.bluetooth.busy_device = None;
+                        bt.busy_device = None;
                     }
-                    snap.bluetooth.power_busy = true;
-                    snap.bluetooth.last_error = None;
+                    bt.power_busy = true;
+                    bt.last_error = None;
                     true
                 });
                 let msg = msg_set_bool_property(&path, BLUEZ_ADAPTER_IFACE, "Powered", powered);
@@ -1063,7 +1081,7 @@ impl BluetoothModel {
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
                         let err = Some("Turn on Bluetooth before scanning".to_string());
                         if snap.bluetooth.last_error != err {
-                            snap.bluetooth.last_error = err;
+                            snap.bluetooth_mut().last_error = err;
                             true
                         } else {
                             false
@@ -1085,7 +1103,7 @@ impl BluetoothModel {
                 }
                 let (Some(cid), Some(path)) = (conn_id, adapter_path) else {
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.last_error =
+                        snap.bluetooth_mut().last_error =
                             Some("Bluetooth adapter unavailable".to_string());
                         true
                     });
@@ -1094,7 +1112,8 @@ impl BluetoothModel {
                 if !is_valid_object_path(&path) {
                     log::warn!("invalid BlueZ adapter object path {path:?}");
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.last_error = Some(format!("Invalid device path: {path}"));
+                        snap.bluetooth_mut().last_error =
+                            Some(format!("Invalid device path: {path}"));
                         true
                     });
                     return;
@@ -1126,7 +1145,7 @@ impl BluetoothModel {
                 let (Some(cid), Some(path)) = (conn_id, adapter_path) else {
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
                         if snap.bluetooth.discovery_owned {
-                            snap.bluetooth.discovery_owned = false;
+                            snap.bluetooth_mut().discovery_owned = false;
                             true
                         } else {
                             false
@@ -1155,7 +1174,7 @@ impl BluetoothModel {
                 let adapter_path = snapshot_adapter_path(&state.snapshot);
                 let (Some(cid), Some(path)) = (conn_id, adapter_path) else {
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.last_error =
+                        snap.bluetooth_mut().last_error =
                             Some("Bluetooth adapter unavailable".to_string());
                         true
                     });
@@ -1164,7 +1183,8 @@ impl BluetoothModel {
                 if !is_valid_object_path(&path) {
                     log::warn!("invalid BlueZ adapter object path {path:?}");
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.last_error = Some(format!("Invalid device path: {path}"));
+                        snap.bluetooth_mut().last_error =
+                            Some(format!("Invalid device path: {path}"));
                         true
                     });
                     return;
@@ -1193,8 +1213,9 @@ impl BluetoothModel {
                 let seq = self.op_seq;
                 let Some(cid) = conn_id else {
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.busy_device = None;
-                        snap.bluetooth.last_error = Some("System D-Bus unavailable".to_string());
+                        let bt = snap.bluetooth_mut();
+                        bt.busy_device = None;
+                        bt.last_error = Some("System D-Bus unavailable".to_string());
                         true
                     });
                     return;
@@ -1202,9 +1223,9 @@ impl BluetoothModel {
                 if !is_valid_object_path(&dev_path) {
                     log::warn!("invalid BlueZ device object path {dev_path:?}");
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.busy_device = None;
-                        snap.bluetooth.last_error =
-                            Some(format!("Invalid device path: {dev_path}"));
+                        let bt = snap.bluetooth_mut();
+                        bt.busy_device = None;
+                        bt.last_error = Some(format!("Invalid device path: {dev_path}"));
                         true
                     });
                     return;
@@ -1239,8 +1260,9 @@ impl BluetoothModel {
                 let seq = self.op_seq;
                 let Some(cid) = conn_id else {
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.busy_device = None;
-                        snap.bluetooth.last_error = Some("System D-Bus unavailable".to_string());
+                        let bt = snap.bluetooth_mut();
+                        bt.busy_device = None;
+                        bt.last_error = Some("System D-Bus unavailable".to_string());
                         true
                     });
                     return;
@@ -1248,9 +1270,9 @@ impl BluetoothModel {
                 if !is_valid_object_path(&dev_path) {
                     log::warn!("invalid BlueZ device object path {dev_path:?}");
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.busy_device = None;
-                        snap.bluetooth.last_error =
-                            Some(format!("Invalid device path: {dev_path}"));
+                        let bt = snap.bluetooth_mut();
+                        bt.busy_device = None;
+                        bt.last_error = Some(format!("Invalid device path: {dev_path}"));
                         true
                     });
                     return;
@@ -1285,8 +1307,9 @@ impl BluetoothModel {
                 let seq = self.op_seq;
                 let Some(cid) = conn_id else {
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.busy_device = None;
-                        snap.bluetooth.last_error = Some("System D-Bus unavailable".to_string());
+                        let bt = snap.bluetooth_mut();
+                        bt.busy_device = None;
+                        bt.last_error = Some("System D-Bus unavailable".to_string());
                         true
                     });
                     return;
@@ -1294,9 +1317,9 @@ impl BluetoothModel {
                 if !is_valid_object_path(&dev_path) {
                     log::warn!("invalid BlueZ device object path {dev_path:?}");
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.busy_device = None;
-                        snap.bluetooth.last_error =
-                            Some(format!("Invalid device path: {dev_path}"));
+                        let bt = snap.bluetooth_mut();
+                        bt.busy_device = None;
+                        bt.last_error = Some(format!("Invalid device path: {dev_path}"));
                         true
                     });
                     return;
@@ -1325,8 +1348,9 @@ impl BluetoothModel {
                 let seq = self.op_seq;
                 let Some(cid) = conn_id else {
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.busy_device = None;
-                        snap.bluetooth.last_error = Some("System D-Bus unavailable".to_string());
+                        let bt = snap.bluetooth_mut();
+                        bt.busy_device = None;
+                        bt.last_error = Some("System D-Bus unavailable".to_string());
                         true
                     });
                     return;
@@ -1337,9 +1361,9 @@ impl BluetoothModel {
                         .map(str::to_string)
                 else {
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.busy_device = None;
-                        snap.bluetooth.last_error =
-                            Some("Bluetooth adapter unavailable".to_string());
+                        let bt = snap.bluetooth_mut();
+                        bt.busy_device = None;
+                        bt.last_error = Some("Bluetooth adapter unavailable".to_string());
                         true
                     });
                     self.trigger_refresh(cid, dispatcher);
@@ -1348,9 +1372,9 @@ impl BluetoothModel {
                 if !is_valid_object_path(&dev_path) || !is_valid_object_path(&adapter) {
                     log::warn!("invalid BlueZ object path dev={dev_path:?} adapter={adapter:?}");
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.busy_device = None;
-                        snap.bluetooth.last_error =
-                            Some(format!("Invalid device path: {dev_path}"));
+                        let bt = snap.bluetooth_mut();
+                        bt.busy_device = None;
+                        bt.last_error = Some(format!("Invalid device path: {dev_path}"));
                         true
                     });
                     self.trigger_refresh(cid, dispatcher);
@@ -1392,7 +1416,7 @@ impl BluetoothModel {
                 self.op_seq = self.op_seq.wrapping_add(1);
                 update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
                     if snap.bluetooth.busy_device.is_some() {
-                        snap.bluetooth.busy_device = None;
+                        snap.bluetooth_mut().busy_device = None;
                         true
                     } else {
                         false
@@ -1418,7 +1442,7 @@ impl BluetoothModel {
                         .as_ref()
                         .is_some_and(|p| p.device_path == dev_path)
                     {
-                        snap.bluetooth.pending_pairing = None;
+                        snap.bluetooth_mut().pending_pairing = None;
                         true
                     } else {
                         false
@@ -1461,7 +1485,8 @@ impl BluetoothModel {
             BluetoothCommand::SetTrusted { path, trusted } => {
                 let Some(cid) = conn_id else {
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.last_error = Some("System D-Bus unavailable".to_string());
+                        snap.bluetooth_mut().last_error =
+                            Some("System D-Bus unavailable".to_string());
                         true
                     });
                     return;
@@ -1469,7 +1494,8 @@ impl BluetoothModel {
                 if !is_valid_object_path(&path) {
                     log::warn!("invalid BlueZ device object path {path:?}");
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.last_error = Some(format!("Invalid device path: {path}"));
+                        snap.bluetooth_mut().last_error =
+                            Some(format!("Invalid device path: {path}"));
                         true
                     });
                     return;
@@ -1495,7 +1521,8 @@ impl BluetoothModel {
             BluetoothCommand::SetBlocked { path, blocked } => {
                 let Some(cid) = conn_id else {
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.last_error = Some("System D-Bus unavailable".to_string());
+                        snap.bluetooth_mut().last_error =
+                            Some("System D-Bus unavailable".to_string());
                         true
                     });
                     return;
@@ -1503,7 +1530,8 @@ impl BluetoothModel {
                 if !is_valid_object_path(&path) {
                     log::warn!("invalid BlueZ device object path {path:?}");
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        snap.bluetooth.last_error = Some(format!("Invalid device path: {path}"));
+                        snap.bluetooth_mut().last_error =
+                            Some(format!("Invalid device path: {path}"));
                         true
                     });
                     return;
@@ -1551,8 +1579,8 @@ impl BluetoothModel {
                     self.refresh_in_flight = false;
                     self.refresh_queued = false;
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        if snap.bluetooth != BluetoothState::default() {
-                            snap.bluetooth = BluetoothState::default();
+                        if *snap.bluetooth != BluetoothState::default() {
+                            snap.bluetooth = Arc::default();
                             true
                         } else {
                             false
@@ -1605,7 +1633,7 @@ impl BluetoothModel {
                 .as_ref()
                 .is_some_and(|p| p.request_id == request_id)
             {
-                snap.bluetooth.pending_pairing = None;
+                snap.bluetooth_mut().pending_pairing = None;
                 true
             } else {
                 false
@@ -1679,8 +1707,8 @@ impl BluetoothModel {
         self.op_seq = self.op_seq.wrapping_add(1);
         self.last_signal_refresh = None;
         update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-            if snap.bluetooth != BluetoothState::default() {
-                snap.bluetooth = BluetoothState::default();
+            if *snap.bluetooth != BluetoothState::default() {
+                snap.bluetooth = Arc::default();
                 true
             } else {
                 false
@@ -1858,8 +1886,8 @@ impl BluetoothModel {
             } else {
                 None
             };
-            if snap.bluetooth != next {
-                snap.bluetooth = next;
+            if *snap.bluetooth != next {
+                snap.bluetooth = Arc::new(next);
                 true
             } else {
                 false
@@ -1882,7 +1910,7 @@ impl BluetoothModel {
         }
         update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
             if snap.bluetooth.pending_pairing.is_some() {
-                snap.bluetooth.pending_pairing = None;
+                snap.bluetooth_mut().pending_pairing = None;
                 true
             } else {
                 false
@@ -1966,7 +1994,7 @@ impl BluetoothModel {
     }
 }
 
-fn resolve_device_name(snapshot: &Arc<Mutex<DbusSnapshot>>, device_path: &str) -> String {
+fn resolve_device_name(snapshot: &SharedDbusSnapshot, device_path: &str) -> String {
     let from_snapshot = snapshot
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2004,7 +2032,7 @@ fn resolve_device_adapter_path<'a>(
     fallback_adapter
 }
 
-fn snapshot_adapter_path(snapshot: &Arc<Mutex<DbusSnapshot>>) -> Option<String> {
+fn snapshot_adapter_path(snapshot: &SharedDbusSnapshot) -> Option<String> {
     snapshot
         .lock()
         .map(|s| s.bluetooth.adapter_path.clone())
@@ -2012,7 +2040,7 @@ fn snapshot_adapter_path(snapshot: &Arc<Mutex<DbusSnapshot>>) -> Option<String> 
 }
 
 fn set_bt_busy(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     path: &str,
     op: BluetoothBusyOp,
@@ -2020,8 +2048,9 @@ fn set_bt_busy(
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
         let next_busy = Some((path.to_string(), op));
         if snap.bluetooth.busy_device != next_busy || snap.bluetooth.last_error.is_some() {
-            snap.bluetooth.busy_device = next_busy;
-            snap.bluetooth.last_error = None;
+            let bt = snap.bluetooth_mut();
+            bt.busy_device = next_busy;
+            bt.last_error = None;
             true
         } else {
             false
@@ -2044,7 +2073,9 @@ mod tests {
                     is_critical_bt_props_msg, is_gaming_battery_bt_props_msg,
                     should_refresh_bluetooth_for_props_msg, DBUS_OM_IFACE, DBUS_PROPS_IFACE,
                 },
+                new_shared_snapshot,
                 session_worker::SYSTEM_CONN_ID,
+                with_snapshot_mut_for_test, DbusSnapshot,
             },
             *,
         },
@@ -2052,7 +2083,7 @@ mod tests {
     };
 
     fn test_state() -> SessionState {
-        SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None)
+        SessionState::new_for_test(new_shared_snapshot(DbusSnapshot::default()), None)
     }
 
     fn received_agent_call(serial: u32, member: &str, body: Vec<Value>) -> ReceivedMessage {
@@ -2567,7 +2598,7 @@ mod tests {
             &lost_owner,
         ));
         assert!(!mgr.agent_registered);
-        assert_eq!(state.snapshot.lock().unwrap().bluetooth, BluetoothState::default());
+        assert_eq!(*state.snapshot.lock().unwrap().bluetooth, BluetoothState::default());
         let canceled_sends = take_system_sends(&mut dispatcher);
         assert_eq!(canceled_sends.len(), 1);
         assert_eq!(canceled_sends[0].kind, MessageType::Error);
@@ -3058,11 +3089,14 @@ mod tests {
 
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let state = SessionState::new_for_test(
-            Arc::new(Mutex::new(DbusSnapshot::default())),
+            new_shared_snapshot(DbusSnapshot::default()),
             Some(Arc::new(write_fd)),
         );
-        state.snapshot.lock().unwrap().bluetooth.last_error = Some("Old error".to_string());
-        state.snapshot.lock().unwrap().bluetooth.discovering = true;
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            let bt = snap.bluetooth_mut();
+            bt.last_error = Some("Old error".to_string());
+            bt.discovering = true;
+        });
         let mut mgr = BluetoothModel::default();
         let mut dispatcher = Dispatcher::<SessionState>::default();
 
@@ -3109,8 +3143,9 @@ mod tests {
         let dev_path = "/org/bluez/hci0/dev_11_22".to_string();
 
         mgr.op_seq = 5;
-        state.snapshot.lock().unwrap().bluetooth.busy_device =
-            Some((dev_path.clone(), BluetoothBusyOp::Pairing));
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.bluetooth_mut().busy_device = Some((dev_path.clone(), BluetoothBusyOp::Pairing));
+        });
 
         server.dispatch_method_call(
             &mut state,
@@ -3189,8 +3224,10 @@ mod tests {
         assert_eq!(calls[0].member.as_deref(), Some("CancelPairing"));
 
         // Connecting op dispatches Disconnect on CancelOp; Disconnecting/Removing skip D-Bus call.
-        state.snapshot.lock().unwrap().bluetooth.busy_device =
-            Some((dev_path.clone(), BluetoothBusyOp::Connecting));
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.bluetooth_mut().busy_device =
+                Some((dev_path.clone(), BluetoothBusyOp::Connecting));
+        });
         mgr.handle_command(
             &state,
             Some(SYSTEM_CONN_ID),
@@ -3201,8 +3238,9 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].member.as_deref(), Some("Disconnect"));
 
-        state.snapshot.lock().unwrap().bluetooth.busy_device =
-            Some((dev_path.clone(), BluetoothBusyOp::Removing));
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.bluetooth_mut().busy_device = Some((dev_path.clone(), BluetoothBusyOp::Removing));
+        });
         mgr.handle_command(
             &state,
             Some(SYSTEM_CONN_ID),
@@ -3367,8 +3405,11 @@ mod tests {
         let adapter = "/org/bluez/hci0".to_string();
         let dev = "/org/bluez/hci0/dev_AA_BB".to_string();
 
-        state.snapshot.lock().unwrap().bluetooth.adapter_path = Some(adapter.clone());
-        state.snapshot.lock().unwrap().bluetooth.powered = false;
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            let bt = snap.bluetooth_mut();
+            bt.adapter_path = Some(adapter.clone());
+            bt.powered = false;
+        });
 
         // ToggleDiscovery while powered=false sets error without D-Bus calls.
         mgr.handle_command(
@@ -3421,8 +3462,11 @@ mod tests {
         let _ = take_system_calls(&mut dispatcher);
 
         // ToggleDiscovery when powered=true and discovering=true (owned by another client) is a no-op.
-        state.snapshot.lock().unwrap().bluetooth.powered = true;
-        state.snapshot.lock().unwrap().bluetooth.discovering = true;
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            let bt = snap.bluetooth_mut();
+            bt.powered = true;
+            bt.discovering = true;
+        });
         mgr.handle_command(
             &state,
             Some(SYSTEM_CONN_ID),
@@ -3432,7 +3476,9 @@ mod tests {
         assert!(take_system_calls(&mut dispatcher).is_empty());
 
         // ToggleDiscovery when powered=true and discovering=false starts discovery.
-        state.snapshot.lock().unwrap().bluetooth.discovering = false;
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.bluetooth_mut().discovering = false;
+        });
         mgr.handle_command(
             &state,
             Some(SYSTEM_CONN_ID),

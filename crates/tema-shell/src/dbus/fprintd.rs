@@ -1240,10 +1240,12 @@ fn dispatch_cleanup_bus(
 mod tests {
     use {
         super::*,
-        crate::dbus::{create_wakeup_pipe, DbusSnapshot},
+        crate::dbus::{
+            create_wakeup_pipe, new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot,
+        },
         std::{
             os::fd::{AsRawFd, OwnedFd},
-            sync::{Arc, Mutex},
+            sync::Arc,
             time::Duration,
         },
         tema_dbus::{wire::FLAG_ALLOW_INTERACTIVE_AUTHORIZATION, ReceivedMessage},
@@ -1261,7 +1263,7 @@ mod tests {
     fn make_state() -> (SessionState, OwnedFd) {
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let state = SessionState::new_for_test(
-            Arc::new(Mutex::new(DbusSnapshot::default())),
+            new_shared_snapshot(DbusSnapshot::default()),
             Some(Arc::new(write_fd)),
         );
         (state, read_fd)
@@ -1438,7 +1440,7 @@ mod tests {
     #[test]
     fn handle_disconnect_transitions_enrolling_to_failed() {
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot {
+        let snapshot = new_shared_snapshot(DbusSnapshot {
             fingerprint: FingerprintState {
                 probed: true,
                 available: true,
@@ -1452,7 +1454,7 @@ mod tests {
                 ..Default::default()
             },
             ..Default::default()
-        }));
+        });
         let state = SessionState::new_for_test(Arc::clone(&snapshot), Some(Arc::new(write_fd)));
         let mut mgr = FprintModel::new();
         mgr.enrolling_finger = Some("right-index-finger".to_string());
@@ -1700,19 +1702,21 @@ mod tests {
         mgr.claimed_device = Some(TEST_DEVICE_PATH.to_string());
         mgr.enrolling_finger = Some("right-index-finger".to_string());
         mgr.enroll_match_rule = Some(enroll_match_rule(TEST_DEVICE_PATH));
-        state.snapshot.lock().unwrap().fingerprint = FingerprintState {
-            probed: true,
-            available: true,
-            num_enroll_stages: 3,
-            enroll: FingerprintEnrollPhase::Enrolling {
-                finger: "right-index-finger".to_string(),
-                completed_stages: 2,
-                total_stages: 3,
-                status_message: "Scan accepted — lift and touch again".to_string(),
-            },
-            busy: true,
-            ..Default::default()
-        };
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.fingerprint = FingerprintState {
+                probed: true,
+                available: true,
+                num_enroll_stages: 3,
+                enroll: FingerprintEnrollPhase::Enrolling {
+                    finger: "right-index-finger".to_string(),
+                    completed_stages: 2,
+                    total_stages: 3,
+                    status_message: "Scan accepted — lift and touch again".to_string(),
+                },
+                busy: true,
+                ..Default::default()
+            };
+        });
 
         // Wrong path ignored.
         let wrong_sig = Message::signal("/wrong/path", FPRINT_DEVICE_IFACE, "EnrollStatus")
@@ -1753,12 +1757,14 @@ mod tests {
         mgr.claimed_device = Some(TEST_DEVICE_PATH.to_string());
         mgr.enrolling_finger = Some("left-thumb".to_string());
         mgr.enroll_match_rule = Some(enroll_match_rule(TEST_DEVICE_PATH));
-        state.snapshot.lock().unwrap().fingerprint.enroll = FingerprintEnrollPhase::Enrolling {
-            finger: "left-thumb".to_string(),
-            completed_stages: 0,
-            total_stages: 3,
-            status_message: "Touch the sensor...".to_string(),
-        };
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.fingerprint.enroll = FingerprintEnrollPhase::Enrolling {
+                finger: "left-thumb".to_string(),
+                completed_stages: 0,
+                total_stages: 3,
+                status_message: "Touch the sensor...".to_string(),
+            };
+        });
 
         let fail_sig = Message::signal(TEST_DEVICE_PATH, FPRINT_DEVICE_IFACE, "EnrollStatus")
             .with_sender(":1.40")
@@ -1783,12 +1789,11 @@ mod tests {
     #[test]
     fn delete_all_falls_back_to_legacy_and_handles_no_enrolled_prints() {
         let (state, _read_fd) = make_state();
-        {
-            let mut snap = state.snapshot.lock().unwrap();
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
             snap.fingerprint.enrolled_fingers = vec!["right-index-finger".to_string()];
             snap.fingerprint.enroll =
                 FingerprintEnrollPhase::Completed { finger: "right-index-finger".to_string() };
-        }
+        });
         let mut dispatcher = Dispatcher::default();
         let mut mgr = FprintModel::new();
 

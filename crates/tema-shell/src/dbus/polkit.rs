@@ -3,7 +3,6 @@ use std::{
     ffi::CStr,
     os::{fd::OwnedFd, raw::c_char},
     ptr,
-    sync::{Arc, Mutex},
 };
 
 use {
@@ -20,7 +19,7 @@ use {
 use {
     super::{
         session_worker::{SessionCommand, SessionState, DBUS_CALL_TIMEOUT},
-        update_snapshot, DbusSnapshot,
+        update_snapshot, SharedDbusSnapshot,
     },
     crate::{
         pam::current_username,
@@ -311,7 +310,7 @@ pub(super) fn resolve_identity_username(identities: &[(String, HashMap<String, V
 }
 
 fn set_polkit_error(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     write_fd: Option<&OwnedFd>,
     cookie: &str,
     msg: String,
@@ -807,10 +806,11 @@ mod tests {
 
     #[test]
     fn polkit_command_cancel_and_helper_result_update_state() {
+        use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot};
         let mut server = ObjectServer::new(SYSTEM_CONN_ID);
         server.at(POLKIT_AGENT_PATH, POLKIT_AGENT_IFACE, PolkitAgentHandler);
         let mut state =
-            SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None);
+            SessionState::new_for_test(new_shared_snapshot(DbusSnapshot::default()), None);
         let mut dispatcher = Dispatcher::<SessionState>::default();
         let mut manager = PolkitModel::default();
         let euid = unsafe { libc::geteuid() };
@@ -832,8 +832,9 @@ mod tests {
         assert_eq!(cookie, "cookie-1");
         assert_eq!(username, current_username());
         manager.pending.insert(cookie.clone(), reply);
-        state.snapshot.lock().unwrap().polkit.active =
-            Some(PolkitRequest { cookie, action_id, message, username });
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.polkit.active = Some(PolkitRequest { cookie, action_id, message, username });
+        });
 
         // Wrong password keeps BeginAuthentication pending and bumps error_seq.
         manager.handle_helper_event(
@@ -895,8 +896,9 @@ mod tests {
             panic!("expected PolkitAction::BeginAuth");
         };
         manager.pending.insert(cookie.clone(), reply);
-        state.snapshot.lock().unwrap().polkit.active =
-            Some(PolkitRequest { cookie, action_id, message, username });
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.polkit.active = Some(PolkitRequest { cookie, action_id, message, username });
+        });
 
         manager.handle_command(
             &state,
@@ -933,8 +935,9 @@ mod tests {
             panic!("expected PolkitAction::BeginAuth");
         };
         manager.pending.insert(cookie.clone(), reply);
-        state.snapshot.lock().unwrap().polkit.active =
-            Some(PolkitRequest { cookie, action_id, message, username });
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.polkit.active = Some(PolkitRequest { cookie, action_id, message, username });
+        });
 
         server.dispatch_method_call(
             &mut state,
@@ -978,10 +981,11 @@ mod tests {
 
     #[test]
     fn polkit_helper_event_updates_prompt_info_and_error_seq() {
+        use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot};
         let mut server = ObjectServer::new(SYSTEM_CONN_ID);
         server.at(POLKIT_AGENT_PATH, POLKIT_AGENT_IFACE, PolkitAgentHandler);
         let mut state =
-            SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None);
+            SessionState::new_for_test(new_shared_snapshot(DbusSnapshot::default()), None);
         let mut dispatcher = Dispatcher::<SessionState>::default();
         let mut manager = PolkitModel::default();
         let euid = unsafe { libc::geteuid() };
@@ -1000,11 +1004,10 @@ mod tests {
             panic!("expected PolkitAction::BeginAuth");
         };
         manager.pending.insert(cookie.clone(), reply);
-        {
-            let mut snap = state.snapshot.lock().unwrap();
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
             snap.polkit.active = Some(PolkitRequest { cookie, action_id, message, username });
             snap.polkit.last_error = Some("Stale error".to_string());
-        }
+        });
 
         // Info sets info_message and clears previous last_error.
         manager.handle_helper_event(

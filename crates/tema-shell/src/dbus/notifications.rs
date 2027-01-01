@@ -175,7 +175,7 @@ impl InterfaceHandler<SessionState> for NotificationsHandler {
                 let now = Instant::now();
                 let mut assigned_id = 0;
                 update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                    assigned_id = snap.notifications.push_or_replace_with_sound(
+                    assigned_id = snap.notifications_mut().push_or_replace_with_sound(
                         replaces_id,
                         app_name,
                         summary,
@@ -198,7 +198,15 @@ impl InterfaceHandler<SessionState> for NotificationsHandler {
                 };
                 let mut removed = false;
                 update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                    removed = snap.notifications.dismiss_external(id);
+                    if !snap
+                        .notifications
+                        .active
+                        .iter()
+                        .any(|n| n.id == id && !n.internal)
+                    {
+                        return false;
+                    }
+                    removed = snap.notifications_mut().dismiss_external(id);
                     removed
                 });
                 if removed {
@@ -323,8 +331,11 @@ pub(super) fn handle_notification_command(
             let mut removed = false;
             let mut was_internal = false;
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                if !snap.notifications.active.iter().any(|n| n.id == id) {
+                    return false;
+                }
                 was_internal = snap.notifications.is_internal(id);
-                removed = snap.notifications.dismiss(id);
+                removed = snap.notifications_mut().dismiss(id);
                 removed
             });
             if removed && !was_internal {
@@ -345,7 +356,7 @@ pub(super) fn handle_notification_command(
                     should_dismiss = !notif.resident;
                 }
                 if should_dismiss {
-                    snap.notifications.dismiss(id)
+                    snap.notifications_mut().dismiss(id)
                 } else {
                     false
                 }
@@ -360,7 +371,7 @@ pub(super) fn handle_notification_command(
         NotificationCommand::SetDnd(dnd) => {
             let mut pruned_ids = Vec::new();
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                let (changed, pruned) = snap.notifications.set_dnd(dnd);
+                let (changed, pruned) = snap.notifications_mut().set_dnd(dnd);
                 pruned_ids = pruned;
                 changed
             });
@@ -372,7 +383,7 @@ pub(super) fn handle_notification_command(
             let mut pruned_ids = Vec::new();
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
                 let next_dnd = !snap.notifications.dnd;
-                let (changed, pruned) = snap.notifications.set_dnd(next_dnd);
+                let (changed, pruned) = snap.notifications_mut().set_dnd(next_dnd);
                 pruned_ids = pruned;
                 changed
             });
@@ -385,7 +396,7 @@ pub(super) fn handle_notification_command(
                 if snap.notifications.history.is_empty() {
                     false
                 } else {
-                    snap.notifications.history.clear();
+                    snap.notifications_mut().history.clear();
                     true
                 }
             });
@@ -393,7 +404,7 @@ pub(super) fn handle_notification_command(
         NotificationCommand::SetPolicy(policy) => {
             let mut pruned_ids = Vec::new();
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                let (changed, pruned) = snap.notifications.set_policy(policy);
+                let (changed, pruned) = snap.notifications_mut().set_policy(policy);
                 pruned_ids = pruned;
                 changed
             });
@@ -404,7 +415,7 @@ pub(super) fn handle_notification_command(
         NotificationCommand::SetFullscreen(fullscreen) => {
             let mut pruned_ids = Vec::new();
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                let (changed, pruned) = snap.notifications.set_fullscreen(fullscreen);
+                let (changed, pruned) = snap.notifications_mut().set_fullscreen(fullscreen);
                 pruned_ids = pruned;
                 changed
             });
@@ -414,7 +425,7 @@ pub(super) fn handle_notification_command(
         }
         NotificationCommand::SendTest => {
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                snap.notifications.push_test(Instant::now());
+                snap.notifications_mut().push_test(Instant::now());
                 true
             });
         }
@@ -423,10 +434,7 @@ pub(super) fn handle_notification_command(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io::Read,
-        sync::{Arc, Mutex},
-    };
+    use std::{io::Read, sync::Arc};
 
     use tema_dbus::{
         connection::DbusConnectionId,
@@ -438,7 +446,9 @@ mod tests {
     use {
         super::*,
         crate::{
-            dbus::{create_wakeup_pipe, DbusSnapshot},
+            dbus::{
+                create_wakeup_pipe, new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot,
+            },
             notifications::{InternalNotificationSpec, NotificationAction, Urgency},
         },
     };
@@ -478,7 +488,7 @@ mod tests {
 
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let mut state = SessionState::new_for_test(
-            Arc::new(Mutex::new(DbusSnapshot::default())),
+            new_shared_snapshot(DbusSnapshot::default()),
             Some(Arc::new(write_fd)),
         );
         let mut dispatcher = Dispatcher::<SessionState>::default();
@@ -644,57 +654,57 @@ mod tests {
     fn handle_notification_command_invoke_action_and_dnd_emit_signals() {
         let conn_id = DbusConnectionId::<SessionState>::new(1);
         let emitter = Some(SignalEmitter::new(conn_id));
-        let state = SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None);
+        let state = SessionState::new_for_test(new_shared_snapshot(DbusSnapshot::default()), None);
         let mut dispatcher = Dispatcher::<SessionState>::default();
 
-        let (id_transient, id_resident, id_internal) = {
-            let mut snap = state.snapshot.lock().unwrap();
-            let now = Instant::now();
-            let id_transient = snap.notifications.push_or_replace(
-                0,
-                "app1".into(),
-                "Transient".into(),
-                String::new(),
-                Urgency::Normal,
-                false,
-                vec![],
-                None,
-                -1,
-                now,
-            );
-            let id_resident = snap.notifications.push_or_replace(
-                0,
-                "app2".into(),
-                "Resident".into(),
-                String::new(),
-                Urgency::Normal,
-                true,
-                vec![],
-                None,
-                -1,
-                now,
-            );
-            let id_internal = snap
-                .notifications
-                .push_internal(
-                    InternalNotificationSpec {
-                        replaces_id: 0,
-                        app_name: "tema-shell".into(),
-                        summary: "Internal".into(),
-                        body: String::new(),
-                        urgency: Urgency::Normal,
-                        resident: false,
-                        actions: vec![],
-                        expire_timeout_ms: -1,
-                        suppress_when_locked: false,
-                        diagnostic: None,
-                    },
+        let (id_transient, id_resident, id_internal) =
+            with_snapshot_mut_for_test(&state.snapshot, |snap| {
+                let now = Instant::now();
+                let notifs = snap.notifications_mut();
+                let id_transient = notifs.push_or_replace(
+                    0,
+                    "app1".into(),
+                    "Transient".into(),
+                    String::new(),
+                    Urgency::Normal,
                     false,
+                    vec![],
+                    None,
+                    -1,
                     now,
-                )
-                .unwrap();
-            (id_transient, id_resident, id_internal)
-        };
+                );
+                let id_resident = notifs.push_or_replace(
+                    0,
+                    "app2".into(),
+                    "Resident".into(),
+                    String::new(),
+                    Urgency::Normal,
+                    true,
+                    vec![],
+                    None,
+                    -1,
+                    now,
+                );
+                let id_internal = notifs
+                    .push_internal(
+                        InternalNotificationSpec {
+                            replaces_id: 0,
+                            app_name: "tema-shell".into(),
+                            summary: "Internal".into(),
+                            body: String::new(),
+                            urgency: Urgency::Normal,
+                            resident: false,
+                            actions: vec![],
+                            expire_timeout_ms: -1,
+                            suppress_when_locked: false,
+                            diagnostic: None,
+                        },
+                        false,
+                        now,
+                    )
+                    .unwrap();
+                (id_transient, id_resident, id_internal)
+            });
 
         // Resident notification emits ActionInvoked without dismissing or emitting Closed.
         handle_notification_command(

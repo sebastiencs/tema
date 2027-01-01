@@ -17117,7 +17117,7 @@ fn sync_monitor_hotplug_toasts(
     notify_monitors: bool,
     known_physical_outputs: &mut HashSet<String>,
     dbus: &DbusRuntime,
-    dbus_snap: &mut DbusSnapshot,
+    dbus_snap: &mut Arc<DbusSnapshot>,
     internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
     notif_surface: &mut Option<NotificationSurface>,
     notif_hover_pause: &mut NotifHoverPause,
@@ -17243,7 +17243,7 @@ fn build_storage_volume_context(
 #[allow(clippy::too_many_arguments)]
 fn sync_storage_events(
     dbus: &DbusRuntime,
-    dbus_snap: &mut DbusSnapshot,
+    dbus_snap: &mut Arc<DbusSnapshot>,
     config: &ShellConfig,
     session_locked: bool,
     storage_baseline_initialized: &mut bool,
@@ -17621,7 +17621,7 @@ fn sync_usb_audio_hotplug_toasts(
     audio_baseline_initialized: &mut bool,
     known_usb_audio_sinks: &mut HashMap<String, DeviceEventContext>,
     dbus: &DbusRuntime,
-    dbus_snap: &mut DbusSnapshot,
+    dbus_snap: &mut Arc<DbusSnapshot>,
     internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
     notif_surface: &mut Option<NotificationSurface>,
     notif_hover_pause: &mut NotifHoverPause,
@@ -17731,7 +17731,7 @@ fn sync_usb_audio_hotplug_toasts(
 #[allow(clippy::too_many_arguments)]
 fn sync_bluetooth_gamepad_toasts(
     dbus: &DbusRuntime,
-    dbus_snap: &mut DbusSnapshot,
+    dbus_snap: &mut Arc<DbusSnapshot>,
     config: &ShellConfig,
     session_locked: bool,
     bt_gamepad_baseline_initialized: &mut bool,
@@ -17805,7 +17805,7 @@ fn sync_bluetooth_gamepad_toasts(
 
 fn sync_systemd_failure_toasts(
     dbus: &DbusRuntime,
-    dbus_snap: &mut DbusSnapshot,
+    dbus_snap: &mut Arc<DbusSnapshot>,
     session_locked: bool,
     tracker: &mut SystemdFailureTracker,
     internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
@@ -17855,7 +17855,7 @@ fn sync_udev_hotplug_toasts(
     config: &ShellConfig,
     tema_state: &TemaState,
     dbus: &DbusRuntime,
-    dbus_snap: &mut DbusSnapshot,
+    dbus_snap: &mut Arc<DbusSnapshot>,
     internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
     notif_surface: &mut Option<NotificationSurface>,
     notif_hover_pause: &mut NotifHoverPause,
@@ -31562,7 +31562,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             let open_menu = dbus_snap.tray.open_menu.clone();
             for bar in &mut bars {
                 bar.view.set_has_media_art(media_art_tex.texture.is_some());
-                bar.view.set_dbus_snapshot(dbus_snap.clone());
+                bar.view.set_dbus_snapshot(Arc::clone(&dbus_snap));
             }
             bars_dirty = true;
             sync_notification_surface(
@@ -33093,7 +33093,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &action,
                         output.as_deref(),
                         &tema_ipc.state().outputs,
-                        &mut dbus_snap.brightness,
+                        &mut Arc::make_mut(&mut dbus_snap).brightness,
                         &mut ddc_snap,
                     );
                     if let Some(pct) = outcome.set_internal {

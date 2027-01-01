@@ -490,7 +490,7 @@ impl StorageModel {
         let Some(cid) = conn_id else {
             update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
                 if !snap.storage.initial_sync_done {
-                    snap.storage.initial_sync_done = true;
+                    snap.storage_mut().initial_sync_done = true;
                     true
                 } else {
                     false
@@ -550,7 +550,7 @@ impl StorageModel {
             self.feedback_seq += 1;
             let seq = self.feedback_seq;
             update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                snap.storage.push_feedback(StorageOpFeedback {
+                snap.storage_mut().push_feedback(StorageOpFeedback {
                     seq,
                     kind: StorageFeedbackKind::Error {
                         object_path: err_obj,
@@ -1160,18 +1160,22 @@ impl StorageModel {
         update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
             let mut changed = false;
             if !snap.storage.initial_sync_done {
-                snap.storage.initial_sync_done = true;
+                snap.storage_mut().initial_sync_done = true;
                 changed = true;
             }
             if let Some((drives, volumes)) = refreshed {
                 if snap.storage.drives != drives || snap.storage.volumes != volumes {
-                    snap.storage.drives = drives;
-                    snap.storage.volumes = volumes;
+                    let storage = snap.storage_mut();
+                    storage.drives = drives;
+                    storage.volumes = volumes;
                     changed = true;
                 }
             }
-            for fb in sequenced {
-                snap.storage.push_feedback(fb);
+            if !sequenced.is_empty() {
+                let storage = snap.storage_mut();
+                for fb in sequenced {
+                    storage.push_feedback(fb);
+                }
                 changed = true;
             }
             changed
@@ -1181,23 +1185,23 @@ impl StorageModel {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::{Arc, Mutex},
-        time::Duration,
-    };
+    use std::time::Duration;
 
     use tema_dbus::ReceivedMessage;
 
     use {
         super::{
-            super::{session_worker::SYSTEM_CONN_ID, DbusSnapshot},
+            super::{
+                new_shared_snapshot, session_worker::SYSTEM_CONN_ID, with_snapshot_mut_for_test,
+                DbusSnapshot,
+            },
             *,
         },
         crate::storage::ZeroizePassphrase,
     };
 
     fn test_state() -> SessionState {
-        SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None)
+        SessionState::new_for_test(new_shared_snapshot(DbusSnapshot::default()), None)
     }
 
     fn take_calls(dispatcher: &mut Dispatcher<SessionState>) -> Vec<(Message, Duration)> {
@@ -1470,9 +1474,9 @@ mod tests {
     #[test]
     fn unlock_and_poweroff_chains_execute_and_preserve_error_nuances() {
         let state = test_state();
-        {
-            let mut snap = state.snapshot.lock().unwrap();
-            snap.storage.drives.push(RemovableDrive {
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            let storage = snap.storage_mut();
+            storage.drives.push(RemovableDrive {
                 object_path: "/org/freedesktop/UDisks2/drives/USB".to_string(),
                 vendor: "Acme".to_string(),
                 model: "Vault".to_string(),
@@ -1484,7 +1488,7 @@ mod tests {
                 optical: false,
                 size_bytes: 1024,
             });
-            snap.storage.volumes.push(RemovableVolume {
+            storage.volumes.push(RemovableVolume {
                 object_path: "/org/freedesktop/UDisks2/block_devices/sdb1".to_string(),
                 drive_path: "/org/freedesktop/UDisks2/drives/USB".to_string(),
                 crypto_backing_path: None,
@@ -1498,7 +1502,7 @@ mod tests {
                 mount_points: vec!["/run/media/u/Secret".to_string()],
                 locked: false,
             });
-        }
+        });
         let mut mgr = StorageModel::default();
         let mut dispatcher = Dispatcher::default();
 
@@ -1632,9 +1636,9 @@ mod tests {
         );
 
         // PowerOffDrive chains Unmount -> Lock -> PowerOff -> GetManagedObjects.
-        {
-            let mut snap = state.snapshot.lock().unwrap();
-            snap.storage.drives.push(RemovableDrive {
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            let storage = snap.storage_mut();
+            storage.drives.push(RemovableDrive {
                 object_path: "/org/freedesktop/UDisks2/drives/USB".to_string(),
                 vendor: "Acme".to_string(),
                 model: "Vault".to_string(),
@@ -1646,7 +1650,7 @@ mod tests {
                 optical: false,
                 size_bytes: 1024,
             });
-            snap.storage.volumes.push(RemovableVolume {
+            storage.volumes.push(RemovableVolume {
                 object_path: "/org/freedesktop/UDisks2/block_devices/sdb1".to_string(),
                 drive_path: "/org/freedesktop/UDisks2/drives/USB".to_string(),
                 crypto_backing_path: None,
@@ -1660,7 +1664,7 @@ mod tests {
                 mount_points: vec!["/run/media/u/Secret".to_string()],
                 locked: false,
             });
-        }
+        });
         mgr.handle_command(
             &state,
             Some(SYSTEM_CONN_ID),

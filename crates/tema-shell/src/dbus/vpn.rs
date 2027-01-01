@@ -9,7 +9,7 @@ use std::{
 };
 
 use {
-    super::{update_snapshot, DbusSnapshot},
+    super::{update_snapshot, SharedDbusSnapshot},
     crate::{
         network::VpnBusyOp,
         vpn::{
@@ -48,21 +48,39 @@ impl VpnCoordinator {
 static VPN_COORD: VpnCoordinator = VpnCoordinator::new();
 
 fn clear_backend_error(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     cmd: &VpnCommand,
 ) {
     update_snapshot(snapshot, wakeup_write_fd, |snap| match cmd {
-        VpnCommand::ClearTailscaleError => snap.vpn.tailscale.last_error.take().is_some(),
-        VpnCommand::ClearMullvadError => snap.vpn.mullvad.last_error.take().is_some(),
-        VpnCommand::ClearWarpError => snap.vpn.warp.last_error.take().is_some(),
+        VpnCommand::ClearTailscaleError => {
+            if snap.vpn.tailscale.last_error.is_none() {
+                return false;
+            }
+            snap.vpn_mut().tailscale.last_error = None;
+            true
+        }
+        VpnCommand::ClearMullvadError => {
+            if snap.vpn.mullvad.last_error.is_none() {
+                return false;
+            }
+            snap.vpn_mut().mullvad.last_error = None;
+            true
+        }
+        VpnCommand::ClearWarpError => {
+            if snap.vpn.warp.last_error.is_none() {
+                return false;
+            }
+            snap.vpn_mut().warp.last_error = None;
+            true
+        }
         _ => false,
     });
 }
 
 fn prepare_backend_command(
     coord: &VpnCoordinator,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     cmd: &VpnCommand,
 ) -> u64 {
@@ -74,11 +92,14 @@ fn prepare_backend_command(
             let expected_gen = coord.tailscale_gen.fetch_add(1, Ordering::AcqRel) + 1;
             let op = if *running { VpnBusyOp::Connecting } else { VpnBusyOp::Disconnecting };
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                let prev = snap.vpn.tailscale.busy_op;
-                let prev_err = snap.vpn.tailscale.last_error.clone();
-                snap.vpn.tailscale.busy_op = Some(op);
-                snap.vpn.tailscale.last_error = None;
-                snap.vpn.tailscale.busy_op != prev || snap.vpn.tailscale.last_error != prev_err
+                if snap.vpn.tailscale.busy_op == Some(op) && snap.vpn.tailscale.last_error.is_none()
+                {
+                    return false;
+                }
+                let ts = &mut snap.vpn_mut().tailscale;
+                ts.busy_op = Some(op);
+                ts.last_error = None;
+                true
             });
             expected_gen
         }
@@ -99,11 +120,13 @@ fn prepare_backend_command(
                 VpnBusyOp::Disconnecting
             };
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                let prev = snap.vpn.mullvad.busy_op;
-                let prev_err = snap.vpn.mullvad.last_error.clone();
-                snap.vpn.mullvad.busy_op = Some(op);
-                snap.vpn.mullvad.last_error = None;
-                snap.vpn.mullvad.busy_op != prev || snap.vpn.mullvad.last_error != prev_err
+                if snap.vpn.mullvad.busy_op == Some(op) && snap.vpn.mullvad.last_error.is_none() {
+                    return false;
+                }
+                let mv = &mut snap.vpn_mut().mullvad;
+                mv.busy_op = Some(op);
+                mv.last_error = None;
+                true
             });
             expected_gen
         }
@@ -118,11 +141,13 @@ fn prepare_backend_command(
                 VpnBusyOp::Disconnecting
             };
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                let prev = snap.vpn.warp.busy_op;
-                let prev_err = snap.vpn.warp.last_error.clone();
-                snap.vpn.warp.busy_op = Some(op);
-                snap.vpn.warp.last_error = None;
-                snap.vpn.warp.busy_op != prev || snap.vpn.warp.last_error != prev_err
+                if snap.vpn.warp.busy_op == Some(op) && snap.vpn.warp.last_error.is_none() {
+                    return false;
+                }
+                let wp = &mut snap.vpn_mut().warp;
+                wp.busy_op = Some(op);
+                wp.last_error = None;
+                true
             });
             expected_gen
         }
@@ -137,7 +162,7 @@ fn prepare_backend_command(
 fn record_spawn_error(
     coord: &VpnCoordinator,
     expected_gen: u64,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     cmd: &VpnCommand,
     err: std::io::Error,
@@ -156,10 +181,15 @@ fn record_spawn_error(
             if coord.tailscale_gen.load(Ordering::Acquire) != expected_gen {
                 return false;
             }
-            let prev = snap.vpn.tailscale.clone();
-            snap.vpn.tailscale.busy_op = None;
-            snap.vpn.tailscale.last_error = Some(msg.clone());
-            snap.vpn.tailscale != prev
+            if snap.vpn.tailscale.busy_op.is_none()
+                && snap.vpn.tailscale.last_error.as_deref() == Some(msg.as_str())
+            {
+                return false;
+            }
+            let ts = &mut snap.vpn_mut().tailscale;
+            ts.busy_op = None;
+            ts.last_error = Some(msg.clone());
+            true
         }
         VpnCommand::RefreshMullvad
         | VpnCommand::MullvadConnect
@@ -170,10 +200,15 @@ fn record_spawn_error(
             if coord.mullvad_gen.load(Ordering::Acquire) != expected_gen {
                 return false;
             }
-            let prev = snap.vpn.mullvad.clone();
-            snap.vpn.mullvad.busy_op = None;
-            snap.vpn.mullvad.last_error = Some(msg.clone());
-            snap.vpn.mullvad != prev
+            if snap.vpn.mullvad.busy_op.is_none()
+                && snap.vpn.mullvad.last_error.as_deref() == Some(msg.as_str())
+            {
+                return false;
+            }
+            let mv = &mut snap.vpn_mut().mullvad;
+            mv.busy_op = None;
+            mv.last_error = Some(msg.clone());
+            true
         }
         VpnCommand::RefreshWarp
         | VpnCommand::WarpConnect
@@ -182,10 +217,15 @@ fn record_spawn_error(
             if coord.warp_gen.load(Ordering::Acquire) != expected_gen {
                 return false;
             }
-            let prev = snap.vpn.warp.clone();
-            snap.vpn.warp.busy_op = None;
-            snap.vpn.warp.last_error = Some(msg.clone());
-            snap.vpn.warp != prev
+            if snap.vpn.warp.busy_op.is_none()
+                && snap.vpn.warp.last_error.as_deref() == Some(msg.as_str())
+            {
+                return false;
+            }
+            let wp = &mut snap.vpn_mut().warp;
+            wp.busy_op = None;
+            wp.last_error = Some(msg.clone());
+            true
         }
         VpnCommand::RefreshAll
         | VpnCommand::ClearTailscaleError
@@ -195,7 +235,7 @@ fn record_spawn_error(
 }
 
 fn spawn_single_backend_command(
-    snapshot: Arc<Mutex<DbusSnapshot>>,
+    snapshot: SharedDbusSnapshot,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
     cmd: VpnCommand,
 ) {
@@ -232,7 +272,7 @@ fn spawn_single_backend_command(
 /// Spawns detached per-backend worker threads (`"tema-vpn-op"`) to execute a VPN command
 /// without blocking the D-Bus runtime loop or `DbusRuntime::drop()`.
 pub(super) fn spawn_vpn_command(
-    snapshot: Arc<Mutex<DbusSnapshot>>,
+    snapshot: SharedDbusSnapshot,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
     cmd: VpnCommand,
 ) {
@@ -256,7 +296,7 @@ pub(super) fn spawn_vpn_command(
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn execute_vpn_command(
     socket_path: &Path,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     cmd: VpnCommand,
 ) {
@@ -300,7 +340,7 @@ fn execute_backend_command(
     coord: &VpnCoordinator,
     expected_gen: u64,
     socket_path: &Path,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     cmd: VpnCommand,
 ) {
@@ -509,7 +549,7 @@ fn execute_backend_command(
 }
 
 fn set_tailscale_unavailable(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     coord: &VpnCoordinator,
     expected_gen: u64,
@@ -520,7 +560,7 @@ fn set_tailscale_unavailable(
         }
         let next = TailscaleState::default();
         if snap.vpn.tailscale != next {
-            snap.vpn.tailscale = next;
+            snap.vpn_mut().tailscale = next;
             true
         } else {
             false
@@ -529,7 +569,7 @@ fn set_tailscale_unavailable(
 }
 
 fn set_tailscale_permission_denied(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     coord: &VpnCoordinator,
     expected_gen: u64,
@@ -538,18 +578,25 @@ fn set_tailscale_permission_denied(
         if coord.tailscale_gen.load(Ordering::Acquire) != expected_gen {
             return false;
         }
-        let prev = snap.vpn.tailscale.clone();
-        snap.vpn.tailscale.available = true;
-        snap.vpn.tailscale.operator_required = true;
-        snap.vpn.tailscale.busy_op = None;
-        snap.vpn.tailscale.last_error = Some(OPERATOR_PERMISSION_HINT.to_string());
-        snap.vpn.tailscale != prev
+        if snap.vpn.tailscale.available
+            && snap.vpn.tailscale.operator_required
+            && snap.vpn.tailscale.busy_op.is_none()
+            && snap.vpn.tailscale.last_error.as_deref() == Some(OPERATOR_PERMISSION_HINT)
+        {
+            return false;
+        }
+        let ts = &mut snap.vpn_mut().tailscale;
+        ts.available = true;
+        ts.operator_required = true;
+        ts.busy_op = None;
+        ts.last_error = Some(OPERATOR_PERMISSION_HINT.to_string());
+        true
     });
 }
 
 fn refresh_tailscale(
     socket_path: &Path,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     coord: &VpnCoordinator,
     expected_gen: u64,
@@ -561,7 +608,7 @@ fn refresh_tailscale(
                     return false;
                 }
                 if snap.vpn.tailscale != ts {
-                    snap.vpn.tailscale = ts;
+                    snap.vpn_mut().tailscale = ts;
                     true
                 } else {
                     false
@@ -578,14 +625,20 @@ fn refresh_tailscale(
         }
         Err(err) => {
             log::debug!("tailscale refresh failed: {err}");
+            let msg = err.to_string();
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
                 if coord.tailscale_gen.load(Ordering::Acquire) != expected_gen {
                     return false;
                 }
-                let prev = snap.vpn.tailscale.clone();
-                snap.vpn.tailscale.busy_op = None;
-                snap.vpn.tailscale.last_error = Some(err.to_string());
-                snap.vpn.tailscale != prev
+                if snap.vpn.tailscale.busy_op.is_none()
+                    && snap.vpn.tailscale.last_error.as_deref() == Some(msg.as_str())
+                {
+                    return false;
+                }
+                let ts = &mut snap.vpn_mut().tailscale;
+                ts.busy_op = None;
+                ts.last_error = Some(msg);
+                true
             });
         }
     }
@@ -593,7 +646,7 @@ fn refresh_tailscale(
 
 fn handle_tailscale_mutation(
     socket_path: &Path,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     result: Result<(), TailscaleError>,
     coord: &VpnCoordinator,
@@ -611,21 +664,27 @@ fn handle_tailscale_mutation(
         }
         Err(err) => {
             log::debug!("tailscale command failed: {err}");
+            let msg = err.to_string();
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
                 if coord.tailscale_gen.load(Ordering::Acquire) != expected_gen {
                     return false;
                 }
-                let prev = snap.vpn.tailscale.clone();
-                snap.vpn.tailscale.busy_op = None;
-                snap.vpn.tailscale.last_error = Some(err.to_string());
-                snap.vpn.tailscale != prev
+                if snap.vpn.tailscale.busy_op.is_none()
+                    && snap.vpn.tailscale.last_error.as_deref() == Some(msg.as_str())
+                {
+                    return false;
+                }
+                let ts = &mut snap.vpn_mut().tailscale;
+                ts.busy_op = None;
+                ts.last_error = Some(msg);
+                true
             });
         }
     }
 }
 
 fn refresh_mullvad(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     coord: &VpnCoordinator,
     expected_gen: u64,
@@ -636,7 +695,7 @@ fn refresh_mullvad(
             return false;
         }
         if snap.vpn.mullvad != next {
-            snap.vpn.mullvad = next;
+            snap.vpn_mut().mullvad = next;
             true
         } else {
             false
@@ -645,7 +704,7 @@ fn refresh_mullvad(
 }
 
 fn handle_mullvad_mutation(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     result: Result<(), String>,
     coord: &VpnCoordinator,
@@ -659,17 +718,22 @@ fn handle_mullvad_mutation(
                 if coord.mullvad_gen.load(Ordering::Acquire) != expected_gen {
                     return false;
                 }
-                let prev = snap.vpn.mullvad.clone();
-                snap.vpn.mullvad.busy_op = None;
-                snap.vpn.mullvad.last_error = Some(err);
-                snap.vpn.mullvad != prev
+                if snap.vpn.mullvad.busy_op.is_none()
+                    && snap.vpn.mullvad.last_error.as_deref() == Some(err.as_str())
+                {
+                    return false;
+                }
+                let mv = &mut snap.vpn_mut().mullvad;
+                mv.busy_op = None;
+                mv.last_error = Some(err);
+                true
             });
         }
     }
 }
 
 fn refresh_warp(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     coord: &VpnCoordinator,
     expected_gen: u64,
@@ -680,7 +744,7 @@ fn refresh_warp(
             return false;
         }
         if snap.vpn.warp != next {
-            snap.vpn.warp = next;
+            snap.vpn_mut().warp = next;
             true
         } else {
             false
@@ -689,7 +753,7 @@ fn refresh_warp(
 }
 
 fn handle_warp_mutation(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     result: Result<(), String>,
     coord: &VpnCoordinator,
@@ -703,10 +767,15 @@ fn handle_warp_mutation(
                 if coord.warp_gen.load(Ordering::Acquire) != expected_gen {
                     return false;
                 }
-                let prev = snap.vpn.warp.clone();
-                snap.vpn.warp.busy_op = None;
-                snap.vpn.warp.last_error = Some(err);
-                snap.vpn.warp != prev
+                if snap.vpn.warp.busy_op.is_none()
+                    && snap.vpn.warp.last_error.as_deref() == Some(err.as_str())
+                {
+                    return false;
+                }
+                let wp = &mut snap.vpn_mut().warp;
+                wp.busy_op = None;
+                wp.last_error = Some(err);
+                true
             });
         }
     }
@@ -716,7 +785,12 @@ fn handle_warp_mutation(
 mod tests {
     use {
         super::*,
-        crate::{dbus::create_wakeup_pipe, vpn::TailscaleBackendState},
+        crate::{
+            dbus::{
+                create_wakeup_pipe, new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot,
+            },
+            vpn::TailscaleBackendState,
+        },
         std::{
             io::{Read, Write},
             os::unix::net::UnixListener,
@@ -779,13 +853,13 @@ mod tests {
 
     #[test]
     fn refresh_against_missing_socket_marks_tailscale_unavailable_without_error() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
-            snap.vpn.tailscale.available = true;
-            snap.vpn.tailscale.backend_state = TailscaleBackendState::Running;
-            snap.vpn.tailscale.last_error = Some("stale error".to_string());
-        }
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
+            let ts = &mut snap.vpn_mut().tailscale;
+            ts.available = true;
+            ts.backend_state = TailscaleBackendState::Running;
+            ts.last_error = Some("stale error".to_string());
+        });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let missing = temp_socket_path("missing");
         let _ = std::fs::remove_file(&missing);
@@ -817,7 +891,7 @@ mod tests {
             other => panic!("unexpected mock LocalAPI request: {other:?}"),
         });
 
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         execute_vpn_command(
@@ -881,7 +955,7 @@ mod tests {
             other => panic!("unexpected mock LocalAPI request: {other:?}"),
         });
 
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         for cmd in [
@@ -910,11 +984,10 @@ mod tests {
 
     #[test]
     fn mullvad_mutation_error_sets_last_error_and_wakes_pipe() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
-            snap.vpn.mullvad.installed = true;
-        }
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
+            snap.vpn_mut().mullvad.installed = true;
+        });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         handle_mullvad_mutation(
@@ -934,12 +1007,12 @@ mod tests {
 
     #[test]
     fn warp_mutation_error_sets_last_error_and_wakes_ui() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
-            snap.vpn.warp.installed = true;
-            snap.vpn.warp.busy_op = Some(VpnBusyOp::Connecting);
-        }
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
+            let wp = &mut snap.vpn_mut().warp;
+            wp.installed = true;
+            wp.busy_op = Some(VpnBusyOp::Connecting);
+        });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         handle_warp_mutation(
@@ -962,14 +1035,13 @@ mod tests {
 
     #[test]
     fn tailscale_busy_op_clears_on_error_paths() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let sock = temp_socket_path("busy-err");
 
-        {
-            let mut snap = snapshot.lock().unwrap();
-            snap.vpn.tailscale.busy_op = Some(VpnBusyOp::Connecting);
-        }
+        with_snapshot_mut_for_test(&snapshot, |snap| {
+            snap.vpn_mut().tailscale.busy_op = Some(VpnBusyOp::Connecting);
+        });
         handle_tailscale_mutation(
             &sock,
             &snapshot,
@@ -990,11 +1062,11 @@ mod tests {
         }
         assert!(drain_fd(&read_fd) > 0);
 
-        {
-            let mut snap = snapshot.lock().unwrap();
-            snap.vpn.tailscale.busy_op = Some(VpnBusyOp::Disconnecting);
-            snap.vpn.tailscale.last_error = None;
-        }
+        with_snapshot_mut_for_test(&snapshot, |snap| {
+            let ts = &mut snap.vpn_mut().tailscale;
+            ts.busy_op = Some(VpnBusyOp::Disconnecting);
+            ts.last_error = None;
+        });
         set_tailscale_permission_denied(&snapshot, Some(&write_fd), &VpnCoordinator::new(), 0);
         {
             let snap = snapshot.lock().unwrap();
@@ -1006,16 +1078,16 @@ mod tests {
 
     #[test]
     fn clear_error_commands_clear_errors_synchronously() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
-            snap.vpn.tailscale.available = true;
-            snap.vpn.tailscale.last_error = Some("ts err".to_string());
-            snap.vpn.mullvad.installed = true;
-            snap.vpn.mullvad.last_error = Some("mv err".to_string());
-            snap.vpn.warp.installed = true;
-            snap.vpn.warp.last_error = Some("warp err".to_string());
-        }
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
+            let vpn = snap.vpn_mut();
+            vpn.tailscale.available = true;
+            vpn.tailscale.last_error = Some("ts err".to_string());
+            vpn.mullvad.installed = true;
+            vpn.mullvad.last_error = Some("mv err".to_string());
+            vpn.warp.installed = true;
+            vpn.warp.last_error = Some("warp err".to_string());
+        });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let sock = temp_socket_path("clear-err");
 
@@ -1051,17 +1123,17 @@ mod tests {
     #[test]
     fn stale_tailscale_refresh_does_not_overwrite_newer_generation() {
         let coord = Arc::new(VpnCoordinator::new());
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let sock = temp_socket_path("stale-gen");
 
         // 1. Pre-I/O skip when generation already advanced.
         coord.tailscale_gen.store(1, Ordering::Release);
-        {
-            let mut snap = snapshot.lock().unwrap();
-            snap.vpn.tailscale.available = true;
-            snap.vpn.tailscale.busy_op = Some(VpnBusyOp::Connecting);
-        }
+        with_snapshot_mut_for_test(&snapshot, |snap| {
+            let ts = &mut snap.vpn_mut().tailscale;
+            ts.available = true;
+            ts.busy_op = Some(VpnBusyOp::Connecting);
+        });
         execute_backend_command(
             &coord,
             0,
@@ -1087,7 +1159,9 @@ mod tests {
             ("GET", "/localapi/v0/status") => {
                 // Simulate a newer mutation arriving while refresh I/O is in flight.
                 coord_for_server.tailscale_gen.store(1, Ordering::Release);
-                snap_for_server.lock().unwrap().vpn.tailscale.busy_op = Some(VpnBusyOp::Connecting);
+                with_snapshot_mut_for_test(&snap_for_server, |snap| {
+                    snap.vpn_mut().tailscale.busy_op = Some(VpnBusyOp::Connecting);
+                });
                 ("200 OK", status_json)
             }
             ("GET", "/localapi/v0/prefs") => ("200 OK", prefs_json),
