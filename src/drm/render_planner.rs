@@ -666,7 +666,8 @@ pub(super) fn effect_damage_bounds(element: &crate::render::EffectElement) -> Op
         crate::render::EffectElement::WindowShadow { clip, style, .. } => {
             crate::render::shadow_geometry(*clip, *style).map(|geometry| geometry.bounds)
         }
-        crate::render::EffectElement::DimOverlay { clip, .. } => Some(clip.outer_rect),
+        crate::render::EffectElement::DimOverlay { clip, .. }
+        | crate::render::EffectElement::TransparentCutout { clip, .. } => Some(clip.outer_rect),
         crate::render::EffectElement::WindowBlurBackdrop { ring, .. } => {
             Some(ring.outer.outer_rect)
         }
@@ -687,7 +688,8 @@ fn blur_padded_bounds(
         }
         crate::render::EffectElement::WindowBorder { .. }
         | crate::render::EffectElement::WindowShadow { .. }
-        | crate::render::EffectElement::DimOverlay { .. } => return None,
+        | crate::render::EffectElement::DimOverlay { .. }
+        | crate::render::EffectElement::TransparentCutout { .. } => return None,
     };
     let output_effect_rect = raw_rect.intersection(output_bounds)?;
     let padded_rect =
@@ -3018,5 +3020,20 @@ mod tests {
             .expect("gpu_supersample_active must still emit fullscreen scaled direct scanout");
         assert_eq!(pending.bounds, direct_scanout_bounds);
         assert!(plan.supersample_damage.is_some());
+    }
+
+    #[test]
+    fn transparent_cutout_damage_bounds_and_non_blur() {
+        let output_bounds = RectI::new(0, 0, 1920, 1080).unwrap();
+        let cutout_rect = RectI::new(100, 80, 640, 480).unwrap();
+        let cutout_clip = clip(100, 80, 640, 480, 12);
+        for grow_under_border in [false, true] {
+            let cutout = crate::render::EffectElement::TransparentCutout {
+                clip: cutout_clip,
+                grow_under_border,
+            };
+            assert_eq!(super::effect_damage_bounds(&cutout), Some(cutout_rect));
+            assert_eq!(super::blur_padded_bounds(&cutout, output_bounds), None);
+        }
     }
 }

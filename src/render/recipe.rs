@@ -84,6 +84,15 @@ pub enum EffectElement {
         clip: RootSurfaceClip,
         alpha: u8,
     },
+    /// Transparent punch-hole (`DstOut` blending: `dst' = dst * (1 - coverage)`) for
+    /// underlay planes. Preserves opaque pixels outside the rounded rectangle while
+    /// clearing interior pixels to `(0, 0, 0, 0)` with anti-aliased rounded corners.
+    /// When `grow_under_border` is `true`, uses the 1 px grown rounded-rect coverage
+    /// clamped to `clip.outer_rect` (matching `RoundedClipUnderBorder`).
+    TransparentCutout {
+        clip: RootSurfaceClip,
+        grow_under_border: bool,
+    },
 }
 
 #[derive(Clone, Debug)]

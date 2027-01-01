@@ -955,6 +955,7 @@ pub(super) fn prepare_effect(
         EffectElement::DimOverlay { clip, alpha } => {
             prepare_dim(ctx, tw, th, projection, frame, *clip, *alpha, ubo_arena, ubo_pool)
         }
+        EffectElement::TransparentCutout { .. } => Ok(None),
         EffectElement::WindowBlurBackdrop { ring, style, alpha } => prepare_window_blur(
             ctx,
             target_view,

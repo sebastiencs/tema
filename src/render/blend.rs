@@ -151,7 +151,8 @@ fn element_rect(element: &FrameElement) -> Option<RectI> {
             EffectElement::SurfaceBlurBackdrop { region, style, .. } => {
                 padded_blur_rect(region.bounds, *style)
             }
-            EffectElement::DimOverlay { clip, .. } => Some(clip.outer_rect),
+            EffectElement::DimOverlay { clip, .. }
+            | EffectElement::TransparentCutout { clip, .. } => Some(clip.outer_rect),
         },
     }
 }
@@ -246,5 +247,34 @@ mod tests {
         assert!((out[1] - 0.2505).abs() < 1e-6);
         assert!((out[2] - 0.4995).abs() < 1e-6);
         assert!((out[3] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn transparent_cutout_reports_outer_rect_and_is_not_opaque() {
+        let bounds = RectI::new(0, 0, 200, 100).unwrap();
+        let cutout_rect = RectI::new(20, 10, 80, 50).unwrap();
+        let clip = crate::state::RootSurfaceClip::new(
+            cutout_rect,
+            12,
+            crate::config::RoundingPower::DEFAULT,
+        );
+        for grow_under_border in [false, true] {
+            let cutout = FrameElement::Effect {
+                phase: FramePhase::OverWindow,
+                element: crate::render::EffectElement::TransparentCutout {
+                    clip,
+                    grow_under_border,
+                },
+            };
+            assert_eq!(super::element_rect(&cutout), Some(cutout_rect));
+            assert!(!super::element_is_opaque(&cutout));
+
+            let elements = [texture(0, 0, 200, 100, false), cutout];
+            let regions = create_regions(&elements, bounds, true);
+            assert_eq!(rects(&regions.blend), vec![cutout_rect]);
+            let mut expected_direct = DamageRegion::from_rect(bounds);
+            expected_direct.subtract_rect(cutout_rect);
+            assert_eq!(regions.direct, expected_direct);
+        }
     }
 }

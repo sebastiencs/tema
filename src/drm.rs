@@ -15742,6 +15742,7 @@ fn effect_element_alpha(element: &EffectElement) -> u8 {
         | EffectElement::WindowBlurBackdrop { alpha, .. }
         | EffectElement::SurfaceBlurBackdrop { alpha, .. }
         | EffectElement::DimOverlay { alpha, .. } => alpha,
+        EffectElement::TransparentCutout { .. } => u8::MAX,
     }
 }
 
@@ -16829,6 +16830,7 @@ fn scale_effect_alpha(element: &mut EffectElement, factor: u8) {
         | EffectElement::WindowBlurBackdrop { alpha, .. }
         | EffectElement::SurfaceBlurBackdrop { alpha, .. }
         | EffectElement::DimOverlay { alpha, .. } => alpha,
+        EffectElement::TransparentCutout { .. } => return,
     };
     *alpha = scale_u8(*alpha, factor);
 }
@@ -17139,7 +17141,9 @@ fn translate_effect_element(element: &mut EffectElement, dx: i32, dy: i32) {
             ring.outer.outer_rect = ring.outer.outer_rect.translate(dx, dy);
             ring.inner.outer_rect = ring.inner.outer_rect.translate(dx, dy);
         }
-        EffectElement::WindowShadow { clip, .. } | EffectElement::DimOverlay { clip, .. } => {
+        EffectElement::WindowShadow { clip, .. }
+        | EffectElement::DimOverlay { clip, .. }
+        | EffectElement::TransparentCutout { clip, .. } => {
             clip.outer_rect = clip.outer_rect.translate(dx, dy);
         }
         EffectElement::SurfaceBlurBackdrop { region, .. } => {
@@ -17188,7 +17192,7 @@ fn scale_effect_element(element: &mut EffectElement, scale: crate::state::Fracti
             }
             *style = style.scaled(scale);
         }
-        EffectElement::DimOverlay { clip, .. } => {
+        EffectElement::DimOverlay { clip, .. } | EffectElement::TransparentCutout { clip, .. } => {
             if let Some(scaled) = clip.scaled(scale) {
                 *clip = scaled;
             }
@@ -28891,5 +28895,53 @@ mod tests {
             run(make_snapshot(2880, 1800, 0, 1080, false, transform::Mat3::identity()), None);
         assert!(!zero_width.scanout_candidate);
         assert!(zero_width.scanout_buffer.is_none());
+    }
+
+    #[test]
+    fn transparent_cutout_translate_scale_and_alpha_invariants() {
+        let orig_clip = crate::state::RootSurfaceClip::new(
+            crate::region::RectI::new(10, 20, 100, 80).unwrap(),
+            12,
+            crate::config::RoundingPower::DEFAULT,
+        );
+        let mut element = crate::render::EffectElement::TransparentCutout {
+            clip: orig_clip,
+            grow_under_border: true,
+        };
+
+        assert_eq!(super::effect_element_alpha(&element), u8::MAX);
+        super::scale_effect_alpha(&mut element, 0);
+        assert_eq!(super::effect_element_alpha(&element), u8::MAX);
+        super::scale_effect_alpha(&mut element, 128);
+        assert_eq!(super::effect_element_alpha(&element), u8::MAX);
+
+        super::translate_effect_element(&mut element, 15, -7);
+        assert_eq!(
+            element,
+            crate::render::EffectElement::TransparentCutout {
+                clip: crate::state::RootSurfaceClip::new(
+                    crate::region::RectI::new(25, 13, 100, 80).unwrap(),
+                    12,
+                    crate::config::RoundingPower::DEFAULT,
+                ),
+                grow_under_border: true,
+            }
+        );
+
+        let scale = crate::state::FractionalScale::TWO;
+        super::scale_effect_element(&mut element, scale);
+        assert_eq!(
+            element,
+            crate::render::EffectElement::TransparentCutout {
+                clip: crate::state::RootSurfaceClip::new(
+                    crate::region::RectI::new(25, 13, 100, 80).unwrap(),
+                    12,
+                    crate::config::RoundingPower::DEFAULT,
+                )
+                .scaled(scale)
+                .unwrap(),
+                grow_under_border: true,
+            }
+        );
     }
 }

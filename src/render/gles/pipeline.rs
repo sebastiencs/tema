@@ -47,6 +47,7 @@ struct TextureDrawRef<'a> {
     /// (used for synthetic blend-copy, blur, and dim draws with zero `DamageRegion` clone).
     item_damage: Option<&'a DamageRegion>,
     blend: bool,
+    dst_out: bool,
     alpha: u8,
     alpha_multiplier: u32,
     color: Option<crate::color::ColorTransform>,
@@ -645,6 +646,7 @@ pub(super) fn render_linear_blend(
         tex_transform: Mat3::identity(),
         item_damage: None,
         blend: true,
+        dst_out: false,
         alpha: u8::MAX,
         alpha_multiplier: u32::MAX,
         color: Some(crate::render::blend::encode_from_linear(output_tf)),
@@ -836,6 +838,7 @@ impl GlesDraw<'_> {
             gl::EnableVertexAttribArray(TEXTURE_ATTR_TEXCOORD);
         }
         let mut bound_external = false;
+        let mut current_dst_out = false;
 
         for item in items {
             let Some(item_bounds) = RectI::new(item.x, item.y, item.width, item.height) else {
@@ -918,10 +921,19 @@ impl GlesDraw<'_> {
                     || item.alpha < u8::MAX
                     || item.alpha_multiplier < u32::MAX
                     || !matches!(item.mask, RenderItemMask::None)
+                    || item.dst_out
                 {
                     gl::Enable(gl::BLEND as _);
                 } else {
                     gl::Disable(gl::BLEND as _);
+                }
+                if item.dst_out != current_dst_out {
+                    if item.dst_out {
+                        gl::BlendFunc(gl::ZERO as _, gl::ONE_MINUS_SRC_ALPHA as _);
+                    } else {
+                        gl::BlendFunc(gl::ONE as _, gl::ONE_MINUS_SRC_ALPHA as _);
+                    }
+                    current_dst_out = item.dst_out;
                 }
                 gl::BindTexture(texture_target, texture_name);
                 bound_external |= is_external;
@@ -1172,6 +1184,9 @@ impl GlesDraw<'_> {
         }
 
         unsafe {
+            if current_dst_out {
+                gl::BlendFunc(gl::ONE as _, gl::ONE_MINUS_SRC_ALPHA as _);
+            }
             gl::BindTexture(gl::TEXTURE_2D as _, 0);
             if bound_external {
                 gl::BindTexture(gl::TEXTURE_EXTERNAL_OES as _, 0);
@@ -1486,6 +1501,7 @@ impl GlesDraw<'_> {
                                     tex_transform: element.tex_transform,
                                     item_damage: Some(&element.damage),
                                     blend: element.blend,
+                                    dst_out: false,
                                     alpha: element.alpha,
                                     alpha_multiplier: element.alpha_multiplier,
                                     color: match self.linear_blend {
@@ -1557,6 +1573,7 @@ impl GlesDraw<'_> {
                                 tex_transform: Mat3::identity(),
                                 item_damage: None,
                                 blend: true,
+                                dst_out: false,
                                 alpha: *alpha,
                                 alpha_multiplier: u32::MAX,
                                 color: None,
@@ -1681,6 +1698,7 @@ impl GlesDraw<'_> {
                                     ),
                                     item_damage: None,
                                     blend: true,
+                                    dst_out: false,
                                     alpha: *alpha,
                                     alpha_multiplier: u32::MAX,
                                     color: None,
@@ -1707,6 +1725,7 @@ impl GlesDraw<'_> {
                                 tex_transform: Mat3::identity(),
                                 item_damage: None,
                                 blend: true,
+                                dst_out: false,
                                 alpha: *alpha,
                                 alpha_multiplier: u32::MAX,
                                 color: None,
@@ -1725,6 +1744,48 @@ impl GlesDraw<'_> {
                                         clip.rounding_power,
                                     ),
                                 },
+                            };
+                            self.render_texture_draw_items(
+                                framebuffer_object,
+                                target_width,
+                                target_height,
+                                std::iter::once(item),
+                                projection,
+                                damage,
+                                output_transform,
+                            );
+                        }
+                        EffectElement::TransparentCutout { clip, grow_under_border } => {
+                            let Some(texture) = self.dim_texture() else {
+                                continue;
+                            };
+                            let local_clip = RootSurfaceClip::new(
+                                RectI::new(0, 0, clip.outer_rect.width, clip.outer_rect.height)
+                                    .expect("transparent cutout bounds should stay valid"),
+                                clip.corner_radius,
+                                clip.rounding_power,
+                            );
+                            let mask = if *grow_under_border {
+                                RenderItemMask::RoundedClipUnderBorder { clip: local_clip }
+                            } else {
+                                RenderItemMask::RoundedClip { clip: local_clip }
+                            };
+                            let item = TextureDrawRef {
+                                texture: texture.as_ref(),
+                                x: clip.outer_rect.x,
+                                y: clip.outer_rect.y,
+                                width: clip.outer_rect.width,
+                                height: clip.outer_rect.height,
+                                tex_transform: Mat3::identity(),
+                                item_damage: None,
+                                blend: true,
+                                dst_out: true,
+                                alpha: u8::MAX,
+                                alpha_multiplier: u32::MAX,
+                                color: None,
+                                alpha_mode: 0,
+                                yuv: None,
+                                mask,
                             };
                             self.render_texture_draw_items(
                                 framebuffer_object,

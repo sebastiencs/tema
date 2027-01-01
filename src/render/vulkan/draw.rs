@@ -1755,6 +1755,7 @@ fn prepare_effect(
         EffectElement::SurfaceBlurBackdrop { region, style, alpha } => {
             prepare_surface_blur(device, draw, arena, target, frame, region, *style, *alpha)
         }
+        EffectElement::TransparentCutout { .. } => None,
     }
 }
 
