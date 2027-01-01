@@ -324,6 +324,9 @@ pub trait RenderTarget: Debug {
     fn as_any_mut(&mut self) -> &mut dyn Any;
     fn width(&self) -> i32;
     fn height(&self) -> i32;
+
+    /// Release transient per-target scratch allocations (e.g. linear-blend FBOs).
+    fn trim_caches(&mut self) {}
 }
 
 /// Offscreen color target. It is not a KMS buffer.
@@ -664,6 +667,9 @@ pub trait Renderer: Debug {
     /// Cancel and clear all async SHM state on DRM device hot-unplug (called only *after*
     /// `CpuWorker::drain_tag` has confirmed zero worker threads are touching this device's BOs).
     fn cancel_all_async_shm(&mut self) {}
+
+    /// Release idle transient VRAM/host pools without dropping active textures or shaders.
+    fn trim_caches(&mut self) {}
 }
 
 #[cfg(test)]

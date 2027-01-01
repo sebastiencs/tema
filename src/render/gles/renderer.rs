@@ -27,7 +27,7 @@ use super::{
     import::GlTexture,
     offscreen::{OffscreenColorTarget, TextureBufferFormat},
     pipeline::GlesDraw,
-    resources::EglFrameBuffer,
+    resources::{EglFrameBuffer, LinearBlendSlot},
 };
 
 #[derive(Debug)]
@@ -180,6 +180,12 @@ fn yuv_sample_formats(context: &EglContext) -> Vec<FormatSupport> {
         .collect()
 }
 
+fn clear_linear_blend_slot(slot: &mut LinearBlendSlot) {
+    if matches!(*slot, LinearBlendSlot::Ready(_)) {
+        *slot = LinearBlendSlot::Empty;
+    }
+}
+
 impl RenderTarget for EglFrameBuffer {
     fn as_any(&self) -> &dyn Any {
         self
@@ -195,6 +201,10 @@ impl RenderTarget for EglFrameBuffer {
 
     fn height(&self) -> i32 {
         self.height
+    }
+
+    fn trim_caches(&mut self) {
+        clear_linear_blend_slot(&mut self.linear_blend.borrow_mut());
     }
 }
 
@@ -213,6 +223,10 @@ impl RenderTarget for OffscreenColorTarget {
 
     fn height(&self) -> i32 {
         OffscreenColorTarget::height(self)
+    }
+
+    fn trim_caches(&mut self) {
+        clear_linear_blend_slot(&mut self.linear_blend().borrow_mut());
     }
 }
 
@@ -633,6 +647,19 @@ impl Renderer for GlesRenderer {
             return wait_acquire_on_cpu(acquire);
         }
         Ok(())
+    }
+
+    fn trim_caches(&mut self) {
+        if self.context.handle().is_lost() {
+            return;
+        }
+        let _ = self.context.bind();
+        self.context.programs.clear_blur_targets();
+        self.context
+            .programs
+            .supersample_targets
+            .borrow_mut()
+            .take();
     }
 }
 

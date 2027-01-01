@@ -35,6 +35,7 @@ enum Call {
     CreateOffscreen,
     Render,
     Readback,
+    TrimCaches,
 }
 
 #[derive(Debug)]
@@ -164,6 +165,14 @@ impl MockRenderer {
             .borrow()
             .iter()
             .filter(|call| **call == Call::ImportShm)
+            .count()
+    }
+
+    pub(crate) fn trim_caches_count(&self) -> usize {
+        self.calls
+            .borrow()
+            .iter()
+            .filter(|call| **call == Call::TrimCaches)
             .count()
     }
 
@@ -456,6 +465,10 @@ impl Renderer for MockRenderer {
         self.async_shm_events
             .push((AsyncShmTransferId(0), "cancel_all".to_string()));
     }
+
+    fn trim_caches(&mut self) {
+        self.record(Call::TrimCaches);
+    }
 }
 
 /// One fake DRM device for linux-dmabuf create tests. `render_dev` is the
@@ -740,5 +753,15 @@ mod tests {
         assert!(renderer.capabilities().supports_gpu_supersample);
         renderer.set_supports_gpu_supersample(false);
         assert!(!renderer.capabilities().supports_gpu_supersample);
+    }
+
+    #[test]
+    fn trim_caches_records_call_and_increments_count() {
+        let mut renderer = MockRenderer::default();
+        assert_eq!(renderer.trim_caches_count(), 0);
+        renderer.trim_caches();
+        assert_eq!(renderer.trim_caches_count(), 1);
+        renderer.trim_caches();
+        assert_eq!(renderer.trim_caches_count(), 2);
     }
 }

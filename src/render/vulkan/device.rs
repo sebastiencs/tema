@@ -543,6 +543,15 @@ impl VulkanDevice {
         }
     }
 
+    pub(super) fn trim_allocator(&self) {
+        if !self.is_lost() {
+            unsafe {
+                self.allocator()
+                    .cleanup(AshMemoryDevice::wrap(&self.device));
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn free_fences_len(&self) -> usize {
         self.free_fences.borrow().len()

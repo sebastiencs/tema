@@ -1504,6 +1504,15 @@ impl Renderer for AmdGpuRenderer {
     fn cancel_all_async_shm(&mut self) {
         self.async_shm.cancel_all();
     }
+
+    fn trim_caches(&mut self) {
+        self.reap();
+        self.ubo_pool.clear();
+        self.ib_pool.clear();
+        self.blur_scratch_pool.clear();
+        self.blend_target_pool.clear();
+        self.ctx.submitter.clear_syncobj_pool();
+    }
 }
 
 fn wait_acquire_on_cpu(acquire: &AcquireSync) -> Result<(), RendererError> {

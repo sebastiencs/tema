@@ -642,6 +642,14 @@ impl DrawState {
         self.blur_pool.clear();
         self.blur_pool_count = 0;
         self.free_ubo_buffers.clear();
+        self.blend_images.clear();
+    }
+
+    pub(super) fn trim_pools(&mut self) {
+        self.blur_pool.clear();
+        self.blur_pool_count = 0;
+        self.free_ubo_buffers.clear();
+        trim_idle_rc_buckets(&mut self.blend_images);
     }
 
     #[cfg(test)]
@@ -1264,9 +1272,18 @@ fn destroy_uniform(
     }
 }
 
+fn trim_idle_rc_buckets<K, V>(map: &mut HashMap<K, Vec<Rc<V>>>) {
+    map.retain(|_, bucket| {
+        bucket.retain(|item| Rc::strong_count(item) > 1);
+        !bucket.is_empty()
+    });
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{align_ubo_offset, downsample_filter_id, DownsamplePush};
+    use std::{collections::HashMap, rc::Rc};
+
+    use super::{align_ubo_offset, downsample_filter_id, trim_idle_rc_buckets, DownsamplePush};
 
     #[test]
     fn align_ubo_offset_rounds_up_to_device_alignment_and_rejects_overflow() {
@@ -1294,5 +1311,26 @@ mod tests {
         assert_eq!(downsample_filter_id(SupersampleFilter::Catmull), 0);
         assert_eq!(downsample_filter_id(SupersampleFilter::Lanczos2), 1);
         assert_eq!(downsample_filter_id(SupersampleFilter::Mitchell), 2);
+    }
+
+    #[test]
+    fn trim_idle_rc_buckets_drops_idle_and_keeps_in_flight() {
+        let idle_a = Rc::new(1);
+        let in_flight = Rc::new(2);
+        let in_flight_clone = Rc::clone(&in_flight);
+        let idle_b = Rc::new(3);
+
+        let mut map: HashMap<i32, Vec<Rc<i32>>> = HashMap::new();
+        map.insert(10, vec![idle_a]);
+        map.insert(20, vec![in_flight, idle_b]);
+        map.insert(30, Vec::new());
+
+        trim_idle_rc_buckets(&mut map);
+
+        assert!(!map.contains_key(&10));
+        assert!(!map.contains_key(&30));
+        let retained = map.get(&20).expect("bucket with in-flight entry kept");
+        assert_eq!(retained.len(), 1);
+        assert!(Rc::ptr_eq(&retained[0], &in_flight_clone));
     }
 }

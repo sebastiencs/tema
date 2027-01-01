@@ -590,6 +590,15 @@ impl Renderer for VulkanRenderer {
     fn cancel_all_async_shm(&mut self) {
         self.async_shm.cancel_all();
     }
+
+    fn trim_caches(&mut self) {
+        if self.device.is_lost() {
+            return;
+        }
+        self.reap();
+        self.draw.trim_pools();
+        self.device.trim_allocator();
+    }
 }
 
 /// CPU fallback when a Vulkan semaphore cannot represent the acquire.
