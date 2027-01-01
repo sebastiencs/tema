@@ -3126,6 +3126,11 @@ impl WlSurface {
         std::mem::take(&mut self.on_screen.frame_callbacks)
     }
 
+    pub(crate) fn has_pending_frame_callbacks_or_feedback(&self) -> bool {
+        !self.on_screen.frame_callbacks.is_empty()
+            || !self.on_screen.presentation_feedbacks.is_empty()
+    }
+
     pub fn restore_frame_callbacks(&mut self, callbacks: Vec<Resolved<WlCallbackId>>) {
         if callbacks.is_empty() {
             return;

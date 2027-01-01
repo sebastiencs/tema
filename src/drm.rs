@@ -2455,6 +2455,12 @@ impl DrmOutput {
         self.pipeline.buffer_age()
     }
 
+    fn cursor_plane_is_ready(&self) -> bool {
+        self.cursor_plane_supported
+            && self.in_use.cursor_plane().is_some()
+            && matches!(self.cursor_plane_state, CursorPlaneState::Ready)
+    }
+
     fn cursor_plane_available(&mut self) -> bool {
         let (next_state, available) = advance_cursor_plane_state(self.cursor_plane_state);
         self.cursor_plane_state = next_state;
@@ -10765,6 +10771,185 @@ impl DrmOutputModel {
                         .dispatch(crate::content_type_timer::ContentTypeTimerAction::Arm { at }),
                 }
             }
+            {
+                let drm = state.drm.get_mut(self.drm_id);
+                let target_vrr_enabled = matches!(
+                    decision.mode,
+                    crate::scheduler::frame_clock::FrameClockMode::Variable
+                ) && drm.output_vrr_capable(drm_crtc_id);
+                if let Err(error) = drm.set_output_vrr_enabled(drm_crtc_id, target_vrr_enabled) {
+                    log::debug!(
+                        "failed to update VRR state for output {:?}: {:?}",
+                        self.output_id,
+                        error
+                    );
+                }
+                let vrr_enabled = drm.output_vrr_enabled(drm_crtc_id);
+                if let Some(output) = state.outputs.try_get_mut(self.output_id) {
+                    output.vrr_enabled = vrr_enabled;
+                }
+            }
+            let current_scene_gen = state.outputs[self.output_id].scene_dirty_gen();
+            let now = Instant::now();
+            let protected = state.session_lock.blank().is_some();
+            let capture_or_mirror_active =
+                crate::capture::output_capture_pending(state, self.output_id)
+                    || crate::capture::toplevel_sample_pending(&state.capture, self.output_id)
+                    || state.output_has_active_mirrors(self.output_id);
+            let lock_needs_full_damage = state.session_lock.needs_full_damage(self.output_id);
+            let live_workspace_transition =
+                state.output_has_live_workspace_transition(self.output_id);
+            let secondary_cursor_or_dnd_icon = has_secondary_cursor_seats(state)
+                || state
+                    .seats
+                    .iter()
+                    .any(|(_, s)| s.active_drag().is_some_and(|d| d.icon_surface.is_some()));
+            let mut early_gate = {
+                let output = state.drm.get(self.drm_id).output(drm_crtc_id).unwrap();
+                kms_submit::EarlyCursorOnlyGate {
+                    scene_gen_matches: output.pipeline.presented_scene_gen()
+                        == Some(current_scene_gen),
+                    pending_damage_empty: !output.pipeline.has_pending_damage(),
+                    has_committed_primary: output.committed_primary_geometry.is_some(),
+                    primary_fb_valid: output.pipeline.primary_fb_valid(),
+                    pending_modeset: output.pending_modeset.is_some(),
+                    color_dirty: output.color_state.gamma_dirty
+                        || output.color_state.degamma_dirty
+                        || output.color_state.ctm_dirty,
+                    hdr_update_pending: output.hdr_update().is_some(),
+                    content_type_update_pending: output.content_type_update(now).is_some(),
+                    vrr_changed: output.committed_vrr_enabled
+                        != Some(output.in_use.crtc.vrr_enabled),
+                    capture_or_mirror_active,
+                    lock_needs_full_damage,
+                    live_workspace_transition,
+                    protected_matches: output.pipeline.last_scanned_out_protected()
+                        == Some(protected),
+                    drr_switch_pending: output.drr.pending_step_down.is_some(),
+                    last_presented_has_software_cursor: output
+                        .pipeline
+                        .last_presented_has_software_cursor(),
+                    secondary_cursor_or_dnd_icon,
+                    cursor_plane_ready: output.cursor_plane_is_ready(),
+                    cursor_needs_compositing: false,
+                    cursor_changed: false,
+                }
+            };
+            if early_gate.decide() != kms_submit::CursorOnlyDecision::FullPath {
+                let (mut cursor_plane, next_frame_in_msec, cursor_needs_compositing) =
+                    match prepare_early_seat0_cursor(
+                        state,
+                        self.drm_id,
+                        drm_crtc_id,
+                        self.output_id,
+                        frame_time_msec,
+                        protected,
+                    ) {
+                        EarlyCursorPreparation::Hidden => (None, None, false),
+                        EarlyCursorPreparation::Hardware { candidate, next_frame_in_msec } => {
+                            (Some(candidate), next_frame_in_msec, false)
+                        }
+                        EarlyCursorPreparation::NeedsCompositing => (None, None, true),
+                    };
+                let target_cursor = kms_submit::recorded_cursor(cursor_plane.as_ref());
+                let cursor_newly_uploaded = cursor_plane
+                    .as_ref()
+                    .is_some_and(|c| !c.completion.used_blocking_fallback);
+                let cursor_changed = cursor_newly_uploaded
+                    || state
+                        .drm
+                        .get(self.drm_id)
+                        .output(drm_crtc_id)
+                        .unwrap()
+                        .committed_cursor
+                        != Some(target_cursor);
+                early_gate.cursor_needs_compositing = cursor_needs_compositing;
+                early_gate.cursor_changed = cursor_changed;
+                match early_gate.decide() {
+                    kms_submit::CursorOnlyDecision::NoOp => {
+                        state
+                            .drm
+                            .get_mut(self.drm_id)
+                            .output_mut(drm_crtc_id)
+                            .unwrap()
+                            .mark_frame_idle();
+                        dispatcher.dispatch_to(
+                            output_scheduler_id(self.output_id),
+                            OutputSchedulerAction::FrameCompleted(
+                                FrameCompletionOutcome::NoPresent,
+                            ),
+                        );
+                        if next_frame_in_msec.is_some() {
+                            dispatcher.dispatch_to(
+                                output_scheduler_id(self.output_id),
+                                OutputSchedulerAction::ScheduleAnimation {
+                                    delay_msec: next_frame_in_msec,
+                                },
+                            );
+                        }
+                        state.drain_pending_buffer_releases(dispatcher);
+                        return;
+                    }
+                    kms_submit::CursorOnlyDecision::CursorOnly => {
+                        let tearing_decision = state
+                            .classify_tearing_candidate(self.output_id)
+                            .map_err(TearingStopReason::from);
+                        let drm = state.drm.get_mut(self.drm_id);
+                        match kms_submit::submit_cursor_only(
+                            drm,
+                            drm_crtc_id,
+                            Some(self.output_id),
+                            Vec::new(),
+                            &mut cursor_plane,
+                            Vec::new(),
+                            Duration::ZERO,
+                            protected,
+                        ) {
+                            Ok(registration) => {
+                                drm.output_mut(drm_crtc_id)
+                                    .unwrap()
+                                    .cursor_animation_delay_msec = next_frame_in_msec;
+                                record_submitted_frame(
+                                    &mut state.outputs,
+                                    &mut state.presentation,
+                                    &state.commit_gate,
+                                    drm,
+                                    drm_crtc_id,
+                                    self.output_id,
+                                    registration,
+                                    tearing_decision,
+                                    Some(kms_submit::AsyncFlipBlock::Cursor),
+                                    target_cursor != kms_submit::RecordedCursor::Hidden,
+                                    &[],
+                                    frame_time_msec,
+                                    dispatcher,
+                                );
+                                state.drain_pending_buffer_releases(dispatcher);
+                                return;
+                            }
+                            Err(_) => {
+                                drm.wait_cursor_render_from(cursor_plane.take());
+                                drm.output_mut(drm_crtc_id).unwrap().committed_cursor = None;
+                            }
+                        }
+                    }
+                    kms_submit::CursorOnlyDecision::FullPath => {
+                        if cursor_plane.is_some() {
+                            state
+                                .drm
+                                .get_mut(self.drm_id)
+                                .wait_cursor_render_from(cursor_plane.take());
+                        }
+                    }
+                }
+            }
+            state
+                .drm
+                .get_mut(self.drm_id)
+                .output_mut(drm_crtc_id)
+                .unwrap()
+                .pipeline
+                .begin_scene_plan(current_scene_gen);
             let scene = state.build_scene_model();
             let output_render_plan = render_planner::collect_output_render_plan(
                 state,
@@ -10854,19 +11039,6 @@ impl DrmOutputModel {
             let tearing_eligible = tearing_decision.is_ok();
             let effect_color = effect_color_transform(state, self.output_id);
             let drm = state.drm.get_mut(self.drm_id);
-            let target_vrr_enabled =
-                matches!(decision.mode, crate::scheduler::frame_clock::FrameClockMode::Variable)
-                    && drm.output_vrr_capable(drm_crtc_id);
-            if let Err(error) = drm.set_output_vrr_enabled(drm_crtc_id, target_vrr_enabled) {
-                log::debug!(
-                    "failed to update VRR state for output {:?}: {:?}",
-                    self.output_id,
-                    error
-                );
-            }
-            if let Some(output) = state.outputs.try_get_mut(self.output_id) {
-                output.vrr_enabled = drm.output_vrr_enabled(drm_crtc_id);
-            }
             drm.output_mut(drm_crtc_id)
                 .unwrap()
                 .cursor_animation_delay_msec = cursor_animation_delay_msec;
@@ -11024,7 +11196,7 @@ impl DrmOutputModel {
                                         drm.output_mut(drm_crtc_id)
                                             .unwrap()
                                             .pipeline
-                                            .set_force_full_redraw(true);
+                                            .invalidate_swapchain_buffers();
                                         sample_pending_toplevel_captures(
                                             state,
                                             self.drm_id,
@@ -11173,7 +11345,7 @@ impl DrmOutputModel {
                 drm.output_mut(drm_crtc_id)
                     .unwrap()
                     .pipeline
-                    .set_force_full_redraw(true);
+                    .invalidate_swapchain_buffers();
             }
 
             let now = Instant::now();
@@ -11244,6 +11416,10 @@ impl DrmOutputModel {
                         .is_none())
             {
                 drm.output_mut(drm_crtc_id).unwrap().mark_frame_idle();
+                drm.output_mut(drm_crtc_id)
+                    .unwrap()
+                    .pipeline
+                    .commit_noop_scene_gen(current_scene_gen);
                 dispatch_submission_frame_callbacks(
                     &captured_frame_callbacks,
                     frame_time_msec,
@@ -11278,6 +11454,10 @@ impl DrmOutputModel {
                 }
                 (false, false)
             } else if let Some(registration) = cursor_only_registration {
+                drm.output_mut(drm_crtc_id)
+                    .unwrap()
+                    .pipeline
+                    .commit_noop_scene_gen(current_scene_gen);
                 record_submitted_frame(
                     &mut state.outputs,
                     &mut state.presentation,
@@ -13649,6 +13829,12 @@ pub(crate) fn secondary_cursor_seats(state: &crate::state::State) -> Vec<SeatId>
         .collect()
 }
 
+fn has_secondary_cursor_seats(state: &crate::state::State) -> bool {
+    state.seats.iter().any(|(seat, seat_state)| {
+        seat != SeatId::SEAT0 && seat_state.has_pointer() && seat_state.cursor_is_visible()
+    })
+}
+
 /// seat0 draws its cursor (plane or software) unless it has neither a
 /// pointer device nor a virtual pointer while some libinput pointer device
 /// exists (all mice were moved to other seats). With no pointer device at
@@ -13692,6 +13878,109 @@ fn seat0_cursor_plane_request(
         return None;
     }
     build_cursor_plane_request(state, SeatId::SEAT0, output_id, frame_time_msec)
+}
+
+enum EarlyCursorPreparation {
+    /// Seat0 cursor is hidden on this output (or outside output bounds); HW cursor plane can be cleared via CursorOnly.
+    Hidden,
+    /// Seat0 cursor is ready to commit on the HW cursor plane (may be unchanged vs `committed_cursor`).
+    Hardware { candidate: CursorPlaneCandidate, next_frame_in_msec: Option<u32> },
+    /// Seat0 cursor is visible on this output but requires software compositing (`PartiallyVisible` at edge,
+    /// non-identity color/night-light, subsurface tree, DMABUF cursor, pending client frame/presentation callbacks,
+    /// oversized, or upload failure) -> `FullPath`.
+    NeedsCompositing,
+}
+
+fn prepare_early_seat0_cursor(
+    state: &mut State,
+    drm_id: DrmId,
+    drm_crtc_id: u32,
+    output_id: OutputId,
+    frame_time_msec: u32,
+    protected: bool,
+) -> EarlyCursorPreparation {
+    if !state.seats.contains(SeatId::SEAT0)
+        || !seat0_draws_cursor(state)
+        || !state.seats[SeatId::SEAT0].cursor_is_visible()
+        || (protected && !seat0_lock_cursor_allowed(state, output_id))
+    {
+        return EarlyCursorPreparation::Hidden;
+    }
+
+    let mut is_named = false;
+    let mut surface_has_subsurfaces = false;
+    let mut surface_has_parent_buffer = false;
+    match state.seats[SeatId::SEAT0].visible_cursor_source_at(frame_time_msec) {
+        None => return EarlyCursorPreparation::Hidden,
+        Some(CursorSourceRef::Surface { cursor }) => {
+            let cursor = cursor.clone();
+            let Some(surface) = state
+                .objects
+                .try_ref_object::<WlSurface>(cursor.surface.object_id())
+            else {
+                return EarlyCursorPreparation::Hidden;
+            };
+            if surface.has_pending_frame_callbacks_or_feedback() {
+                return EarlyCursorPreparation::NeedsCompositing;
+            }
+            surface_has_subsurfaces = !matches!(surface.current_stack(), [StackEntry::Parent]);
+            surface_has_parent_buffer = surface.render_state_at(0, 0).is_some();
+        }
+        Some(CursorSourceRef::Named { .. }) => {
+            is_named = true;
+        }
+    }
+
+    let req_opt = build_cursor_plane_request(state, SeatId::SEAT0, output_id, frame_time_msec);
+    let Some(req) = req_opt else {
+        if is_named {
+            let Some(scale) = state.outputs.try_get(output_id).map(|o| o.scale) else {
+                return EarlyCursorPreparation::Hidden;
+            };
+            let pixels = cursor_theme_pixels(state.seats[SeatId::SEAT0].theme_cursor_size(), scale);
+            return if state.seats[SeatId::SEAT0]
+                .named_cursor_frame_at(pixels, frame_time_msec)
+                .is_none()
+            {
+                EarlyCursorPreparation::Hidden
+            } else {
+                EarlyCursorPreparation::NeedsCompositing
+            };
+        }
+        return if surface_has_subsurfaces || surface_has_parent_buffer {
+            EarlyCursorPreparation::NeedsCompositing
+        } else {
+            EarlyCursorPreparation::Hidden
+        };
+    };
+
+    let framebuffer = state
+        .drm
+        .get(drm_id)
+        .output(drm_crtc_id)
+        .unwrap()
+        .crtc_bounds();
+    let Some(bounds) = RectI::new(req.plane_x, req.plane_y, req.pixel_width, req.pixel_height)
+    else {
+        return EarlyCursorPreparation::Hidden;
+    };
+    match classify_cursor_output_visibility(bounds, framebuffer) {
+        CursorOutputVisibility::Hidden => EarlyCursorPreparation::Hidden,
+        CursorOutputVisibility::PartiallyVisible => EarlyCursorPreparation::NeedsCompositing,
+        CursorOutputVisibility::FullyVisible => {
+            match state
+                .drm
+                .get_mut(drm_id)
+                .collect_cursor_plane_candidate(drm_crtc_id, &req)
+            {
+                Some(candidate) => EarlyCursorPreparation::Hardware {
+                    candidate,
+                    next_frame_in_msec: req.next_frame_in_msec,
+                },
+                None => EarlyCursorPreparation::NeedsCompositing,
+            }
+        }
+    }
 }
 
 fn lock_cursor_allowed_for_seat(
@@ -27078,5 +27367,215 @@ mod tests {
         assert_eq!(drr_step_up.fastset_supported, Some(false));
         assert_eq!(drr_step_up.low_mode(), None);
         assert_eq!(drr_step_up.pending_step_down, None);
+    }
+
+    #[test]
+    fn early_cursor_only_gate_matches_post_direct_scanout_and_rejects_scene_dirty_or_software_cursor(
+    ) {
+        use {
+            super::{
+                has_secondary_cursor_seats,
+                kms_submit::{CursorOnlyDecision, EarlyCursorOnlyGate},
+                output_pipeline::OutputPipelineCore,
+                render_planner::build_frame_plan_with_core,
+                ExternalScanoutFb, OutputSubmission, RecordedFrameElement, SceneItem,
+                SceneItemContentKey, SceneItemKey, SceneItemMask, SceneItemState, SubmittedFrame,
+            },
+            crate::{
+                clients::{ClientId, Resolved},
+                protocol_generated::{WlBufferId, WlSurfaceId},
+                region::{DamageRegion, RectI},
+                state::ObjectId,
+                wayland_objects::wl_surface::WlSurface,
+            },
+        };
+
+        let mut state = crate::test_support::state_for_tests();
+        let output_id = state.insert_output(crate::test_support::test_output_drm0_wh(1920, 1080));
+        let mut core = OutputPipelineCore::new();
+
+        let make_submission = |id: u64, protected: bool| OutputSubmission {
+            id,
+            output_id: Some(output_id),
+            scene: Vec::new(),
+            in_frame_surfaces: Vec::new(),
+            surface_revisions: Vec::new(),
+            presentation_feedbacks: Vec::new(),
+            zero_copy: false,
+            effects: Vec::new(),
+            scene_build_duration: std::time::Duration::ZERO,
+            render_submit_duration: std::time::Duration::ZERO,
+            commit_duration: std::time::Duration::ZERO,
+            submitted_at: std::time::Instant::now(),
+            protected,
+            async_flip: false,
+        };
+
+        let gate_for_core =
+            |state: &crate::state::State, core: &OutputPipelineCore, cursor_changed: bool| {
+                let current_scene_gen = state.outputs[output_id].scene_dirty_gen();
+                EarlyCursorOnlyGate {
+                    scene_gen_matches: core.presented_scene_gen() == Some(current_scene_gen),
+                    pending_damage_empty: !core.has_pending_damage(),
+                    has_committed_primary: true,
+                    primary_fb_valid: core.primary_fb_valid(),
+                    pending_modeset: false,
+                    color_dirty: false,
+                    hdr_update_pending: false,
+                    content_type_update_pending: false,
+                    vrr_changed: false,
+                    capture_or_mirror_active: false,
+                    lock_needs_full_damage: state.session_lock.needs_full_damage(output_id),
+                    live_workspace_transition: false,
+                    protected_matches: core.last_scanned_out_protected() == Some(false),
+                    drr_switch_pending: false,
+                    last_presented_has_software_cursor: core.last_presented_has_software_cursor(),
+                    secondary_cursor_or_dnd_icon: has_secondary_cursor_seats(state)
+                        || state.seats.iter().any(|(_, s)| {
+                            s.active_drag().is_some_and(|d| d.icon_surface.is_some())
+                        }),
+                    cursor_plane_ready: true,
+                    cursor_needs_compositing: false,
+                    cursor_changed,
+                }
+            };
+
+        // 1. Direct scanout invalidates swapchain buffers for mirror/backbuffer safety, but keeps
+        // primary_fb_valid() and presented_scene_gen so subsequent cursor moves take CursorOnly.
+        let initial_gen = state.outputs[output_id].scene_dirty_gen();
+        core.begin_scene_plan(initial_gen);
+        let _ = core.snapshot_pending_damage();
+        let scanout_id = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::DirectScanout {
+            submission: make_submission(scanout_id, false),
+            scanout: ExternalScanoutFb::test_dummy(None),
+            cursor_slot: Some(0),
+            cursor_release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(scanout_id).is_some());
+        core.invalidate_swapchain_buffers();
+        assert!(core.force_full_redraw());
+        assert!(core.primary_fb_valid());
+        assert_eq!(gate_for_core(&state, &core, true).decide(), CursorOnlyDecision::CursorOnly);
+
+        // 2. Overlay promotion/demotion also invalidates swapchain buffers while keeping the
+        // composited primary FB eligible for EarlyCursorOnlyGate.
+        core.begin_scene_plan(initial_gen);
+        let _ = core.snapshot_pending_damage();
+        let overlay_id = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: make_submission(overlay_id, false),
+            damage_blob: None,
+            cursor_slot: Some(0),
+            release_tokens: Vec::new(),
+            overlay_fbs: vec![ExternalScanoutFb::test_dummy(None)],
+        });
+        core.invalidate_swapchain_buffers();
+        assert!(core.finish_page_flip(overlay_id).is_some());
+        assert!(core.force_full_redraw());
+        assert!(core.primary_fb_valid());
+        assert_eq!(gate_for_core(&state, &core, true).decide(), CursorOnlyDecision::CursorOnly);
+
+        // 3. Mid-flight scene_dirty_gen bump forces FullPath; post-scene NoOp/CursorOnly re-syncs it.
+        state.mark_output_scene_dirty(output_id);
+        assert_eq!(gate_for_core(&state, &core, true).decide(), CursorOnlyDecision::FullPath);
+        let dirty_gen = state.outputs[output_id].scene_dirty_gen();
+        core.commit_noop_scene_gen(dirty_gen);
+        assert_eq!(gate_for_core(&state, &core, true).decide(), CursorOnlyDecision::CursorOnly);
+
+        // 4. Secondary seat pointer cursor blocks EarlyCursorOnlyGate.
+        assert!(!has_secondary_cursor_seats(&state));
+        let seat1 = state.seats.insert_test_seat("seat1");
+        state.seats[seat1].virtual_pointers = 1;
+        state.seats[seat1].set_cursor_surface(
+            Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(10), ObjectId::from(10usize)),
+            0,
+            0,
+        );
+        assert!(has_secondary_cursor_seats(&state));
+        assert_eq!(gate_for_core(&state, &core, true).decide(), CursorOnlyDecision::FullPath);
+        state.seats[seat1].clear_cursor();
+        assert!(!has_secondary_cursor_seats(&state));
+
+        // 5. Software-cursor fallback via build_frame_plan_with_core(..., None, ...) sets
+        // last_presented_has_software_cursor so EarlyCursorOnlyGate falls back to FullPath.
+        let bounds = RectI::new(0, 0, 1920, 1080).unwrap();
+        let sw_cursor_item = SceneItem {
+            state: SceneItemState {
+                key: SceneItemKey::Cursor,
+                surface_key: None,
+                content_key: SceneItemContentKey::Buffer(Resolved::new(
+                    ClientId::from_raw(1),
+                    WlBufferId::from(20),
+                    ObjectId::from(20usize),
+                )),
+                bounds: RectI::new(100, 100, 24, 24).unwrap(),
+                tex_transform: crate::transform::Mat3::identity(),
+                alpha: u8::MAX,
+                alpha_multiplier: u32::MAX,
+                mask: SceneItemMask::None,
+                color_description_id: 0,
+                render_intent: crate::color::RenderIntent::Perceptual,
+                representation: crate::color::ColorRepresentation::default(),
+                anr_dim: false,
+            },
+            mask: SceneItemMask::None,
+            texture: crate::render::inert_texture(),
+            damage: DamageRegion::new(),
+            sample_damage_padding: 0,
+            state_has_alpha: true,
+            alpha: u8::MAX,
+            alpha_multiplier: u32::MAX,
+            opaque_region: DamageRegion::new(),
+            opaque: false,
+            sync: crate::sync::SurfaceSyncState::default(),
+            scanout_buffer: None,
+            overlay_buffer: None,
+            color: None,
+            scanout_candidate: false,
+            content_revision: 0,
+            presentation_feedbacks: Vec::new(),
+            release_token: None,
+        };
+        core.begin_scene_plan(dirty_gen);
+        let plan = build_frame_plan_with_core(
+            bounds,
+            bounds,
+            false,
+            &mut core,
+            Vec::new(),
+            vec![sw_cursor_item],
+            Vec::<RecordedFrameElement>::new(),
+            None,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(plan.items.len(), 1);
+        let sw_id = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: plan.history_damage,
+            submission: make_submission(sw_id, false),
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(core.finish_page_flip(sw_id).is_some());
+        assert!(core.last_presented_has_software_cursor());
+        assert_eq!(gate_for_core(&state, &core, true).decide(), CursorOnlyDecision::FullPath);
+
+        // 6. WlSurface::has_pending_frame_callbacks_or_feedback peeks without draining.
+        let mut cursor_surface = WlSurface::new(WlSurfaceId::from(30), ClientId::from_raw(1), 6);
+        assert!(!cursor_surface.has_pending_frame_callbacks_or_feedback());
+        cursor_surface.test_push_frame_callback_and_feedback();
+        assert!(cursor_surface.has_pending_frame_callbacks_or_feedback());
+        assert_eq!(cursor_surface.take_frame_callbacks().len(), 1);
+        assert!(cursor_surface.has_pending_frame_callbacks_or_feedback());
+        assert_eq!(cursor_surface.take_presentation_feedbacks().len(), 1);
+        assert!(!cursor_surface.has_pending_frame_callbacks_or_feedback());
     }
 }
