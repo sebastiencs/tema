@@ -68,6 +68,10 @@ const SCREENCAST_SLOT_COUNT: usize = 3;
 /// screenshot, modal, queued modal, or screencast stream.
 const PORTAL_GPU_IDLE_GRACE: Duration = Duration::from_secs(30);
 
+/// Tear down the `portal-wayland` thread and Wayland connection after this
+/// duration with no active request, modal, screencast stream, or idle inhibit.
+const PORTAL_WORKER_IDLE_GRACE: Duration = Duration::from_secs(30);
+
 fn next_gpu_idle_deadline(
     current: Option<Instant>,
     has_gpu_or_gbm: bool,
@@ -79,6 +83,33 @@ fn next_gpu_idle_deadline(
         None
     } else {
         Some(current.unwrap_or_else(|| now + grace))
+    }
+}
+
+/// Returns `(gpu_busy, worker_busy)` across all 5 active-work classes.
+/// `inhibit_active` inhibits worker teardown while leaving GPU/GBM teardown eligible.
+fn portal_busy_flags(
+    has_active_request: bool,
+    has_active_modal: bool,
+    has_queued_modals: bool,
+    screencast_active: bool,
+    inhibit_active: bool,
+) -> (bool, bool) {
+    let gpu_busy = has_active_request || has_active_modal || has_queued_modals || screencast_active;
+    let worker_busy = gpu_busy || inhibit_active;
+    (gpu_busy, worker_busy)
+}
+
+fn next_worker_idle_deadline(
+    current: Option<Instant>,
+    worker_busy: bool,
+    now: Instant,
+    grace: Duration,
+) -> Option<Instant> {
+    if worker_busy {
+        None
+    } else {
+        Some(current.unwrap_or(now + grace))
     }
 }
 
@@ -109,127 +140,433 @@ pub enum ConsentReply {
     Error,
 }
 
-fn send_and_wake<T>(tx: &Mutex<mpsc::Sender<T>>, wakeup_fd: &OwnedFd, msg: T) -> bool {
-    let ok = tx
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .send(msg)
-        .is_ok();
-    if ok {
-        write_wakeup_byte(wakeup_fd);
-    }
-    ok
+enum WorkerWork {
+    Screenshot(ScreenshotWork),
+    ScreenCast(ScreenCastWork),
+    Inhibit(InhibitWork),
+    Consent(ConsentWork),
+    UpdateConfig(ShellConfig),
+    Shutdown,
 }
 
-/// Cloneable `Send + Sync` sender handle for pushing work to the `"portal-wayland"` thread.
+struct WorkerMailbox {
+    inner: Mutex<WorkerMailboxInner>,
+}
+
+struct WorkerMailboxInner {
+    closed: bool,
+    queue: VecDeque<WorkerWork>,
+}
+
+impl WorkerMailbox {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(WorkerMailboxInner { closed: false, queue: VecDeque::new() }),
+        }
+    }
+
+    fn try_send(&self, work: WorkerWork) -> Result<(), WorkerWork> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.closed {
+            return Err(work);
+        }
+        inner.queue.push_back(work);
+        Ok(())
+    }
+
+    fn drain(&self) -> Vec<WorkerWork> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.queue.drain(..).collect()
+    }
+
+    fn try_close_if_empty(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !inner.queue.is_empty() {
+            return false;
+        }
+        inner.closed = true;
+        true
+    }
+
+    fn close_and_drain(&self) -> Vec<WorkerWork> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.closed = true;
+        inner.queue.drain(..).collect()
+    }
+}
+
+struct ActiveWorker {
+    generation: u64,
+    mailbox: Arc<WorkerMailbox>,
+    wakeup_fd: Arc<OwnedFd>,
+    thread: thread::JoinHandle<()>,
+}
+
+#[cfg(test)]
+type WorkerSpawner = Arc<
+    dyn Fn(
+            u64,
+            ShellConfig,
+            Arc<WorkerMailbox>,
+            OwnedFd,
+            Arc<OwnedFd>,
+            Arc<dyn Fn(String) + Send + Sync>,
+            Arc<dyn Fn(u64) + Send + Sync>,
+        ) -> Result<thread::JoinHandle<()>, String>
+        + Send
+        + Sync,
+>;
+
+struct LazyWorkerState {
+    active: Option<ActiveWorker>,
+    next_generation: u64,
+    latest_config: ShellConfig,
+    on_session_closed: Arc<dyn Fn(String) + Send + Sync>,
+    on_worker_exit: Arc<dyn Fn(u64) + Send + Sync>,
+    shut_down: bool,
+    #[cfg(test)]
+    spawner: Option<WorkerSpawner>,
+}
+
+struct WorkerExitGuard {
+    generation: u64,
+    mailbox: Arc<WorkerMailbox>,
+    on_worker_exit: Arc<dyn Fn(u64) + Send + Sync>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        for work in self.mailbox.close_and_drain() {
+            match work {
+                WorkerWork::Screenshot(ScreenshotWork::Start { on_reply, .. }) => {
+                    on_reply(ScreenshotReply::Error("portal Wayland worker exited".into()));
+                }
+                WorkerWork::ScreenCast(ScreenCastWork::StartSession { on_reply, .. }) => {
+                    on_reply(ScreenCastStartReply::Error("portal Wayland worker exited".into()));
+                }
+                WorkerWork::Consent(ConsentWork::Prompt { on_reply, .. }) => {
+                    on_reply(ConsentReply::Error);
+                }
+                WorkerWork::Screenshot(ScreenshotWork::Cancel { .. })
+                | WorkerWork::ScreenCast(
+                    ScreenCastWork::CancelRequest { .. } | ScreenCastWork::StopSession { .. },
+                )
+                | WorkerWork::Inhibit(_)
+                | WorkerWork::Consent(ConsentWork::Cancel { .. })
+                | WorkerWork::UpdateConfig(_)
+                | WorkerWork::Shutdown => {}
+            }
+        }
+        crate::mem_hygiene::trim_glibc_heap();
+        (self.on_worker_exit)(self.generation);
+    }
+}
+
+fn spawn_real_worker(
+    generation: u64,
+    initial_config: ShellConfig,
+    mailbox: Arc<WorkerMailbox>,
+    wakeup_read_fd: OwnedFd,
+    wakeup_write_fd: Arc<OwnedFd>,
+    on_session_closed: Arc<dyn Fn(String) + Send + Sync>,
+    on_worker_exit: Arc<dyn Fn(u64) + Send + Sync>,
+) -> Result<thread::JoinHandle<()>, String> {
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    let thread = thread::Builder::new()
+        .name("portal-wayland".to_string())
+        .spawn(move || {
+            let client = match WaylandClient::connect() {
+                Ok(client) => {
+                    let _ = ready_tx.send(Ok(()));
+                    client
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(format!("Wayland connect failed: {err}")));
+                    return;
+                }
+            };
+
+            let _exit_guard =
+                WorkerExitGuard { generation, mailbox: Arc::clone(&mailbox), on_worker_exit };
+            run_worker_loop(
+                client,
+                initial_config,
+                wakeup_read_fd,
+                wakeup_write_fd,
+                mailbox,
+                on_session_closed,
+            );
+        })
+        .map_err(|e| format!("failed to spawn portal-wayland thread: {e}"))?;
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(thread),
+        Ok(Err(err)) => {
+            let _ = thread.join();
+            Err(err)
+        }
+        Err(_) => {
+            let _ = thread.join();
+            Err("portal-wayland thread exited during startup".to_string())
+        }
+    }
+}
+
+fn spawn_worker_locked(state: &mut LazyWorkerState) -> Result<ActiveWorker, String> {
+    let (wakeup_read_fd, wakeup_write_fd) = create_wakeup_pipe()?;
+    let wakeup_fd = Arc::new(wakeup_write_fd);
+    let generation = state.next_generation;
+    state.next_generation += 1;
+
+    let mailbox = Arc::new(WorkerMailbox::new());
+    let config = state.latest_config.clone();
+    let on_session_closed = Arc::clone(&state.on_session_closed);
+    let on_worker_exit = Arc::clone(&state.on_worker_exit);
+    let worker_wakeup_fd = Arc::clone(&wakeup_fd);
+    let worker_mailbox = Arc::clone(&mailbox);
+
+    #[cfg(test)]
+    let thread = if let Some(spawner) = state.spawner.as_ref() {
+        spawner(
+            generation,
+            config,
+            worker_mailbox,
+            wakeup_read_fd,
+            worker_wakeup_fd,
+            on_session_closed,
+            on_worker_exit,
+        )?
+    } else {
+        spawn_real_worker(
+            generation,
+            config,
+            worker_mailbox,
+            wakeup_read_fd,
+            worker_wakeup_fd,
+            on_session_closed,
+            on_worker_exit,
+        )?
+    };
+
+    #[cfg(not(test))]
+    let thread = spawn_real_worker(
+        generation,
+        config,
+        worker_mailbox,
+        wakeup_read_fd,
+        worker_wakeup_fd,
+        on_session_closed,
+        on_worker_exit,
+    )?;
+
+    Ok(ActiveWorker { generation, mailbox, wakeup_fd, thread })
+}
+
+/// Cloneable `Send + Sync` sender handle for pushing work to the lazy `"portal-wayland"` thread.
 #[derive(Clone)]
 pub struct PortalWaylandSender {
-    work_tx: Arc<Mutex<mpsc::Sender<ScreenshotWork>>>,
-    screencast_tx: Arc<Mutex<mpsc::Sender<ScreenCastWork>>>,
-    inhibit_tx: Arc<Mutex<mpsc::Sender<InhibitWork>>>,
-    consent_tx: Arc<Mutex<mpsc::Sender<ConsentWork>>>,
-    config_tx: Arc<Mutex<mpsc::Sender<ShellConfig>>>,
-    wakeup_fd: Arc<OwnedFd>,
+    state: Arc<Mutex<LazyWorkerState>>,
 }
 
 impl PortalWaylandSender {
+    fn send_with_spawn(&self, mut work: WorkerWork) -> bool {
+        let mut spawned_once = false;
+        loop {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.shut_down {
+                return false;
+            }
+            if state
+                .active
+                .as_ref()
+                .is_some_and(|w| w.thread.is_finished())
+            {
+                let old = state.active.take().expect("checked is_some");
+                drop(state);
+                let _ = old.thread.join();
+                continue;
+            }
+            if let Some(worker) = state.active.as_ref() {
+                match worker.mailbox.try_send(work) {
+                    Ok(()) => {
+                        write_wakeup_byte(&worker.wakeup_fd);
+                        return true;
+                    }
+                    Err(unsent) => {
+                        work = unsent;
+                        let old = state.active.take().expect("checked is_some");
+                        drop(state);
+                        let _ = old.thread.join();
+                        continue;
+                    }
+                }
+            }
+            if spawned_once {
+                return false;
+            }
+            spawned_once = true;
+            match spawn_worker_locked(&mut state) {
+                Ok(worker) => {
+                    state.active = Some(worker);
+                    let worker = state.active.as_ref().expect("just inserted");
+                    match worker.mailbox.try_send(work) {
+                        Ok(()) => {
+                            write_wakeup_byte(&worker.wakeup_fd);
+                            return true;
+                        }
+                        Err(unsent) => {
+                            work = unsent;
+                            let old = state.active.take().expect("just inserted");
+                            drop(state);
+                            let _ = old.thread.join();
+                            continue;
+                        }
+                    }
+                }
+                Err(err) => {
+                    log::warn!("portal Wayland lazy spawn failed: {err}");
+                    return false;
+                }
+            }
+        }
+    }
+
+    fn send_if_active(&self, work: WorkerWork) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.shut_down {
+            return false;
+        }
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|w| w.thread.is_finished())
+        {
+            let old = state.active.take().expect("checked is_some");
+            drop(state);
+            let _ = old.thread.join();
+            return false;
+        }
+        let Some(worker) = state.active.as_ref() else {
+            return false;
+        };
+        if worker.mailbox.try_send(work).is_ok() {
+            write_wakeup_byte(&worker.wakeup_fd);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn send_screenshot(&self, work: ScreenshotWork) -> bool {
-        send_and_wake(&self.work_tx, &self.wakeup_fd, work)
+        match work {
+            w @ ScreenshotWork::Start { .. } => self.send_with_spawn(WorkerWork::Screenshot(w)),
+            w @ ScreenshotWork::Cancel { .. } => self.send_if_active(WorkerWork::Screenshot(w)),
+        }
     }
 
     pub fn send_screencast(&self, work: ScreenCastWork) -> bool {
-        send_and_wake(&self.screencast_tx, &self.wakeup_fd, work)
+        match work {
+            w @ ScreenCastWork::StartSession { .. } => {
+                self.send_with_spawn(WorkerWork::ScreenCast(w))
+            }
+            w @ (ScreenCastWork::CancelRequest { .. } | ScreenCastWork::StopSession { .. }) => {
+                self.send_if_active(WorkerWork::ScreenCast(w))
+            }
+        }
     }
 
     pub fn send_inhibit(&self, work: InhibitWork) -> bool {
-        send_and_wake(&self.inhibit_tx, &self.wakeup_fd, work)
+        match work {
+            w @ InhibitWork::AcquireIdle { .. } => self.send_with_spawn(WorkerWork::Inhibit(w)),
+            w @ InhibitWork::ReleaseIdle { .. } => self.send_if_active(WorkerWork::Inhibit(w)),
+        }
     }
 
     pub fn send_consent(&self, work: ConsentWork) -> bool {
-        send_and_wake(&self.consent_tx, &self.wakeup_fd, work)
+        match work {
+            w @ ConsentWork::Prompt { .. } => self.send_with_spawn(WorkerWork::Consent(w)),
+            w @ ConsentWork::Cancel { .. } => self.send_if_active(WorkerWork::Consent(w)),
+        }
     }
 
     pub fn update_config(&self, config: ShellConfig) {
-        let _ = send_and_wake(&self.config_tx, &self.wakeup_fd, config);
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.latest_config = config.clone();
+        if state.shut_down {
+            return;
+        }
+        if let Some(worker) = state.active.as_ref() {
+            if worker
+                .mailbox
+                .try_send(WorkerWork::UpdateConfig(config))
+                .is_ok()
+            {
+                write_wakeup_byte(&worker.wakeup_fd);
+            }
+        }
+    }
+
+    pub fn reap_exited(&self, generation: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|w| w.generation == generation)
+        {
+            let worker = state.active.take().expect("checked is_some");
+            drop(state);
+            let _ = worker.thread.join();
+        }
     }
 }
 
-/// Handle to the persistent Wayland worker thread backing `Screenshot` / `PickColor` / `ScreenCast` / `Inhibit` / `Consent`.
+/// Lazy handle to the `"portal-wayland"` worker backing `Screenshot` / `PickColor` / `ScreenCast` / `Inhibit` / `Consent`.
 pub struct PortalWaylandHandle {
     sender: PortalWaylandSender,
-    shutdown_tx: mpsc::Sender<()>,
-    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl PortalWaylandHandle {
-    /// Spawn the `"portal-wayland"` worker thread, connect to Wayland inside it,
-    /// and wait for the initial connection result.
-    pub fn spawn(
+    /// Create a lazy handle without spawning a worker thread or connecting to Wayland yet.
+    pub fn new_lazy(
         initial_config: ShellConfig,
         on_session_closed: Arc<dyn Fn(String) + Send + Sync>,
-    ) -> Result<Self, String> {
-        let (wakeup_read_fd, wakeup_write_fd) = create_wakeup_pipe()?;
-        let wakeup_fd = Arc::new(wakeup_write_fd);
-        let worker_wakeup_fd = Arc::clone(&wakeup_fd);
-        let (work_tx, work_rx) = mpsc::channel();
-        let (screencast_tx, screencast_rx) = mpsc::channel();
-        let (inhibit_tx, inhibit_rx) = mpsc::channel();
-        let (consent_tx, consent_rx) = mpsc::channel();
-        let (config_tx, config_rx) = mpsc::channel();
-        let (shutdown_tx, shutdown_rx) = mpsc::channel();
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-
-        let thread = thread::Builder::new()
-            .name("portal-wayland".to_string())
-            .spawn(move || {
-                let mut client = match WaylandClient::connect() {
-                    Ok(client) => {
-                        let _ = ready_tx.send(Ok(()));
-                        client
-                    }
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(format!("Wayland connect failed: {err}")));
-                        return;
-                    }
-                };
-
-                run_worker_loop(
-                    &mut client,
-                    initial_config,
-                    wakeup_read_fd,
-                    worker_wakeup_fd,
-                    work_rx,
-                    screencast_rx,
-                    inhibit_rx,
-                    consent_rx,
+        on_worker_exit: Arc<dyn Fn(u64) + Send + Sync>,
+    ) -> Self {
+        Self {
+            sender: PortalWaylandSender {
+                state: Arc::new(Mutex::new(LazyWorkerState {
+                    active: None,
+                    next_generation: 1,
+                    latest_config: initial_config,
                     on_session_closed,
-                    config_rx,
-                    shutdown_rx,
-                );
-            })
-            .map_err(|e| format!("failed to spawn portal-wayland thread: {e}"))?;
+                    on_worker_exit,
+                    shut_down: false,
+                    #[cfg(test)]
+                    spawner: None,
+                })),
+            },
+        }
+    }
 
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                sender: PortalWaylandSender {
-                    work_tx: Arc::new(Mutex::new(work_tx)),
-                    screencast_tx: Arc::new(Mutex::new(screencast_tx)),
-                    inhibit_tx: Arc::new(Mutex::new(inhibit_tx)),
-                    consent_tx: Arc::new(Mutex::new(consent_tx)),
-                    config_tx: Arc::new(Mutex::new(config_tx)),
-                    wakeup_fd,
-                },
-                shutdown_tx,
-                thread: Some(thread),
-            }),
-            Ok(Err(err)) => {
-                let _ = thread.join();
-                Err(err)
-            }
-            Err(_) => {
-                let _ = thread.join();
-                Err("portal-wayland thread exited during startup".to_string())
-            }
+    #[cfg(test)]
+    fn new_lazy_with_spawner(
+        initial_config: ShellConfig,
+        on_session_closed: Arc<dyn Fn(String) + Send + Sync>,
+        on_worker_exit: Arc<dyn Fn(u64) + Send + Sync>,
+        spawner: WorkerSpawner,
+    ) -> Self {
+        Self {
+            sender: PortalWaylandSender {
+                state: Arc::new(Mutex::new(LazyWorkerState {
+                    active: None,
+                    next_generation: 1,
+                    latest_config: initial_config,
+                    on_session_closed,
+                    on_worker_exit,
+                    shut_down: false,
+                    spawner: Some(spawner),
+                })),
+            },
         }
     }
 
@@ -238,17 +575,21 @@ impl PortalWaylandHandle {
         self.sender.clone()
     }
 
-    /// Push an updated [`ShellConfig`] to the worker thread.
+    /// Push an updated [`ShellConfig`] to the worker thread (or store it for the next lazy spawn).
     pub fn update_config(&self, config: ShellConfig) {
         self.sender.update_config(config);
     }
 
-    /// Signal the worker thread to exit and wait for it to join cleanly.
+    /// Signal the worker thread (if running) to exit and wait for it to join cleanly.
     pub fn shutdown(&mut self) {
-        if let Some(handle) = self.thread.take() {
-            let _ = self.shutdown_tx.send(());
-            write_wakeup_byte(&self.sender.wakeup_fd);
-            let _ = handle.join();
+        let mut state = self.sender.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.shut_down = true;
+        let active = state.active.take();
+        drop(state);
+        if let Some(worker) = active {
+            let _ = worker.mailbox.try_send(WorkerWork::Shutdown);
+            write_wakeup_byte(&worker.wakeup_fd);
+            let _ = worker.thread.join();
         }
     }
 }
@@ -2091,7 +2432,6 @@ impl IdleInhibitManager {
         self.active_tokens.remove(token) && self.active_tokens.is_empty()
     }
 
-    #[cfg(test)]
     fn is_active(&self) -> bool {
         !self.active_tokens.is_empty()
     }
@@ -4249,22 +4589,104 @@ fn handle_shell_event(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_worker_loop(
+fn process_mailbox_batch(
+    batch: Vec<WorkerWork>,
     client: &mut WaylandClient,
+    config: &mut ShellConfig,
+    gpu: &mut Option<PortalGpuState>,
+    gbm_cache: &mut Option<Rc<GbmAllocator>>,
+    active: &mut Option<ActiveRequest>,
+    active_modal: &mut Option<ActiveModal>,
+    modal_queue: &mut VecDeque<QueuedModal>,
+    screencast: &mut ScreenCastManager,
+    idle_inhibit: &mut IdleInhibitManager,
+) -> bool {
+    let mut config_updated = false;
+    for work in batch {
+        match work {
+            WorkerWork::Shutdown => return true,
+            WorkerWork::UpdateConfig(next_cfg) => {
+                *config = next_cfg;
+                config_updated = true;
+            }
+            WorkerWork::Screenshot(sw) => match sw {
+                ScreenshotWork::Start { handle, kind, on_reply } => {
+                    start_request(client, active, active_modal, handle, kind, on_reply);
+                }
+                ScreenshotWork::Cancel { handle } => {
+                    if active.as_ref().is_some_and(|req| req.handle == handle) {
+                        finish_request(active, client, ScreenshotReply::Cancelled);
+                    }
+                }
+            },
+            WorkerWork::ScreenCast(scw) => {
+                handle_screencast_work(
+                    client,
+                    gpu,
+                    gbm_cache,
+                    active,
+                    active_modal,
+                    modal_queue,
+                    screencast,
+                    config,
+                    scw,
+                );
+            }
+            WorkerWork::Consent(cw) => {
+                handle_consent_work(
+                    client,
+                    gpu,
+                    gbm_cache,
+                    active,
+                    active_modal,
+                    modal_queue,
+                    config,
+                    cw,
+                );
+            }
+            WorkerWork::Inhibit(iw) => {
+                idle_inhibit.handle_work(client, iw);
+            }
+        }
+    }
+
+    if config_updated {
+        if let Some(gpu_state) = gpu.as_mut() {
+            gpu_state.text.ensure_font_family(&config.theme.font);
+        }
+        if let (Some(req), Some(gpu_state)) = (active.as_mut(), gpu.as_mut()) {
+            if let RequestPhase::ShowingOverlay { overlay, .. } = &mut req.phase {
+                overlay.dirty = true;
+                if !overlay.frame_pending {
+                    if let Some((w, h)) = overlay.configured {
+                        if let Err(err) =
+                            present_active_overlay(client, gpu_state, overlay, config, w, h)
+                        {
+                            finish_request(active, client, ScreenshotReply::Error(err));
+                        }
+                    }
+                }
+            }
+        }
+        schedule_modal_repaint(client, gpu, active_modal, config);
+    }
+
+    pump_modal_queue(client, gpu, gbm_cache, active, active_modal, modal_queue, config);
+    false
+}
+
+fn run_worker_loop(
+    mut client: WaylandClient,
     mut config: ShellConfig,
     wakeup_read_fd: OwnedFd,
     wakeup_write_fd: Arc<OwnedFd>,
-    work_rx: mpsc::Receiver<ScreenshotWork>,
-    screencast_rx: mpsc::Receiver<ScreenCastWork>,
-    inhibit_rx: mpsc::Receiver<InhibitWork>,
-    consent_rx: mpsc::Receiver<ConsentWork>,
+    mailbox: Arc<WorkerMailbox>,
     on_session_closed: Arc<dyn Fn(String) + Send + Sync>,
-    config_rx: mpsc::Receiver<ShellConfig>,
-    shutdown_rx: mpsc::Receiver<()>,
 ) {
     let mut gbm_cache: Option<Rc<GbmAllocator>> = None;
     let mut gpu: Option<PortalGpuState> = None;
     let mut gpu_idle_deadline: Option<Instant> = None;
+    let mut worker_idle_deadline: Option<Instant> = None;
     let mut active: Option<ActiveRequest> = None;
     let mut active_modal: Option<ActiveModal> = None;
     let mut modal_queue: VecDeque<QueuedModal> = VecDeque::new();
@@ -4277,10 +4699,10 @@ fn run_worker_loop(
             log::warn!("portal Wayland flush failed: {err}");
             finish_request(
                 &mut active,
-                client,
+                &mut client,
                 ScreenshotReply::Error(format!("Wayland flush failed: {err}")),
             );
-            cancel_all_modals(client, &mut active_modal, &mut modal_queue);
+            cancel_all_modals(&mut client, &mut active_modal, &mut modal_queue);
             break;
         }
 
@@ -4290,14 +4712,17 @@ fn run_worker_loop(
         }
 
         let now = Instant::now();
-        let is_busy = active.is_some()
-            || active_modal.is_some()
-            || !modal_queue.is_empty()
-            || !screencast.is_idle();
+        let (gpu_busy, worker_busy) = portal_busy_flags(
+            active.is_some(),
+            active_modal.is_some(),
+            !modal_queue.is_empty(),
+            !screencast.is_idle(),
+            idle_inhibit.is_active(),
+        );
         gpu_idle_deadline = next_gpu_idle_deadline(
             gpu_idle_deadline,
             gpu.is_some() || gbm_cache.is_some(),
-            is_busy,
+            gpu_busy,
             now,
             PORTAL_GPU_IDLE_GRACE,
         );
@@ -4310,7 +4735,43 @@ fn run_worker_loop(
                 gpu_idle_deadline = None;
             }
         }
-        let poll_timeout = match gpu_idle_deadline {
+
+        worker_idle_deadline = next_worker_idle_deadline(
+            worker_idle_deadline,
+            worker_busy,
+            now,
+            PORTAL_WORKER_IDLE_GRACE,
+        );
+        if worker_idle_deadline.is_some_and(|d| now >= d) && !worker_busy {
+            if mailbox.try_close_if_empty() {
+                break;
+            }
+            worker_idle_deadline = None;
+            drain_pipe(wakeup_read_fd.as_fd());
+            let batch = mailbox.drain();
+            let should_shutdown = process_mailbox_batch(
+                batch,
+                &mut client,
+                &mut config,
+                &mut gpu,
+                &mut gbm_cache,
+                &mut active,
+                &mut active_modal,
+                &mut modal_queue,
+                &mut screencast,
+                &mut idle_inhibit,
+            );
+            if should_shutdown {
+                break;
+            }
+            continue;
+        }
+
+        let next_deadline = match (gpu_idle_deadline, worker_idle_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let poll_timeout = match next_deadline {
             None => PollTimeout::NONE,
             Some(deadline) => PollTimeout::try_from(
                 deadline
@@ -4335,10 +4796,10 @@ fn run_worker_loop(
                     log::warn!("portal Wayland poll failed: {err}");
                     finish_request(
                         &mut active,
-                        client,
+                        &mut client,
                         ScreenshotReply::Error(format!("Wayland poll failed: {err}")),
                     );
-                    cancel_all_modals(client, &mut active_modal, &mut modal_queue);
+                    cancel_all_modals(&mut client, &mut active_modal, &mut modal_queue);
                     break;
                 }
             }
@@ -4352,10 +4813,10 @@ fn run_worker_loop(
         if wl_revents.intersects(PollFlags::POLLIN | PollFlags::POLLERR | PollFlags::POLLHUP) {
             match client.dispatch_pending() {
                 Ok(events) => {
-                    screencast.drain_cursor_events(client);
+                    screencast.drain_cursor_events(&mut client);
                     for event in events {
                         handle_shell_event(
-                            client,
+                            &mut client,
                             &mut gpu,
                             &mut gbm_cache,
                             &mut active,
@@ -4367,7 +4828,7 @@ fn run_worker_loop(
                         );
                     }
                     pump_modal_queue(
-                        client,
+                        &mut client,
                         &mut gpu,
                         &mut gbm_cache,
                         &active,
@@ -4380,10 +4841,10 @@ fn run_worker_loop(
                     log::warn!("portal Wayland dispatch failed: {err}");
                     finish_request(
                         &mut active,
-                        client,
+                        &mut client,
                         ScreenshotReply::Error(format!("Wayland connection closed: {err}")),
                     );
-                    cancel_all_modals(client, &mut active_modal, &mut modal_queue);
+                    cancel_all_modals(&mut client, &mut active_modal, &mut modal_queue);
                     break;
                 }
             }
@@ -4392,108 +4853,32 @@ fn run_worker_loop(
         if wakeup_revents.intersects(PollFlags::POLLIN | PollFlags::POLLERR | PollFlags::POLLHUP) {
             drain_pipe(wakeup_read_fd.as_fd());
 
-            if shutdown_rx.try_recv().is_ok() {
-                finish_request(&mut active, client, ScreenshotReply::Cancelled);
-                cancel_all_modals(client, &mut active_modal, &mut modal_queue);
-                screencast.shutdown_all(client);
-                idle_inhibit.shutdown(client);
-                let _ = client.flush();
+            let batch = mailbox.drain();
+            if process_mailbox_batch(
+                batch,
+                &mut client,
+                &mut config,
+                &mut gpu,
+                &mut gbm_cache,
+                &mut active,
+                &mut active_modal,
+                &mut modal_queue,
+                &mut screencast,
+                &mut idle_inhibit,
+            ) {
                 break;
             }
 
-            let mut config_updated = false;
-            while let Ok(next_cfg) = config_rx.try_recv() {
-                config = next_cfg;
-                config_updated = true;
-            }
-            if config_updated {
-                if let Some(gpu_state) = gpu.as_mut() {
-                    gpu_state.text.ensure_font_family(&config.theme.font);
-                }
-                if let (Some(req), Some(gpu_state)) = (active.as_mut(), gpu.as_mut()) {
-                    if let RequestPhase::ShowingOverlay { overlay, .. } = &mut req.phase {
-                        overlay.dirty = true;
-                        if !overlay.frame_pending {
-                            if let Some((w, h)) = overlay.configured {
-                                if let Err(err) = present_active_overlay(
-                                    client, gpu_state, overlay, &config, w, h,
-                                ) {
-                                    finish_request(
-                                        &mut active,
-                                        client,
-                                        ScreenshotReply::Error(err),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                schedule_modal_repaint(client, &mut gpu, &mut active_modal, &config);
-            }
-
-            while let Ok(work) = work_rx.try_recv() {
-                match work {
-                    ScreenshotWork::Start { handle, kind, on_reply } => {
-                        start_request(client, &mut active, &active_modal, handle, kind, on_reply);
-                    }
-                    ScreenshotWork::Cancel { handle } => {
-                        if active.as_ref().is_some_and(|req| req.handle == handle) {
-                            finish_request(&mut active, client, ScreenshotReply::Cancelled);
-                        }
-                    }
-                }
-            }
-            pump_modal_queue(
-                client,
-                &mut gpu,
-                &mut gbm_cache,
-                &active,
-                &mut active_modal,
-                &mut modal_queue,
-                &config,
-            );
-
-            while let Ok(work) = screencast_rx.try_recv() {
-                handle_screencast_work(
-                    client,
-                    &mut gpu,
-                    &mut gbm_cache,
-                    &active,
-                    &mut active_modal,
-                    &mut modal_queue,
-                    &mut screencast,
-                    &config,
-                    work,
-                );
-            }
-
-            while let Ok(work) = consent_rx.try_recv() {
-                handle_consent_work(
-                    client,
-                    &mut gpu,
-                    &mut gbm_cache,
-                    &active,
-                    &mut active_modal,
-                    &mut modal_queue,
-                    &config,
-                    work,
-                );
-            }
-
-            while let Ok(work) = inhibit_rx.try_recv() {
-                idle_inhibit.handle_work(client, work);
-            }
-
             while let Ok(pw_event) = pw_event_rx.try_recv() {
-                screencast.handle_pw_event(client, &mut gbm_cache, pw_event);
+                screencast.handle_pw_event(&mut client, &mut gbm_cache, pw_event);
             }
         }
     }
 
-    finish_request(&mut active, client, ScreenshotReply::Cancelled);
-    cancel_all_modals(client, &mut active_modal, &mut modal_queue);
-    screencast.shutdown_all(client);
-    idle_inhibit.shutdown(client);
+    finish_request(&mut active, &mut client, ScreenshotReply::Cancelled);
+    cancel_all_modals(&mut client, &mut active_modal, &mut modal_queue);
+    screencast.shutdown_all(&mut client);
+    idle_inhibit.shutdown(&mut client);
     let _ = client.flush();
 }
 
@@ -4897,5 +5282,374 @@ mod tests {
         mgr.pending_starts.clear();
         assert!(mgr.is_idle());
         mgr.shutdown_pw_if_idle();
+    }
+
+    #[test]
+    fn lazy_handle_starts_idle_and_ignores_non_spawning_cancels_and_config_updates() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let spawn_count_cb = Arc::clone(&spawn_count);
+        let spawner: WorkerSpawner =
+            Arc::new(move |_gen, _cfg, _mailbox, _rfd, _wfd, _on_closed, _on_exit| {
+                spawn_count_cb.fetch_add(1, Ordering::SeqCst);
+                Ok(thread::spawn(|| {}))
+            });
+
+        let mut handle = PortalWaylandHandle::new_lazy_with_spawner(
+            ShellConfig::default(),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+            spawner,
+        );
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
+
+        let sender = handle.sender();
+        handle.update_config(ShellConfig::default());
+        sender.update_config(ShellConfig::default());
+        assert!(!sender.send_screenshot(ScreenshotWork::Cancel { handle: "/req/1".into() }));
+        assert!(!sender.send_screencast(ScreenCastWork::CancelRequest { handle: "/req/2".into() }));
+        assert!(!sender
+            .send_screencast(ScreenCastWork::StopSession { session_handle: "/sess/1".into() }));
+        assert!(!sender.send_inhibit(InhibitWork::ReleaseIdle { token: "tok-1".into() }));
+        assert!(!sender.send_consent(ConsentWork::Cancel { handle: "/req/3".into() }));
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
+
+        handle.shutdown();
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
+        assert!(!sender.send_inhibit(InhibitWork::AcquireIdle { token: "tok-2".into() }));
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn lazy_handle_spawns_on_request_resyncs_latest_config_and_reaps_on_idle_exit() {
+        let mut updated_cfg = ShellConfig::default();
+        updated_cfg.theme.font = "CustomTestFont".to_string();
+        updated_cfg.theme.highlight = Rgba::rgb(0x12, 0x34, 0x56);
+
+        let (spawned_tx, spawned_rx) = mpsc::channel::<(u64, ShellConfig)>();
+        let (exit_tx, exit_rx) = mpsc::channel::<u64>();
+
+        let spawner: WorkerSpawner = Arc::new(
+            move |gen, cfg, mailbox, wakeup_read_fd, _wakeup_write_fd, _on_closed, on_exit| {
+                let _ = spawned_tx.send((gen, cfg));
+                Ok(thread::spawn(move || {
+                    let _guard = WorkerExitGuard {
+                        generation: gen,
+                        mailbox: Arc::clone(&mailbox),
+                        on_worker_exit: on_exit,
+                    };
+                    loop {
+                        let mut pollfds = [PollFd::new(wakeup_read_fd.as_fd(), PollFlags::POLLIN)];
+                        let _ = poll(&mut pollfds, PollTimeout::from(500u16));
+                        drain_pipe(wakeup_read_fd.as_fd());
+                        for work in mailbox.drain() {
+                            match work {
+                                WorkerWork::Screenshot(ScreenshotWork::Start {
+                                    on_reply, ..
+                                }) => {
+                                    on_reply(ScreenshotReply::Cancelled);
+                                    if mailbox.try_close_if_empty() {
+                                        return;
+                                    }
+                                }
+                                WorkerWork::Shutdown => return,
+                                _ => {}
+                            }
+                        }
+                    }
+                }))
+            },
+        );
+
+        let mut handle = PortalWaylandHandle::new_lazy_with_spawner(
+            ShellConfig::default(),
+            Arc::new(|_| {}),
+            Arc::new(move |gen| {
+                let _ = exit_tx.send(gen);
+            }),
+            spawner,
+        );
+        handle.update_config(updated_cfg.clone());
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let sender = handle.sender();
+        assert!(sender.send_screenshot(ScreenshotWork::Start {
+            handle: "/req/shot1".to_string(),
+            kind: ScreenshotKind::Fullscreen,
+            on_reply: Arc::new(move |reply| {
+                let _ = reply_tx.send(reply);
+            }),
+        }));
+
+        let (gen1, cfg1) = spawned_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("spawned gen 1");
+        assert_eq!(gen1, 1);
+        assert_eq!(cfg1, updated_cfg);
+        assert_eq!(
+            reply_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("screenshot reply"),
+            ScreenshotReply::Cancelled
+        );
+
+        let exited_gen = exit_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker exit");
+        assert_eq!(exited_gen, 1);
+        sender.reap_exited(exited_gen);
+
+        {
+            let state = sender.state.lock().unwrap();
+            assert!(state.active.is_none());
+        }
+
+        // Next spawning request spawns generation 2 cleanly.
+        let (reply2_tx, reply2_rx) = mpsc::channel();
+        assert!(sender.send_screenshot(ScreenshotWork::Start {
+            handle: "/req/shot2".to_string(),
+            kind: ScreenshotKind::Interactive,
+            on_reply: Arc::new(move |reply| {
+                let _ = reply2_tx.send(reply);
+            }),
+        }));
+        let (gen2, _) = spawned_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("spawned gen 2");
+        assert_eq!(gen2, 2);
+        assert_eq!(
+            reply2_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("screenshot reply 2"),
+            ScreenshotReply::Cancelled
+        );
+        let exited_gen2 = exit_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker exit 2");
+        assert_eq!(exited_gen2, 2);
+        sender.reap_exited(exited_gen2);
+        handle.shutdown();
+    }
+
+    #[test]
+    fn lazy_handle_respawns_and_retries_on_send_vs_teardown_race() {
+        let (gen1_closed_tx, gen1_closed_rx) = mpsc::channel::<()>();
+        let (delivered_tx, delivered_rx) = mpsc::channel::<(u64, String)>();
+        let (exit_tx, exit_rx) = mpsc::channel::<u64>();
+
+        let spawner: WorkerSpawner = Arc::new(
+            move |gen, _cfg, mailbox, wakeup_read_fd, _wakeup_write_fd, _on_closed, on_exit| {
+                let gen1_closed_tx = gen1_closed_tx.clone();
+                let delivered_tx = delivered_tx.clone();
+                Ok(thread::spawn(move || {
+                    let _guard = WorkerExitGuard {
+                        generation: gen,
+                        mailbox: Arc::clone(&mailbox),
+                        on_worker_exit: on_exit,
+                    };
+                    loop {
+                        let mut pollfds = [PollFd::new(wakeup_read_fd.as_fd(), PollFlags::POLLIN)];
+                        let _ = poll(&mut pollfds, PollTimeout::from(500u16));
+                        drain_pipe(wakeup_read_fd.as_fd());
+                        for work in mailbox.drain() {
+                            match work {
+                                WorkerWork::Inhibit(InhibitWork::AcquireIdle { token }) => {
+                                    let _ = delivered_tx.send((gen, token));
+                                    if gen == 1 && mailbox.try_close_if_empty() {
+                                        let _ = gen1_closed_tx.send(());
+                                        return;
+                                    }
+                                }
+                                WorkerWork::Screenshot(ScreenshotWork::Start {
+                                    handle,
+                                    on_reply,
+                                    ..
+                                }) => {
+                                    let _ = delivered_tx.send((gen, handle));
+                                    on_reply(ScreenshotReply::Cancelled);
+                                }
+                                WorkerWork::Shutdown => return,
+                                _ => {}
+                            }
+                        }
+                    }
+                }))
+            },
+        );
+
+        let mut handle = PortalWaylandHandle::new_lazy_with_spawner(
+            ShellConfig::default(),
+            Arc::new(|_| {}),
+            Arc::new(move |gen| {
+                let _ = exit_tx.send(gen);
+            }),
+            spawner,
+        );
+        let sender = handle.sender();
+
+        assert!(sender.send_inhibit(InhibitWork::AcquireIdle { token: "inhibit-1".into() }));
+        assert_eq!(
+            delivered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("gen 1 delivery"),
+            (1, "inhibit-1".to_string())
+        );
+
+        // Wait until gen 1 has closed its mailbox (simulating concurrent idle teardown before reap_exited(1)).
+        gen1_closed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("gen 1 closed mailbox");
+        assert_eq!(
+            exit_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("gen 1 exit event"),
+            1
+        );
+
+        // Send a new request while gen 1 has not yet been reaped via reap_exited(1).
+        let (reply_tx, reply_rx) = mpsc::channel();
+        assert!(sender.send_screenshot(ScreenshotWork::Start {
+            handle: "/req/race-retry".to_string(),
+            kind: ScreenshotKind::PickColor,
+            on_reply: Arc::new(move |r| {
+                let _ = reply_tx.send(r);
+            }),
+        }));
+
+        assert_eq!(
+            delivered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("gen 2 retry delivery"),
+            (2, "/req/race-retry".to_string())
+        );
+        assert_eq!(
+            reply_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("gen 2 retry reply"),
+            ScreenshotReply::Cancelled
+        );
+
+        // Stale reap_exited(1) after generation 2 has spawned must leave generation 2 intact.
+        sender.reap_exited(1);
+        assert!(sender.send_inhibit(InhibitWork::AcquireIdle { token: "still-gen-2".into() }));
+        assert_eq!(
+            delivered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("gen 2 remains active"),
+            (2, "still-gen-2".to_string())
+        );
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn worker_idle_deadline_inhibited_by_all_five_active_work_classes() {
+        let t0 = Instant::now();
+        let grace = PORTAL_WORKER_IDLE_GRACE;
+
+        // 1. Active screenshot/color-picker request inhibits both GPU and worker teardown.
+        assert_eq!(portal_busy_flags(true, false, false, false, false), (true, true));
+        // 2. Active modal inhibits both GPU and worker teardown.
+        assert_eq!(portal_busy_flags(false, true, false, false, false), (true, true));
+        // 3. Queued modals inhibit both GPU and worker teardown.
+        assert_eq!(portal_busy_flags(false, false, true, false, false), (true, true));
+        // 4. Active screencast session/pending start inhibits both GPU and worker teardown.
+        assert_eq!(portal_busy_flags(false, false, false, true, false), (true, true));
+        // 5. Active idle inhibit keeps worker alive while still allowing GPU/GBM drop!
+        let (gpu_busy, worker_busy) = portal_busy_flags(false, false, false, false, true);
+        assert!(!gpu_busy);
+        assert!(worker_busy);
+        assert_eq!(next_gpu_idle_deadline(None, true, gpu_busy, t0, grace), Some(t0 + grace));
+        assert_eq!(next_worker_idle_deadline(None, worker_busy, t0, grace), None);
+
+        // When all 5 active-work classes are idle, worker deadline arms at now + grace.
+        let (gpu_busy, worker_busy) = portal_busy_flags(false, false, false, false, false);
+        assert!(!gpu_busy);
+        assert!(!worker_busy);
+        let armed = next_worker_idle_deadline(None, worker_busy, t0, grace);
+        assert_eq!(armed, Some(t0 + grace));
+
+        // Subsequent idle checks preserve the armed deadline.
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(next_worker_idle_deadline(armed, false, t1, grace), armed);
+
+        // Becoming busy again clears the armed deadline.
+        assert_eq!(next_worker_idle_deadline(armed, true, t1, grace), None);
+    }
+
+    #[test]
+    fn worker_exit_guard_drains_and_replies_with_errors_and_notifies() {
+        let mailbox = Arc::new(WorkerMailbox::new());
+        let (shot_tx, shot_rx) = mpsc::channel();
+        let (sc_tx, sc_rx) = mpsc::channel();
+        let (consent_tx, consent_rx) = mpsc::channel();
+        let (exit_tx, exit_rx) = mpsc::channel();
+
+        assert!(mailbox
+            .try_send(WorkerWork::Screenshot(ScreenshotWork::Start {
+                handle: "/req/s1".into(),
+                kind: ScreenshotKind::Fullscreen,
+                on_reply: Arc::new(move |r| {
+                    let _ = shot_tx.send(r);
+                }),
+            }))
+            .is_ok());
+        assert!(mailbox
+            .try_send(WorkerWork::ScreenCast(ScreenCastWork::StartSession {
+                handle: "/req/sc1".into(),
+                session_handle: "/sess/sc1".into(),
+                app_id: "org.example.App".into(),
+                options: ScreenCastSelectOptions::default(),
+                on_reply: Arc::new(move |r| {
+                    let _ = sc_tx.send(r);
+                }),
+            }))
+            .is_ok());
+        assert!(mailbox
+            .try_send(WorkerWork::Consent(ConsentWork::Prompt {
+                handle: "/req/c1".into(),
+                request: PortalConsentRequest {
+                    app_id: "org.example.App".into(),
+                    title: "Allow".into(),
+                    body: "Body".into(),
+                    icon_glyph: None,
+                    allow_persist: false,
+                    confirm_label: "Allow".into(),
+                    deny_label: "Deny".into(),
+                },
+                on_reply: Arc::new(move |r| {
+                    let _ = consent_tx.send(r);
+                }),
+            }))
+            .is_ok());
+
+        let guard = WorkerExitGuard {
+            generation: 7,
+            mailbox: Arc::clone(&mailbox),
+            on_worker_exit: Arc::new(move |gen| {
+                let _ = exit_tx.send(gen);
+            }),
+        };
+        drop(guard);
+
+        assert_eq!(
+            shot_rx.try_recv().unwrap(),
+            ScreenshotReply::Error("portal Wayland worker exited".into())
+        );
+        assert!(matches!(
+            sc_rx.try_recv().unwrap(),
+            ScreenCastStartReply::Error(msg) if msg == "portal Wayland worker exited"
+        ));
+        assert_eq!(consent_rx.try_recv().unwrap(), ConsentReply::Error);
+        assert_eq!(exit_rx.try_recv().unwrap(), 7);
+
+        // Mailbox is now closed and rejects further sends while preserving payload.
+        let err = mailbox
+            .try_send(WorkerWork::Inhibit(InhibitWork::AcquireIdle { token: "t".into() }))
+            .unwrap_err();
+        assert!(
+            matches!(err, WorkerWork::Inhibit(InhibitWork::AcquireIdle { token }) if token == "t")
+        );
     }
 }

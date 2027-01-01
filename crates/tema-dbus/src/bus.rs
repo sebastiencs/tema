@@ -160,6 +160,20 @@ pub fn decode_name_owner_changed(msg: &Message) -> Option<NameOwnerChanged> {
     }
 }
 
+/// Decode an `org.freedesktop.DBus.NameLost(STRING name)` unicast signal.
+pub fn decode_name_lost(msg: &Message) -> Option<&str> {
+    if msg.kind != MessageType::Signal
+        || msg.interface.as_deref() != Some(DBUS_INTERFACE)
+        || msg.member.as_deref() != Some("NameLost")
+    {
+        return None;
+    }
+    match msg.body.as_slice() {
+        [Value::String(name)] => Some(name.as_str()),
+        _ => None,
+    }
+}
+
 /// Decodes an `org.freedesktop.DBus.ObjectManager.GetManagedObjects` reply (`a{oa{sa{sv}}}`).
 ///
 /// Each property value inside `a{sv}` has one [`Value::Variant`] layer unwrapped into its inner
@@ -488,6 +502,41 @@ mod tests {
                 .arg(":1.11"),
         );
         assert_eq!(decode_name_owner_changed(&wrong_args), None);
+    }
+
+    #[test]
+    fn decodes_name_lost_and_ignores_other_signals() {
+        let sig = round_trip(
+            Message::signal(DBUS_PATH, DBUS_INTERFACE, "NameLost").arg("org.example.App"),
+        );
+        assert_eq!(decode_name_lost(&sig), Some("org.example.App"));
+
+        let wrong_member =
+            round_trip(Message::signal(DBUS_PATH, DBUS_INTERFACE, "NameAcquired").arg(":1.11"));
+        assert_eq!(decode_name_lost(&wrong_member), None);
+
+        let wrong_iface =
+            round_trip(Message::signal(DBUS_PATH, "org.example.Other", "NameLost").arg("a"));
+        assert_eq!(decode_name_lost(&wrong_iface), None);
+
+        let not_signal = round_trip(
+            Message::method_call(DBUS_NAME, DBUS_PATH, DBUS_INTERFACE, "NameLost").arg("a"),
+        );
+        assert_eq!(decode_name_lost(&not_signal), None);
+
+        let no_args = round_trip(Message::signal(DBUS_PATH, DBUS_INTERFACE, "NameLost"));
+        assert_eq!(decode_name_lost(&no_args), None);
+
+        let two_args = round_trip(
+            Message::signal(DBUS_PATH, DBUS_INTERFACE, "NameLost")
+                .arg("a")
+                .arg("b"),
+        );
+        assert_eq!(decode_name_lost(&two_args), None);
+
+        let wrong_arg_type =
+            round_trip(Message::signal(DBUS_PATH, DBUS_INTERFACE, "NameLost").arg(42u32));
+        assert_eq!(decode_name_lost(&wrong_arg_type), None);
     }
 
     #[test]
