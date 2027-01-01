@@ -2936,6 +2936,7 @@ pub(super) struct CursorOnlyGate {
     pub cursor_changed: bool,
     pub has_cursor_plane: bool,
     pub drr_switch_pending: bool,
+    pub underlay_collapse_pending: bool,
 }
 
 impl CursorOnlyGate {
@@ -2953,6 +2954,7 @@ impl CursorOnlyGate {
             || self.live_workspace_transition
             || !self.protected_matches
             || self.drr_switch_pending
+            || self.underlay_collapse_pending
         {
             return CursorOnlyDecision::FullPath;
         }
@@ -2983,6 +2985,7 @@ pub(super) struct EarlyCursorOnlyGate {
     pub live_workspace_transition: bool,
     pub protected_matches: bool,
     pub drr_switch_pending: bool,
+    pub underlay_collapse_pending: bool,
     pub last_presented_has_software_cursor: bool,
     pub secondary_cursor_or_dnd_icon: bool,
     pub cursor_plane_ready: bool,
@@ -3006,6 +3009,7 @@ impl EarlyCursorOnlyGate {
             || self.live_workspace_transition
             || !self.protected_matches
             || self.drr_switch_pending
+            || self.underlay_collapse_pending
             || self.last_presented_has_software_cursor
             || self.secondary_cursor_or_dnd_icon
             || !self.cursor_plane_ready
@@ -3776,6 +3780,7 @@ mod tests {
             cursor_changed: false,
             has_cursor_plane: true,
             drr_switch_pending: false,
+            underlay_collapse_pending: false,
         }
     }
 
@@ -3887,6 +3892,7 @@ mod tests {
             live_workspace_transition: false,
             protected_matches: true,
             drr_switch_pending: false,
+            underlay_collapse_pending: false,
             last_presented_has_software_cursor: false,
             secondary_cursor_or_dnd_icon: false,
             cursor_plane_ready: true,
@@ -3929,6 +3935,37 @@ mod tests {
         for gate in blocking_cases {
             assert_eq!(gate.decide(), CursorOnlyDecision::FullPath);
         }
+    }
+
+    #[test]
+    fn cursor_only_and_early_gates_return_full_path_when_underlay_collapse_pending() {
+        let cursor_changed_gate = CursorOnlyGate {
+            cursor_changed: true,
+            underlay_collapse_pending: true,
+            ..clean_cursor_only_gate()
+        };
+        assert_eq!(cursor_changed_gate.decide(), CursorOnlyDecision::FullPath);
+
+        let cursor_unchanged_gate = CursorOnlyGate {
+            cursor_changed: false,
+            underlay_collapse_pending: true,
+            ..clean_cursor_only_gate()
+        };
+        assert_eq!(cursor_unchanged_gate.decide(), CursorOnlyDecision::FullPath);
+
+        let early_cursor_changed_gate = EarlyCursorOnlyGate {
+            cursor_changed: true,
+            underlay_collapse_pending: true,
+            ..clean_early_cursor_only_gate()
+        };
+        assert_eq!(early_cursor_changed_gate.decide(), CursorOnlyDecision::FullPath);
+
+        let early_cursor_unchanged_gate = EarlyCursorOnlyGate {
+            cursor_changed: false,
+            underlay_collapse_pending: true,
+            ..clean_early_cursor_only_gate()
+        };
+        assert_eq!(early_cursor_unchanged_gate.decide(), CursorOnlyDecision::FullPath);
     }
 
     #[test]

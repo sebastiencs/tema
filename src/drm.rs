@@ -838,7 +838,86 @@ pub struct DrmOutput {
     /// The connector was unplugged: the CRTC is off and `drop_unplugged_output` removes
     /// this entry once the output's models have stopped.
     unplugged: bool,
+    underlay_policy: UnderlayActivityPolicy,
     pub(crate) drr: DrrOutputState,
+}
+
+const UNDERLAY_ENTRY_COMMITS: usize = 3;
+const UNDERLAY_ENTRY_WINDOW: Duration = Duration::from_millis(500);
+#[allow(dead_code)]
+const UNDERLAY_IDLE_COLLAPSE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+#[derive(Debug, Default)]
+struct UnderlayActivityPolicy {
+    tracked_surface: Option<SurfaceKey>,
+    recent_commits: std::collections::VecDeque<Instant>,
+    collapse_pending: bool,
+}
+
+impl UnderlayActivityPolicy {
+    fn record_candidate(
+        &mut self,
+        surface_key: SurfaceKey,
+        candidate_committed: bool,
+        now: Instant,
+    ) {
+        if self.tracked_surface != Some(surface_key) {
+            self.tracked_surface = Some(surface_key);
+            self.recent_commits.clear();
+        }
+        while self
+            .recent_commits
+            .front()
+            .is_some_and(|&t| now.saturating_duration_since(t) > UNDERLAY_ENTRY_WINDOW)
+        {
+            self.recent_commits.pop_front();
+        }
+        if candidate_committed {
+            if self.recent_commits.len() >= UNDERLAY_ENTRY_COMMITS {
+                self.recent_commits.pop_front();
+            }
+            self.recent_commits.push_back(now);
+            self.collapse_pending = false;
+        }
+    }
+
+    fn allows_underlay(&self, primary_supports_damage_clips: bool, underlay_active: bool) -> bool {
+        if !primary_supports_damage_clips {
+            return true;
+        }
+        if self.collapse_pending {
+            return false;
+        }
+        if underlay_active {
+            return true;
+        }
+        self.recent_commits.len() >= UNDERLAY_ENTRY_COMMITS
+    }
+
+    #[allow(dead_code)]
+    fn request_collapse(
+        &mut self,
+        underlay_active: bool,
+        primary_supports_damage_clips: bool,
+    ) -> bool {
+        if underlay_active && primary_supports_damage_clips {
+            self.collapse_pending = true;
+            self.recent_commits.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_collapse(&mut self) {
+        self.collapse_pending = false;
+    }
+
+    fn reset(&mut self) {
+        self.tracked_surface = None;
+        self.recent_commits.clear();
+        self.collapse_pending = false;
+    }
 }
 
 pub(crate) const DRR_MIN_REFRESH_MILLIHZ: i32 = 48_000;
@@ -1399,6 +1478,7 @@ struct PendingUnderlay {
     buffer_damage: Option<DamageRegion>,
     fully_opaque_buffer: bool,
     representation: crate::color::ColorRepresentation,
+    candidate_committed: bool,
     content_changed: bool,
     overlay: UnderlayOverlayPlan,
 }
@@ -1972,8 +2052,11 @@ pub(super) fn output_allows_underlay(
         && has_argb8888_overlay_plane
 }
 
-fn underlay_activation_allows(_output: &DrmOutput, _pending: &PendingUnderlay) -> bool {
-    true
+fn underlay_activation_allows(output: &DrmOutput, _pending: &PendingUnderlay) -> bool {
+    output.underlay_policy.allows_underlay(
+        output.primary_supports_damage_clips(),
+        output.pipeline.is_underlay_active(),
+    )
 }
 
 fn should_force_composited_exit_redraw(
@@ -2465,12 +2548,18 @@ impl DrmOutput {
         RectI::new(0, 0, i32::from(w), i32::from(h)).unwrap_or_else(|| self.output_bounds())
     }
 
+    fn primary_supports_damage_clips(&self) -> bool {
+        let (primary_plane, _) = self.in_use.primary_plane();
+        ENABLE_DAMAGE && self.allow_fb_damage_clips && primary_plane.fb_damage_clips.is_some()
+    }
+
     fn begin_render(&mut self) -> bool {
         self.pipeline.begin_render()
     }
 
     fn mark_render_failed(&mut self) {
         self.committed_underlay_test_key = None;
+        self.underlay_policy.reset();
         self.pipeline.mark_render_failed();
     }
 
@@ -5195,6 +5284,7 @@ impl Drm {
             output
                 .color_state
                 .arm_for_crtc_properties(&output.in_use.crtc.color);
+            output.underlay_policy.reset();
             output.drr = DrrOutputState::default();
         }
     }
@@ -5261,6 +5351,7 @@ impl Drm {
             output.last_overlay_surface_keys.clear();
             output.committed_overlay_states.clear();
             output.pipeline.clear_external_scanout_fbs();
+            output.underlay_policy.reset();
             output.drr = DrrOutputState::default();
             output.pipeline.take_underlay_overlay_swapchain()
         } else {
@@ -5328,6 +5419,7 @@ impl Drm {
             output.last_overlay_surface_keys.clear();
             output.committed_overlay_states.clear();
             output.pipeline.clear_external_scanout_fbs();
+            output.underlay_policy.reset();
             output.drr = DrrOutputState::default();
             let pending = output
                 .pending_modeset
@@ -5863,6 +5955,7 @@ impl Drm {
                 });
             output.scanout_max_bpc = staged_scanout_max_bpc;
             output.gpu_supersample_size = None;
+            output.underlay_policy.reset();
             output.drr = DrrOutputState::default();
             output.committed_underlay_test_key = None;
             let stale_underlay = output.pipeline.take_underlay_overlay_swapchain();
@@ -5920,6 +6013,7 @@ impl Drm {
             output.committed_overlay_states.clear();
             output.scanout_max_bpc = retired.scanout_max_bpc;
             output.gpu_supersample_size = None;
+            output.underlay_policy.reset();
             output.drr = DrrOutputState::default();
             output.scanout_backoff.clear();
             output.underlay_backoff.clear();
@@ -6054,6 +6148,7 @@ impl Drm {
             output.committed_overlay_states.clear();
             output.scanout_backoff.clear();
             output.underlay_backoff.clear();
+            output.underlay_policy.reset();
             output.drr = DrrOutputState::default();
             let bounds = output.output_bounds();
             let reset = output.pipeline.reset_after_session_resume();
@@ -7402,6 +7497,7 @@ impl Drm {
             crtc_powered: true,
             layout_disabled: false,
             unplugged: false,
+            underlay_policy: UnderlayActivityPolicy::default(),
             drr: DrrOutputState::default(),
         })
     }
@@ -11092,6 +11188,10 @@ impl DrmOutputModel {
 
         let (rolled_back, hdr_rejected) = match submit_result {
             Ok(registration) => {
+                drm.output_mut(drm_crtc_id)
+                    .unwrap()
+                    .underlay_policy
+                    .clear_collapse();
                 state.presentation.register_submission(
                     self.output_id,
                     crate::scheduler::presentation::SubmissionRecord {
@@ -11358,6 +11458,7 @@ impl DrmOutputModel {
                     protected_matches: output.pipeline.last_scanned_out_protected()
                         == Some(protected),
                     drr_switch_pending: output.drr.pending_step_down.is_some(),
+                    underlay_collapse_pending: output.underlay_policy.collapse_pending,
                     last_presented_has_software_cursor: output
                         .pipeline
                         .last_presented_has_software_cursor(),
@@ -11710,6 +11811,10 @@ impl DrmOutputModel {
                                     Ok(registration) => {
                                         drm.output_mut(drm_crtc_id)
                                             .unwrap()
+                                            .underlay_policy
+                                            .clear_collapse();
+                                        drm.output_mut(drm_crtc_id)
+                                            .unwrap()
                                             .scanout_backoff
                                             .record_success(dmabuf_id);
                                         if let Some(output) =
@@ -11864,6 +11969,14 @@ impl DrmOutputModel {
             let output_bounds = drm.output(drm_crtc_id).unwrap().output_bounds();
             if let Some(pending) = underlay {
                 'underlay: {
+                    drm.output_mut(drm_crtc_id)
+                        .unwrap()
+                        .underlay_policy
+                        .record_candidate(
+                            pending.surface_key,
+                            pending.candidate_committed,
+                            Instant::now(),
+                        );
                     if !underlay_activation_allows(drm.output(drm_crtc_id).unwrap(), &pending) {
                         break 'underlay;
                     }
@@ -11877,6 +11990,7 @@ impl DrmOutputModel {
                         buffer_damage: ul_buffer_damage,
                         fully_opaque_buffer: ul_fully_opaque,
                         representation: ul_representation,
+                        candidate_committed: _,
                         content_changed: ul_content_changed,
                         overlay:
                             UnderlayOverlayPlan {
@@ -12451,6 +12565,7 @@ impl DrmOutputModel {
                     cursor_changed,
                     has_cursor_plane: output.in_use.cursor_plane().is_some(),
                     drr_switch_pending: output.drr.pending_step_down.is_some(),
+                    underlay_collapse_pending: output.underlay_policy.collapse_pending,
                 }
             };
             let cursor_decision = cursor_gate.decide();
@@ -12487,7 +12602,12 @@ impl DrmOutputModel {
                         .unwrap()
                         .drr
                         .pending_step_down
-                        .is_none())
+                        .is_none()
+                    && !drm
+                        .output(drm_crtc_id)
+                        .unwrap()
+                        .underlay_policy
+                        .collapse_pending)
             {
                 drm.output_mut(drm_crtc_id).unwrap().mark_frame_idle();
                 drm.output_mut(drm_crtc_id)
@@ -12851,6 +12971,10 @@ impl DrmOutputModel {
                                 Vec::new(),
                             ) {
                                 Ok(registration) => {
+                                    drm.output_mut(drm_crtc_id)
+                                        .unwrap()
+                                        .underlay_policy
+                                        .clear_collapse();
                                     if let Some(output) = state.outputs.try_get_mut(self.output_id)
                                     {
                                         note_tearing_submission(
@@ -13096,6 +13220,10 @@ impl DrmOutputModel {
                     }
                 } else {
                     let registration = submit_result.expect("submit result already checked");
+                    drm.output_mut(drm_crtc_id)
+                        .unwrap()
+                        .underlay_policy
+                        .clear_collapse();
                     record_submitted_frame(
                         &mut state.outputs,
                         &mut state.presentation,
@@ -13729,6 +13857,7 @@ pub(crate) fn quiesce_output(
         else {
             return;
         };
+        output.underlay_policy.reset();
         output.drr = DrrOutputState::default();
         output.pipeline.quiesce()
     };
@@ -28823,6 +28952,7 @@ mod tests {
                     live_workspace_transition: false,
                     protected_matches: core.last_scanned_out_protected() == Some(false),
                     drr_switch_pending: false,
+                    underlay_collapse_pending: false,
                     last_presented_has_software_cursor: core.last_presented_has_software_cursor(),
                     secondary_cursor_or_dnd_icon: has_secondary_cursor_seats(state)
                         || state.seats.iter().any(|(_, s)| {
@@ -30100,5 +30230,87 @@ mod tests {
         assert!(super::should_force_composited_exit_redraw(false, true));
         assert!(super::should_force_composited_exit_redraw(true, false));
         assert!(super::should_force_composited_exit_redraw(true, true));
+    }
+
+    #[test]
+    fn underlay_activity_policy_enforces_hardware_adaptive_entry_and_collapse() {
+        use {
+            super::{UnderlayActivityPolicy, UNDERLAY_ENTRY_COMMITS, UNDERLAY_ENTRY_WINDOW},
+            crate::{
+                clients::{ClientId, Resolved},
+                protocol_generated::WlSurfaceId,
+                state::ObjectId,
+            },
+            std::time::{Duration, Instant},
+        };
+
+        let surf_a =
+            Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(101), ObjectId::from(101usize));
+        let surf_b =
+            Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(102), ObjectId::from(102usize));
+        let t0 = Instant::now();
+
+        // 1. Without FB_DAMAGE_CLIPS (e.g. apple-drm): always allows underlay immediately, and
+        // request_collapse is a no-op.
+        let mut policy = UnderlayActivityPolicy::default();
+        policy.record_candidate(surf_a, false, t0);
+        assert!(policy.allows_underlay(false, false));
+        assert!(!policy.request_collapse(true, false));
+        assert!(policy.allows_underlay(false, true));
+
+        // 2. With FB_DAMAGE_CLIPS: 1 Hz blinking cursor (1 commit / 1000 ms) stays off because
+        // entries older than UNDERLAY_ENTRY_WINDOW (500 ms) are pruned.
+        let mut policy = UnderlayActivityPolicy::default();
+        for i in 0..5u64 {
+            let now = t0 + Duration::from_millis(1000 * i);
+            policy.record_candidate(surf_a, true, now);
+            assert!(!policy.allows_underlay(true, false));
+        }
+
+        // 3. 3 commits within 500 ms enters underlay; non-committed frames do not count.
+        let mut policy = UnderlayActivityPolicy::default();
+        policy.record_candidate(surf_a, true, t0);
+        policy.record_candidate(surf_a, false, t0 + Duration::from_millis(50));
+        policy.record_candidate(surf_a, true, t0 + Duration::from_millis(100));
+        assert!(!policy.allows_underlay(true, false));
+        policy.record_candidate(surf_a, false, t0 + Duration::from_millis(150));
+        assert!(!policy.allows_underlay(true, false));
+        policy.record_candidate(surf_a, true, t0 + Duration::from_millis(200));
+        assert!(policy.allows_underlay(true, false));
+        assert_eq!(policy.recent_commits.len(), UNDERLAY_ENTRY_COMMITS);
+
+        // 4. Window expiry resets stale commits before entry.
+        let mut policy = UnderlayActivityPolicy::default();
+        policy.record_candidate(surf_a, true, t0);
+        policy.record_candidate(surf_a, true, t0 + Duration::from_millis(100));
+        let after_window = t0 + UNDERLAY_ENTRY_WINDOW + Duration::from_millis(1);
+        policy.record_candidate(surf_a, true, after_window);
+        assert!(!policy.allows_underlay(true, false));
+
+        // 5. Switching tracked surface clears accumulated commits.
+        let mut policy = UnderlayActivityPolicy::default();
+        policy.record_candidate(surf_a, true, t0);
+        policy.record_candidate(surf_a, true, t0 + Duration::from_millis(50));
+        policy.record_candidate(surf_b, true, t0 + Duration::from_millis(100));
+        assert!(!policy.allows_underlay(true, false));
+
+        // 6. Collapse pending blocks active underlay until cleared, or preempted by a new commit.
+        let mut policy = UnderlayActivityPolicy::default();
+        assert!(!policy.request_collapse(false, true));
+        assert!(policy.request_collapse(true, true));
+        assert!(!policy.allows_underlay(true, true));
+        // Non-committed candidate keeps collapse_pending active.
+        policy.record_candidate(surf_a, false, t0);
+        assert!(!policy.allows_underlay(true, true));
+        // Clearing collapse restores normal gating (active underlay stays active while active,
+        // or requires fresh 3-in-500ms after 1-plane exit).
+        policy.clear_collapse();
+        assert!(!policy.allows_underlay(true, false));
+
+        // Preemption by a new candidate commit on the same vblank cancels collapse_pending.
+        assert!(policy.request_collapse(true, true));
+        assert!(!policy.allows_underlay(true, true));
+        policy.record_candidate(surf_a, true, t0 + Duration::from_millis(10));
+        assert!(policy.allows_underlay(true, true));
     }
 }

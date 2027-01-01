@@ -351,9 +351,10 @@ pub(super) fn build_frame_plan_with_core(
                             || prev.render_intent != items[underlay_idx].state.render_intent
                             || prev.representation != items[underlay_idx].state.representation
                     });
-                let content_changed = !items[underlay_idx].damage.is_empty()
+                let candidate_committed = !items[underlay_idx].damage.is_empty()
                     || core.last_surface_revision(surface_key)
-                        != Some(items[underlay_idx].content_revision)
+                        != Some(items[underlay_idx].content_revision);
+                let content_changed = candidate_committed
                     || !core.is_underlay_active()
                     || core.overlay_force_full_redraw()
                     || core.overlay_last_underlay()
@@ -370,6 +371,7 @@ pub(super) fn build_frame_plan_with_core(
                         buffer_damage: items[underlay_idx].buffer_damage.clone(),
                         fully_opaque_buffer: items[underlay_idx].fully_opaque_buffer,
                         representation: items[underlay_idx].state.representation,
+                        candidate_committed,
                         content_changed,
                         overlay,
                     });
@@ -4141,5 +4143,111 @@ mod tests {
         let pending4 = plan4.underlay.as_ref().expect("frame 4 pending underlay");
         assert!(!pending4.overlay.render_damage.is_empty());
         assert!(!pending4.content_changed);
+    }
+
+    #[test]
+    fn pending_underlay_candidate_committed_is_false_when_only_other_items_update() {
+        let output_bounds = RectI::new(0, 0, 1920, 1080).unwrap();
+        let underlay_bounds = RectI::new(100, 80, 1280, 720).unwrap();
+        let cutout_clip = clip(100, 80, 1280, 720, 12);
+        let border_ring =
+            crate::render::RoundedRing { outer: clip(96, 76, 1288, 728, 14), inner: cutout_clip };
+        let border_element = crate::render::EffectElement::WindowBorder {
+            ring: border_ring,
+            gradient: crate::render::BorderGradient {
+                start_color: crate::config::RgbaColor::new(255, 255, 255, 255).into(),
+                end_color: crate::config::RgbaColor::new(128, 128, 128, 255).into(),
+                angle_degrees: 0,
+            },
+            alpha: u8::MAX,
+        };
+
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+
+        // Commit a composited frame containing surface_key(2) at revision 1 so
+        // core.last_surface_revision(surface_key(2)) == Some(1) while !core.is_underlay_active().
+        let comp_id = core.allocate_submission_id();
+        core.mark_frame_submitted(super::super::SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::from_rect(output_bounds),
+            submission: super::super::OutputSubmission {
+                id: comp_id,
+                output_id: None,
+                scene: Vec::new(),
+                in_frame_surfaces: vec![surface_key(2)],
+                surface_revisions: vec![(surface_key(2), 1)],
+                presentation_feedbacks: Vec::new(),
+                zero_copy: false,
+                effects: Vec::new(),
+                scene_build_duration: std::time::Duration::ZERO,
+                render_submit_duration: std::time::Duration::ZERO,
+                commit_duration: std::time::Duration::ZERO,
+                submitted_at: std::time::Instant::now(),
+                protected: false,
+                async_flip: false,
+            },
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(core.finish_page_flip(comp_id).is_some());
+        assert!(!core.is_underlay_active());
+
+        let mut wallpaper =
+            item(1, output_bounds, u8::MAX, super::super::SceneItemMask::None, output_bounds);
+        wallpaper.damage.clear();
+        wallpaper.opaque = true;
+        wallpaper.opaque_region = DamageRegion::from_rect(output_bounds);
+
+        let mut underlay_win = item(
+            2,
+            underlay_bounds,
+            u8::MAX,
+            super::super::SceneItemMask::RoundedClipUnderBorder { clip: cutout_clip },
+            underlay_bounds,
+        );
+        underlay_win.state.content_key = super::super::SceneItemContentKey::Buffer(buffer_key(10));
+        underlay_win.content_revision = 1;
+        underlay_win.damage.clear();
+        underlay_win.underlay_candidate = true;
+        underlay_win.underlay_buffer = Some(make_dmabuf_buffer());
+        underlay_win.opaque = true;
+        underlay_win.opaque_region = DamageRegion::from_rect(underlay_bounds);
+
+        // Only the software cursor updates.
+        let sw_cursor = cursor_item(RectI::new(1550, 450, 24, 24).unwrap(), 11);
+        let elements = vec![
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::UnderWindow,
+                item_index: 0,
+            },
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 1,
+            },
+            super::super::RecordedFrameElement::Effect {
+                phase: crate::render::FramePhase::OverWindow,
+                element: border_element,
+            },
+        ];
+
+        let plan = build_frame_plan_with_core(
+            output_bounds,
+            output_bounds,
+            false,
+            &mut core,
+            vec![wallpaper, underlay_win],
+            vec![sw_cursor],
+            elements,
+            None,
+            false,
+            false,
+            false,
+            true,
+        );
+        let pending = plan.underlay.as_ref().expect("pending underlay");
+        assert!(!pending.candidate_committed);
+        assert!(pending.content_changed);
     }
 }
