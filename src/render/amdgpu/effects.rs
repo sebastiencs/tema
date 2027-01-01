@@ -1,5 +1,5 @@
 //! Visual effect preparation, rounded-rect mask uniforms, and multi-pass
-//! format-aware ping-pong blur PM4 recording for [`super::AmdGpuRenderer`].
+//! format-aware Dual Kawase pyramid blur PM4 recording for [`super::AmdGpuRenderer`].
 
 use std::{collections::HashMap, hash::Hash, rc::Rc};
 
@@ -9,12 +9,12 @@ use crate::{
         blend::{padded_blur_rect, premul_color, shadow_coverage},
         visual::{
             blur_source_transform, shadow_geometry, BlurRegion, BlurVisualStyle, BorderGradient,
-            RoundedRing, ShadowVisualStyle,
+            DualKawasePlan, RoundedRing, ShadowVisualStyle,
         },
         EffectElement, RenderFrame, RendererError, TextureMask,
     },
     state::RootSurfaceClip,
-    transform::{output_projection, project_box, Mat3, OutputPresentationTransform},
+    transform::{project_box, Mat3, OutputPresentationTransform},
 };
 
 use super::{
@@ -35,7 +35,7 @@ use super::{
     resources::TargetView,
     shaders_basic::{Basic3dContext, QuadVertexUniforms},
     shaders_effects::{
-        BlurPsUniforms, BorderPsUniforms, DimPsUniforms, EffectShaders, MaskedTexturePsUniforms,
+        BorderPsUniforms, DimPsUniforms, EffectShaders, KawasePsUniforms, MaskedTexturePsUniforms,
         ShadowPsUniforms,
     },
     va::VaZone,
@@ -73,22 +73,25 @@ pub(super) enum BlurCompositeKind {
     Surface { quads: Vec<BlurSurfaceQuad> },
 }
 
+pub(super) struct PreparedKawasePass {
+    pub is_up: bool,
+    pub src_rsrc: [u32; 8],
+    pub dst_cb_regs: CbColorTargetRegs,
+    pub dst_width: u32,
+    pub dst_height: u32,
+    pub ps_ubo_va: u64,
+}
+
 pub(super) struct PreparedBlurOp {
     pub bounds_width: u32,
     pub bounds_height: u32,
-    pub passes: u8,
     pub alpha: f32,
     pub target_sample_rsrc: [u32; 8],
     pub copy_quad_ubo_va: u64,
     pub pass_quad_ubo_va: u64,
-    pub h_ubo_va: u64,
-    pub v_ubo_va: u64,
     pub input_cb_regs: CbColorTargetRegs,
-    pub input_rsrc: [u32; 8],
-    pub scratch_a_cb_regs: CbColorTargetRegs,
-    pub scratch_a_rsrc: [u32; 8],
-    pub scratch_b_cb_regs: CbColorTargetRegs,
-    pub scratch_b_rsrc: [u32; 8],
+    pub passes: Vec<PreparedKawasePass>,
+    pub result_rsrc: [u32; 8],
     pub composite: BlurCompositeKind,
 }
 
@@ -103,6 +106,8 @@ pub(super) enum RenderOp {
 
 struct BlurScratchTarget {
     bo: GpuBo,
+    width: u32,
+    height: u32,
     cb_regs: CbColorTargetRegs,
     img_rsrc: [u32; 8],
 }
@@ -200,13 +205,12 @@ pub(super) struct BlurScratchKey {
     pub(super) format: LinearColorFormat,
     pub(super) width: u32,
     pub(super) height: u32,
+    pub(super) iterations: u8,
 }
 
-pub(super) struct BlurScratchTriple {
+pub(super) struct BlurScratchPyramid {
     pub(super) key: BlurScratchKey,
-    input: BlurScratchTarget,
-    scratch_a: BlurScratchTarget,
-    scratch_b: BlurScratchTarget,
+    levels: Vec<BlurScratchTarget>,
 }
 
 pub(super) struct BoundedKeyedPool<K, V> {
@@ -261,7 +265,7 @@ impl<K: Eq + Hash + Copy, V> BoundedKeyedPool<K, V> {
     }
 }
 
-pub(super) struct BlurScratchPool(BoundedKeyedPool<BlurScratchKey, BlurScratchTriple>);
+pub(super) struct BlurScratchPool(BoundedKeyedPool<BlurScratchKey, BlurScratchPyramid>);
 
 impl Default for BlurScratchPool {
     fn default() -> Self {
@@ -270,12 +274,12 @@ impl Default for BlurScratchPool {
 }
 
 impl BlurScratchPool {
-    pub(super) fn take(&mut self, key: BlurScratchKey) -> Option<BlurScratchTriple> {
+    pub(super) fn take(&mut self, key: BlurScratchKey) -> Option<BlurScratchPyramid> {
         self.0.take(&key)
     }
 
-    pub(super) fn put(&mut self, triple: BlurScratchTriple) {
-        self.0.put(triple.key, triple);
+    pub(super) fn put(&mut self, pyramid: BlurScratchPyramid) {
+        self.0.put(pyramid.key, pyramid);
     }
 
     pub(super) fn clear(&mut self) {
@@ -575,28 +579,27 @@ fn prepare_dim(
 
 fn allocate_blur_scratch(
     device: &Rc<AmdGpuDevice>,
-    width: u32,
-    height: u32,
+    levels: &[(u32, u32)],
     format: LinearColorFormat,
-) -> Result<[BlurScratchTarget; 3], RendererError> {
-    if width == 0 || height == 0 || width > GFX11_MAX_DIM || height > GFX11_MAX_DIM {
-        return Err(RendererError::RenderFailed);
-    }
+) -> Result<Vec<BlurScratchTarget>, RendererError> {
     let bpp = format.bytes_per_pixel();
-    let stride_u64 = u64::from(width)
-        .checked_mul(u64::from(bpp))
-        .ok_or(RendererError::RenderFailed)?
-        .next_multiple_of(GFX11_LINEAR_ALIGN_BYTES);
-    let stride_bytes = u32::try_from(stride_u64).map_err(|_| RendererError::RenderFailed)?;
-    let size = u64::from(stride_bytes)
-        .checked_mul(u64::from(height))
-        .ok_or(RendererError::RenderFailed)?
-        .max(4096);
     let cb_and_sample_fmt =
         if format == LinearColorFormat::Xrgb8888 { LinearColorFormat::Argb8888 } else { format };
 
-    let mut targets = Vec::with_capacity(3);
-    for _ in 0..3 {
+    let mut targets = Vec::with_capacity(levels.len());
+    for &(width, height) in levels {
+        if width == 0 || height == 0 || width > GFX11_MAX_DIM || height > GFX11_MAX_DIM {
+            return Err(RendererError::RenderFailed);
+        }
+        let stride_u64 = u64::from(width)
+            .checked_mul(u64::from(bpp))
+            .ok_or(RendererError::RenderFailed)?
+            .next_multiple_of(GFX11_LINEAR_ALIGN_BYTES);
+        let stride_bytes = u32::try_from(stride_u64).map_err(|_| RendererError::RenderFailed)?;
+        let size = u64::from(stride_bytes)
+            .checked_mul(u64::from(height))
+            .ok_or(RendererError::RenderFailed)?
+            .max(4096);
         let bo = device
             .alloc_bo(BoDomain::Vram, VaZone::Main, size, GFX11_LINEAR_ALIGN_BYTES, false, false)
             .map_err(|e| {
@@ -614,15 +617,12 @@ fn allocate_blur_scratch(
                 log::warn!("amdgpu blur scratch SQ_IMG_RSRC failed: {e}");
                 RendererError::RenderFailed
             })?;
-        targets.push(BlurScratchTarget { bo, cb_regs, img_rsrc });
+        targets.push(BlurScratchTarget { bo, width, height, cb_regs, img_rsrc });
     }
-    let mut iter = targets.into_iter();
-    let input = iter.next().ok_or(RendererError::RenderFailed)?;
-    let scratch_a = iter.next().ok_or(RendererError::RenderFailed)?;
-    let scratch_b = iter.next().ok_or(RendererError::RenderFailed)?;
-    Ok([input, scratch_a, scratch_b])
+    Ok(targets)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_blur_common(
     ctx: &Basic3dContext,
     target_view: &TargetView,
@@ -634,7 +634,7 @@ fn prepare_blur_common(
     ubo_arena: &mut UboArena,
     ubo_pool: &mut Vec<GpuBo>,
     blur_pool: &mut BlurScratchPool,
-    used_blurs: &mut Vec<BlurScratchTriple>,
+    used_blurs: &mut Vec<BlurScratchPyramid>,
 ) -> Result<Option<RenderOp>, RendererError> {
     let tw = target_view.surface.width;
     let th = target_view.surface.height;
@@ -647,19 +647,26 @@ fn prepare_blur_common(
     }
     let bw = u32::try_from(bounds.width).map_err(|_| RendererError::RenderFailed)?;
     let bh = u32::try_from(bounds.height).map_err(|_| RendererError::RenderFailed)?;
+    let Some(plan) = DualKawasePlan::new(bw, bh, style) else {
+        return Ok(None);
+    };
 
     let cb_and_sample_fmt = if target_view.format == LinearColorFormat::Xrgb8888 {
         LinearColorFormat::Argb8888
     } else {
         target_view.format
     };
-    let key = BlurScratchKey { format: cb_and_sample_fmt, width: bw, height: bh };
-    let triple = match blur_pool.take(key) {
-        Some(triple) => triple,
+    let key = BlurScratchKey {
+        format: cb_and_sample_fmt,
+        width: bw,
+        height: bh,
+        iterations: plan.iterations,
+    };
+    let pyramid = match blur_pool.take(key) {
+        Some(pyramid) => pyramid,
         None => {
-            let [input, scratch_a, scratch_b] =
-                allocate_blur_scratch(&ctx.device, bw, bh, cb_and_sample_fmt)?;
-            BlurScratchTriple { key, input, scratch_a, scratch_b }
+            let levels = allocate_blur_scratch(&ctx.device, &plan.levels, cb_and_sample_fmt)?;
+            BlurScratchPyramid { key, levels }
         }
     };
     let target_sample_rsrc = target_view.sample_img_rsrc;
@@ -690,9 +697,7 @@ fn prepare_blur_common(
         "blur copy quad",
     )?;
 
-    let blur_proj = output_projection(bw as f32, bh as f32, OutputPresentationTransform::FlipY);
-    let pass_quad_ubo =
-        make_quad_uniforms(0.0, 0.0, bw as f32, bh as f32, blur_proj, Mat3::identity());
+    let pass_quad_ubo = QuadVertexUniforms::fullscreen();
     let pass_quad_ubo_va = upload_quad_ubo_with_va(
         &ctx.device,
         ubo_arena,
@@ -701,57 +706,59 @@ fn prepare_blur_common(
         "blur pass quad",
     )?;
 
-    let texel_w = 1.0 / bw as f32;
-    let texel_h = 1.0 / bh as f32;
-    let radius = style.radius.max(1) as f32;
-    let h_ubo = BlurPsUniforms {
-        dir_texel: [1.0, 0.0, texel_w, texel_h],
-        radius_pad: [radius, 0.0, 0.0, 0.0],
-    };
-    let v_ubo = BlurPsUniforms {
-        dir_texel: [0.0, 1.0, texel_w, texel_h],
-        radius_pad: [radius, 0.0, 0.0, 0.0],
-    };
-    let h_ubo_va = upload_ubo_bytes_with_va(
-        &ctx.device,
-        ubo_arena,
-        ubo_pool,
-        &h_ubo.to_le_bytes(),
-        "blur H ps",
-    )?;
-    let v_ubo_va = upload_ubo_bytes_with_va(
-        &ctx.device,
-        ubo_arena,
-        ubo_pool,
-        &v_ubo.to_le_bytes(),
-        "blur V ps",
-    )?;
+    let mut passes = Vec::with_capacity(plan.passes.len());
+    for pass in &plan.passes {
+        let src_target = pyramid
+            .levels
+            .get(pass.src_level)
+            .ok_or(RendererError::RenderFailed)?;
+        let dst_target = pyramid
+            .levels
+            .get(pass.dst_level)
+            .ok_or(RendererError::RenderFailed)?;
+        let ps_ubo = KawasePsUniforms {
+            scaled_halfpixel: [
+                pass.halfpixel[0] * pass.offset,
+                pass.halfpixel[1] * pass.offset,
+                0.0,
+                0.0,
+            ],
+        };
+        let ps_ubo_va = upload_ubo_bytes_with_va(
+            &ctx.device,
+            ubo_arena,
+            ubo_pool,
+            &ps_ubo.to_le_bytes(),
+            if pass.is_up { "kawase up ps" } else { "kawase down ps" },
+        )?;
+        passes.push(PreparedKawasePass {
+            is_up: pass.is_up,
+            src_rsrc: src_target.img_rsrc,
+            dst_cb_regs: dst_target.cb_regs,
+            dst_width: dst_target.width,
+            dst_height: dst_target.height,
+            ps_ubo_va,
+        });
+    }
 
-    let input_cb_regs = triple.input.cb_regs;
-    let input_rsrc = triple.input.img_rsrc;
-    let scratch_a_cb_regs = triple.scratch_a.cb_regs;
-    let scratch_a_rsrc = triple.scratch_a.img_rsrc;
-    let scratch_b_cb_regs = triple.scratch_b.cb_regs;
-    let scratch_b_rsrc = triple.scratch_b.img_rsrc;
-    let _ = (&triple.input.bo, &triple.scratch_a.bo, &triple.scratch_b.bo);
-    used_blurs.push(triple);
+    let base_level = pyramid.levels.first().ok_or(RendererError::RenderFailed)?;
+    let input_cb_regs = base_level.cb_regs;
+    let result_rsrc = base_level.img_rsrc;
+    for level in &pyramid.levels {
+        let _ = &level.bo;
+    }
+    used_blurs.push(pyramid);
 
     Ok(Some(RenderOp::Blur(PreparedBlurOp {
         bounds_width: bw,
         bounds_height: bh,
-        passes: style.passes.max(1),
         alpha: f32::from(alpha) / 255.0,
         target_sample_rsrc,
         copy_quad_ubo_va,
         pass_quad_ubo_va,
-        h_ubo_va,
-        v_ubo_va,
         input_cb_regs,
-        input_rsrc,
-        scratch_a_cb_regs,
-        scratch_a_rsrc,
-        scratch_b_cb_regs,
-        scratch_b_rsrc,
+        passes,
+        result_rsrc,
         composite,
     })))
 }
@@ -768,7 +775,7 @@ fn prepare_window_blur(
     ubo_arena: &mut UboArena,
     ubo_pool: &mut Vec<GpuBo>,
     blur_pool: &mut BlurScratchPool,
-    used_blurs: &mut Vec<BlurScratchTriple>,
+    used_blurs: &mut Vec<BlurScratchPyramid>,
 ) -> Result<Option<RenderOp>, RendererError> {
     let tw = target_view.surface.width as i32;
     let th = target_view.surface.height as i32;
@@ -880,7 +887,7 @@ fn prepare_surface_blur(
     ubo_arena: &mut UboArena,
     ubo_pool: &mut Vec<GpuBo>,
     blur_pool: &mut BlurScratchPool,
-    used_blurs: &mut Vec<BlurScratchTriple>,
+    used_blurs: &mut Vec<BlurScratchPyramid>,
 ) -> Result<Option<RenderOp>, RendererError> {
     let tw = target_view.surface.width as i32;
     let th = target_view.surface.height as i32;
@@ -934,7 +941,7 @@ pub(super) fn prepare_effect(
     ubo_arena: &mut UboArena,
     ubo_pool: &mut Vec<GpuBo>,
     blur_pool: &mut BlurScratchPool,
-    used_blurs: &mut Vec<BlurScratchTriple>,
+    used_blurs: &mut Vec<BlurScratchPyramid>,
 ) -> Result<Option<RenderOp>, RendererError> {
     let tw = target_view.surface.width as i32;
     let th = target_view.surface.height as i32;
@@ -1039,7 +1046,7 @@ pub(super) fn emit_blur_op(
     // Flush prior draws on `target` to L2/VRAM before copying out.
     pm4.pws_cb_flush_and_wait(false, false);
 
-    // Copy target[copy_rect] -> input_bo.
+    // Copy target[copy_rect] -> levels[0].
     emit_bind_color_target(pm4, &op.input_cb_regs, bw, bh);
     emit_bind_shaders(pm4, &ctx.gs_1_param, &ctx.ps_tex_fp16);
     emit_blend_mode(pm4, BlendMode::None);
@@ -1048,33 +1055,34 @@ pub(super) fn emit_blur_op(
     emit_draw_quad(pm4);
     pm4.pws_cb_flush_and_wait(false, false);
 
-    // Ping-pong separable Gaussian passes.
-    emit_bind_shaders(pm4, &ctx.gs_1_param, &effect_shaders.ps_blur);
+    // Dual Kawase pyramid down/up passes.
     emit_blend_mode(pm4, BlendMode::None);
     emit_gs_user_data_ubo(pm4, &attr_rsrc, op.pass_quad_ubo_va);
-
-    let pass_count = op.passes.max(1);
-    for pass_idx in 0..pass_count {
-        let h_src_rsrc = if pass_idx == 0 { &op.input_rsrc } else { &op.scratch_b_rsrc };
-        emit_bind_color_target(pm4, &op.scratch_a_cb_regs, bw, bh);
-        emit_ps_img_ubo_user_data(pm4, h_src_rsrc, &samp_linear, op.h_ubo_va);
-        emit_draw_quad(pm4);
-        pm4.pws_cb_flush_and_wait(false, false);
-
-        emit_bind_color_target(pm4, &op.scratch_b_cb_regs, bw, bh);
-        emit_ps_img_ubo_user_data(pm4, &op.scratch_a_rsrc, &samp_linear, op.v_ubo_va);
+    let mut bound_is_up: Option<bool> = None;
+    for pass in &op.passes {
+        if bound_is_up != Some(pass.is_up) {
+            let ps = if pass.is_up {
+                &effect_shaders.ps_kawase_up
+            } else {
+                &effect_shaders.ps_kawase_down
+            };
+            emit_bind_shaders(pm4, &ctx.gs_1_param, ps);
+            bound_is_up = Some(pass.is_up);
+        }
+        emit_bind_color_target(pm4, &pass.dst_cb_regs, pass.dst_width, pass.dst_height);
+        emit_ps_img_ubo_user_data(pm4, &pass.src_rsrc, &samp_linear, pass.ps_ubo_va);
         emit_draw_quad(pm4);
         pm4.pws_cb_flush_and_wait(false, false);
     }
 
-    // Rebind target and composite scratch_b_bo.
+    // Rebind target and composite levels[0].
     emit_bind_color_target(pm4, &target_view.cb_regs, tw, th);
     emit_blend_mode(pm4, BlendMode::Premultiplied);
     match &op.composite {
         BlurCompositeKind::Masked { quad_ubo_va, ps_ubo_va, scissors } => {
             emit_bind_shaders(pm4, &ctx.gs_1_param, &effect_shaders.ps_masked_tex);
             emit_gs_user_data_ubo(pm4, &attr_rsrc, *quad_ubo_va);
-            emit_ps_img_ubo_user_data(pm4, &op.scratch_b_rsrc, &samp_linear, *ps_ubo_va);
+            emit_ps_img_ubo_user_data(pm4, &op.result_rsrc, &samp_linear, *ps_ubo_va);
             for &scissor in scissors {
                 emit_scissor(pm4, scissor);
                 emit_draw_quad(pm4);
@@ -1082,7 +1090,7 @@ pub(super) fn emit_blur_op(
         }
         BlurCompositeKind::Surface { quads } => {
             emit_bind_shaders(pm4, &ctx.gs_1_param, &ctx.ps_tex_fp16);
-            emit_ps_tex_user_data(pm4, &op.scratch_b_rsrc, &samp_linear, op.alpha, 0);
+            emit_ps_tex_user_data(pm4, &op.result_rsrc, &samp_linear, op.alpha, 0);
             for quad in quads {
                 emit_gs_user_data_ubo(pm4, &attr_rsrc, quad.quad_ubo_va);
                 for &scissor in &quad.scissors {
@@ -1108,6 +1116,7 @@ mod tests {
                 },
                 OutputFrameRecipe, RenderSyncMode,
             },
+            transform::output_projection,
         },
     };
 
@@ -1268,14 +1277,29 @@ mod tests {
 
     #[test]
     fn bounded_keyed_pool_respects_key_lookup_and_capacity_bound() {
-        let k_argb_10 =
-            BlurScratchKey { format: LinearColorFormat::Argb8888, width: 10, height: 20 };
-        let k_argb_30 =
-            BlurScratchKey { format: LinearColorFormat::Argb8888, width: 30, height: 40 };
+        let k_argb_10 = BlurScratchKey {
+            format: LinearColorFormat::Argb8888,
+            width: 10,
+            height: 20,
+            iterations: 2,
+        };
+        let k_argb_10_iter3 = BlurScratchKey {
+            format: LinearColorFormat::Argb8888,
+            width: 10,
+            height: 20,
+            iterations: 3,
+        };
+        let k_argb_30 = BlurScratchKey {
+            format: LinearColorFormat::Argb8888,
+            width: 30,
+            height: 40,
+            iterations: 2,
+        };
         let k_fp16_10 = BlurScratchKey {
             format: LinearColorFormat::Abgr16161616F,
             width: 10,
             height: 20,
+            iterations: 2,
         };
 
         let mut pool: BoundedKeyedPool<BlurScratchKey, usize> = BoundedKeyedPool::new(2);
@@ -1285,6 +1309,7 @@ mod tests {
         pool.put(k_argb_10, 1);
         pool.put(k_argb_10, 2);
         assert_eq!(pool.len(), 2);
+        assert_eq!(pool.take(&k_argb_10_iter3), None);
         assert_eq!(pool.take(&k_fp16_10), None);
         assert_eq!(pool.take(&k_argb_10), Some(2));
         assert_eq!(pool.len(), 1);

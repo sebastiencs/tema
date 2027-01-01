@@ -40,7 +40,7 @@ use super::{
     effects::{
         emit_blur_op, emit_gs_user_data_ubo, emit_ps_img_ubo_user_data, emit_ps_tex_user_data,
         make_quad_uniforms, masked_texture_ps_uniforms, prepare_effect, upload_quad_ubo_with_va,
-        upload_ubo_bytes_with_va, BlurScratchPool, BlurScratchTriple, BoundedKeyedPool,
+        upload_ubo_bytes_with_va, BlurScratchPool, BlurScratchPyramid, BoundedKeyedPool,
         PreparedColorTexturedDraw, PreparedEffectDraw, PreparedTexturedDraw, RenderOp, UboArena,
         MAX_FREE_UBO_SLABS,
     },
@@ -113,7 +113,7 @@ impl BlendTargetPool {
 struct RetainedSubmitResources {
     ib_bo: Option<GpuBo>,
     ubo_slabs: Vec<GpuBo>,
-    blur_scratches: Vec<BlurScratchTriple>,
+    blur_scratches: Vec<BlurScratchPyramid>,
     blend_targets: Vec<BlendTarget>,
     _sampled_bos: Vec<Rc<GpuBo>>,
     _target_bo: Rc<GpuBo>,
@@ -122,7 +122,7 @@ struct RetainedSubmitResources {
 
 struct FrameResources {
     ubo_arena: UboArena,
-    blur_scratches: Vec<BlurScratchTriple>,
+    blur_scratches: Vec<BlurScratchPyramid>,
     sampled_bos: Vec<Rc<GpuBo>>,
     foreign_read_bos: Vec<u32>,
     sampled_dmabuf_fds: Vec<Rc<Vec<OwnedFd>>>,
@@ -408,8 +408,8 @@ impl AmdGpuRenderer {
                     }
                     self.ubo_pool.push(slab);
                 }
-                for triple in retained.blur_scratches {
-                    self.blur_scratch_pool.put(triple);
+                for pyramid in retained.blur_scratches {
+                    self.blur_scratch_pool.put(pyramid);
                 }
                 for bt in retained.blend_targets {
                     self.blend_target_pool.put(bt);
@@ -2916,7 +2916,7 @@ mod tests {
         let syncobj_len_1 = renderer.ctx.submitter.free_syncobjs_len();
         assert!(ubo_len_1 >= 1, "ubo_pool must be populated after reap");
         assert!(ib_len_1 >= 1, "ib_pool must be populated after reap");
-        assert_eq!(blur_len_1, 1, "blur_scratch_pool must hold 1 triple");
+        assert_eq!(blur_len_1, 1, "blur_scratch_pool must hold 1 pyramid");
         assert!(syncobj_len_1 >= 1, "free_syncobjs must be populated after reap");
 
         let mut blur_px_1 = vec![0u8; 32 * 32 * 4];

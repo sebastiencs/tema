@@ -1,6 +1,6 @@
 //! Pure-Rust GFX1100 Wave32 visual-effect pixel shaders (superellipse rounded-rect
-//! masks, angled-gradient borders, superellipse shadows, dim overlays, and 5-tap
-//! separable Gaussian blur) and their 16-byte aligned uniform serializers.
+//! masks, angled-gradient borders, superellipse shadows, dim overlays, and Dual
+//! Kawase pyramid blur) and their 16-byte aligned uniform serializers.
 
 #![allow(dead_code)]
 
@@ -143,21 +143,19 @@ impl DimPsUniforms {
     }
 }
 
-/// Uniforms for `build_blur_ps`, 32 bytes.
+/// Uniforms for `build_kawase_down_ps` and `build_kawase_up_ps`, 16 bytes.
+/// `scaled_halfpixel = [halfpixel_x * offset, halfpixel_y * offset, 0.0, 0.0]`.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug)]
-pub struct BlurPsUniforms {
-    /// Offset 0: `[direction_x, direction_y, texel_w, texel_h]`
-    pub dir_texel: [f32; 4],
-    /// Offset 16: `[radius.max(1.0), 0.0, 0.0, 0.0]`
-    pub radius_pad: [f32; 4],
+pub struct KawasePsUniforms {
+    pub scaled_halfpixel: [f32; 4],
 }
-const _: () = assert!(core::mem::size_of::<BlurPsUniforms>() == 32);
+const _: () = assert!(core::mem::size_of::<KawasePsUniforms>() == 16);
 
-impl BlurPsUniforms {
-    pub fn to_le_bytes(&self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        write_f32x4_slices(&mut out, &[self.dir_texel, self.radius_pad]);
+impl KawasePsUniforms {
+    pub fn to_le_bytes(&self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        write_f32x4_slices(&mut out, &[self.scaled_halfpixel]);
         out
     }
 }
@@ -653,13 +651,13 @@ pub fn build_dim_ps() -> Result<CompiledShader, CompileError> {
     compile_shader(&b.finish())
 }
 
-/// Builds the GFX1100 Wave32 pixel shader for 5-tap separable Gaussian blur (`blur.frag`).
+/// Builds the GFX1100 Wave32 pixel shader for 5-tap Dual Kawase downsample (`blur_down.frag`).
 ///
 /// User data ABI (`user_sgpr_count = 14`, `num_params = 1`, `col_format_fp16_packed = true`):
 /// - `s[0:7]`: `SQ_IMG_RSRC`
 /// - `s[8:11]`: `SQ_IMG_SAMP`
-/// - `s[12:13]`: 64-bit GPU VA of [`BlurPsUniforms`]
-pub fn build_blur_ps() -> Result<CompiledShader, CompileError> {
+/// - `s[12:13]`: 64-bit GPU VA of [`KawasePsUniforms`]
+pub fn build_kawase_down_ps() -> Result<CompiledShader, CompileError> {
     let mut b = IrBuilder::new(ShaderStage::Ps {
         user_sgpr_count: 14,
         num_params: 1,
@@ -673,27 +671,13 @@ pub fn build_blur_ps() -> Result<CompiledShader, CompileError> {
     let u = b.interp_param(0, 0);
     let v = b.interp_param(0, 1);
 
-    let dir_texel = load_vec4_from_ubo(&mut b, ubo_ptr, 0);
-    let s_radius = b.sload32(ubo_ptr, 16);
-    let radius_raw = b.vfrom_s(s_radius);
+    let s_ox = b.sload32(ubo_ptr, 0);
+    let s_oy = b.sload32(ubo_ptr, 4);
+    let ox = b.vfrom_s(s_ox);
+    let oy = b.vfrom_s(s_oy);
 
-    let one = b.vconst_f32(1.0);
-    let radius = b.vmax_f32(radius_raw, one);
-
-    let k1 = b.vconst_f32(1.384615);
-    let k2 = b.vconst_f32(3.230769);
-    let w0 = b.vconst_f32(0.227027);
-    let w1 = b.vconst_f32(0.316216);
-    let w2 = b.vconst_f32(0.070270);
-
-    let step_x = b.vmul_f32(dir_texel[0], dir_texel[2]);
-    let step_y = b.vmul_f32(dir_texel[1], dir_texel[3]);
-    let scale1 = b.vmul_f32(k1, radius);
-    let scale2 = b.vmul_f32(k2, radius);
-    let off1_x = b.vmul_f32(step_x, scale1);
-    let off1_y = b.vmul_f32(step_y, scale1);
-    let off2_x = b.vmul_f32(step_x, scale2);
-    let off2_y = b.vmul_f32(step_y, scale2);
+    let four = b.vconst_f32(4.0);
+    let scale = b.vconst_f32(0.125);
 
     let coords0 = b.vgroup_from(&[u, v]);
     let tap0 = b.image_sample_lz(coords0, img_desc, samp_desc, 0xF);
@@ -702,25 +686,104 @@ pub fn build_blur_ps() -> Result<CompiledShader, CompileError> {
     let tap0_b = b.vgroup_lane(tap0, 2);
     let tap0_a = b.vgroup_lane(tap0, 3);
     let mut acc = [
-        b.vmul_f32(tap0_r, w0),
-        b.vmul_f32(tap0_g, w0),
-        b.vmul_f32(tap0_b, w0),
-        b.vmul_f32(tap0_a, w0),
+        b.vmul_f32(tap0_r, four),
+        b.vmul_f32(tap0_g, four),
+        b.vmul_f32(tap0_b, four),
+        b.vmul_f32(tap0_a, four),
     ];
 
-    let offsets = [
-        (b.vadd_f32(u, off1_x), b.vadd_f32(v, off1_y), w1),
-        (b.vsub_f32(u, off1_x), b.vsub_f32(v, off1_y), w1),
-        (b.vadd_f32(u, off2_x), b.vadd_f32(v, off2_y), w2),
-        (b.vsub_f32(u, off2_x), b.vsub_f32(v, off2_y), w2),
-    ];
-    for (su, sv, weight) in offsets {
+    let u_minus = b.vsub_f32(u, ox);
+    let u_plus = b.vadd_f32(u, ox);
+    let v_minus = b.vsub_f32(v, oy);
+    let v_plus = b.vadd_f32(v, oy);
+
+    for (su, sv) in [(u_minus, v_minus), (u_plus, v_plus), (u_plus, v_minus), (u_minus, v_plus)] {
         let coords = b.vgroup_from(&[su, sv]);
         let tap = b.image_sample_lz(coords, img_desc, samp_desc, 0xF);
         for (ch, acc_ch) in acc.iter_mut().enumerate() {
             let sample_ch = b.vgroup_lane(tap, ch as u8);
-            *acc_ch = b.vfma_f32(sample_ch, weight, *acc_ch);
+            *acc_ch = b.vadd_f32(*acc_ch, sample_ch);
         }
+    }
+
+    for acc_ch in &mut acc {
+        *acc_ch = b.vmul_f32(*acc_ch, scale);
+    }
+
+    b.export_mrt0(acc);
+
+    compile_shader(&b.finish())
+}
+
+/// Builds the GFX1100 Wave32 pixel shader for 8-tap Dual Kawase upsample (`blur_up.frag`).
+///
+/// User data ABI (`user_sgpr_count = 14`, `num_params = 1`, `col_format_fp16_packed = true`):
+/// - `s[0:7]`: `SQ_IMG_RSRC`
+/// - `s[8:11]`: `SQ_IMG_SAMP`
+/// - `s[12:13]`: 64-bit GPU VA of [`KawasePsUniforms`]
+pub fn build_kawase_up_ps() -> Result<CompiledShader, CompileError> {
+    let mut b = IrBuilder::new(ShaderStage::Ps {
+        user_sgpr_count: 14,
+        num_params: 1,
+        col_format_fp16_packed: true,
+    });
+
+    let img_desc = b.pinned_sgroup(0, 8);
+    let samp_desc = b.pinned_sgroup(8, 4);
+    let ubo_ptr = b.pinned_sgroup(12, 2);
+
+    let u = b.interp_param(0, 0);
+    let v = b.interp_param(0, 1);
+
+    let s_ox = b.sload32(ubo_ptr, 0);
+    let s_oy = b.sload32(ubo_ptr, 4);
+    let ox = b.vfrom_s(s_ox);
+    let oy = b.vfrom_s(s_oy);
+
+    let two = b.vconst_f32(2.0);
+    let scale = b.vconst_f32(1.0 / 12.0);
+
+    let ox2 = b.vmul_f32(ox, two);
+    let oy2 = b.vmul_f32(oy, two);
+
+    let u_minus = b.vsub_f32(u, ox);
+    let u_plus = b.vadd_f32(u, ox);
+    let v_minus = b.vsub_f32(v, oy);
+    let v_plus = b.vadd_f32(v, oy);
+    let u_minus2 = b.vsub_f32(u, ox2);
+    let u_plus2 = b.vadd_f32(u, ox2);
+    let v_minus2 = b.vsub_f32(v, oy2);
+    let v_plus2 = b.vadd_f32(v, oy2);
+
+    let coords0 = b.vgroup_from(&[u_minus2, v]);
+    let tap0 = b.image_sample_lz(coords0, img_desc, samp_desc, 0xF);
+    let mut acc = [
+        b.vgroup_lane(tap0, 0),
+        b.vgroup_lane(tap0, 1),
+        b.vgroup_lane(tap0, 2),
+        b.vgroup_lane(tap0, 3),
+    ];
+
+    for (su, sv) in [(u, v_plus2), (u_plus2, v), (u, v_minus2)] {
+        let coords = b.vgroup_from(&[su, sv]);
+        let tap = b.image_sample_lz(coords, img_desc, samp_desc, 0xF);
+        for (ch, acc_ch) in acc.iter_mut().enumerate() {
+            let sample_ch = b.vgroup_lane(tap, ch as u8);
+            *acc_ch = b.vadd_f32(*acc_ch, sample_ch);
+        }
+    }
+
+    for (su, sv) in [(u_minus, v_plus), (u_plus, v_plus), (u_plus, v_minus), (u_minus, v_minus)] {
+        let coords = b.vgroup_from(&[su, sv]);
+        let tap = b.image_sample_lz(coords, img_desc, samp_desc, 0xF);
+        for (ch, acc_ch) in acc.iter_mut().enumerate() {
+            let sample_ch = b.vgroup_lane(tap, ch as u8);
+            *acc_ch = b.vfma_f32(sample_ch, two, *acc_ch);
+        }
+    }
+
+    for acc_ch in &mut acc {
+        *acc_ch = b.vmul_f32(*acc_ch, scale);
     }
 
     b.export_mrt0(acc);
@@ -934,7 +997,8 @@ pub struct EffectShaders {
     pub ps_border: GpuShader,
     pub ps_shadow: GpuShader,
     pub ps_dim: GpuShader,
-    pub ps_blur: GpuShader,
+    pub ps_kawase_down: GpuShader,
+    pub ps_kawase_up: GpuShader,
 }
 
 impl EffectShaders {
@@ -948,7 +1012,8 @@ impl EffectShaders {
             ps_border: upload_effect_shader(device, "ps_border", build_border_ps())?,
             ps_shadow: upload_effect_shader(device, "ps_shadow", build_shadow_ps())?,
             ps_dim: upload_effect_shader(device, "ps_dim", build_dim_ps())?,
-            ps_blur: upload_effect_shader(device, "ps_blur", build_blur_ps())?,
+            ps_kawase_down: upload_effect_shader(device, "ps_kawase_down", build_kawase_down_ps())?,
+            ps_kawase_up: upload_effect_shader(device, "ps_kawase_up", build_kawase_up_ps())?,
         })
     }
 }
@@ -1064,22 +1129,37 @@ mod tests {
     }
 
     #[test]
+    fn kawase_ps_uniforms_layout_matches_offsets() {
+        assert_eq!(core::mem::size_of::<KawasePsUniforms>(), 16);
+        assert_eq!(core::mem::offset_of!(KawasePsUniforms, scaled_halfpixel), 0);
+
+        let u = KawasePsUniforms { scaled_halfpixel: [0.0125, 0.025, 0.0, 0.0] };
+        let bytes = u.to_le_bytes();
+        assert_eq!(f32::from_le_bytes(bytes[0..4].try_into().unwrap()), 0.0125);
+        assert_eq!(f32::from_le_bytes(bytes[4..8].try_into().unwrap()), 0.025);
+        assert_eq!(f32::from_le_bytes(bytes[8..12].try_into().unwrap()), 0.0);
+        assert_eq!(f32::from_le_bytes(bytes[12..16].try_into().unwrap()), 0.0);
+    }
+
+    #[test]
     fn effect_shaders_compile_and_disassemble_on_gfx1100() {
         let masked_tex = build_masked_texture_ps().expect("compile ps_masked_tex");
         let border = build_border_ps().expect("compile ps_border");
         let shadow = build_shadow_ps().expect("compile ps_shadow");
         let dim = build_dim_ps().expect("compile ps_dim");
-        let blur = build_blur_ps().expect("compile ps_blur");
+        let kawase_down = build_kawase_down_ps().expect("compile ps_kawase_down");
+        let kawase_up = build_kawase_up_ps().expect("compile ps_kawase_up");
 
         let cases = [
-            ("ps_masked_tex", &masked_tex, true, true),
-            ("ps_border", &border, true, false),
-            ("ps_shadow", &shadow, true, false),
-            ("ps_dim", &dim, true, false),
-            ("ps_blur", &blur, false, true),
+            ("ps_masked_tex", &masked_tex, true, Some(1)),
+            ("ps_border", &border, true, None),
+            ("ps_shadow", &shadow, true, None),
+            ("ps_dim", &dim, true, None),
+            ("ps_kawase_down", &kawase_down, false, Some(5)),
+            ("ps_kawase_up", &kawase_up, false, Some(8)),
         ];
 
-        for (name, shader, expected_discard, expects_image_sample) in cases {
+        for (name, shader, expected_discard, expected_image_samples) in cases {
             assert_eq!(shader.uses_discard, expected_discard, "{name} uses_discard mismatch");
             assert_eq!(shader.num_params, 1, "{name} num_params mismatch");
             assert!(
@@ -1111,8 +1191,12 @@ mod tests {
             } else {
                 assert!(!has_discard, "{name} unexpected discard epilogue:\n{disasm}");
             }
-            if expects_image_sample {
-                assert!(disasm.contains("image_sample_lz"), "{name}:\n{disasm}");
+            if let Some(expected_count) = expected_image_samples {
+                assert_eq!(
+                    disasm.matches("image_sample_lz").count(),
+                    expected_count,
+                    "{name} image_sample_lz count mismatch:\n{disasm}"
+                );
             } else {
                 assert!(!disasm.contains("image_sample_lz"), "{name}:\n{disasm}");
             }
@@ -1131,7 +1215,8 @@ mod tests {
             ("ps_border", &shaders.ps_border, true),
             ("ps_shadow", &shaders.ps_shadow, true),
             ("ps_dim", &shaders.ps_dim, true),
-            ("ps_blur", &shaders.ps_blur, false),
+            ("ps_kawase_down", &shaders.ps_kawase_down, false),
+            ("ps_kawase_up", &shaders.ps_kawase_up, false),
         ] {
             assert_ne!(shader.va(), 0, "{name} VA should be non-zero");
             assert_eq!(shader.uses_discard(), expected_discard, "{name} uses_discard");
