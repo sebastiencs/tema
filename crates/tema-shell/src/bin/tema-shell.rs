@@ -64,8 +64,9 @@ use tema_shell::{
     network::NetworkCommand,
     notifications::{
         synthesize_notification_chime, InternalActionRegistry, InternalNotificationSpec,
-        Notification, NotificationAction, NotificationCommand, NotificationPolicy,
-        NotificationState, Urgency, CLOSE_REASON_DISMISSED, CLOSE_REASON_EXPIRED,
+        Notification, NotificationAction, NotificationCommand, NotificationDiagnostic,
+        NotificationPolicy, NotificationState, Urgency, CLOSE_REASON_DISMISSED,
+        CLOSE_REASON_EXPIRED,
     },
     overlay_host::{
         acquire_gpu_slot, close_backdrop_if_idle, compute_surface_size, effective_scale,
@@ -85,6 +86,7 @@ use tema_shell::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GbmBo, GlesRenderer,
         GlesTexture, RectF, TextEngine,
     },
+    resource_health::{ResourceAlertEvent, ResourceHealthEngine, ResourceHealthSnapshot},
     screenshot::{self, CropRect, ScreenshotMode},
     storage::{
         format_capacity_bytes, RemovableDrive, RemovableVolume, StorageCommand,
@@ -98,7 +100,7 @@ use tema_shell::{
     theme_export,
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem, MAX_DBUSMENU_DEPTH},
     ui::{
-        badge_placement_for_anr, calendar_popup_logical_height,
+        badge_placement_for_anr, bento_logical_height, calendar_popup_logical_height,
         calendar_popup_logical_width_with_agenda, fade_rgba, launcher_logical_size, layout::HitId,
         switcher_logical_size_for_cards, AnrBadgeView, AnrModalAction, AnrModalView,
         AudioPopupAction, AudioPopupSlider, AudioPopupTab, AudioPopupView, BarAction, BarView,
@@ -118,12 +120,11 @@ use tema_shell::{
         TrayMenuIconSource, TrayMenuMode, TrayMenuView, WallpaperRenderer, WindowInspectTarget,
         WindowInspectorAction, WindowInspectorView, WindowPickTarget, WindowSwitcherAction,
         WindowSwitcherView, WorkspacePreviewView, ANR_BADGE_LOGICAL_H, ANR_BADGE_LOGICAL_W,
-        ANR_LOGICAL_H, ANR_LOGICAL_W, AUDIO_POPUP_LOGICAL_W, BENTO_LOGICAL_H, BENTO_LOGICAL_W,
-        CC_LOGICAL_W, CLIPBOARD_LOGICAL_H, CLIPBOARD_LOGICAL_W, COUNTDOWN_LOGICAL_H,
-        COUNTDOWN_LOGICAL_W, COUNTDOWN_TOP_MARGIN, EMOJI_LOGICAL_H, EMOJI_LOGICAL_W,
-        LUKS_LOGICAL_H, LUKS_LOGICAL_W, MEDIA_LOGICAL_W, OSD_LOGICAL_H, OSD_LOGICAL_W,
-        PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H, POLKIT_LOGICAL_W, SYSTEMD_POPUP_LOGICAL_W,
-        TRAY_MENU_SHADOW_PAD_LOGICAL,
+        ANR_LOGICAL_H, ANR_LOGICAL_W, AUDIO_POPUP_LOGICAL_W, BENTO_LOGICAL_W, CC_LOGICAL_W,
+        CLIPBOARD_LOGICAL_H, CLIPBOARD_LOGICAL_W, COUNTDOWN_LOGICAL_H, COUNTDOWN_LOGICAL_W,
+        COUNTDOWN_TOP_MARGIN, EMOJI_LOGICAL_H, EMOJI_LOGICAL_W, LUKS_LOGICAL_H, LUKS_LOGICAL_W,
+        MEDIA_LOGICAL_W, OSD_LOGICAL_H, OSD_LOGICAL_W, PINENTRY_LOGICAL_W, POLKIT_LOGICAL_H,
+        POLKIT_LOGICAL_W, SYSTEMD_POPUP_LOGICAL_W, TRAY_MENU_SHADOW_PAD_LOGICAL,
     },
     wayland::{
         client::{
@@ -523,6 +524,7 @@ struct MonitorSurface {
     output_id: Option<u32>,
     host: OverlaySurfaceHost,
     view: BentoMonitorView,
+    logical_h: u32,
     closing: bool,
 }
 
@@ -7292,16 +7294,28 @@ fn find_monitor_window_id(windows: &[tema_ipc::Window]) -> Option<u64> {
         .map(|w| w.id)
 }
 
-fn spawn_monitor(tab: Option<&str>) -> std::io::Result<()> {
+fn sort_cli_arg(sort: ProcessSort) -> &'static str {
+    match sort {
+        ProcessSort::Cpu => "cpu",
+        ProcessSort::Memory => "memory",
+    }
+}
+
+fn spawn_monitor(tab: Option<&str>, sort: Option<&str>) -> std::io::Result<()> {
     let monitor_bin = env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("tema-monitor")))
         .filter(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from("tema-monitor"));
-    let args: Vec<OsString> = match tab {
-        Some(tab) => vec![OsString::from("--tab"), OsString::from(tab)],
-        None => Vec::new(),
-    };
+    let mut args: Vec<OsString> = Vec::new();
+    if let Some(tab) = tab {
+        args.push(OsString::from("--tab"));
+        args.push(OsString::from(tab));
+    }
+    if let Some(sort) = sort {
+        args.push(OsString::from("--sort"));
+        args.push(OsString::from(sort));
+    }
     let mut child = tema_shell::app_scope::spawn_scoped_command(
         &monitor_bin,
         &args,
@@ -7316,7 +7330,7 @@ fn spawn_monitor(tab: Option<&str>) -> std::io::Result<()> {
     Ok(())
 }
 
-fn open_system_monitor_services(tema_ipc: &TemaIpcClient) {
+fn focus_or_spawn_monitor(tema_ipc: &TemaIpcClient, tab: Option<&str>, sort: Option<&str>) {
     let need_spawn = match find_monitor_window_id(&tema_ipc.state().windows) {
         Some(id) => {
             if let Err(err) = tema_ipc.focus_window(id) {
@@ -7329,10 +7343,14 @@ fn open_system_monitor_services(tema_ipc: &TemaIpcClient) {
         None => true,
     };
     if need_spawn {
-        if let Err(err) = spawn_monitor(Some("services")) {
-            log::warn!("failed to spawn tema-monitor --tab services: {err}");
+        if let Err(err) = spawn_monitor(tab, sort) {
+            log::warn!("failed to spawn tema-monitor (tab={tab:?}, sort={sort:?}): {err}");
         }
     }
+}
+
+fn open_system_monitor_services(tema_ipc: &TemaIpcClient) {
+    focus_or_spawn_monitor(tema_ipc, Some("services"), None);
 }
 
 fn map_bar_for_output(
@@ -8052,6 +8070,24 @@ fn present_systemd_popup(
         PresentOutcome::SwapchainExhausted => popup.dirty = true,
     }
     Ok(())
+}
+
+fn resize_monitor_popup(
+    popup: &mut MonitorSurface,
+    has_alert: bool,
+    client: &mut WaylandClient,
+) -> bool {
+    let new_h = bento_logical_height(has_alert);
+    if new_h != popup.logical_h {
+        popup.logical_h = new_h;
+        client.set_layer_size(popup.host.ids.layer_surface_id, BENTO_LOGICAL_W, new_h);
+        if let Some((w, _)) = popup.host.configured {
+            popup.host.configured = Some((w, new_h));
+        }
+        true
+    } else {
+        false
+    }
 }
 
 fn resize_systemd_popup(
@@ -10880,6 +10916,7 @@ fn handle_bar_monitor_hover(
     anr_modal: &Option<AnrModalSurface>,
     luks_modal: &Option<LuksModalSurface>,
     collector: &mut TelemetryCollector,
+    health: &ResourceHealthSnapshot,
     dbus: &DbusRuntime,
     next_sample_at: &mut Instant,
     bars: &mut [BarSurface],
@@ -10919,6 +10956,7 @@ fn handle_bar_monitor_hover(
                 anr_modal,
                 luks_modal,
                 collector,
+                health,
                 client,
                 gpu,
                 config,
@@ -11142,6 +11180,7 @@ fn open_monitor_popup(
     anr_modal: &Option<AnrModalSurface>,
     luks_modal: &Option<LuksModalSurface>,
     collector: &mut TelemetryCollector,
+    health: &ResourceHealthSnapshot,
     client: &mut WaylandClient,
     mut gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -11278,9 +11317,11 @@ fn open_monitor_popup(
         monitor_hover.pinned = pinned;
         monitor.closing = false;
         monitor.view.set_pinned(pinned);
+        monitor.view.set_resource_health(health.clone());
         monitor.view.set_open(true, config.animations.style, now);
+        let resized = resize_monitor_popup(monitor, health.active_alert.is_some(), client);
         collector.set_full_mode(true);
-        if was_closing || pin_changed {
+        if was_closing || pin_changed || resized {
             if let Some((w, h)) = monitor.host.configured {
                 present_monitor(
                     client,
@@ -11319,13 +11360,14 @@ fn open_monitor_popup(
         output_logical_w,
     );
 
+    let logical_h = bento_logical_height(health.active_alert.is_some());
     let ids = client
         .create_layer_surface(
             output_id,
             zwlr_layer_shell_v1::LAYER_OVERLAY,
             "tema-shell-monitor",
             BENTO_LOGICAL_W,
-            BENTO_LOGICAL_H,
+            logical_h,
             anchor,
             0,
             zwlr_layer_surface_v1::KB_NONE,
@@ -11354,6 +11396,7 @@ fn open_monitor_popup(
         .map(|b| b.scale_120)
         .unwrap_or(120);
     let mut view = BentoMonitorView::new();
+    view.set_resource_health(health.clone());
     view.set_pinned(pinned);
     view.set_open(true, config.animations.style, now);
     monitor_hover.grace = None;
@@ -11363,6 +11406,7 @@ fn open_monitor_popup(
         output_id,
         host: OverlaySurfaceHost::new(ids, initial_scale_120),
         view,
+        logical_h,
         closing: false,
     });
 
@@ -11371,7 +11415,7 @@ fn open_monitor_popup(
         output_id,
         output_name,
         BENTO_LOGICAL_W,
-        BENTO_LOGICAL_H
+        logical_h
     );
 
     Ok(())
@@ -11400,6 +11444,7 @@ fn toggle_monitor_popup(
     anr_modal: &Option<AnrModalSurface>,
     luks_modal: &Option<LuksModalSurface>,
     collector: &mut TelemetryCollector,
+    health: &ResourceHealthSnapshot,
     client: &mut WaylandClient,
     gpu: Option<&mut GpuState>,
     config: &ShellConfig,
@@ -11463,6 +11508,7 @@ fn toggle_monitor_popup(
         anr_modal,
         luks_modal,
         collector,
+        health,
         client,
         gpu,
         config,
@@ -15445,6 +15491,7 @@ fn apply_reload_config(
     ddc_snap: &DdcSnapshot,
     tema: &TemaState,
     collector: &TelemetryCollector,
+    resource_health: &mut ResourceHealthEngine,
     next_clock_tick: &mut Instant,
     next_sample_at: &mut Instant,
     bars_dirty: &mut bool,
@@ -15511,11 +15558,19 @@ fn apply_reload_config(
             dbus,
             None,
         );
+        let prev_health = resource_health.snapshot().clone();
+        resource_health.set_config(config.resource_alerts);
+        let health_snap = resource_health.snapshot().clone();
+        for bar in bars.iter_mut() {
+            bar.view.set_resource_health(health_snap.clone());
+        }
         let now = Instant::now();
         *next_clock_tick =
             now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(config)));
         *next_sample_at = now + Duration::from_millis(stats_interval_ms(config));
         if let Some(monitor) = monitor_popup.as_mut() {
+            monitor.view.set_resource_health(health_snap.clone());
+            resize_monitor_popup(monitor, health_snap.active_alert.is_some(), client);
             if let Some((w, h)) = monitor.host.configured {
                 present_monitor(
                     client,
@@ -15586,7 +15641,7 @@ fn apply_reload_config(
                 )?;
             }
         }
-        *bars_dirty = false;
+        *bars_dirty = health_snap != prev_health;
     }
     Ok(())
 }
@@ -15636,6 +15691,7 @@ fn execute_launcher_activation(
     bars: &mut [BarSurface],
     wallpapers: &mut [WallpaperSurface],
     collector: &mut TelemetryCollector,
+    resource_health: &mut ResourceHealthEngine,
     audio: &AudioBackend,
     dbus: &DbusRuntime,
     dbus_snap: &tema_shell::dbus::DbusSnapshot,
@@ -15888,6 +15944,7 @@ fn execute_launcher_activation(
                     anr_modal,
                     luks_modal,
                     collector,
+                    resource_health.snapshot(),
                     client,
                     gpu,
                     config,
@@ -15947,6 +16004,7 @@ fn execute_launcher_activation(
                     ddc_snap,
                     tema_ipc.state(),
                     collector,
+                    resource_health,
                     next_clock_tick,
                     next_sample_at,
                     bars_dirty,
@@ -16010,6 +16068,7 @@ fn handle_launcher_key_dispatch(
     bars: &mut [BarSurface],
     wallpapers: &mut [WallpaperSurface],
     collector: &mut TelemetryCollector,
+    resource_health: &mut ResourceHealthEngine,
     audio: &AudioBackend,
     dbus: &DbusRuntime,
     dbus_snap: &tema_shell::dbus::DbusSnapshot,
@@ -16131,6 +16190,7 @@ fn handle_launcher_key_dispatch(
             bars,
             wallpapers,
             collector,
+            resource_health,
             audio,
             dbus,
             dbus_snap,
@@ -16274,6 +16334,8 @@ enum ShellNotificationAction {
     SystemdRestartUnit { scope: SystemdScope, unit: String },
     SystemdViewLogs { scope: SystemdScope, unit: String },
     OpenSystemMonitorServices,
+    OpenSystemMonitorSorted(ProcessSort),
+    DismissOnly,
 }
 
 fn is_bluetooth_gamepad(dev: &BluetoothDevice) -> bool {
@@ -16719,6 +16781,63 @@ fn push_storage_toast(
     internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
 ) -> bool {
     push_internal_toast(dbus, session_locked, summary, body, actions, -1, internal_toast_actions)
+}
+
+fn push_resource_alert_toast(
+    event: ResourceAlertEvent,
+    collector: &mut TelemetryCollector,
+    dbus: &DbusRuntime,
+    session_locked: bool,
+    internal_toast_actions: &mut InternalActionRegistry<ShellNotificationAction>,
+    now: Instant,
+) {
+    let top_proc = collector.sample_top_process_for(event.sort_target, now);
+    let offender_value = match top_proc {
+        Some(p) => match event.sort_target {
+            ProcessSort::Cpu => format!("{} ({:.0}% CPU)", p.name, p.cpu_pct),
+            ProcessSort::Memory => {
+                format!("{} ({:.1} GiB)", p.name, p.rss_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+            }
+        },
+        None => "—".to_string(),
+    };
+    let action_label = match event.sort_target {
+        ProcessSort::Cpu => "Open Monitor (CPU)",
+        ProcessSort::Memory => "Open Monitor (RAM)",
+    };
+    let spec = InternalNotificationSpec {
+        replaces_id: 0,
+        app_name: "System Health".to_string(),
+        summary: event.title,
+        body: String::new(),
+        urgency: Urgency::Critical,
+        resident: false,
+        actions: vec![
+            NotificationAction { key: "dismiss".to_string(), label: "Dismiss".to_string() },
+            NotificationAction { key: "monitor".to_string(), label: action_label.to_string() },
+        ],
+        expire_timeout_ms: 10_000,
+        suppress_when_locked: true,
+        diagnostic: Some(NotificationDiagnostic {
+            badge: "CRITICAL".to_string(),
+            trigger_label: "TRIGGER".to_string(),
+            trigger_value: event.trigger_summary,
+            offender_label: "TOP PROCESS".to_string(),
+            offender_value,
+        }),
+    };
+    if let Some(id) = dbus.push_internal_notification(spec, session_locked) {
+        internal_toast_actions.register(
+            id,
+            vec![
+                ("dismiss".to_string(), ShellNotificationAction::DismissOnly),
+                (
+                    "monitor".to_string(),
+                    ShellNotificationAction::OpenSystemMonitorSorted(event.sort_target),
+                ),
+            ],
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -17824,6 +17943,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         boot_now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
     let mut collector = TelemetryCollector::new();
     collector.sample(boot_now);
+    let mut resource_health = ResourceHealthEngine::new(config.resource_alerts);
     let mut next_sample_at = boot_now + Duration::from_millis(stats_interval_ms(&config));
     let mut next_media_progress_at: Option<Instant> = None;
     let mut next_media_refresh_at: Option<Instant> = None;
@@ -17976,6 +18096,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             &weather_snap,
         )?;
         bar.view.set_telemetry(collector.snapshot().clone());
+        bar.view
+            .set_resource_health(resource_health.snapshot().clone());
         bar.view.set_has_media_art(media_art_tex.texture.is_some());
         bars.push(bar);
     }
@@ -18870,6 +18992,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut bars,
                     &mut wallpapers,
                     &mut collector,
+                    &mut resource_health,
                     &audio,
                     &dbus,
                     &dbus_snap,
@@ -19090,12 +19213,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         if now >= next_sample_at {
             collector.sample(now);
             next_sample_at = now + Duration::from_millis(stats_interval_ms(&config));
+            let events =
+                resource_health.update(collector.snapshot(), &dbus_snap.power_profile, now);
+            if monitor_popup.is_none() && resource_health.is_accumulating_cpu_or_thermal_critical()
+            {
+                collector.prime_process_baseline(now);
+            }
+            let health_snap = resource_health.snapshot().clone();
+            let has_alert = health_snap.active_alert.is_some();
             let snap = collector.snapshot();
             for bar in &mut bars {
                 bar.view.set_telemetry(snap.clone());
+                bar.view.set_resource_health(health_snap.clone());
             }
             bars_dirty = true;
             if let Some(monitor) = monitor_popup.as_mut() {
+                monitor.view.set_resource_health(health_snap);
+                resize_monitor_popup(monitor, has_alert, &mut client);
                 if let Some((w, h)) = monitor.host.configured {
                     present_monitor(
                         &mut client,
@@ -19108,6 +19242,19 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         h,
                         monitor.view.has_active_animations(),
                     )?;
+                }
+            }
+            if !events.is_empty() {
+                let session_locked = tema_ipc.state().session_locked;
+                for event in events {
+                    push_resource_alert_toast(
+                        event,
+                        &mut collector,
+                        &dbus,
+                        session_locked,
+                        &mut internal_toast_actions,
+                        now,
+                    );
                 }
             }
         }
@@ -19252,6 +19399,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &weather_snap,
                         )?;
                         bar.view.set_telemetry(collector.snapshot().clone());
+                        bar.view
+                            .set_resource_health(resource_health.snapshot().clone());
                         bar.view.set_has_media_art(media_art_tex.texture.is_some());
                         bar.view.set_recording_elapsed(
                             active_recorder.as_ref().and_then(|r| r.elapsed(now)),
@@ -19653,7 +19802,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .filter(|m| m.host.surface_id() == surface_id)
                     {
                         let w = if width == 0 { BENTO_LOGICAL_W } else { width };
-                        let h = if height == 0 { BENTO_LOGICAL_H } else { height };
+                        let h = if height == 0 { monitor.logical_h } else { height };
                         monitor.host.configured = Some((w, h));
                         monitor.view.step_animations(Instant::now());
                         if monitor.view.is_fully_closed() {
@@ -22582,6 +22731,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &anr_modal,
                             &luks_modal,
                             &mut collector,
+                            resource_health.snapshot(),
                             &dbus,
                             &mut next_sample_at,
                             &mut bars,
@@ -23753,6 +23903,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &anr_modal,
                             &luks_modal,
                             &mut collector,
+                            resource_health.snapshot(),
                             &dbus,
                             &mut next_sample_at,
                             &mut bars,
@@ -25692,6 +25843,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut bars,
                                                 &mut wallpapers,
                                                 &mut collector,
+                                                &mut resource_health,
                                                 &audio,
                                                 &dbus,
                                                 &dbus_snap,
@@ -25980,29 +26132,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                             }
                                             MonitorAction::OpenSystemMonitor
                                             | MonitorAction::OpenSystemMonitorSorted(_) => {
-                                                let need_spawn = match find_monitor_window_id(
-                                                    &tema_ipc.state().windows,
-                                                ) {
-                                                    Some(id) => {
-                                                        if let Err(err) = tema_ipc.focus_window(id)
-                                                        {
-                                                            log::warn!(
-                                                                "focus_window({id}) failed: {err}"
-                                                            );
-                                                            true
-                                                        } else {
-                                                            false
-                                                        }
-                                                    }
-                                                    None => true,
+                                                let (tab, sort_flag) = match action {
+                                                    MonitorAction::OpenSystemMonitorSorted(
+                                                        sort,
+                                                    ) => (
+                                                        Some("processes"),
+                                                        Some(sort_cli_arg(sort)),
+                                                    ),
+                                                    _ => (None, None),
                                                 };
-                                                if need_spawn {
-                                                    if let Err(err) = spawn_monitor(None) {
-                                                        log::warn!(
-                                                            "failed to spawn tema-monitor: {err}"
-                                                        );
-                                                    }
-                                                }
+                                                focus_or_spawn_monitor(&tema_ipc, tab, sort_flag);
                                                 if !monitor_hover.pinned {
                                                     request_close_monitor(
                                                         &mut monitor_popup,
@@ -27323,6 +27462,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                                     &tema_ipc,
                                                                 );
                                                             }
+                                                            ShellNotificationAction::OpenSystemMonitorSorted(sort) => {
+                                                                focus_or_spawn_monitor(
+                                                                    &tema_ipc,
+                                                                    Some("processes"),
+                                                                    Some(sort_cli_arg(sort)),
+                                                                );
+                                                            }
+                                                            ShellNotificationAction::DismissOnly => {}
                                                         }
                                                     }
                                                 } else {
@@ -27707,6 +27854,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &anr_modal,
                                                     &luks_modal,
                                                     &mut collector,
+                                                    resource_health.snapshot(),
                                                     &mut client,
                                                     gpu.as_mut(),
                                                     &config,
@@ -28482,6 +28630,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut bars,
                             &mut wallpapers,
                             &mut collector,
+                            &mut resource_health,
                             &audio,
                             &dbus,
                             &dbus_snap,
@@ -31439,6 +31588,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &ddc_snap,
                 tema_ipc.state(),
                 &collector,
+                &mut resource_health,
                 &mut next_clock_tick,
                 &mut next_sample_at,
                 &mut bars_dirty,
@@ -31572,6 +31722,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &ddc_snap,
                         tema_ipc.state(),
                         &collector,
+                        &mut resource_health,
                         &mut next_clock_tick,
                         &mut next_sample_at,
                         &mut bars_dirty,
@@ -31722,6 +31873,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &anr_modal,
                         &luks_modal,
                         &mut collector,
+                        resource_health.snapshot(),
                         &mut client,
                         gpu.as_mut(),
                         &config,
