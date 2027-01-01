@@ -404,6 +404,7 @@ pub(crate) fn note_seat_activity(
         // A removed seat: write nothing (not even the tombstone).
         return;
     }
+    state.last_input_activity = Some(now);
     state.seats[seat].note_real_input(now);
     crate::wayland_objects::ext_idle_notification_v1::on_activity(state, dispatcher, seat, now);
     // A remote user (ext-transient-seat) is a user of this session: seat0's
@@ -419,7 +420,8 @@ pub(crate) fn note_seat_activity(
     }
     crate::idle_policy::on_activity(state, dispatcher, now);
     for (output_id, output) in state.outputs.iter() {
-        if matches!(output.backend, crate::state::OutputBackend::Drm { .. })
+        if output.drr_stepped_down
+            && matches!(output.backend, crate::state::OutputBackend::Drm { .. })
             && output.enabled
             && output.powered
         {

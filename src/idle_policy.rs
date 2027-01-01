@@ -19,6 +19,7 @@ pub(crate) struct IdlePolicyState {
     /// `on_activity` auto-undims even without an explicit `on_resume`, without
     /// breaking manual `dim` keybindings on key release).
     dimmed_by_idle: bool,
+    last_activity: Option<Instant>,
     cache_trim_deadline: Option<Instant>,
     #[cfg(test)]
     pub(crate) cache_trim_count: usize,
@@ -26,14 +27,15 @@ pub(crate) struct IdlePolicyState {
 
 fn sync_cache_trim_deadline(state: &mut State, dispatcher: &mut Dispatcher, now: Instant) {
     if state.session_active {
-        let deadline = now + IDLE_CACHE_TRIM_DELAY;
-        state.idle_policy.cache_trim_deadline = Some(deadline);
-        dispatcher.dispatch(IdleSchedulerAction::SetDeadline {
-            id: IdleDeadlineId::CacheTrim,
-            at: deadline,
-        });
-    } else {
-        state.idle_policy.cache_trim_deadline = None;
+        if state.idle_policy.cache_trim_deadline.is_none() {
+            let deadline = now + IDLE_CACHE_TRIM_DELAY;
+            state.idle_policy.cache_trim_deadline = Some(deadline);
+            dispatcher.dispatch(IdleSchedulerAction::SetDeadline {
+                id: IdleDeadlineId::CacheTrim,
+                at: deadline,
+            });
+        }
+    } else if state.idle_policy.cache_trim_deadline.take().is_some() {
         dispatcher.dispatch(IdleSchedulerAction::ClearDeadline { id: IdleDeadlineId::CacheTrim });
     }
 }
@@ -83,27 +85,30 @@ pub(crate) fn sync_config(state: &mut State, dispatcher: &mut Dispatcher, now: I
 /// auto-clears `state.dim_brightness` if still set by idle, and re-arms all entries from `now`
 /// (when `state.session_active` is true).
 pub(crate) fn on_activity(state: &mut State, dispatcher: &mut Dispatcher, now: Instant) {
+    state.idle_policy.last_activity = Some(now);
     let session_active = state.session_active;
     let inhibited = state.idle_inhibitors_honored;
     let mut resume_actions = Vec::new();
     for (i, entry) in state.idle_policy.entries.iter_mut().enumerate() {
         if entry.fired {
             entry.fired = false;
+            entry.deadline = None;
             if let Some(action) = entry.config.on_resume.clone() {
                 resume_actions.push(action);
             }
         }
-        if session_active && (entry.config.ignore_inhibitors || !inhibited) {
+        if !session_active || (!entry.config.ignore_inhibitors && inhibited) {
+            if entry.deadline.take().is_some() {
+                dispatcher.dispatch(IdleSchedulerAction::ClearDeadline {
+                    id: IdleDeadlineId::PolicyTimeout(i),
+                });
+            }
+        } else if entry.deadline.is_none() {
             let at = now + Duration::from_secs(entry.config.timeout_secs);
             entry.deadline = Some(at);
             dispatcher.dispatch(IdleSchedulerAction::SetDeadline {
                 id: IdleDeadlineId::PolicyTimeout(i),
                 at,
-            });
-        } else {
-            entry.deadline = None;
-            dispatcher.dispatch(IdleSchedulerAction::ClearDeadline {
-                id: IdleDeadlineId::PolicyTimeout(i),
             });
         }
     }
@@ -135,10 +140,11 @@ pub(crate) fn on_session_active_changed(
         on_activity(state, dispatcher, now);
     } else {
         for (i, entry) in state.idle_policy.entries.iter_mut().enumerate() {
-            entry.deadline = None;
-            dispatcher.dispatch(IdleSchedulerAction::ClearDeadline {
-                id: IdleDeadlineId::PolicyTimeout(i),
-            });
+            if entry.deadline.take().is_some() {
+                dispatcher.dispatch(IdleSchedulerAction::ClearDeadline {
+                    id: IdleDeadlineId::PolicyTimeout(i),
+                });
+            }
         }
         sync_cache_trim_deadline(state, dispatcher, now);
     }
@@ -156,11 +162,12 @@ pub(crate) fn on_inhibit_changed(state: &mut State, dispatcher: &mut Dispatcher,
             continue;
         }
         if inhibited {
-            entry.deadline = None;
-            dispatcher.dispatch(IdleSchedulerAction::ClearDeadline {
-                id: IdleDeadlineId::PolicyTimeout(i),
-            });
-        } else {
+            if entry.deadline.take().is_some() {
+                dispatcher.dispatch(IdleSchedulerAction::ClearDeadline {
+                    id: IdleDeadlineId::PolicyTimeout(i),
+                });
+            }
+        } else if entry.deadline.is_none() {
             let at = now + Duration::from_secs(entry.config.timeout_secs);
             entry.deadline = Some(at);
             dispatcher.dispatch(IdleSchedulerAction::SetDeadline {
@@ -178,16 +185,36 @@ pub(crate) fn evaluate(state: &mut State, dispatcher: &mut Dispatcher, now: Inst
         return;
     }
     let inhibited = state.idle_inhibitors_honored;
+    let last_activity = state.idle_policy.last_activity;
+    let mut to_rearm = Vec::new();
     let mut to_fire = Vec::new();
     for (i, entry) in state.idle_policy.entries.iter_mut().enumerate() {
-        if !entry.fired
-            && entry.deadline.is_some_and(|d| d <= now)
-            && (entry.config.ignore_inhibitors || !inhibited)
-        {
+        if entry.fired || !(entry.config.ignore_inhibitors || !inhibited) {
+            continue;
+        }
+        let Some(deadline) = entry.deadline.filter(|&d| d <= now) else {
+            continue;
+        };
+        let timeout = Duration::from_secs(entry.config.timeout_secs);
+        let effective = last_activity
+            .map(|t| t + timeout)
+            .unwrap_or(deadline)
+            .max(deadline);
+        if effective > now {
+            entry.deadline = Some(effective);
+            to_rearm.push((i, effective));
+        } else {
             entry.fired = true;
             entry.deadline = None;
             to_fire.push((i, entry.config.on_timeout.clone()));
         }
+    }
+
+    for (i, at) in to_rearm {
+        dispatcher.dispatch(IdleSchedulerAction::SetDeadline {
+            id: IdleDeadlineId::PolicyTimeout(i),
+            at,
+        });
     }
 
     for (i, _) in &to_fire {
@@ -206,21 +233,30 @@ pub(crate) fn evaluate(state: &mut State, dispatcher: &mut Dispatcher, now: Inst
         }
     }
 
-    if state
-        .idle_policy
-        .cache_trim_deadline
-        .is_some_and(|d| d <= now)
-    {
-        state.idle_policy.cache_trim_deadline = None;
-        dispatcher.dispatch(IdleSchedulerAction::ClearDeadline { id: IdleDeadlineId::CacheTrim });
-        #[cfg(test)]
-        {
-            state.idle_policy.cache_trim_count += 1;
-        }
-        let drm_ids: Vec<DrmId> = state.drm.iter().map(|(id, _)| id).collect();
-        for drm_id in drm_ids {
-            if let Some(drm) = state.drm.try_get_mut(drm_id) {
-                drm.trim_caches();
+    if let Some(deadline) = state.idle_policy.cache_trim_deadline.filter(|&d| d <= now) {
+        let effective = last_activity
+            .map(|t| t + IDLE_CACHE_TRIM_DELAY)
+            .unwrap_or(deadline)
+            .max(deadline);
+        if effective > now {
+            state.idle_policy.cache_trim_deadline = Some(effective);
+            dispatcher.dispatch(IdleSchedulerAction::SetDeadline {
+                id: IdleDeadlineId::CacheTrim,
+                at: effective,
+            });
+        } else {
+            state.idle_policy.cache_trim_deadline = None;
+            dispatcher
+                .dispatch(IdleSchedulerAction::ClearDeadline { id: IdleDeadlineId::CacheTrim });
+            #[cfg(test)]
+            {
+                state.idle_policy.cache_trim_count += 1;
+            }
+            let drm_ids: Vec<DrmId> = state.drm.iter().map(|(id, _)| id).collect();
+            for drm_id in drm_ids {
+                if let Some(drm) = state.drm.try_get_mut(drm_id) {
+                    drm.trim_caches();
+                }
             }
         }
     }
@@ -344,7 +380,7 @@ mod tests {
             matches!(action, ProcessManagerAction::Spawn(_))
         }));
 
-        // Activity at 350s runs on_resume for stages 1 & 2, not stage 3, and re-arms all 3.
+        // Activity at 350s runs on_resume for stages 1 & 2, re-arms them, and leaves unfired stage 3 lazily at t0 + 600s.
         let t_resume = t0 + Duration::from_secs(350);
         note_seat_activity(&mut state, &mut dispatcher, SeatId::SEAT0, t_resume);
         drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
@@ -358,6 +394,23 @@ mod tests {
             scheduler.deadline(IdleDeadlineId::PolicyTimeout(1)),
             Some(t_resume + Duration::from_secs(300))
         );
+        assert_eq!(
+            scheduler.deadline(IdleDeadlineId::PolicyTimeout(2)),
+            Some(t0 + Duration::from_secs(600))
+        );
+
+        // Evaluating at t0 + 600s must not spawn stage 2 yet, and instead lazily defers it to t_resume + 600s.
+        scheduler
+            .process(
+                &mut state,
+                IdleSchedulerAction::Evaluate { now: t0 + Duration::from_secs(600) },
+                &mut dispatcher,
+            )
+            .unwrap();
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        assert!(!dispatcher.test_has_queued_action(|action: &ProcessManagerAction| {
+            matches!(action, ProcessManagerAction::Spawn(_))
+        }));
         assert_eq!(
             scheduler.deadline(IdleDeadlineId::PolicyTimeout(2)),
             Some(t_resume + Duration::from_secs(600))
@@ -711,5 +764,89 @@ mod tests {
         drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
         assert_eq!(scheduler.deadline(IdleDeadlineId::CacheTrim), None);
         assert_eq!(state.idle_policy.cache_trim_count, 1);
+    }
+
+    #[test]
+    fn repeated_activity_while_active_dispatches_zero_deadlines_and_defers_on_expiry() {
+        let mut state = state_for_tests();
+        let dim_brightness = NightBrightness::from_f32(0.3).unwrap();
+        state.config.idle.timeouts = vec![
+            IdleTimeoutConfig {
+                timeout_secs: 60,
+                on_timeout: CompositorAction::Dim { brightness: dim_brightness },
+                on_resume: None,
+                ignore_inhibitors: false,
+            },
+            IdleTimeoutConfig {
+                timeout_secs: 120,
+                on_timeout: CompositorAction::PowerOffOutputs,
+                on_resume: None,
+                ignore_inhibitors: true,
+            },
+        ];
+
+        let mut scheduler = IdleScheduler::new();
+        let mut dispatcher = Dispatcher::default();
+        let t0 = Instant::now();
+        super::sync_config(&mut state, &mut dispatcher, t0);
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+
+        // Repeated activity while active dispatches zero IdleSchedulerActions.
+        for offset in [10, 20, 30] {
+            super::on_activity(&mut state, &mut dispatcher, t0 + Duration::from_secs(offset));
+            assert_eq!(dispatcher.test_count_queued_action(|_: &IdleSchedulerAction| true), 0);
+        }
+
+        // At t0 + 60s, PolicyTimeout(0) and CacheTrim lazily defer to t0 + 30s + 60s = t0 + 90s.
+        let t_orig = t0 + Duration::from_secs(60);
+        scheduler
+            .process(&mut state, IdleSchedulerAction::Evaluate { now: t_orig }, &mut dispatcher)
+            .unwrap();
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        assert_eq!(state.dim_brightness, None);
+        assert_eq!(state.idle_policy.cache_trim_count, 0);
+        let t_deferred = t0 + Duration::from_secs(90);
+        assert_eq!(scheduler.deadline(IdleDeadlineId::PolicyTimeout(0)), Some(t_deferred));
+        assert_eq!(scheduler.deadline(IdleDeadlineId::CacheTrim), Some(t_deferred));
+
+        // At t0 + 90s, both fire.
+        scheduler
+            .process(&mut state, IdleSchedulerAction::Evaluate { now: t_deferred }, &mut dispatcher)
+            .unwrap();
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        assert_eq!(state.dim_brightness, Some(dim_brightness));
+        assert_eq!(state.idle_policy.cache_trim_count, 1);
+
+        // While inhibited, repeated activity dispatches zero ClearDeadline actions.
+        state.idle_inhibitors_honored = true;
+        super::on_inhibit_changed(&mut state, &mut dispatcher, t_deferred + Duration::from_secs(1));
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        super::on_activity(&mut state, &mut dispatcher, t_deferred + Duration::from_secs(2));
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        super::on_activity(&mut state, &mut dispatcher, t_deferred + Duration::from_secs(3));
+        assert_eq!(
+            dispatcher.test_count_queued_action(|a: &IdleSchedulerAction| matches!(
+                a,
+                IdleSchedulerAction::ClearDeadline { .. }
+            )),
+            0
+        );
+
+        // While session is inactive, repeated activity dispatches zero ClearDeadline actions.
+        state.session_active = false;
+        super::on_session_active_changed(
+            &mut state,
+            &mut dispatcher,
+            t_deferred + Duration::from_secs(4),
+        );
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        super::on_activity(&mut state, &mut dispatcher, t_deferred + Duration::from_secs(5));
+        assert_eq!(
+            dispatcher.test_count_queued_action(|a: &IdleSchedulerAction| matches!(
+                a,
+                IdleSchedulerAction::ClearDeadline { .. }
+            )),
+            0
+        );
     }
 }

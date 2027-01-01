@@ -62,6 +62,9 @@ pub struct IdleScheduler {
     read_op_id: Option<RingId>,
     deadlines: BTreeMap<IdleDeadlineId, Instant>,
     armed_deadline: Option<Instant>,
+    timer_needs_sync: bool,
+    #[cfg(test)]
+    timer_updates: usize,
     /// Deadlines reported by [`IdleScheduler::expire`], in (time, id) order.
     #[cfg(test)]
     fired: Vec<IdleDeadlineId>,
@@ -102,6 +105,9 @@ impl IdleScheduler {
             read_op_id: None,
             deadlines: BTreeMap::new(),
             armed_deadline: None,
+            timer_needs_sync: false,
+            #[cfg(test)]
+            timer_updates: 0,
             #[cfg(test)]
             fired: Vec::new(),
         }
@@ -158,8 +164,22 @@ impl IdleScheduler {
     fn arm(&mut self, dispatcher: &mut Dispatcher) {
         loop {
             let Some(deadline) = self.deadlines.values().copied().min() else {
-                self.armed_deadline = None;
-                let _ = self.timer_fd.unset();
+                if self.timer_needs_sync || self.armed_deadline.is_some() {
+                    match self.timer_fd.unset() {
+                        Ok(()) => {
+                            self.armed_deadline = None;
+                            self.timer_needs_sync = false;
+                            #[cfg(test)]
+                            {
+                                self.timer_updates += 1;
+                            }
+                        }
+                        Err(error) => {
+                            self.timer_needs_sync = true;
+                            log::warn!("failed to disarm idle scheduler timer: {error}");
+                        }
+                    }
+                }
                 break;
             };
             let now = Instant::now();
@@ -167,10 +187,23 @@ impl IdleScheduler {
                 self.expire(now, dispatcher);
                 continue;
             }
-            self.armed_deadline = Some(deadline);
+            if !self.timer_needs_sync && self.armed_deadline == Some(deadline) {
+                break;
+            }
             let expiration = Expiration::OneShot(deadline.duration_since(now).into());
-            if let Err(error) = self.timer_fd.set(expiration, TimerSetTimeFlags::empty()) {
-                log::warn!("failed to arm idle scheduler timer: {error}");
+            match self.timer_fd.set(expiration, TimerSetTimeFlags::empty()) {
+                Ok(()) => {
+                    self.armed_deadline = Some(deadline);
+                    self.timer_needs_sync = false;
+                    #[cfg(test)]
+                    {
+                        self.timer_updates += 1;
+                    }
+                }
+                Err(error) => {
+                    self.timer_needs_sync = true;
+                    log::warn!("failed to arm idle scheduler timer: {error}");
+                }
             }
             break;
         }
@@ -233,6 +266,7 @@ impl Model for IdleScheduler {
             }
             IdleSchedulerAction::Fired => {
                 self.read_op_id = None;
+                self.timer_needs_sync = true;
                 let now = Instant::now();
                 self.expire(now, dispatcher);
                 self.arm(dispatcher);
@@ -246,7 +280,13 @@ impl Model for IdleScheduler {
             }
             IdleSchedulerAction::Stop => {
                 self.armed_deadline = None;
-                let _ = self.timer_fd.unset();
+                self.timer_needs_sync = false;
+                if self.timer_fd.unset().is_ok() {
+                    #[cfg(test)]
+                    {
+                        self.timer_updates += 1;
+                    }
+                }
                 if let Some(read_op_id) = self.read_op_id.take() {
                     dispatcher.dispatch(IoUringAction::Cancel { target: read_op_id });
                 }
@@ -530,5 +570,75 @@ mod tests {
             1
         );
         assert_eq!(scheduler.deadline(IdleDeadlineId::SleepDelayCap), None);
+    }
+
+    #[test]
+    fn arm_skips_redundant_timerfd_updates_when_earliest_unchanged() {
+        let mut state = state_for_tests();
+        let mut scheduler = IdleScheduler::new();
+        let mut dispatcher = Dispatcher::default();
+
+        // Start with no deadlines performs 0 timerfd updates.
+        scheduler
+            .process(&mut state, IdleSchedulerAction::Start, &mut dispatcher)
+            .unwrap();
+        assert_eq!(scheduler.timer_updates, 0);
+
+        // Arming the initial deadline performs 1 timerfd update.
+        let earliest = later(3_600);
+        scheduler
+            .process(
+                &mut state,
+                IdleSchedulerAction::SetDeadline { id: id(1), at: earliest },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(scheduler.timer_updates, 1);
+        assert_eq!(scheduler.armed_deadline(), Some(earliest));
+
+        // Adding, updating, and removing a later deadline must not touch timerfd.
+        scheduler
+            .process(
+                &mut state,
+                IdleSchedulerAction::SetDeadline { id: id(2), at: later(7_200) },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(scheduler.timer_updates, 1);
+        scheduler
+            .process(
+                &mut state,
+                IdleSchedulerAction::SetDeadline { id: id(2), at: later(10_800) },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(scheduler.timer_updates, 1);
+        scheduler
+            .process(&mut state, IdleSchedulerAction::ClearDeadline { id: id(2) }, &mut dispatcher)
+            .unwrap();
+        assert_eq!(scheduler.timer_updates, 1);
+        assert_eq!(scheduler.armed_deadline(), Some(earliest));
+        assert!(scheduler.timer_is_armed());
+
+        // Synthetic Fired marks timer_needs_sync so arm() re-programs the kernel timerfd.
+        scheduler
+            .process(&mut state, IdleSchedulerAction::Fired, &mut dispatcher)
+            .unwrap();
+        assert_eq!(scheduler.timer_updates, 2);
+        assert_eq!(scheduler.armed_deadline(), Some(earliest));
+        assert!(scheduler.timer_is_armed());
+
+        // Clearing the last deadline unsets once; subsequent ClearDeadline is a no-op.
+        scheduler
+            .process(&mut state, IdleSchedulerAction::ClearDeadline { id: id(1) }, &mut dispatcher)
+            .unwrap();
+        assert_eq!(scheduler.timer_updates, 3);
+        assert_eq!(scheduler.armed_deadline(), None);
+        assert!(!scheduler.timer_is_armed());
+
+        scheduler
+            .process(&mut state, IdleSchedulerAction::ClearDeadline { id: id(1) }, &mut dispatcher)
+            .unwrap();
+        assert_eq!(scheduler.timer_updates, 3);
     }
 }

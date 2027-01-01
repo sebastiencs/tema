@@ -283,7 +283,13 @@ mod tests {
             restarted,
         );
         assert_eq!(notices(&fixture), vec![IdleNotice::Idled, IdleNotice::Resumed]);
+        assert_eq!(notification(&fixture, 7).deadline(), Some(restarted));
+
+        evaluate(&mut fixture.state, &mut fixture.dispatcher, restarted);
+        assert!(!notification(&fixture, 7).is_idle());
+        assert_eq!(notices(&fixture), vec![IdleNotice::Idled, IdleNotice::Resumed]);
         let restarted_again = notification(&fixture, 7).deadline().unwrap();
+        assert_eq!(restarted_again, restarted + Duration::from_millis(5_000));
 
         evaluate(&mut fixture.state, &mut fixture.dispatcher, restarted_again);
         assert_eq!(
@@ -458,10 +464,17 @@ mod tests {
             crate::seats::SeatId::SEAT0,
             later,
         );
+        assert_eq!(notification(&fixture, 7).deadline(), Some(before));
+
+        evaluate(&mut fixture.state, &mut fixture.dispatcher, before);
+        assert!(!notification(&fixture, 7).is_idle());
         assert_eq!(
             notification(&fixture, 7).deadline(),
             Some(later + Duration::from_millis(5_000))
         );
+
+        evaluate(&mut fixture.state, &mut fixture.dispatcher, later + Duration::from_millis(5_000));
+        assert!(notification(&fixture, 7).is_idle());
     }
 
     #[test]
@@ -590,5 +603,83 @@ mod tests {
             )
             .unwrap();
         assert!(fixture.dispatcher.test_has_sent_event(|_| true));
+    }
+
+    #[test]
+    fn repeated_activity_while_active_dispatches_zero_deadlines_and_defers_on_expiry() {
+        let mut fixture = new_fixture(2);
+        get_idle(&mut fixture, 7, 5_000);
+        let initial_deadline = notification(&fixture, 7).deadline().unwrap();
+        let t0 = initial_deadline - Duration::from_millis(5_000);
+        let _ = fixture
+            .dispatcher
+            .test_take_queued_actions::<IdleSchedulerAction>();
+
+        // Repeated activity while active must dispatch zero SetDeadline/ClearDeadline actions.
+        on_activity(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            t0 + Duration::from_secs(1),
+        );
+        on_activity(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            t0 + Duration::from_secs(2),
+        );
+        assert_eq!(
+            fixture
+                .dispatcher
+                .test_count_queued_action(|_: &IdleSchedulerAction| true),
+            0
+        );
+        assert_eq!(notification(&fixture, 7).deadline(), Some(initial_deadline));
+
+        // Evaluating at initial_deadline defers once to t0 + 2s + 5s = t0 + 7s without idling.
+        evaluate(&mut fixture.state, &mut fixture.dispatcher, initial_deadline);
+        assert!(!notification(&fixture, 7).is_idle());
+        assert!(notices(&fixture).is_empty());
+        let deferred = t0 + Duration::from_secs(7);
+        assert_eq!(notification(&fixture, 7).deadline(), Some(deferred));
+        assert_eq!(
+            fixture
+                .dispatcher
+                .test_count_queued_action(|a: &IdleSchedulerAction| matches!(
+                    a,
+                    IdleSchedulerAction::SetDeadline { at, .. } if *at == deferred
+                )),
+            1
+        );
+
+        // Evaluating at deferred marks idle.
+        evaluate(&mut fixture.state, &mut fixture.dispatcher, deferred);
+        assert!(notification(&fixture, 7).is_idle());
+        assert_eq!(notices(&fixture), vec![IdleNotice::Idled]);
+
+        // Inhibiting clears once; repeated activity while inhibited dispatches zero ClearDeadlines.
+        fixture.state.idle_inhibitors_honored = true;
+        on_activity(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            deferred + Duration::from_secs(1),
+        );
+        assert_eq!(notices(&fixture), vec![IdleNotice::Idled, IdleNotice::Resumed]);
+        let _ = fixture
+            .dispatcher
+            .test_take_queued_actions::<IdleSchedulerAction>();
+        on_activity(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            crate::seats::SeatId::SEAT0,
+            deferred + Duration::from_secs(2),
+        );
+        assert_eq!(
+            fixture
+                .dispatcher
+                .test_count_queued_action(|_: &IdleSchedulerAction| true),
+            0
+        );
     }
 }
