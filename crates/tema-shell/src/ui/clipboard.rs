@@ -1256,7 +1256,7 @@ fn build_entry_row(
                 content: UiContent::Container(children),
             }
         }
-        ClipboardPayload::Image { mime, bytes, width, height, thumbnail } => {
+        ClipboardPayload::Image { mime, backing, width, height, thumbnail } => {
             let thumb_dim = 46.0 * s;
             let thumb_hit_id = HitId(*next_hit_id);
             *next_hit_id += 1;
@@ -1295,7 +1295,7 @@ fn build_entry_row(
 
             let meta_w = (content_avail_w - thumb_dim - row_gap).max(40.0 * s);
             let dim_label = truncate_single_line_to_width(
-                &format!("{width}×{height}  •  {}", format_byte_size(bytes.len())),
+                &format!("{width}×{height}  •  {}", format_byte_size(backing.len())),
                 &theme.font,
                 12.5 * s,
                 true,

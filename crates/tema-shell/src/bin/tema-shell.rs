@@ -30,10 +30,11 @@ use tema_shell::{
     bluetooth::{BluetoothCommand, BluetoothDevice},
     calendar,
     clipboard::{
-        decode_image_and_thumbnail, default_history_path, is_secret_hint_fail_closed,
-        load_from_disk, read_fd_bounded, save_to_disk, spawn_serve_bytes, spawn_serve_text,
-        ClipboardHistory, ClipboardPayload, ClipboardWorkerEvent, MAX_IMAGE_ENTRY_BYTES,
-        MAX_TEXT_ENTRY_BYTES, PASSWORD_MANAGER_HINT_MIME, PIPE_IO_TIMEOUT_MS,
+        decode_image_and_thumbnail, default_history_path, default_image_cache_dir,
+        is_secret_hint_fail_closed, load_from_disk, read_fd_bounded, save_to_disk,
+        spawn_serve_image, spawn_serve_text, ClipboardHistory, ClipboardPayload,
+        ClipboardWorkerEvent, MAX_IMAGE_ENTRY_BYTES, MAX_TEXT_ENTRY_BYTES,
+        PASSWORD_MANAGER_HINT_MIME, PIPE_IO_TIMEOUT_MS,
     },
     clock,
     config::{
@@ -18160,7 +18161,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut clipboard_history = ClipboardHistory::new(
         config.clipboard.max_items,
         config.clipboard.max_image_mb.saturating_mul(1024 * 1024),
-    );
+    )
+    .with_image_cache_dir(default_image_cache_dir());
     if config.clipboard.enabled && config.clipboard.persist && clipboard_history_path.exists() {
         match load_from_disk(&clipboard_history_path) {
             Ok(entries) => clipboard_history.replace_entries(entries),
@@ -30645,8 +30647,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         ClipboardPayload::Text { text, .. } => {
                                             spawn_serve_text(fd, Arc::clone(text));
                                         }
-                                        ClipboardPayload::Image { bytes, .. } => {
-                                            spawn_serve_bytes(fd, Arc::clone(bytes));
+                                        ClipboardPayload::Image { backing, .. } => {
+                                            spawn_serve_image(fd, backing);
                                         }
                                     }
                                 } else {

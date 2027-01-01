@@ -1,11 +1,11 @@
 use std::{
     env,
     ffi::OsStr,
-    fs::{self, OpenOptions},
-    io::Write,
+    fs::{self, DirBuilder, OpenOptions},
+    io::{self, Write},
     os::{
         fd::{AsFd, OwnedFd},
-        unix::fs::{OpenOptionsExt, PermissionsExt},
+        unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     sync::{
@@ -51,6 +51,60 @@ pub struct ThumbnailRgba {
     pub rgba: Arc<[u8]>,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub struct DiskBlob {
+    path: PathBuf,
+    len: usize,
+    content_hash: u64,
+}
+
+impl DiskBlob {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn content_hash(&self) -> u64 {
+        self.content_hash
+    }
+
+    pub fn read_bytes(&self) -> io::Result<Vec<u8>> {
+        std::fs::read(&self.path)
+    }
+}
+
+impl Drop for DiskBlob {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ImageBacking {
+    Memory(Arc<[u8]>),
+    Disk(Arc<DiskBlob>),
+}
+
+impl ImageBacking {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Memory(bytes) => bytes.len(),
+            Self::Disk(blob) => blob.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ClipboardPayload {
     Text {
@@ -59,7 +113,7 @@ pub enum ClipboardPayload {
     },
     Image {
         mime: String,
-        bytes: Arc<[u8]>,
+        backing: ImageBacking,
         width: u32,
         height: u32,
         thumbnail: Option<ThumbnailRgba>,
@@ -80,7 +134,29 @@ impl ClipboardPayload {
         height: u32,
         thumbnail: Option<ThumbnailRgba>,
     ) -> Self {
-        Self::Image { mime: mime.into(), bytes, width, height, thumbnail }
+        Self::Image {
+            mime: mime.into(),
+            backing: ImageBacking::Memory(bytes),
+            width,
+            height,
+            thumbnail,
+        }
+    }
+
+    pub fn image_disk(
+        mime: impl Into<String>,
+        blob: Arc<DiskBlob>,
+        width: u32,
+        height: u32,
+        thumbnail: Option<ThumbnailRgba>,
+    ) -> Self {
+        Self::Image {
+            mime: mime.into(),
+            backing: ImageBacking::Disk(blob),
+            width,
+            height,
+            thumbnail,
+        }
     }
 
     pub fn is_image(&self) -> bool {
@@ -90,21 +166,40 @@ impl ClipboardPayload {
     pub fn byte_len(&self) -> usize {
         match self {
             Self::Text { text, .. } => text.len(),
-            Self::Image { bytes, .. } => bytes.len(),
+            Self::Image { backing, .. } => backing.len(),
         }
     }
 
     pub fn image_byte_len(&self) -> usize {
         match self {
             Self::Text { .. } => 0,
-            Self::Image { bytes, .. } => bytes.len(),
+            Self::Image { backing, .. } => backing.len(),
         }
     }
 
-    pub fn raw_bytes(&self) -> &[u8] {
+    pub fn raw_bytes(&self) -> Option<&[u8]> {
         match self {
-            Self::Text { text, .. } => text.as_bytes(),
-            Self::Image { bytes, .. } => bytes,
+            Self::Text { text, .. } => Some(text.as_bytes()),
+            Self::Image { backing: ImageBacking::Memory(bytes), .. } => Some(bytes),
+            Self::Image { backing: ImageBacking::Disk(_), .. } => None,
+        }
+    }
+
+    pub fn read_image_bytes(&self) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Text { .. } => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "clipboard payload is text, not image",
+            )),
+            Self::Image { backing: ImageBacking::Memory(bytes), .. } => Ok(bytes.to_vec()),
+            Self::Image { backing: ImageBacking::Disk(blob), .. } => blob.read_bytes(),
+        }
+    }
+
+    pub fn image_backing(&self) -> Option<&ImageBacking> {
+        match self {
+            Self::Text { .. } => None,
+            Self::Image { backing, .. } => Some(backing),
         }
     }
 
@@ -136,6 +231,7 @@ pub struct ClipboardHistory {
     max_items: usize,
     max_image_bytes: usize,
     next_id: u64,
+    cache_dir: Option<PathBuf>,
 }
 
 impl Default for ClipboardHistory {
@@ -151,7 +247,16 @@ impl ClipboardHistory {
             max_items: max_items.max(1),
             max_image_bytes,
             next_id: 1,
+            cache_dir: None,
         }
+    }
+
+    pub fn with_image_cache_dir(mut self, dir: Option<PathBuf>) -> Self {
+        if let Some(ref cache_dir) = dir {
+            cleanup_stale_cache_files(cache_dir, &self.entries);
+        }
+        self.cache_dir = dir;
+        self
     }
 
     pub fn entries(&self) -> &[ClipboardEntry] {
@@ -183,7 +288,12 @@ impl ClipboardHistory {
         self.enforce_limits(false);
     }
 
-    pub fn replace_entries(&mut self, entries: Vec<ClipboardEntry>) {
+    pub fn replace_entries(&mut self, mut entries: Vec<ClipboardEntry>) {
+        if let Some(cache_dir) = self.cache_dir.as_deref() {
+            for entry in &mut entries {
+                spool_payload_to_cache_in_place(cache_dir, &mut entry.payload);
+            }
+        }
         let max_existing_id = entries.iter().map(|entry| entry.id).max().unwrap_or(0);
         self.entries = entries;
         self.next_id = max_existing_id.saturating_add(1).max(1);
@@ -192,9 +302,13 @@ impl ClipboardHistory {
 
     /// Inserts a new entry at the top of history and enforces `max_items` and `max_image_bytes`.
     /// Returns `None` if an image payload cannot fit within `max_image_bytes` alongside pinned images.
-    pub fn insert(&mut self, payload: ClipboardPayload, copied_at_unix: u64) -> Option<u64> {
+    pub fn insert(&mut self, mut payload: ClipboardPayload, copied_at_unix: u64) -> Option<u64> {
         if !self.can_fit_image(&payload) {
             return None;
+        }
+
+        if let Some(cache_dir) = self.cache_dir.as_deref() {
+            spool_payload_to_cache_in_place(cache_dir, &mut payload);
         }
 
         let id = self.next_id;
@@ -222,7 +336,7 @@ impl ClipboardHistory {
             entry.content_hash == hash
                 && entry.payload.kind_tag() == kind
                 && entry.payload.byte_len() == len
-                && entry.payload.raw_bytes() == payload.raw_bytes()
+                && payloads_bytes_equal(&entry.payload, &payload)
         }) {
             let mut existing = self.entries.remove(idx);
             existing.copied_at_unix = copied_at_unix;
@@ -355,22 +469,160 @@ pub fn build_text_preview(text: &str) -> String {
     out
 }
 
-pub fn compute_content_hash(payload: &ClipboardPayload) -> u64 {
+pub fn default_image_cache_dir() -> Option<PathBuf> {
+    default_image_cache_dir_from(
+        env::var_os("XDG_CACHE_HOME").as_deref(),
+        env::var_os("HOME").as_deref(),
+    )
+}
+
+fn default_image_cache_dir_from(
+    xdg_cache_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(cache_home) = xdg_cache_home.filter(|v| !v.is_empty()) {
+        return Some(
+            PathBuf::from(cache_home)
+                .join("tema-shell")
+                .join("clipboard"),
+        );
+    }
+    if let Some(home_dir) = home.filter(|v| !v.is_empty()) {
+        return Some(
+            PathBuf::from(home_dir)
+                .join(".cache")
+                .join("tema-shell")
+                .join("clipboard"),
+        );
+    }
+    None
+}
+
+pub fn spool_bytes_to_cache(cache_dir: &Path, bytes: &[u8]) -> io::Result<Arc<DiskBlob>> {
+    let mut dir_builder = DirBuilder::new();
+    dir_builder.recursive(true).mode(0o700);
+    dir_builder.create(cache_dir)?;
+    fs::set_permissions(cache_dir, fs::Permissions::from_mode(0o700))?;
+
+    let content_hash = compute_fnv_hash(1, bytes);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let path = cache_dir.join(format!("img-{pid}-{seq}.bin"));
+
+    let write_res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&path);
+        return Err(err);
+    }
+
+    Ok(Arc::new(DiskBlob { path, len: bytes.len(), content_hash }))
+}
+
+fn spool_payload_to_cache_in_place(cache_dir: &Path, payload: &mut ClipboardPayload) {
+    if let ClipboardPayload::Image { backing, .. } = payload {
+        if let ImageBacking::Memory(bytes) = backing {
+            match spool_bytes_to_cache(cache_dir, bytes) {
+                Ok(blob) => *backing = ImageBacking::Disk(blob),
+                Err(err) => log::warn!(
+                    "failed to spool clipboard image to {}: {err}; keeping in memory",
+                    cache_dir.display()
+                ),
+            }
+        }
+    }
+}
+
+fn cleanup_stale_cache_files(cache_dir: &Path, active_entries: &[ClipboardEntry]) {
+    let Ok(read_dir) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("img-") || !name_str.ends_with(".bin") {
+            continue;
+        }
+        let path = entry.path();
+        let in_use = active_entries.iter().any(|e| {
+            matches!(
+                e.payload.image_backing(),
+                Some(ImageBacking::Disk(blob)) if blob.path() == path
+            )
+        });
+        if !in_use {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn payloads_bytes_equal(a: &ClipboardPayload, b: &ClipboardPayload) -> bool {
+    match (a.raw_bytes(), b.raw_bytes()) {
+        (Some(ab), Some(bb)) => ab == bb,
+        _ => {
+            if let (Some(ImageBacking::Disk(ba)), Some(ImageBacking::Disk(bb))) =
+                (a.image_backing(), b.image_backing())
+            {
+                if Arc::ptr_eq(ba, bb) {
+                    return true;
+                }
+            }
+            match (a.raw_bytes(), b.raw_bytes()) {
+                (Some(ab), None) => b.read_image_bytes().is_ok_and(|db| db.as_slice() == ab),
+                (None, Some(bb)) => a.read_image_bytes().is_ok_and(|da| da.as_slice() == bb),
+                (None, None) => matches!(
+                    (a.read_image_bytes(), b.read_image_bytes()),
+                    (Ok(da), Ok(db)) if da == db
+                ),
+                (Some(_), Some(_)) => unreachable!(),
+            }
+        }
+    }
+}
+
+fn compute_fnv_hash(kind_tag: u8, bytes: &[u8]) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
     let mut hash = FNV_OFFSET;
-    let mut feed = |bytes: &[u8]| {
-        for &b in bytes {
+    let mut feed = |slice: &[u8]| {
+        for &b in slice {
             hash ^= u64::from(b);
             hash = hash.wrapping_mul(FNV_PRIME);
         }
     };
 
-    feed(&[payload.kind_tag()]);
-    feed(&(payload.byte_len() as u64).to_le_bytes());
-    feed(payload.raw_bytes());
+    feed(&[kind_tag]);
+    feed(&(bytes.len() as u64).to_le_bytes());
+    feed(bytes);
     hash
+}
+
+pub fn compute_content_hash(payload: &ClipboardPayload) -> u64 {
+    match payload {
+        ClipboardPayload::Text { text, .. } => compute_fnv_hash(0, text.as_bytes()),
+        ClipboardPayload::Image { backing: ImageBacking::Memory(bytes), .. } => {
+            compute_fnv_hash(1, bytes)
+        }
+        ClipboardPayload::Image { backing: ImageBacking::Disk(blob), .. } => blob.content_hash(),
+    }
 }
 
 fn set_nonblocking(fd: &OwnedFd) -> Result<(), String> {
@@ -479,6 +731,29 @@ pub fn decode_image_and_thumbnail(bytes: &[u8]) -> Option<(u32, u32, Option<Thum
 /// timeouts, ignoring `EPIPE` and performing zero payload copies.
 pub fn spawn_serve_bytes(fd: OwnedFd, bytes: Arc<[u8]>) {
     spawn_serve_buf(fd, bytes);
+}
+
+/// Reads a disk-backed clipboard blob on the background `"clipboard-serve"` thread (keeping the
+/// `Arc<DiskBlob>` alive until reading completes so eviction/deletion cannot unlink it out from
+/// under an in-flight paste) and streams it to `fd`.
+pub fn spawn_serve_file(fd: OwnedFd, blob: Arc<DiskBlob>) {
+    let _ = std::thread::Builder::new()
+        .name("clipboard-serve".to_string())
+        .spawn(move || {
+            let Ok(bytes) = blob.read_bytes() else {
+                return;
+            };
+            drop(blob);
+            serve_slice_sync(fd, &bytes);
+        });
+}
+
+/// Serves an image payload from either memory or its spooled cache file on `"clipboard-serve"`.
+pub fn spawn_serve_image(fd: OwnedFd, backing: &ImageBacking) {
+    match backing {
+        ImageBacking::Memory(bytes) => spawn_serve_bytes(fd, Arc::clone(bytes)),
+        ImageBacking::Disk(blob) => spawn_serve_file(fd, Arc::clone(blob)),
+    }
 }
 
 /// Zero-copy background pipe writer for `Arc<str>` text entries.
@@ -647,7 +922,10 @@ fn encode_history(entries: &[ClipboardEntry]) -> Result<Vec<u8>, String> {
                 out.extend_from_slice(&len.to_le_bytes());
                 out.extend_from_slice(text.as_bytes());
             }
-            ClipboardPayload::Image { mime, bytes, width, height, thumbnail } => {
+            ClipboardPayload::Image { mime, backing: _, width, height, thumbnail } => {
+                let bytes = entry.payload.read_image_bytes().map_err(|err| {
+                    format!("failed to read clipboard image payload for persistence: {err}")
+                })?;
                 out.push(1);
                 let mime_len = u32::try_from(mime.len())
                     .map_err(|_| "clipboard image mime exceeds u32 length".to_string())?;
@@ -658,7 +936,7 @@ fn encode_history(entries: &[ClipboardEntry]) -> Result<Vec<u8>, String> {
                 let bytes_len = u32::try_from(bytes.len())
                     .map_err(|_| "clipboard image entry exceeds u32 length".to_string())?;
                 out.extend_from_slice(&bytes_len.to_le_bytes());
-                out.extend_from_slice(bytes);
+                out.extend_from_slice(&bytes);
                 match thumbnail {
                     Some(thumb) => {
                         out.push(1);
@@ -1043,6 +1321,104 @@ mod tests {
             }
             other => panic!("expected image entry, got {other:?}"),
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_backed_image_spools_with_0600_serves_and_unlinks_on_eviction_and_drop() {
+        let dir = unique_temp_dir("disk-spool");
+        let stale_file = dir.join("img-99999-0.bin");
+        fs::write(&stale_file, b"stale").expect("write stale file");
+
+        let mut history =
+            ClipboardHistory::new(2, 1024 * 1024).with_image_cache_dir(Some(dir.clone()));
+        assert!(!stale_file.exists(), "stale cache file must be removed on startup");
+
+        let png1 = make_test_png(64, 32);
+        let (w1, h1, thumb1) = decode_image_and_thumbnail(&png1).unwrap();
+        let id1 = history
+            .promote_or_insert(
+                ClipboardPayload::image("image/png", Arc::from(png1.clone()), w1, h1, thumb1),
+                100,
+            )
+            .unwrap();
+
+        let path1 = {
+            let entry1 = history.get(id1).unwrap();
+            let Some(ImageBacking::Disk(blob1)) = entry1.payload.image_backing() else {
+                panic!("expected disk-backed image");
+            };
+            assert_eq!(blob1.len(), png1.len());
+            assert_eq!(blob1.content_hash(), entry1.content_hash);
+            let p = blob1.path().to_path_buf();
+            assert!(p.exists());
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            let file_mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            p
+        };
+
+        // Re-inserting identical bytes deduplicates and promotes without creating a new entry.
+        let dup_id = history
+            .promote_or_insert(
+                ClipboardPayload::image("image/png", Arc::from(png1.clone()), w1, h1, None),
+                101,
+            )
+            .unwrap();
+        assert_eq!(dup_id, id1);
+        assert!(path1.exists());
+
+        // `spawn_serve_image` delivers exact bytes over a pipe.
+        let (r, w) = make_pipe();
+        spawn_serve_image(w, history.get(id1).unwrap().payload.image_backing().unwrap());
+        let mut rf = fs::File::from(r);
+        let mut served = Vec::new();
+        rf.read_to_end(&mut served).unwrap();
+        assert_eq!(served, png1);
+
+        // Insert two more entries (max_items = 2) so `id1` is evicted and `path1` is unlinked.
+        let png2 = make_test_png(32, 32);
+        let (w2, h2, thumb2) = decode_image_and_thumbnail(&png2).unwrap();
+        let id2 = history
+            .promote_or_insert(
+                ClipboardPayload::image("image/png", Arc::from(png2), w2, h2, thumb2),
+                102,
+            )
+            .unwrap();
+        let path2 = match history.get(id2).unwrap().payload.image_backing() {
+            Some(ImageBacking::Disk(blob2)) => blob2.path().to_path_buf(),
+            other => panic!("expected disk backing for id2, got {other:?}"),
+        };
+
+        let _id3 = history
+            .promote_or_insert(ClipboardPayload::text("evict-oldest"), 103)
+            .unwrap();
+        assert!(history.get(id1).is_none());
+        assert!(!path1.exists(), "evicted entry file must be unlinked");
+        assert!(path2.exists());
+
+        // Delete `id2` explicitly, then insert `id4` and verify `drop(history)` unlinks it.
+        assert!(history.delete(id2));
+        assert!(!path2.exists(), "deleted entry file must be unlinked");
+
+        let png3 = make_test_png(40, 20);
+        let (w3, h3, thumb3) = decode_image_and_thumbnail(&png3).unwrap();
+        let id4 = history
+            .promote_or_insert(
+                ClipboardPayload::image("image/png", Arc::from(png3), w3, h3, thumb3),
+                104,
+            )
+            .unwrap();
+        let path4 = match history.get(id4).unwrap().payload.image_backing() {
+            Some(ImageBacking::Disk(blob4)) => blob4.path().to_path_buf(),
+            other => panic!("expected disk backing for id4, got {other:?}"),
+        };
+        assert!(path4.exists());
+
+        drop(history);
+        assert!(!path4.exists(), "remaining cache files must be unlinked on drop");
 
         let _ = fs::remove_dir_all(&dir);
     }
