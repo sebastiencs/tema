@@ -3903,7 +3903,7 @@ fn build_autostart_info_tooltip(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {super::*, std::sync::Arc};
 
     use crate::{
         audio::AudioDevice,
@@ -5083,7 +5083,7 @@ mod tests {
             last_error: Some("Previous auth warning".to_string()),
             ..Default::default()
         };
-        let dbus = DbusSnapshot { wifi, ..Default::default() };
+        let dbus = DbusSnapshot { wifi: Arc::new(wifi), ..Default::default() };
         let audio = AudioState::default();
         let status = SettingsStatus::default();
 
@@ -5205,7 +5205,7 @@ mod tests {
             "Forget should be hidden on the connecting AP: {labels:?}"
         );
 
-        let dbus = DbusSnapshot { wifi, ..Default::default() };
+        let dbus = DbusSnapshot { wifi: Arc::new(wifi), ..Default::default() };
         view.layout(
             &mut text,
             &config,
@@ -5296,7 +5296,7 @@ mod tests {
         assert!(!labels.iter().any(|t| t == "Available Networks"));
         assert!(!labels.iter().any(|t| t == "HomeNet"));
 
-        let dbus = DbusSnapshot { wifi, ..Default::default() };
+        let dbus = DbusSnapshot { wifi: Arc::new(wifi), ..Default::default() };
         view.layout(
             &mut text,
             &config,
@@ -5468,7 +5468,7 @@ mod tests {
 
         let mut view = SettingsView::new();
         view.set_active_page(SettingsPage::Wifi);
-        let dbus = DbusSnapshot { wifi, ..Default::default() };
+        let dbus = DbusSnapshot { wifi: Arc::new(wifi), ..Default::default() };
         view.layout(
             &mut text,
             &config,
@@ -5551,7 +5551,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &DbusSnapshot { wifi: empty_nm_wifi, ..Default::default() },
+            &DbusSnapshot { wifi: Arc::new(empty_nm_wifi), ..Default::default() },
             &audio,
             &SystemAboutInfo::default(),
             &DesktopUiData::default(),
@@ -5624,7 +5624,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let dbus = DbusSnapshot { wifi, ..Default::default() };
+        let dbus = DbusSnapshot { wifi: Arc::new(wifi), ..Default::default() };
 
         view.set_confirm_remove_vpn(Some(conn_wg.clone()));
         view.layout(
@@ -5908,7 +5908,7 @@ mod tests {
             last_error: Some("Pairing warning".to_string()),
             ..Default::default()
         };
-        let dbus = DbusSnapshot { bluetooth: bt, ..Default::default() };
+        let dbus = DbusSnapshot { bluetooth: Arc::new(bt), ..Default::default() };
         let status = SettingsStatus::default();
 
         view.layout(
@@ -6027,7 +6027,7 @@ mod tests {
         assert!(labels.iter().any(|t| t == "Connecting…"), "missing spinner label: {labels:?}");
         assert!(labels.iter().any(|t| t == "⠹"), "missing spinner glyph: {labels:?}");
 
-        let dbus = DbusSnapshot { bluetooth: bt, ..Default::default() };
+        let dbus = DbusSnapshot { bluetooth: Arc::new(bt), ..Default::default() };
         let status = SettingsStatus::default();
         view.layout(
             &mut text,
@@ -6215,7 +6215,7 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Blocked"));
         assert!(texts.iter().any(|t| t == "Pairing…"));
 
-        let dbus = DbusSnapshot { bluetooth: bt, ..Default::default() };
+        let dbus = DbusSnapshot { bluetooth: Arc::new(bt), ..Default::default() };
         view.layout(
             &mut text,
             &config,
@@ -6249,9 +6249,9 @@ mod tests {
         );
 
         // Once no device is busy, blocked device emits Unblock and connected-unpaired emits Trust/Remove.
-        let mut bt_idle = dbus.bluetooth.clone();
+        let mut bt_idle = (*dbus.bluetooth).clone();
         bt_idle.busy_device = None;
-        let dbus_idle = DbusSnapshot { bluetooth: bt_idle, ..Default::default() };
+        let dbus_idle = DbusSnapshot { bluetooth: Arc::new(bt_idle), ..Default::default() };
         view.layout(
             &mut text,
             &config,
@@ -8294,10 +8294,10 @@ mod tests {
         assert!(!view.sync_bluetooth_pairing_modal(Some(&confirm_prompt)));
 
         let dbus_confirm = DbusSnapshot {
-            bluetooth: BluetoothState {
+            bluetooth: Arc::new(BluetoothState {
                 pending_pairing: Some(confirm_prompt.clone()),
                 ..Default::default()
-            },
+            }),
             ..Default::default()
         };
         view.layout(
@@ -9115,18 +9115,21 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let mut dbus = DbusSnapshot::default();
-        dbus.wifi.available = true;
-        dbus.wifi.enabled = true;
-        dbus.wifi.access_points = (0..18)
-            .map(|i| crate::network::WifiAccessPoint {
-                ssid: format!("Network_{i:02}"),
-                strength: (95 - i * 3) as u8,
-                secured: true,
-                active: i == 0,
-                saved: i == 0,
-                ..Default::default()
-            })
-            .collect();
+        {
+            let wifi = dbus.wifi_mut();
+            wifi.available = true;
+            wifi.enabled = true;
+            wifi.access_points = (0..18)
+                .map(|i| crate::network::WifiAccessPoint {
+                    ssid: format!("Network_{i:02}"),
+                    strength: (95 - i * 3) as u8,
+                    secured: true,
+                    active: i == 0,
+                    saved: i == 0,
+                    ..Default::default()
+                })
+                .collect();
+        }
 
         let mut view = SettingsView::new();
         view.set_active_page(SettingsPage::Wifi);
@@ -9285,16 +9288,19 @@ mod tests {
 
         // 2. Wifi page with 1 AP: verify wifi_list_rect.height includes symmetric 11px bottom padding.
         let mut dbus_one = DbusSnapshot::default();
-        dbus_one.wifi.available = true;
-        dbus_one.wifi.enabled = true;
-        dbus_one.wifi.access_points = vec![WifiAccessPoint {
-            ssid: "S21".into(),
-            strength: 92,
-            secured: true,
-            active: false,
-            saved: false,
-            ..Default::default()
-        }];
+        {
+            let wifi = dbus_one.wifi_mut();
+            wifi.available = true;
+            wifi.enabled = true;
+            wifi.access_points = vec![WifiAccessPoint {
+                ssid: "S21".into(),
+                strength: 92,
+                secured: true,
+                active: false,
+                saved: false,
+                ..Default::default()
+            }];
+        }
         let mut wifi_one = SettingsView::new();
         wifi_one.set_active_page(SettingsPage::Wifi);
         wifi_one.layout(
@@ -9343,18 +9349,21 @@ mod tests {
 
         // 3. Wifi page with 18 APs: verify outer scroll and inner Wi-Fi scroll shift wifi_list_rect & wifi_list_layout identically to full relayout.
         let mut dbus_many = DbusSnapshot::default();
-        dbus_many.wifi.available = true;
-        dbus_many.wifi.enabled = true;
-        dbus_many.wifi.access_points = (0..18)
-            .map(|i| WifiAccessPoint {
-                ssid: format!("Network_{i:02}"),
-                strength: (95 - i * 3) as u8,
-                secured: true,
-                active: i == 0,
-                saved: i == 0,
-                ..Default::default()
-            })
-            .collect();
+        {
+            let wifi = dbus_many.wifi_mut();
+            wifi.available = true;
+            wifi.enabled = true;
+            wifi.access_points = (0..18)
+                .map(|i| WifiAccessPoint {
+                    ssid: format!("Network_{i:02}"),
+                    strength: (95 - i * 3) as u8,
+                    secured: true,
+                    active: i == 0,
+                    saved: i == 0,
+                    ..Default::default()
+                })
+                .collect();
+        }
 
         let mut wifi_cached = SettingsView::new();
         wifi_cached.set_active_page(SettingsPage::Wifi);
@@ -9647,7 +9656,7 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let mut dbus = DbusSnapshot::default();
-        dbus.printers.discovered = (0..12)
+        dbus.printers_mut().discovered = (0..12)
             .map(|i| crate::printers::DiscoveredDevice {
                 uri: format!("ipp://192.168.1.{}/ipp/print", 10 + i),
                 info: format!("Printer {i:02}"),
@@ -9779,7 +9788,7 @@ mod tests {
         let mut text = TextEngine::new();
         let config = ShellConfig::default();
         let mut dbus = DbusSnapshot::default();
-        dbus.printers.loaded_options.insert(
+        dbus.printers_mut().loaded_options.insert(
             "Office_Laser".to_string(),
             crate::printers::PrinterOptions {
                 printer_name: "Office_Laser".into(),
@@ -10160,7 +10169,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &DbusSnapshot { vpn: running_vpn.clone(), ..Default::default() },
+            &DbusSnapshot { vpn: Arc::new(running_vpn.clone()), ..Default::default() },
             &audio,
             &SystemAboutInfo::default(),
             &DesktopUiData::default(),
@@ -10232,7 +10241,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &DbusSnapshot { vpn: login_vpn.clone(), ..Default::default() },
+            &DbusSnapshot { vpn: Arc::new(login_vpn.clone()), ..Default::default() },
             &audio,
             &SystemAboutInfo::default(),
             &DesktopUiData::default(),
@@ -10395,7 +10404,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &DbusSnapshot { vpn: vpn.clone(), ..Default::default() },
+            &DbusSnapshot { vpn: Arc::new(vpn.clone()), ..Default::default() },
             &audio,
             &SystemAboutInfo::default(),
             &DesktopUiData::default(),
@@ -10480,7 +10489,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &DbusSnapshot { vpn: vpn.clone(), ..Default::default() },
+            &DbusSnapshot { vpn: Arc::new(vpn.clone()), ..Default::default() },
             &audio,
             &SystemAboutInfo::default(),
             &DesktopUiData::default(),
@@ -10646,7 +10655,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &DbusSnapshot { vpn: connected_vpn.clone(), ..Default::default() },
+            &DbusSnapshot { vpn: Arc::new(connected_vpn.clone()), ..Default::default() },
             &audio,
             &SystemAboutInfo::default(),
             &DesktopUiData::default(),
@@ -10827,7 +10836,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &DbusSnapshot { vpn: connected_vpn.clone(), ..Default::default() },
+            &DbusSnapshot { vpn: Arc::new(connected_vpn.clone()), ..Default::default() },
             &audio,
             &SystemAboutInfo::default(),
             &DesktopUiData::default(),
@@ -10888,7 +10897,7 @@ mod tests {
             &mut text,
             &config,
             &compositor,
-            &DbusSnapshot { vpn: error_vpn.clone(), ..Default::default() },
+            &DbusSnapshot { vpn: Arc::new(error_vpn.clone()), ..Default::default() },
             &audio,
             &SystemAboutInfo::default(),
             &DesktopUiData::default(),

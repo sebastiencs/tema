@@ -99,12 +99,12 @@ pub struct DbusSnapshot {
     pub brightness: BrightnessState,
     pub power_profile: PowerProfileState,
     pub datetime: DateTimeState,
-    pub wifi: WifiState,
-    pub bluetooth: BluetoothState,
+    pub wifi: Arc<WifiState>,
+    pub bluetooth: Arc<BluetoothState>,
     pub storage: Arc<StorageState>,
     pub gaming_batteries: Vec<PeripheralBattery>,
-    pub printers: PrintersState,
-    pub vpn: VpnServicesState,
+    pub printers: Arc<PrintersState>,
+    pub vpn: Arc<VpnServicesState>,
     pub locale: LocaleState,
     pub fingerprint: FingerprintState,
     pub permissions: PermissionsState,
@@ -131,6 +131,22 @@ impl DbusSnapshot {
 
     pub fn systemd_health_mut(&mut self) -> &mut crate::systemd_health::SystemdHealthState {
         Arc::make_mut(&mut self.systemd_health)
+    }
+
+    pub fn wifi_mut(&mut self) -> &mut WifiState {
+        Arc::make_mut(&mut self.wifi)
+    }
+
+    pub fn bluetooth_mut(&mut self) -> &mut BluetoothState {
+        Arc::make_mut(&mut self.bluetooth)
+    }
+
+    pub fn printers_mut(&mut self) -> &mut PrintersState {
+        Arc::make_mut(&mut self.printers)
+    }
+
+    pub fn vpn_mut(&mut self) -> &mut VpnServicesState {
+        Arc::make_mut(&mut self.vpn)
     }
 }
 
@@ -451,7 +467,7 @@ impl DbusRuntime {
                     .as_ref()
                     .is_some_and(|p| p.request_id == *request_id)
                 {
-                    Arc::make_mut(&mut *guard).bluetooth.pending_pairing = None;
+                    Arc::make_mut(&mut *guard).bluetooth_mut().pending_pairing = None;
                     true
                 } else {
                     false
@@ -668,7 +684,7 @@ mod tests {
         assert!(snap.power_profile.active.is_empty());
         assert!(snap.power_profile.profiles.is_empty());
         assert_eq!(snap.datetime, DateTimeState::default());
-        assert_eq!(snap.wifi, WifiState::default());
+        assert_eq!(*snap.wifi, WifiState::default());
         assert!(!snap.wifi.available);
         assert!(!snap.wifi.enabled);
         assert_eq!(snap.wifi.device_path, None);
@@ -676,7 +692,7 @@ mod tests {
         assert!(snap.wifi.saved_ssids.is_empty());
         assert!(snap.wifi.access_points.is_empty());
         assert_eq!(snap.wifi.last_error, None);
-        assert_eq!(snap.bluetooth, BluetoothState::default());
+        assert_eq!(*snap.bluetooth, BluetoothState::default());
         assert!(!snap.bluetooth.available);
         assert!(!snap.bluetooth.powered);
         assert!(!snap.bluetooth.discovering);
@@ -832,7 +848,7 @@ mod tests {
     #[test]
     fn dbus_snapshot_default_printers_is_uninitialized() {
         let snap = DbusSnapshot::default();
-        assert_eq!(snap.printers, PrintersState::default());
+        assert_eq!(*snap.printers, PrintersState::default());
         assert_eq!(
             snap.printers.service_status,
             crate::printers::PrintersServiceStatus::Uninitialized
@@ -857,7 +873,7 @@ mod tests {
     fn settings_client_mode_supports_vpn_and_daemon_does_not() {
         assert!(DbusMode::SettingsClient.supports_vpn());
         assert!(!DbusMode::Daemon.supports_vpn());
-        assert_eq!(DbusSnapshot::default().vpn, VpnServicesState::default());
+        assert_eq!(*DbusSnapshot::default().vpn, VpnServicesState::default());
     }
 
     #[test]
@@ -933,7 +949,7 @@ mod tests {
 
         // Matching request_id clears pending_pairing synchronously, wakes UI, and forwards RespondPairing.
         with_snapshot_mut_for_test(&snapshot, |snap| {
-            snap.bluetooth.pending_pairing = Some(BluetoothPairingPrompt {
+            snap.bluetooth_mut().pending_pairing = Some(BluetoothPairingPrompt {
                 request_id: 1,
                 device_path: "/org/bluez/hci0/dev_11_22".to_string(),
                 device_name: "Keychron K2".to_string(),
@@ -966,7 +982,7 @@ mod tests {
 
         // Mismatched request_id leaves pending_pairing intact, does not wake UI, and still forwards.
         with_snapshot_mut_for_test(&snapshot, |snap| {
-            snap.bluetooth.pending_pairing = Some(BluetoothPairingPrompt {
+            snap.bluetooth_mut().pending_pairing = Some(BluetoothPairingPrompt {
                 request_id: 2,
                 device_path: "/org/bluez/hci0/dev_AA_BB".to_string(),
                 device_name: "WH-1000XM5".to_string(),
@@ -1212,5 +1228,50 @@ mod tests {
         assert!(!Arc::ptr_eq(&a, &d));
         assert!(!a.network_online);
         assert!(d.network_online);
+    }
+
+    #[test]
+    fn cow_update_preserves_arc_ptr_eq_for_untouched_heavy_substates() {
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let write_arc = Arc::new(write_fd);
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        let runtime = DbusRuntime::new_wakeup_stub_for_test(
+            Arc::clone(&snapshot),
+            read_fd,
+            Arc::downgrade(&write_arc),
+        );
+
+        let before = runtime.snapshot();
+
+        update_snapshot(&snapshot, Some(&write_arc), |snap| {
+            snap.battery.is_present = true;
+            true
+        });
+        let mid = runtime.snapshot();
+        assert!(!Arc::ptr_eq(&before, &mid));
+        assert!(mid.battery.is_present);
+        assert!(Arc::ptr_eq(&before.tray, &mid.tray));
+        assert!(Arc::ptr_eq(&before.notifications, &mid.notifications));
+        assert!(Arc::ptr_eq(&before.wifi, &mid.wifi));
+        assert!(Arc::ptr_eq(&before.bluetooth, &mid.bluetooth));
+        assert!(Arc::ptr_eq(&before.storage, &mid.storage));
+        assert!(Arc::ptr_eq(&before.printers, &mid.printers));
+        assert!(Arc::ptr_eq(&before.vpn, &mid.vpn));
+        assert!(Arc::ptr_eq(&before.systemd_health, &mid.systemd_health));
+
+        update_snapshot(&snapshot, Some(&write_arc), |snap| {
+            snap.wifi_mut().enabled = true;
+            true
+        });
+        let after = runtime.snapshot();
+        assert!(!Arc::ptr_eq(&mid.wifi, &after.wifi));
+        assert!(after.wifi.enabled);
+        assert!(Arc::ptr_eq(&before.tray, &after.tray));
+        assert!(Arc::ptr_eq(&before.notifications, &after.notifications));
+        assert!(Arc::ptr_eq(&before.bluetooth, &after.bluetooth));
+        assert!(Arc::ptr_eq(&before.storage, &after.storage));
+        assert!(Arc::ptr_eq(&before.printers, &after.printers));
+        assert!(Arc::ptr_eq(&before.vpn, &after.vpn));
+        assert!(Arc::ptr_eq(&before.systemd_health, &after.systemd_health));
     }
 }

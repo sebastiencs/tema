@@ -3125,7 +3125,7 @@ mod tests {
             } else {
                 BrightnessState::default()
             },
-            wifi: WifiState {
+            wifi: Arc::new(WifiState {
                 available: true,
                 enabled: true,
                 device_path: Some("/org/freedesktop/NetworkManager/Devices/1".to_string()),
@@ -3167,8 +3167,8 @@ mod tests {
                 ],
                 last_error: None,
                 ..Default::default()
-            },
-            bluetooth: BluetoothState {
+            }),
+            bluetooth: Arc::new(BluetoothState {
                 available: true,
                 powered: true,
                 discovering: false,
@@ -3221,7 +3221,7 @@ mod tests {
                 ],
                 last_error: None,
                 ..Default::default()
-            },
+            }),
             ..Default::default()
         }
     }
@@ -3522,8 +3522,8 @@ mod tests {
         assert_eq!(view.preferred_height(&audio, &dbus, &ddc), base_h);
 
         // Unavailable Wi-Fi and Bluetooth omit chevron/toggle actions and drawer height.
-        dbus.wifi.available = false;
-        dbus.bluetooth.available = false;
+        dbus.wifi_mut().available = false;
+        dbus.bluetooth_mut().available = false;
         view.toggle_drawer(ControlCenterDrawer::Wifi);
         assert_eq!(view.preferred_height(&audio, &dbus, &ddc), base_h);
         view.layout(
@@ -4420,13 +4420,13 @@ mod tests {
         let phys_w = CC_LOGICAL_W as f32;
 
         // Collapsed view never reports active progress, even when scanning/busy.
-        dbus.wifi.scanning = true;
-        dbus.bluetooth.discovering = true;
+        dbus.wifi_mut().scanning = true;
+        dbus.bluetooth_mut().discovering = true;
         assert!(!view.has_active_progress(&dbus));
 
         // Idle layout does not bust cache when spinner_frame changes.
-        dbus.wifi.scanning = false;
-        dbus.bluetooth.discovering = false;
+        dbus.wifi_mut().scanning = false;
+        dbus.bluetooth_mut().discovering = false;
         view.set_expanded(Some(ControlCenterDrawer::Wifi));
         assert!(!view.has_active_progress(&dbus));
         let phys_h = view.preferred_height(&audio, &dbus, &ddc) as f32;
@@ -4437,22 +4437,22 @@ mod tests {
         assert_eq!(view.layout_recompute_count, 1);
 
         // Active Wi-Fi scanning or connecting enables progress and updates layout per frame.
-        dbus.wifi.scanning = true;
+        dbus.wifi_mut().scanning = true;
         assert!(view.has_active_progress(&dbus));
         view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
         assert_eq!(view.layout_recompute_count, 2);
 
-        dbus.wifi.scanning = false;
-        dbus.wifi.connecting_ssid = Some("Home5G".to_string());
+        dbus.wifi_mut().scanning = false;
+        dbus.wifi_mut().connecting_ssid = Some("Home5G".to_string());
         assert!(view.has_active_progress(&dbus));
 
         // Switching to Bluetooth drawer checks bt.discovering / bt.busy_device.
         view.set_expanded(Some(ControlCenterDrawer::Bluetooth));
         assert!(!view.has_active_progress(&dbus));
-        dbus.bluetooth.discovering = true;
+        dbus.bluetooth_mut().discovering = true;
         assert!(view.has_active_progress(&dbus));
-        dbus.bluetooth.discovering = false;
-        dbus.bluetooth.busy_device =
+        dbus.bluetooth_mut().discovering = false;
+        dbus.bluetooth_mut().busy_device =
             Some(("/org/bluez/hci0/dev_AA_BB".to_string(), BluetoothBusyOp::Connecting));
         assert!(view.has_active_progress(&dbus));
 
@@ -4466,9 +4466,12 @@ mod tests {
         let config = ShellConfig::default();
         let audio = sample_audio();
         let mut dbus = sample_dbus(true, false);
-        dbus.wifi.scanning = true;
-        dbus.wifi.connecting_ssid = Some("Home5G".to_string());
-        dbus.wifi.connecting_stage = Some(WifiConnectionStage::Authenticating);
+        {
+            let wifi = dbus.wifi_mut();
+            wifi.scanning = true;
+            wifi.connecting_ssid = Some("Home5G".to_string());
+            wifi.connecting_stage = Some(WifiConnectionStage::Authenticating);
+        }
         let ddc = DdcSnapshot::default();
         let tema = TemaState::default();
         let mut text = TextEngine::new();
@@ -4517,10 +4520,13 @@ mod tests {
         let config = ShellConfig::default();
         let audio = sample_audio();
         let mut dbus = sample_dbus(true, false);
-        dbus.bluetooth.discovering = true;
-        dbus.bluetooth.discovery_owned = true;
-        dbus.bluetooth.busy_device =
-            Some(("/org/bluez/hci0/dev_AA_BB".to_string(), BluetoothBusyOp::Connecting));
+        {
+            let bt = dbus.bluetooth_mut();
+            bt.discovering = true;
+            bt.discovery_owned = true;
+            bt.busy_device =
+                Some(("/org/bluez/hci0/dev_AA_BB".to_string(), BluetoothBusyOp::Connecting));
+        }
         let ddc = DdcSnapshot::default();
         let tema = TemaState::default();
         let mut text = TextEngine::new();
@@ -4588,18 +4594,21 @@ mod tests {
         let phys_w = CC_LOGICAL_W as f32;
 
         // Connected device battery % and last_error increases preferred_height by 24 px.
-        dbus.bluetooth.devices[0].battery_pct = Some(75);
+        dbus.bluetooth_mut().devices[0].battery_pct = Some(75);
         let no_err_h = view.preferred_height(&audio, &dbus, &ddc);
         let err_msg = "Connection failed: br-connection-page-timeout";
-        dbus.bluetooth.last_error = Some(err_msg.to_string());
+        dbus.bluetooth_mut().last_error = Some(err_msg.to_string());
         let with_err_h = view.preferred_height(&audio, &dbus, &ddc);
         assert_eq!(with_err_h, no_err_h + 24);
 
         // Busy Pairing device emits CancelBluetoothOp and non-owned discovery disables ToggleBtDiscovery.
-        dbus.bluetooth.discovering = true;
-        dbus.bluetooth.discovery_owned = false;
-        dbus.bluetooth.busy_device =
-            Some(("/org/bluez/hci0/dev_AA_BB".to_string(), BluetoothBusyOp::Pairing));
+        {
+            let bt = dbus.bluetooth_mut();
+            bt.discovering = true;
+            bt.discovery_owned = false;
+            bt.busy_device =
+                Some(("/org/bluez/hci0/dev_AA_BB".to_string(), BluetoothBusyOp::Pairing));
+        }
         view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, with_err_h as f32, 1.0, &mut text);
         assert_all_ops_in_bounds(&view, phys_w, with_err_h as f32);
 
@@ -4638,9 +4647,12 @@ mod tests {
         );
 
         // Powered off + rfkill: preferred_height uses 1 row even with paired devices, shows rfkill notice, disables scan.
-        dbus.bluetooth.powered = false;
-        dbus.bluetooth.power_state = crate::bluetooth::BluetoothPowerState::Blocked;
-        dbus.bluetooth.last_error = None;
+        {
+            let bt = dbus.bluetooth_mut();
+            bt.powered = false;
+            bt.power_state = crate::bluetooth::BluetoothPowerState::Blocked;
+            bt.last_error = None;
+        }
         let off_h = view.preferred_height(&audio, &dbus, &ddc);
         assert_eq!(off_h, no_err_h - 28 * 2);
         view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, off_h as f32, 1.0, &mut text);
@@ -4672,26 +4684,23 @@ mod tests {
         let config = ShellConfig::default();
         let audio = sample_audio();
         let mut dbus = sample_dbus(true, false);
-        dbus.wifi.connecting_ssid = Some("OfficeNet".to_string());
-        dbus.wifi.connecting_stage = Some(WifiConnectionStage::ObtainingIp);
-        if let Some(office) = dbus
-            .wifi
-            .access_points
-            .iter_mut()
-            .find(|ap| ap.ssid == "OfficeNet")
         {
-            office.active = false;
-            office.saved = true;
-        }
-        dbus.wifi.active_ssid = None;
-        if let Some(home) = dbus
-            .wifi
-            .access_points
-            .iter_mut()
-            .find(|ap| ap.ssid == "Home5G")
-        {
-            home.saved = false;
-            home.secured = true;
+            let wifi = dbus.wifi_mut();
+            wifi.connecting_ssid = Some("OfficeNet".to_string());
+            wifi.connecting_stage = Some(WifiConnectionStage::ObtainingIp);
+            if let Some(office) = wifi
+                .access_points
+                .iter_mut()
+                .find(|ap| ap.ssid == "OfficeNet")
+            {
+                office.active = false;
+                office.saved = true;
+            }
+            wifi.active_ssid = None;
+            if let Some(home) = wifi.access_points.iter_mut().find(|ap| ap.ssid == "Home5G") {
+                home.saved = false;
+                home.secured = true;
+            }
         }
 
         let ddc = DdcSnapshot::default();
@@ -4737,9 +4746,12 @@ mod tests {
         );
 
         // Hardware rfkill disables the Wi-Fi tile toggle while keeping drawer toggle active.
-        dbus.wifi.hardware_blocked = true;
-        dbus.wifi.connecting_ssid = None;
-        dbus.wifi.connecting_stage = None;
+        {
+            let wifi = dbus.wifi_mut();
+            wifi.hardware_blocked = true;
+            wifi.connecting_ssid = None;
+            wifi.connecting_stage = None;
+        }
         let phys_h_rfkill = view.preferred_height(&audio, &dbus, &ddc) as f32;
         view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h_rfkill, 1.0, &mut text);
         assert_all_ops_in_bounds(&view, phys_w, phys_h_rfkill);
@@ -4776,9 +4788,12 @@ mod tests {
         let config = ShellConfig::default();
         let audio = sample_audio();
         let mut dbus = sample_dbus(true, false);
-        dbus.wifi.enabled = false;
-        dbus.wifi.active_ssid = None;
-        dbus.wifi.access_points.clear();
+        {
+            let wifi = dbus.wifi_mut();
+            wifi.enabled = false;
+            wifi.active_ssid = None;
+            wifi.access_points.clear();
+        }
         let ddc = DdcSnapshot::default();
         let tema = TemaState::default();
         let mut text = TextEngine::new();
@@ -4807,8 +4822,11 @@ mod tests {
         );
 
         // Hardware rfkill also disables Scan and shows hardware switch notice.
-        dbus.wifi.enabled = true;
-        dbus.wifi.hardware_blocked = true;
+        {
+            let wifi = dbus.wifi_mut();
+            wifi.enabled = true;
+            wifi.hardware_blocked = true;
+        }
         view.layout(&config, &audio, &dbus, &ddc, &tema, phys_w, phys_h, 1.0, &mut text);
         assert!(!view
             .hit_actions
@@ -4839,7 +4857,7 @@ mod tests {
 
         let no_err_h = view.preferred_height(&audio, &dbus, &ddc);
         let err_msg = "Authentication failed for \"Home5G\" (wrong password or rejected)";
-        dbus.wifi.last_error = Some(err_msg.to_string());
+        dbus.wifi_mut().last_error = Some(err_msg.to_string());
         let with_err_h = view.preferred_height(&audio, &dbus, &ddc);
         assert_eq!(with_err_h, no_err_h + 24);
 

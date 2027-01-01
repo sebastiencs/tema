@@ -78,10 +78,13 @@ pub(super) fn spawn_printer_command(
 ) {
     if matches!(cmd, PrinterCommand::ClearFeedback) {
         update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
-            let changed = snap.printers.last_error.is_some() || snap.printers.last_notice.is_some();
-            snap.printers.last_error = None;
-            snap.printers.last_notice = None;
-            changed
+            if snap.printers.last_error.is_none() && snap.printers.last_notice.is_none() {
+                return false;
+            }
+            let printers = snap.printers_mut();
+            printers.last_error = None;
+            printers.last_notice = None;
+            true
         });
         return;
     }
@@ -110,9 +113,9 @@ pub(super) fn spawn_printer_command(
             if guard.printers.discovering {
                 true
             } else {
-                let snap = Arc::make_mut(&mut *guard);
-                snap.printers.discovering = true;
-                snap.printers.discovery_error = None;
+                let printers = Arc::make_mut(&mut *guard).printers_mut();
+                printers.discovering = true;
+                printers.discovery_error = None;
                 false
             }
         };
@@ -131,10 +134,10 @@ pub(super) fn spawn_printer_command(
             if guard.printers.busy {
                 true
             } else {
-                let snap = Arc::make_mut(&mut *guard);
-                snap.printers.busy = true;
-                snap.printers.last_error = None;
-                snap.printers.last_notice = None;
+                let printers = Arc::make_mut(&mut *guard).printers_mut();
+                printers.busy = true;
+                printers.last_error = None;
+                printers.last_notice = None;
                 false
             }
         };
@@ -168,13 +171,14 @@ pub(super) fn spawn_printer_command(
     {
         log::warn!("failed to spawn tema-printers-op thread: {err}");
         update_snapshot(&snapshot, wakeup_write_fd.as_deref(), |snap| {
+            let printers = snap.printers_mut();
             if set_discovering {
-                snap.printers.discovering = false;
+                printers.discovering = false;
             }
             if set_busy {
-                snap.printers.busy = false;
+                printers.busy = false;
             }
-            snap.printers.last_error = Some(format!("Failed to start printer worker: {err}"));
+            printers.last_error = Some(format!("Failed to start printer worker: {err}"));
             true
         });
     }
@@ -193,16 +197,21 @@ fn apply_refreshed_printers_and_jobs(
                 log::debug!("failed to refresh CUPS jobs: {err}");
             }
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                let prev = snap.printers.clone();
-                snap.printers.service_status = PrintersServiceStatus::Available;
+                let mut next = (*snap.printers).clone();
+                next.service_status = PrintersServiceStatus::Available;
                 if let Some(avail) = helper_available {
-                    snap.printers.cups_pk_helper_available = Some(avail);
+                    next.cups_pk_helper_available = Some(avail);
                 }
-                snap.printers.printers = printers;
+                next.printers = printers;
                 if let Ok(jobs) = jobs_res {
-                    snap.printers.jobs = jobs;
+                    next.jobs = jobs;
                 }
-                snap.printers != prev
+                if *snap.printers != next {
+                    snap.printers = Arc::new(next);
+                    true
+                } else {
+                    false
+                }
             });
         }
         Err(err) => {
@@ -213,17 +222,22 @@ fn apply_refreshed_printers_and_jobs(
             log::debug!("failed to refresh CUPS printers: {err}");
             let err_msg = (status == PrintersServiceStatus::Error).then(|| err.to_string());
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                let prev = snap.printers.clone();
-                snap.printers.service_status = status;
+                let mut next = (*snap.printers).clone();
+                next.service_status = status;
                 if let Some(avail) = helper_available {
-                    snap.printers.cups_pk_helper_available = Some(avail);
+                    next.cups_pk_helper_available = Some(avail);
                 }
-                snap.printers.printers.clear();
-                snap.printers.jobs.clear();
+                next.printers.clear();
+                next.jobs.clear();
                 if let Some(msg) = err_msg {
-                    snap.printers.last_error = Some(msg);
+                    next.last_error = Some(msg);
                 }
-                snap.printers != prev
+                if *snap.printers != next {
+                    snap.printers = Arc::new(next);
+                    true
+                } else {
+                    false
+                }
             });
         }
     }
@@ -273,18 +287,23 @@ pub(super) fn execute_printer_command(
                         None
                     };
                     update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                        let mut changed = false;
-                        if snap.printers.jobs != jobs {
-                            snap.printers.jobs = jobs;
-                            changed = true;
+                        let jobs_changed = snap.printers.jobs != jobs;
+                        let printers_changed = refreshed_printers
+                            .as_ref()
+                            .is_some_and(|p| snap.printers.printers != *p);
+                        if !jobs_changed && !printers_changed {
+                            return false;
+                        }
+                        let snap_printers = snap.printers_mut();
+                        if jobs_changed {
+                            snap_printers.jobs = jobs;
                         }
                         if let Some(printers) = refreshed_printers {
-                            if snap.printers.printers != printers {
-                                snap.printers.printers = printers;
-                                changed = true;
+                            if printers_changed {
+                                snap_printers.printers = printers;
                             }
                         }
-                        changed
+                        true
                     });
                 }
                 Err(err) => {
@@ -295,36 +314,40 @@ pub(super) fn execute_printer_command(
         PrinterCommand::DiscoverDevices => {
             let Some(client) = system_client else {
                 update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                    snap.printers.discovering = false;
-                    snap.printers.discovery_error = Some("System D-Bus unavailable".to_string());
+                    let printers = snap.printers_mut();
+                    printers.discovering = false;
+                    printers.discovery_error = Some("System D-Bus unavailable".to_string());
                     true
                 });
                 return;
             };
 
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                snap.printers.discovering = true;
-                snap.printers.discovery_error = None;
+                let printers = snap.printers_mut();
+                printers.discovering = true;
+                printers.discovery_error = None;
                 true
             });
 
             match helper::devices_get(client, 10) {
                 Ok(devices) => {
                     update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                        snap.printers.discovering = false;
-                        snap.printers.discovered = devices;
-                        snap.printers.discovery_error = None;
-                        snap.printers.cups_pk_helper_available = Some(true);
+                        let printers = snap.printers_mut();
+                        printers.discovering = false;
+                        printers.discovered = devices;
+                        printers.discovery_error = None;
+                        printers.cups_pk_helper_available = Some(true);
                         true
                     });
                 }
                 Err(err) => {
                     let helper_missing = matches!(err, PrintersError::HelperUnavailable(_));
                     update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                        snap.printers.discovering = false;
-                        snap.printers.discovery_error = Some(err.to_string());
+                        let printers = snap.printers_mut();
+                        printers.discovering = false;
+                        printers.discovery_error = Some(err.to_string());
                         if helper_missing {
-                            snap.printers.cups_pk_helper_available = Some(false);
+                            printers.cups_pk_helper_available = Some(false);
                         }
                         true
                     });
@@ -339,9 +362,9 @@ pub(super) fn execute_printer_command(
                 if !guard.printers.ppds.entries.is_empty() || guard.printers.ppds_loading {
                     false
                 } else {
-                    let snap = Arc::make_mut(&mut *guard);
-                    snap.printers.ppds_loading = true;
-                    snap.printers.ppds_error = None;
+                    let printers = Arc::make_mut(&mut *guard).printers_mut();
+                    printers.ppds_loading = true;
+                    printers.ppds_error = None;
                     true
                 }
             };
@@ -353,10 +376,11 @@ pub(super) fn execute_printer_command(
             match ipp::get_ppds(socket_path) {
                 Ok(entries) => {
                     update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                        snap.printers.ppds_loading = false;
-                        snap.printers.ppds_error = None;
-                        snap.printers.ppds = PpdCatalog {
-                            generation: snap.printers.ppds.generation.wrapping_add(1),
+                        let printers = snap.printers_mut();
+                        printers.ppds_loading = false;
+                        printers.ppds_error = None;
+                        printers.ppds = PpdCatalog {
+                            generation: printers.ppds.generation.wrapping_add(1),
                             entries: Arc::new(entries),
                         };
                         true
@@ -364,8 +388,9 @@ pub(super) fn execute_printer_command(
                 }
                 Err(err) => {
                     update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                        snap.printers.ppds_loading = false;
-                        snap.printers.ppds_error = Some(err.to_string());
+                        let printers = snap.printers_mut();
+                        printers.ppds_loading = false;
+                        printers.ppds_error = Some(err.to_string());
                         true
                     });
                 }
@@ -373,26 +398,28 @@ pub(super) fn execute_printer_command(
         }
         PrinterCommand::LoadPrinterOptions { name } => {
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                snap.printers.options_loading_for = Some(name.clone());
+                snap.printers_mut().options_loading_for = Some(name.clone());
                 true
             });
 
             match ipp::get_printer_options(socket_path, &name) {
                 Ok(opts) => {
                     update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                        snap.printers.loaded_options.insert(name.clone(), opts);
-                        if snap.printers.options_loading_for.as_deref() == Some(name.as_str()) {
-                            snap.printers.options_loading_for = None;
+                        let printers = snap.printers_mut();
+                        printers.loaded_options.insert(name.clone(), opts);
+                        if printers.options_loading_for.as_deref() == Some(name.as_str()) {
+                            printers.options_loading_for = None;
                         }
                         true
                     });
                 }
                 Err(err) => {
                     update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                        if snap.printers.options_loading_for.as_deref() == Some(name.as_str()) {
-                            snap.printers.options_loading_for = None;
+                        let printers = snap.printers_mut();
+                        if printers.options_loading_for.as_deref() == Some(name.as_str()) {
+                            printers.options_loading_for = None;
                         }
-                        snap.printers.last_error = Some(err.to_string());
+                        printers.last_error = Some(err.to_string());
                         true
                     });
                 }
@@ -400,17 +427,19 @@ pub(super) fn execute_printer_command(
         }
         PrinterCommand::PrintTestPage { name } => {
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                snap.printers.busy = true;
-                snap.printers.last_error = None;
-                snap.printers.last_notice = None;
+                let printers = snap.printers_mut();
+                printers.busy = true;
+                printers.last_error = None;
+                printers.last_notice = None;
                 true
             });
 
             match ipp::print_test_page(socket_path, &name) {
                 Ok(job_id) => {
                     update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                        snap.printers.busy = false;
-                        snap.printers.last_notice =
+                        let printers = snap.printers_mut();
+                        printers.busy = false;
+                        printers.last_notice =
                             Some(format!("Sent test page to {name} (job #{job_id})"));
                         true
                     });
@@ -418,8 +447,9 @@ pub(super) fn execute_printer_command(
                 }
                 Err(err) => {
                     update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                        snap.printers.busy = false;
-                        snap.printers.last_error = Some(err.to_string());
+                        let printers = snap.printers_mut();
+                        printers.busy = false;
+                        printers.last_error = Some(err.to_string());
                         true
                     });
                 }
@@ -427,11 +457,13 @@ pub(super) fn execute_printer_command(
         }
         PrinterCommand::ClearFeedback => {
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                let changed =
-                    snap.printers.last_error.is_some() || snap.printers.last_notice.is_some();
-                snap.printers.last_error = None;
-                snap.printers.last_notice = None;
-                changed
+                if snap.printers.last_error.is_none() && snap.printers.last_notice.is_none() {
+                    return false;
+                }
+                let printers = snap.printers_mut();
+                printers.last_error = None;
+                printers.last_notice = None;
+                true
             });
         }
         mutation => {
@@ -455,18 +487,20 @@ fn execute_helper_mutation(
 ) {
     let Some(client) = system_client else {
         update_snapshot(snapshot, wakeup_write_fd, |snap| {
-            snap.printers.busy = false;
-            snap.printers.last_error = Some("System D-Bus unavailable".to_string());
-            snap.printers.last_notice = None;
+            let printers = snap.printers_mut();
+            printers.busy = false;
+            printers.last_error = Some("System D-Bus unavailable".to_string());
+            printers.last_notice = None;
             true
         });
         return;
     };
 
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
-        snap.printers.busy = true;
-        snap.printers.last_error = None;
-        snap.printers.last_notice = None;
+        let printers = snap.printers_mut();
+        printers.busy = true;
+        printers.last_error = None;
+        printers.last_notice = None;
         true
     });
 
@@ -620,14 +654,15 @@ fn execute_helper_mutation(
                 });
 
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                snap.printers.busy = false;
-                snap.printers.cups_pk_helper_available = Some(true);
-                snap.printers.last_notice = notice;
+                let printers = snap.printers_mut();
+                printers.busy = false;
+                printers.cups_pk_helper_available = Some(true);
+                printers.last_notice = notice;
                 if let Some(name) = deleted_name {
-                    snap.printers.loaded_options.remove(&name);
+                    printers.loaded_options.remove(&name);
                 }
                 if let Some((name, opts)) = reloaded_opts {
-                    snap.printers.loaded_options.insert(name, opts);
+                    printers.loaded_options.insert(name, opts);
                 }
                 true
             });
@@ -637,10 +672,11 @@ fn execute_helper_mutation(
         Err(err) => {
             let helper_missing = matches!(err, PrintersError::HelperUnavailable(_));
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                snap.printers.busy = false;
-                snap.printers.last_error = Some(err.to_string());
+                let printers = snap.printers_mut();
+                printers.busy = false;
+                printers.last_error = Some(err.to_string());
                 if helper_missing {
-                    snap.printers.cups_pk_helper_available = Some(false);
+                    printers.cups_pk_helper_available = Some(false);
                 }
                 true
             });
@@ -650,7 +686,9 @@ fn execute_helper_mutation(
                     match ipp::get_printer_options(socket_path, &printer_name) {
                         Ok(opts) => {
                             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                                snap.printers.loaded_options.insert(printer_name, opts);
+                                snap.printers_mut()
+                                    .loaded_options
+                                    .insert(printer_name, opts);
                                 true
                             });
                         }
@@ -689,8 +727,9 @@ mod tests {
         use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot};
         let snapshot = new_shared_snapshot(DbusSnapshot::default());
         with_snapshot_mut_for_test(&snapshot, |snap| {
-            snap.printers.last_error = Some("Something failed".to_string());
-            snap.printers.last_notice = Some("Something succeeded".to_string());
+            let printers = snap.printers_mut();
+            printers.last_error = Some("Something failed".to_string());
+            printers.last_notice = Some("Something succeeded".to_string());
         });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
@@ -766,7 +805,7 @@ mod tests {
         use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot};
         let snapshot = new_shared_snapshot(DbusSnapshot::default());
         with_snapshot_mut_for_test(&snapshot, |snap| {
-            snap.printers.ppds_loading = true;
+            snap.printers_mut().ppds_loading = true;
         });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
@@ -850,9 +889,10 @@ mod tests {
         use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot};
         let snapshot = new_shared_snapshot(DbusSnapshot::default());
         with_snapshot_mut_for_test(&snapshot, |snap| {
-            snap.printers.busy = true;
-            snap.printers.last_error = Some("Previous error".to_string());
-            snap.printers.last_notice = Some("Previous notice".to_string());
+            let printers = snap.printers_mut();
+            printers.busy = true;
+            printers.last_error = Some("Previous error".to_string());
+            printers.last_notice = Some("Previous notice".to_string());
         });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let write_fd = Arc::new(write_fd);
@@ -873,8 +913,9 @@ mod tests {
 
         // While busy == true, duplicate mutations and RefreshJobs return early without spawning.
         with_snapshot_mut_for_test(&snapshot, |snap| {
-            snap.printers.last_error = Some("Keep error".to_string());
-            snap.printers.last_notice = Some("Keep notice".to_string());
+            let printers = snap.printers_mut();
+            printers.last_error = Some("Keep error".to_string());
+            printers.last_notice = Some("Keep notice".to_string());
         });
         spawn_printer_command(
             Arc::clone(&snapshot),
@@ -896,9 +937,10 @@ mod tests {
 
         // While discovering == true, duplicate DiscoverDevices and RefreshJobs return early.
         with_snapshot_mut_for_test(&snapshot, |snap| {
-            snap.printers.busy = false;
-            snap.printers.discovering = true;
-            snap.printers.discovery_error = Some("Keep discovery error".to_string());
+            let printers = snap.printers_mut();
+            printers.busy = false;
+            printers.discovering = true;
+            printers.discovery_error = Some("Keep discovery error".to_string());
         });
         spawn_printer_command(
             Arc::clone(&snapshot),
@@ -1005,12 +1047,13 @@ mod tests {
         use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot};
         let snapshot = new_shared_snapshot(DbusSnapshot::default());
         with_snapshot_mut_for_test(&snapshot, |snap| {
-            snap.printers.printers = vec![crate::printers::PrinterInfo {
+            let printers = snap.printers_mut();
+            printers.printers = vec![crate::printers::PrinterInfo {
                 name: "Office".to_string(),
                 state: crate::printers::PrinterState::Processing,
                 ..Default::default()
             }];
-            snap.printers.jobs = vec![crate::printers::PrintJob {
+            printers.jobs = vec![crate::printers::PrintJob {
                 id: 7,
                 printer_name: "Office".to_string(),
                 title: "Report".to_string(),
