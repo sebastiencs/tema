@@ -133,7 +133,8 @@ struct Shared {
 
 pub(crate) struct CpuWorker {
     shared: Arc<Shared>,
-    threads: Vec<JoinHandle<()>>,
+    worker_count: usize,
+    threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl CpuWorker {
@@ -165,20 +166,44 @@ impl CpuWorker {
             test_before_execute: Mutex::new(None),
         });
 
-        let mut worker = Self {
-            shared: Arc::clone(&shared),
-            threads: Vec::with_capacity(worker_count),
-        };
+        Ok(Self { shared, worker_count, threads: Mutex::new(Vec::new()) })
+    }
 
-        for i in 0..worker_count {
-            let thread_shared = Arc::clone(&shared);
-            let handle = std::thread::Builder::new()
-                .name(format!("cpu-worker-{i}"))
-                .spawn(move || worker_main(thread_shared))?;
-            worker.threads.push(handle);
+    fn ensure_workers_started(&self) -> std::io::Result<()> {
+        let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+        if !threads.is_empty() {
+            return Ok(());
+        }
+        {
+            let q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.shutting_down {
+                return Ok(());
+            }
         }
 
-        Ok(worker)
+        let mut spawned = Vec::with_capacity(self.worker_count);
+        for i in 0..self.worker_count {
+            let thread_shared = Arc::clone(&self.shared);
+            match std::thread::Builder::new()
+                .name(format!("cpu-worker-{i}"))
+                .spawn(move || worker_main(thread_shared))
+            {
+                Ok(handle) => spawned.push(handle),
+                Err(err) => {
+                    {
+                        let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        q.shutting_down = true;
+                        self.shared.work_ready.notify_all();
+                    }
+                    for handle in spawned {
+                        let _ = handle.join();
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        *threads = spawned;
+        Ok(())
     }
 
     pub(crate) fn eventfd_raw(&self) -> RawFd {
@@ -189,6 +214,26 @@ impl CpuWorker {
         let id = CpuJobId(self.shared.next_id.fetch_add(1, Ordering::Relaxed));
         let cancelled = Arc::new(AtomicBool::new(false));
         let tag = job.tag;
+
+        if let Err(err) = self.ensure_workers_started() {
+            log::error!("failed to spawn cpu-worker threads: {err}");
+            {
+                let mut completions = self
+                    .shared
+                    .completions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                completions.push_back(CpuJobCompletion {
+                    id,
+                    tag,
+                    outcome: CpuJobOutcome::Failed(ShmCopyError::Io(
+                        err.raw_os_error().unwrap_or(libc::EAGAIN),
+                    )),
+                });
+            }
+            signal_eventfd(self.shared.eventfd.as_raw_fd());
+            return CpuJobHandle { id, cancelled };
+        }
 
         let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         if queue.shutting_down {
@@ -282,15 +327,30 @@ impl CpuWorker {
             self.shared.work_ready.notify_all();
         }
 
-        for handle in self.threads.drain(..) {
+        for handle in self
+            .threads
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
             let _ = handle.join();
         }
     }
 
     #[cfg(test)]
     pub(crate) fn is_shut_down(&self) -> bool {
+        let threads_empty = self
+            .threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
         let queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        queue.shutting_down && self.threads.is_empty()
+        queue.shutting_down && threads_empty
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawned_thread_count(&self) -> usize {
+        self.threads.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -1515,5 +1575,89 @@ mod tests {
             .unwrap();
         assert!(queued_reads(&failed_dispatcher).is_empty());
         assert!(model.read.is_none());
+    }
+
+    #[test]
+    fn cpu_worker_spawns_threads_lazily_on_first_submit_and_shuts_down_cleanly_when_unused() {
+        let width = 4;
+        let height = 4;
+        let bpp = 4;
+        let stride = width * bpp;
+        let src_bytes = make_pattern_pool(0, width, height, stride, bpp);
+        let (_fd, shm) = create_memfd(&src_bytes, true);
+        let backing = shm.read_backing(0, stride * height);
+
+        let mut unused = CpuWorker::new(2).unwrap();
+        assert_eq!(unused.spawned_thread_count(), 0);
+        assert!(!unused.is_shut_down());
+        unused.shutdown();
+        assert_eq!(unused.spawned_thread_count(), 0);
+        assert!(unused.is_shut_down());
+
+        let mut dst_unused = vec![0u8; stride * height];
+        let unused_handle = unused.submit(ShmCopyJob {
+            tag: 1,
+            backing: backing.clone(),
+            width,
+            height,
+            src_stride: stride,
+            bpp,
+            dst: unsafe { RawDstSlice::new(dst_unused.as_mut_ptr(), dst_unused.len(), stride) },
+            rects: vec![RectI { x: 0, y: 0, width: 4, height: 4 }],
+        });
+        assert_eq!(unused.spawned_thread_count(), 0);
+        assert_eq!(
+            wait_for_completions(&unused, 1),
+            vec![CpuJobCompletion {
+                id: unused_handle.id(),
+                tag: 1,
+                outcome: CpuJobOutcome::Cancelled,
+            }]
+        );
+
+        let mut worker = CpuWorker::new(2).unwrap();
+        assert_eq!(worker.spawned_thread_count(), 0);
+        assert!(!worker.is_shut_down());
+
+        let mut dst1 = vec![0u8; stride * height];
+        let h1 = worker.submit(ShmCopyJob {
+            tag: 2,
+            backing: backing.clone(),
+            width,
+            height,
+            src_stride: stride,
+            bpp,
+            dst: unsafe { RawDstSlice::new(dst1.as_mut_ptr(), dst1.len(), stride) },
+            rects: vec![RectI { x: 0, y: 0, width: 4, height: 4 }],
+        });
+        assert_eq!(worker.spawned_thread_count(), 2);
+        assert!(!worker.is_shut_down());
+        assert_eq!(
+            wait_for_completions(&worker, 1),
+            vec![CpuJobCompletion { id: h1.id(), tag: 2, outcome: CpuJobOutcome::Completed }]
+        );
+        assert_eq!(dst1, src_bytes[..stride * height]);
+
+        let mut dst2 = vec![0u8; stride * height];
+        let h2 = worker.submit(ShmCopyJob {
+            tag: 3,
+            backing,
+            width,
+            height,
+            src_stride: stride,
+            bpp,
+            dst: unsafe { RawDstSlice::new(dst2.as_mut_ptr(), dst2.len(), stride) },
+            rects: vec![RectI { x: 0, y: 0, width: 4, height: 4 }],
+        });
+        assert_eq!(worker.spawned_thread_count(), 2);
+        assert_eq!(
+            wait_for_completions(&worker, 1),
+            vec![CpuJobCompletion { id: h2.id(), tag: 3, outcome: CpuJobOutcome::Completed }]
+        );
+        assert_eq!(dst2, src_bytes[..stride * height]);
+
+        worker.shutdown();
+        assert_eq!(worker.spawned_thread_count(), 0);
+        assert!(worker.is_shut_down());
     }
 }

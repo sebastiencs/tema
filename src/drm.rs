@@ -4892,6 +4892,7 @@ impl Drm {
         }
         self.capture_targets.trim_targets();
         self.renderer.trim_caches();
+        self.scanout_fb_cache.prune();
         crate::trim_glibc_heap();
     }
 
