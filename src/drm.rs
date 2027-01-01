@@ -1782,7 +1782,7 @@ fn primary_plane_supports_dmabuf(plane: &Plane, dmabuf: &crate::dmabuf::DmaBuf) 
         })
 }
 
-/// Bounded LRU cache of imported KMS framebuffers keyed by client `DmaBufId`.
+/// Bounded LRU cache of imported KMS framebuffers keyed by `(DmaBufId, DrmFourcc)`.
 /// Entries hold a `Weak<BufferContent>` so dead buffers are pruned automatically,
 /// while live scanout frames hold `Rc<DrmFrameBuffer>` clones so cache eviction
 /// never issues `RMFB` on a framebuffer still being scanned out.
@@ -1794,6 +1794,7 @@ struct ScanoutFbCache {
 #[derive(Debug)]
 struct CachedScanoutFb {
     id: crate::dmabuf::DmaBufId,
+    fourcc: DrmFourcc,
     content: std::rc::Weak<crate::buffer_content::BufferContent>,
     framebuffer: Rc<DrmFrameBuffer>,
 }
@@ -1813,11 +1814,16 @@ impl ScanoutFbCache {
     fn get_or_insert_with(
         &mut self,
         id: crate::dmabuf::DmaBufId,
+        fourcc: DrmFourcc,
         content: &Rc<crate::buffer_content::BufferContent>,
         create: impl FnOnce() -> std::io::Result<DrmFrameBuffer>,
     ) -> std::io::Result<Rc<DrmFrameBuffer>> {
         self.prune();
-        if let Some(pos) = self.entries.iter().position(|entry| entry.id == id) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == id && entry.fourcc == fourcc)
+        {
             let entry = self.entries.remove(pos);
             let fb = Rc::clone(&entry.framebuffer);
             self.entries.push(entry);
@@ -1829,6 +1835,7 @@ impl ScanoutFbCache {
         }
         self.entries.push(CachedScanoutFb {
             id,
+            fourcc,
             content: Rc::downgrade(content),
             framebuffer: Rc::clone(&fb),
         });
@@ -2896,12 +2903,50 @@ impl YuvPlaneProps {
 pub(super) struct PixelBlendModeProps {
     pub(super) prop: Option<PropId>,
     pub(super) premultiplied: Option<u64>,
+    pub(super) none: Option<u64>,
 }
 
 impl PixelBlendModeProps {
     pub(super) fn premultiplied_value(self) -> Option<u64> {
         self.prop.and(self.premultiplied)
     }
+
+    pub(super) fn none_value(self) -> Option<u64> {
+        if self.prop.is_some() && self.premultiplied.is_some() {
+            self.none
+        } else {
+            None
+        }
+    }
+}
+
+/// Maps an alpha-bearing client RGB FourCC to its opaque `X` counterpart.
+pub(super) fn opaque_fourcc_alias(fourcc: DrmFourcc) -> Option<DrmFourcc> {
+    match fourcc {
+        DrmFourcc::Argb8888 => Some(DrmFourcc::Xrgb8888),
+        DrmFourcc::Abgr8888 => Some(DrmFourcc::Xbgr8888),
+        DrmFourcc::Argb2101010 => Some(DrmFourcc::Xrgb2101010),
+        DrmFourcc::Abgr2101010 => Some(DrmFourcc::Xbgr2101010),
+        DrmFourcc::Abgr16161616f => Some(DrmFourcc::Xbgr16161616f),
+        _ => None,
+    }
+}
+
+/// Returns `true` strictly for explicitly uncompressed modifiers safe for FourCC aliasing.
+/// Explicitly rejects `Modifier::INVALID` and all compressed/vendor-tiled modifiers (DCC/CCS/AFBC).
+pub(super) fn is_explicitly_uncompressed_modifier(modifier: Modifier) -> bool {
+    modifier == Modifier::LINEAR
+}
+
+pub(super) fn plane_supports_fourcc_modifier(
+    plane: &Plane,
+    fourcc: DrmFourcc,
+    modifier: Modifier,
+) -> bool {
+    plane.formats.get(&fourcc).is_some_and(|plane_format| {
+        plane_format.modifiers.contains(&modifier)
+            || plane_format.modifiers.contains(&Modifier::INVALID)
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -3598,6 +3643,51 @@ pub struct PlaneFormat {
 pub struct InFormat {
     format: DrmFourcc,
     modifiers: BTreeSet<Modifier>,
+}
+
+/// Format/modifier pairs `plane` can scan out without alpha blending:
+/// non-alpha RGB formats supported directly by the plane, plus alpha-bearing RGB
+/// formats eligible for Tier 1 (`pixel blend mode = None`) or Tier 2
+/// (explicitly uncompressed `XRGB`/`XBGR` FourCC aliasing).
+/// A plane that lists `INVALID` accepts every sample modifier of that format.
+pub(super) fn opaque_primary_scanout_pairs_for_plane(
+    plane: &Plane,
+    sample_formats: &[crate::render::FormatSupport],
+) -> Vec<(u32, u64)> {
+    let supports_blend_none = plane.pixel_blend_mode.none_value().is_some();
+    let mut pairs = Vec::new();
+    for sample in sample_formats {
+        let Some(mapped) = client_format(sample.fourcc) else {
+            continue;
+        };
+        if matches!(mapped.kind, FormatKind::Yuv { .. }) {
+            continue;
+        }
+        if !mapped.has_alpha {
+            for &modifier in &sample.modifiers {
+                let modifier = Modifier(modifier);
+                if plane_supports_fourcc_modifier(plane, mapped.drm, modifier) {
+                    pairs.push((mapped.drm as u32, modifier.0));
+                }
+            }
+            continue;
+        }
+        let alias = opaque_fourcc_alias(mapped.drm);
+        for &modifier in &sample.modifiers {
+            let modifier = Modifier(modifier);
+            let tier1 =
+                supports_blend_none && plane_supports_fourcc_modifier(plane, mapped.drm, modifier);
+            let tier2 = is_explicitly_uncompressed_modifier(modifier)
+                && alias
+                    .is_some_and(|alias| plane_supports_fourcc_modifier(plane, alias, modifier));
+            if tier1 || tier2 {
+                pairs.push((mapped.drm as u32, modifier.0));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
 }
 
 impl Drm {
@@ -5960,35 +6050,15 @@ impl Drm {
         self.supports_syncobj_timeline && self.supports_syncobj_eventfd
     }
 
-    /// Opaque sample pairs the primary plane can also scan out.
+    /// Opaque sample pairs the primary plane can also scan out (including opaque-alpha pairs
+    /// eligible via `pixel blend mode = None` or uncompressed `XRGB`/`XBGR` FourCC aliasing).
     /// A plane that lists `INVALID` accepts every sample modifier of that format.
     pub(crate) fn opaque_primary_scanout_pairs(&self, drm_crtc_id: u32) -> Vec<(u32, u64)> {
         let Some(output) = self.output(drm_crtc_id) else {
             return Vec::new();
         };
         let plane = &output.in_use.planes[output.in_use.primary_plane_index];
-        let mut pairs = Vec::new();
-        for sample in &self.renderer.capabilities().sample_formats {
-            let Some(mapped) = client_format(sample.fourcc) else {
-                continue;
-            };
-            if mapped.has_alpha || matches!(mapped.kind, FormatKind::Yuv { .. }) {
-                continue;
-            }
-            let Some(plane_format) = plane.formats.get(&sample.fourcc) else {
-                continue;
-            };
-            let implicit = plane_format.modifiers.contains(&Modifier::INVALID);
-            for modifier in &sample.modifiers {
-                let modifier = Modifier(*modifier);
-                if implicit || plane_format.modifiers.contains(&modifier) {
-                    pairs.push((mapped.drm as u32, modifier.0));
-                }
-            }
-        }
-        pairs.sort_unstable();
-        pairs.dedup();
-        pairs
+        opaque_primary_scanout_pairs_for_plane(plane, &self.renderer.capabilities().sample_formats)
     }
 
     pub(crate) fn accepts_shm_format(&self, fourcc: DrmFourcc) -> bool {
@@ -6045,10 +6115,13 @@ impl Drm {
     fn get_or_create_scanout_fb(
         &mut self,
         dmabuf: &crate::dmabuf::DmaBuf,
+        fourcc: DrmFourcc,
         content: &Rc<crate::buffer_content::BufferContent>,
     ) -> std::io::Result<Rc<DrmFrameBuffer>> {
         let Drm { fd, scanout_fb_cache, .. } = self;
-        scanout_fb_cache.get_or_insert_with(dmabuf.id, content, || Drm::add_framebuffer(fd, dmabuf))
+        scanout_fb_cache.get_or_insert_with(dmabuf.id, fourcc, content, || {
+            Drm::add_framebuffer(fd, dmabuf, fourcc)
+        })
     }
 
     pub(crate) fn prune_scanout_fb_cache(&mut self) {
@@ -6545,7 +6618,7 @@ impl Drm {
                     failures.push(format!("{allocation:?}: {reason}"));
                     continue;
                 }
-                let framebuffer = match Self::add_framebuffer(&self.fd, dmabuf) {
+                let framebuffer = match Self::add_framebuffer(&self.fd, dmabuf, dmabuf.format.drm) {
                     Ok(framebuffer) => framebuffer,
                     Err(error) => {
                         log::debug!(
@@ -7239,7 +7312,7 @@ impl Drm {
             dmabuf.modifier,
             dmabuf.planes.len()
         );
-        let drm_fb = match Self::add_framebuffer(drm, dmabuf) {
+        let drm_fb = match Self::add_framebuffer(drm, dmabuf, dmabuf.format.drm) {
             Ok(framebuffer) => framebuffer,
             Err(error) => {
                 log::error!(
@@ -7273,7 +7346,11 @@ impl Drm {
         })
     }
 
-    fn add_framebuffer(drm: &DrmFd, dmabuf: &DmaBuf) -> std::io::Result<DrmFrameBuffer> {
+    fn add_framebuffer(
+        drm: &DrmFd,
+        dmabuf: &DmaBuf,
+        fourcc: DrmFourcc,
+    ) -> std::io::Result<DrmFrameBuffer> {
         if dmabuf.planes.is_empty() || dmabuf.planes.len() > 4 {
             return Err(std::io::Error::other("dmabuf plane count is outside 1..=4"));
         }
@@ -7307,7 +7384,7 @@ impl Drm {
         let fb_id = match drm.kms().add_framebuffer(&FbParams {
             width: dmabuf.width as u32,
             height: dmabuf.height as u32,
-            fourcc: dmabuf.format.drm,
+            fourcc,
             handles: handles.map(GemHandle::new),
             pitches: strides,
             offsets,
@@ -7743,6 +7820,7 @@ impl Drm {
             prop: pixel_blend_mode_prop.map(|(_, info)| info.id),
             premultiplied: pixel_blend_mode_prop
                 .and_then(|(_, info)| colorspace_enum(info, b"Pre-multiplied")),
+            none: pixel_blend_mode_prop.and_then(|(_, info)| colorspace_enum(info, b"None")),
         };
         let size_hints = match props
             .get("SIZE_HINTS")
@@ -11168,7 +11246,11 @@ impl DrmOutputModel {
                             dmabuf_id
                         );
                     } else {
-                        match drm.get_or_create_scanout_fb(dmabuf, &pending.buffer) {
+                        match drm.get_or_create_scanout_fb(
+                            dmabuf,
+                            dmabuf.format.drm,
+                            &pending.buffer,
+                        ) {
                             Err(error) => {
                                 log::debug!(
                                     "direct scanout add_framebuffer failed on {:?}: {error:?}",
@@ -21572,12 +21654,12 @@ mod presentation_timing_tests {
             take_plan_frame_callbacks, take_retired_mode_for_rollback, AsyncFencePlan,
             AsyncFlipBlock, AsyncFlipGate, AsyncFlipStep, CommittedCursor, ContentTypeWrite,
             CursorBufferAllocation, CursorPlaneContentKey, CursorSurfaceContentKey, DrmFd,
-            DrmFrameBuffer, Duration, Instant, Modifier, OptionalColorEinval, PendingModesetScope,
-            ProgrammedHdr, RecordedCursor, RenderCommitAttempt, RenderFailureAction,
-            RenderSyncMode, ScanoutAcquireFence, ScanoutFbCache, ScanoutRejectionBackoff,
-            SceneItem, SceneItemContentKey, SceneItemKey, SceneItemMask, SceneItemState,
-            SubmissionPresentationFeedback, ARGB8888, CONTENT_TYPE_WRITE_INTERVAL, CURSOR_CLEAR,
-            DRM_CONTENT_TYPE_NO_DATA, MODESET_FLIP_WATCHDOG_FLOOR,
+            DrmFourcc, DrmFrameBuffer, Duration, Instant, Modifier, OptionalColorEinval,
+            PendingModesetScope, ProgrammedHdr, RecordedCursor, RenderCommitAttempt,
+            RenderFailureAction, RenderSyncMode, ScanoutAcquireFence, ScanoutFbCache,
+            ScanoutRejectionBackoff, SceneItem, SceneItemContentKey, SceneItemKey, SceneItemMask,
+            SceneItemState, SubmissionPresentationFeedback, ARGB8888, CONTENT_TYPE_WRITE_INTERVAL,
+            CURSOR_CLEAR, DRM_CONTENT_TYPE_NO_DATA, MODESET_FLIP_WATCHDOG_FLOOR,
         },
         crate::{
             clients::{ClientId, Resolved},
@@ -23793,7 +23875,7 @@ mod presentation_timing_tests {
         let mut creates = 0usize;
 
         let fb1 = cache
-            .get_or_insert_with(id1, &buf1, || {
+            .get_or_insert_with(id1, DrmFourcc::Xrgb8888, &buf1, || {
                 creates += 1;
                 Ok(make_fb())
             })
@@ -23801,7 +23883,7 @@ mod presentation_timing_tests {
         assert_eq!(creates, 1);
 
         let fb1_hit = cache
-            .get_or_insert_with(id1, &buf1, || {
+            .get_or_insert_with(id1, DrmFourcc::Xrgb8888, &buf1, || {
                 creates += 1;
                 Ok(make_fb())
             })
@@ -23812,7 +23894,7 @@ mod presentation_timing_tests {
         let buf_dead = crate::buffer_content::BufferContent::new_single_pixel(1, 1, 1, u32::MAX);
         let id_dead = DmaBufId::next();
         let _fb_dead = cache
-            .get_or_insert_with(id_dead, &buf_dead, || {
+            .get_or_insert_with(id_dead, DrmFourcc::Xrgb8888, &buf_dead, || {
                 creates += 1;
                 Ok(make_fb())
             })
@@ -23826,14 +23908,16 @@ mod presentation_timing_tests {
         let buf2 = crate::buffer_content::BufferContent::new_single_pixel(2, 2, 2, u32::MAX);
         let id2 = DmaBufId::next();
         let held_fb2 = cache
-            .get_or_insert_with(id2, &buf2, || {
+            .get_or_insert_with(id2, DrmFourcc::Xrgb8888, &buf2, || {
                 creates += 1;
                 Ok(make_fb())
             })
             .expect("second insert");
         drop(fb1_hit);
         let _ = cache
-            .get_or_insert_with(id1, &buf1, || panic!("id1 should still be cached"))
+            .get_or_insert_with(id1, DrmFourcc::Xrgb8888, &buf1, || {
+                panic!("id1 should still be cached")
+            })
             .expect("refresh id1");
 
         // Fill up to MAX_ENTRIES (currently 2 entries: id2, id1), then insert 1 more to evict id2.
@@ -23842,7 +23926,7 @@ mod presentation_timing_tests {
             let buf = crate::buffer_content::BufferContent::new_single_pixel(3, 3, 3, u32::MAX);
             let id = DmaBufId::next();
             let _ = cache
-                .get_or_insert_with(id, &buf, || {
+                .get_or_insert_with(id, DrmFourcc::Xrgb8888, &buf, || {
                     creates += 1;
                     Ok(make_fb())
                 })
@@ -25020,10 +25104,16 @@ mod crtc_assignment_tests {
         assert_eq!(req_prop_value(&without_optional, 140, 969), None);
         assert_eq!(req_prop_value(&without_optional, 141, 970), None);
 
-        plane.pixel_blend_mode =
-            super::PixelBlendModeProps { prop: Some(prop(969)), premultiplied: Some(1) };
-        overlay.pixel_blend_mode =
-            super::PixelBlendModeProps { prop: Some(prop(970)), premultiplied: Some(2) };
+        plane.pixel_blend_mode = super::PixelBlendModeProps {
+            prop: Some(prop(969)),
+            premultiplied: Some(1),
+            none: None,
+        };
+        overlay.pixel_blend_mode = super::PixelBlendModeProps {
+            prop: Some(prop(970)),
+            premultiplied: Some(2),
+            none: None,
+        };
         crtc.vrr_enabled_prop = Some(prop(961));
         crtc.vrr_enabled = true;
         crtc.color = CrtcColorProperties {
@@ -25088,10 +25178,16 @@ mod crtc_assignment_tests {
         let mut nonmodeset_only = make_in_use();
         let (_, mut overlay) = test_primary_plane(141);
         overlay.kind = PlaneType::Overlay;
-        overlay.pixel_blend_mode =
-            super::PixelBlendModeProps { prop: Some(prop(970)), premultiplied: Some(2) };
-        nonmodeset_only.planes[0].pixel_blend_mode =
-            super::PixelBlendModeProps { prop: Some(prop(969)), premultiplied: Some(1) };
+        overlay.pixel_blend_mode = super::PixelBlendModeProps {
+            prop: Some(prop(970)),
+            premultiplied: Some(2),
+            none: None,
+        };
+        nonmodeset_only.planes[0].pixel_blend_mode = super::PixelBlendModeProps {
+            prop: Some(prop(969)),
+            premultiplied: Some(1),
+            none: None,
+        };
         nonmodeset_only.planes.push(overlay);
         nonmodeset_only.overlay_plane_indices.push(1);
         let blend_only_plan =
@@ -25198,8 +25294,11 @@ mod crtc_assignment_tests {
         plane.in_fence_fd = Some(prop(922));
         plane.fb_damage_clips = Some(prop(923));
         plane.color_pipelines.prop = Some(prop(924));
-        plane.pixel_blend_mode =
-            super::PixelBlendModeProps { prop: Some(prop(925)), premultiplied: Some(1) };
+        plane.pixel_blend_mode = super::PixelBlendModeProps {
+            prop: Some(prop(925)),
+            premultiplied: Some(1),
+            none: None,
+        };
 
         let props = plane.commit_props();
         assert_eq!(props.handle, plane.handle);
@@ -25213,8 +25312,11 @@ mod crtc_assignment_tests {
 
         let (_, mut overlay) = test_primary_plane(141);
         overlay.kind = PlaneType::Overlay;
-        overlay.pixel_blend_mode =
-            super::PixelBlendModeProps { prop: Some(prop(926)), premultiplied: Some(2) };
+        overlay.pixel_blend_mode = super::PixelBlendModeProps {
+            prop: Some(prop(926)),
+            premultiplied: Some(2),
+            none: None,
+        };
 
         let (_, crtc) = test_crtc(40, 0, true, 140);
         let (_, connector) = test_connector(7, ConnectorState::Connected, &[40], Some(40));
@@ -27766,5 +27868,244 @@ mod tests {
         assert!(cursor_surface.has_pending_frame_callbacks_or_feedback());
         assert_eq!(cursor_surface.take_presentation_feedbacks().len(), 1);
         assert!(!cursor_surface.has_pending_frame_callbacks_or_feedback());
+    }
+
+    #[test]
+    fn scanout_fb_cache_keys_entries_by_dmabuf_id_and_fourcc() {
+        use {
+            super::{DrmFd, DrmFourcc, DrmFrameBuffer, ScanoutFbCache},
+            crate::{dmabuf::DmaBufId, kms::FbId},
+        };
+
+        let (read_fd, _write_fd) = nix::unistd::pipe().expect("pipe");
+        let drm = DrmFd::from_owned(read_fd);
+        let mut next_handle = 1u32;
+        let mut make_fb = || {
+            let handle = FbId::new(next_handle).expect("non-zero");
+            next_handle += 1;
+            DrmFrameBuffer { drm: drm.clone(), handle }
+        };
+
+        let mut cache = ScanoutFbCache::default();
+        let buf = crate::buffer_content::BufferContent::new_single_pixel(0, 0, 0, u32::MAX);
+        let id = DmaBufId::next();
+        let mut creates = 0usize;
+
+        let fb_argb = cache
+            .get_or_insert_with(id, DrmFourcc::Argb8888, &buf, || {
+                creates += 1;
+                Ok(make_fb())
+            })
+            .expect("insert argb8888");
+        assert_eq!(creates, 1);
+
+        let fb_argb_hit = cache
+            .get_or_insert_with(id, DrmFourcc::Argb8888, &buf, || {
+                creates += 1;
+                Ok(make_fb())
+            })
+            .expect("hit argb8888");
+        assert_eq!(creates, 1);
+        assert!(std::rc::Rc::ptr_eq(&fb_argb, &fb_argb_hit));
+
+        // Same DmaBufId under aliased Xrgb8888 must allocate a distinct FB and not collide.
+        let fb_xrgb = cache
+            .get_or_insert_with(id, DrmFourcc::Xrgb8888, &buf, || {
+                creates += 1;
+                Ok(make_fb())
+            })
+            .expect("insert xrgb8888");
+        assert_eq!(creates, 2);
+        assert!(!std::rc::Rc::ptr_eq(&fb_argb, &fb_xrgb));
+
+        let fb_xrgb_hit = cache
+            .get_or_insert_with(id, DrmFourcc::Xrgb8888, &buf, || {
+                creates += 1;
+                Ok(make_fb())
+            })
+            .expect("hit xrgb8888");
+        assert_eq!(creates, 2);
+        assert!(std::rc::Rc::ptr_eq(&fb_xrgb, &fb_xrgb_hit));
+
+        let fb_argb_still_cached = cache
+            .get_or_insert_with(id, DrmFourcc::Argb8888, &buf, || {
+                panic!("argb8888 entry should still be cached")
+            })
+            .expect("still cached argb8888");
+        assert!(std::rc::Rc::ptr_eq(&fb_argb, &fb_argb_still_cached));
+
+        // Distinct DmaBufId under the same FourCC must also miss.
+        let other_id = DmaBufId::next();
+        let fb_other = cache
+            .get_or_insert_with(other_id, DrmFourcc::Xrgb8888, &buf, || {
+                creates += 1;
+                Ok(make_fb())
+            })
+            .expect("insert other id");
+        assert_eq!(creates, 3);
+        assert!(!std::rc::Rc::ptr_eq(&fb_xrgb, &fb_other));
+
+        drop(buf);
+        cache.prune();
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn opaque_primary_scanout_pairs_exposes_tier1_and_tier2_alpha_pairs() {
+        use std::collections::{BTreeSet, HashMap};
+
+        use {
+            super::{
+                known_format, opaque_fourcc_alias, opaque_primary_scanout_pairs_for_plane,
+                DrmFourcc, Geometry, Modifier, PixelBlendModeProps, Plane, PlaneFormat, Property,
+            },
+            crate::{
+                kms::{PlaneId, PlaneType, PropId},
+                render::FormatSupport,
+            },
+        };
+
+        let prop = |id| PropId::new(id).unwrap();
+        let val = |id| Property { value: 0, handle: prop(id) };
+        let geom = || Geometry { x: val(1), y: val(2), width: val(3), height: val(4) };
+        let make_plane = |formats: &[(DrmFourcc, &[Modifier])], blend: PixelBlendModeProps| Plane {
+            handle: PlaneId::new(10).unwrap(),
+            kind: PlaneType::Primary,
+            crtc: geom(),
+            src: geom(),
+            formats: formats
+                .iter()
+                .map(|&(fourcc, mods)| {
+                    (
+                        fourcc,
+                        PlaneFormat {
+                            format: known_format(fourcc).unwrap().clone(),
+                            modifiers: mods.iter().copied().collect::<BTreeSet<_>>(),
+                        },
+                    )
+                })
+                .collect::<HashMap<_, _>>(),
+            possible_crtcs: 1,
+            crtc_handle: None,
+            fb_id: prop(5),
+            crtc_id: prop(6),
+            in_fence_fd: None,
+            fb_damage_clips: None,
+            fb_handle: None,
+            hotspot_x: None,
+            hotspot_y: None,
+            size_hints: Vec::new(),
+            yuv: Default::default(),
+            zpos: None,
+            color_pipelines: Default::default(),
+            pixel_blend_mode: blend,
+        };
+
+        // Check opaque_fourcc_alias mappings.
+        assert_eq!(opaque_fourcc_alias(DrmFourcc::Argb8888), Some(DrmFourcc::Xrgb8888));
+        assert_eq!(opaque_fourcc_alias(DrmFourcc::Abgr8888), Some(DrmFourcc::Xbgr8888));
+        assert_eq!(opaque_fourcc_alias(DrmFourcc::Argb2101010), Some(DrmFourcc::Xrgb2101010));
+        assert_eq!(opaque_fourcc_alias(DrmFourcc::Abgr2101010), Some(DrmFourcc::Xbgr2101010));
+        assert_eq!(opaque_fourcc_alias(DrmFourcc::Abgr16161616f), Some(DrmFourcc::Xbgr16161616f));
+        assert_eq!(opaque_fourcc_alias(DrmFourcc::Xrgb8888), None);
+        assert_eq!(opaque_fourcc_alias(DrmFourcc::Nv12), None);
+
+        let compressed_mod = Modifier(0x0200_0000_0010_0001);
+        let sample_formats = vec![
+            FormatSupport {
+                fourcc: DrmFourcc::Xrgb8888,
+                modifiers: vec![Modifier::LINEAR.0, compressed_mod.0],
+            },
+            FormatSupport {
+                fourcc: DrmFourcc::Argb8888,
+                modifiers: vec![Modifier::LINEAR.0, compressed_mod.0, Modifier::INVALID.0],
+            },
+            FormatSupport {
+                fourcc: DrmFourcc::Abgr8888,
+                modifiers: vec![Modifier::LINEAR.0, compressed_mod.0],
+            },
+            FormatSupport {
+                fourcc: DrmFourcc::Abgr2101010,
+                modifiers: vec![Modifier::LINEAR.0, compressed_mod.0],
+            },
+            FormatSupport {
+                fourcc: DrmFourcc::Abgr16161616f,
+                modifiers: vec![Modifier::LINEAR.0, compressed_mod.0],
+            },
+            FormatSupport { fourcc: DrmFourcc::Nv12, modifiers: vec![Modifier::LINEAR.0] },
+        ];
+
+        // Tier 1: plane supports pixel blend mode "None" + "Pre-multiplied" -> compressed alpha pairs exposed.
+        let tier1_plane = make_plane(
+            &[
+                (DrmFourcc::Xrgb8888, &[Modifier::LINEAR, compressed_mod]),
+                (DrmFourcc::Argb8888, &[Modifier::LINEAR, compressed_mod]),
+                (DrmFourcc::Abgr16161616f, &[compressed_mod]),
+                (DrmFourcc::Nv12, &[Modifier::LINEAR]),
+            ],
+            PixelBlendModeProps { prop: Some(prop(20)), premultiplied: Some(1), none: Some(0) },
+        );
+        let mut expected_tier1 = vec![
+            (DrmFourcc::Xrgb8888 as u32, Modifier::LINEAR.0),
+            (DrmFourcc::Xrgb8888 as u32, compressed_mod.0),
+            (DrmFourcc::Argb8888 as u32, Modifier::LINEAR.0),
+            (DrmFourcc::Argb8888 as u32, compressed_mod.0),
+            (DrmFourcc::Abgr16161616f as u32, compressed_mod.0),
+        ];
+        expected_tier1.sort_unstable();
+        assert_eq!(
+            opaque_primary_scanout_pairs_for_plane(&tier1_plane, &sample_formats),
+            expected_tier1
+        );
+
+        // Missing "Pre-multiplied" disables Tier 1 (cannot restore fallback blend mode).
+        let no_premult_plane = make_plane(
+            &[
+                (DrmFourcc::Xrgb8888, &[Modifier::LINEAR, compressed_mod]),
+                (DrmFourcc::Argb8888, &[compressed_mod]),
+                (DrmFourcc::Abgr16161616f, &[compressed_mod]),
+            ],
+            PixelBlendModeProps { prop: Some(prop(20)), premultiplied: None, none: Some(0) },
+        );
+        let mut expected_no_premult = vec![
+            (DrmFourcc::Xrgb8888 as u32, Modifier::LINEAR.0),
+            (DrmFourcc::Xrgb8888 as u32, compressed_mod.0),
+            (DrmFourcc::Argb8888 as u32, Modifier::LINEAR.0),
+        ];
+        expected_no_premult.sort_unstable();
+        assert_eq!(
+            opaque_primary_scanout_pairs_for_plane(&no_premult_plane, &sample_formats),
+            expected_no_premult
+        );
+
+        // Tier 2: without "None" blend mode, only LINEAR pairs with supported X-alias are exposed.
+        // Compressed modifiers and Modifier::INVALID must be rejected even if the X-alias lists INVALID!
+        let tier2_plane = make_plane(
+            &[
+                (DrmFourcc::Argb8888, &[compressed_mod]),
+                (DrmFourcc::Xrgb8888, &[Modifier::LINEAR, compressed_mod, Modifier::INVALID]),
+                (DrmFourcc::Xbgr8888, &[Modifier::LINEAR]),
+                (DrmFourcc::Xbgr2101010, &[compressed_mod]),
+                (DrmFourcc::Xbgr16161616f, &[Modifier::LINEAR]),
+            ],
+            PixelBlendModeProps { prop: Some(prop(20)), premultiplied: Some(1), none: None },
+        );
+        let mut expected_tier2 = vec![
+            // Xrgb8888 matches every sample modifier because plane lists Modifier::INVALID for Xrgb8888.
+            (DrmFourcc::Xrgb8888 as u32, Modifier::LINEAR.0),
+            (DrmFourcc::Xrgb8888 as u32, compressed_mod.0),
+            // Argb8888: only LINEAR exposed via Tier 2 Xrgb8888 alias; compressed & INVALID rejected.
+            (DrmFourcc::Argb8888 as u32, Modifier::LINEAR.0),
+            // Abgr8888: LINEAR exposed via Xbgr8888 alias.
+            (DrmFourcc::Abgr8888 as u32, Modifier::LINEAR.0),
+            // Abgr2101010: Xbgr2101010 only has compressed_mod -> nothing exposed.
+            // Abgr16161616f: LINEAR exposed via Xbgr16161616f alias.
+            (DrmFourcc::Abgr16161616f as u32, Modifier::LINEAR.0),
+        ];
+        expected_tier2.sort_unstable();
+        assert_eq!(
+            opaque_primary_scanout_pairs_for_plane(&tier2_plane, &sample_formats),
+            expected_tier2
+        );
     }
 }

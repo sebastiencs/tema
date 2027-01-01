@@ -209,7 +209,8 @@ pub(super) fn allocate_overlay_planes(
             },
         };
 
-        let Ok(framebuffer) = drm.get_or_create_scanout_fb(dmabuf, content) else {
+        let Ok(framebuffer) = drm.get_or_create_scanout_fb(dmabuf, dmabuf.format.drm, content)
+        else {
             continue;
         };
 
