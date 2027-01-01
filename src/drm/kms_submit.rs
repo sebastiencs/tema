@@ -174,6 +174,7 @@ pub(super) struct AsyncFlipGate {
     pub(super) hdr_dirty: bool,
     pub(super) content_type_dirty: bool,
     pub(super) plane_color_pipeline_active_or_changing: bool,
+    pub(super) primary_yuv_active_or_changing: bool,
     pub(super) committed_primary_blend_mode: Option<u64>,
     pub(super) primary_blend_mode: Option<u64>,
     pub(super) committed_vrr_enabled: Option<bool>,
@@ -212,6 +213,7 @@ pub(super) fn async_flip_block_reason(gate: &AsyncFlipGate) -> Option<AsyncFlipB
         || gate.hdr_dirty
         || gate.content_type_dirty
         || gate.plane_color_pipeline_active_or_changing
+        || gate.primary_yuv_active_or_changing
         || (gate.primary_blend_mode.is_some()
             && gate.committed_primary_blend_mode != gate.primary_blend_mode)
     {
@@ -702,6 +704,7 @@ impl Drm {
         cursor: Option<&CursorPlaneCandidate>,
         has_overlays: bool,
         has_primary_color_pipeline: bool,
+        primary_is_yuv: bool,
         primary_blend_mode: Option<u64>,
         now: Instant,
     ) -> Option<AsyncFlipGate> {
@@ -722,6 +725,7 @@ impl Drm {
             content_type_dirty: output.content_type_update(now).is_some(),
             plane_color_pipeline_active_or_changing: has_primary_color_pipeline
                 || output.committed_primary_color_pipeline,
+            primary_yuv_active_or_changing: primary_is_yuv || output.committed_primary_is_yuv,
             committed_primary_blend_mode: output.committed_primary_blend_mode,
             primary_blend_mode,
             committed_vrr_enabled: output.committed_vrr_enabled,
@@ -739,6 +743,7 @@ impl Drm {
         cursor: Option<&CursorPlaneCandidate>,
         has_overlays: bool,
         has_primary_color_pipeline: bool,
+        primary_is_yuv: bool,
         primary_blend_mode: Option<u64>,
         now: Instant,
     ) -> Option<AsyncFlipBlock> {
@@ -748,6 +753,7 @@ impl Drm {
             cursor,
             has_overlays,
             has_primary_color_pipeline,
+            primary_is_yuv,
             primary_blend_mode,
             now,
         ) else {
@@ -763,6 +769,7 @@ impl Drm {
         cursor: Option<&CursorPlaneCandidate>,
         has_overlays: bool,
         has_primary_color_pipeline: bool,
+        primary_is_yuv: bool,
         primary_blend_mode: Option<u64>,
         now: Instant,
     ) -> bool {
@@ -772,6 +779,7 @@ impl Drm {
             cursor,
             has_overlays,
             has_primary_color_pipeline,
+            primary_is_yuv,
             primary_blend_mode,
             now,
         )
@@ -1092,6 +1100,7 @@ impl Drm {
                 geometry,
                 cursor_plane.as_ref(),
                 !overlays.is_empty(),
+                false,
                 false,
                 desired_blend,
                 now,
@@ -1567,6 +1576,7 @@ impl Drm {
                         }
                         output.committed_direct_scanout_surface = None;
                         output.committed_primary_color_pipeline = false;
+                        output.committed_primary_is_yuv = false;
                         output.committed_primary_blend_mode = desired_blend;
                     }
                     let buffer_index = self.output(drm_crtc_id).unwrap().render_buffer_index();
@@ -1693,6 +1703,7 @@ impl Drm {
                 cursor_plane.as_ref(),
                 false,
                 candidate.color_pipeline.is_some(),
+                candidate.color_encoding.is_some(),
                 desired_blend,
                 now,
             )
@@ -1783,6 +1794,7 @@ impl Drm {
         let want_damage_clips = self.output(drm_crtc_id).is_some_and(|output| {
             let color_pipeline_or_hdr_changing = has_primary_color_pipeline
                 != output.committed_primary_color_pipeline
+                || (candidate.color_encoding.is_some() != output.committed_primary_is_yuv)
                 || output.hdr_update().is_some()
                 || output.color_state.gamma_dirty
                 || output.color_state.degamma_dirty
@@ -1838,8 +1850,8 @@ impl Drm {
                 in_fence_fd,
                 damage_clips,
                 hotspot: None,
-                color_encoding: None,
-                color_range: None,
+                color_encoding: candidate.color_encoding,
+                color_range: candidate.color_range,
                 pixel_blend_mode: if committed_primary_blend_mode != desired_blend {
                     desired_blend
                 } else {
@@ -1954,6 +1966,7 @@ impl Drm {
             output.committed_overlay_states.clear();
             output.committed_direct_scanout_surface = Some(candidate.surface_key);
             output.committed_primary_color_pipeline = has_primary_color_pipeline;
+            output.committed_primary_is_yuv = candidate.color_encoding.is_some();
             output.committed_primary_blend_mode = desired_blend;
         }
         let submitted_at = Instant::now();
@@ -2688,6 +2701,7 @@ mod tests {
             hdr_dirty: false,
             content_type_dirty: false,
             plane_color_pipeline_active_or_changing: false,
+            primary_yuv_active_or_changing: false,
             committed_primary_blend_mode: Some(1),
             primary_blend_mode: Some(1),
             committed_vrr_enabled: Some(false),
@@ -2714,6 +2728,46 @@ mod tests {
     }
 
     #[test]
+    fn async_flip_gate_blocks_primary_yuv_direct_scanout() {
+        let geometry = primary_plane_geometry(1920, 1080);
+        let cursor = RecordedCursor::Shown(CommittedCursor {
+            slot: 0,
+            x: 10,
+            y: 20,
+            hotspot_x: 0,
+            hotspot_y: 0,
+        });
+        let mut gate = AsyncFlipGate {
+            supports_async_flip: true,
+            pending_modeset: false,
+            committed_geometry: Some(geometry),
+            geometry,
+            committed_cursor: Some(cursor),
+            cursor,
+            cursor_newly_uploaded: false,
+            gamma_dirty: false,
+            degamma_dirty: false,
+            ctm_dirty: false,
+            hdr_dirty: false,
+            content_type_dirty: false,
+            plane_color_pipeline_active_or_changing: false,
+            primary_yuv_active_or_changing: false,
+            committed_primary_blend_mode: None,
+            primary_blend_mode: None,
+            committed_vrr_enabled: Some(false),
+            vrr_enabled: false,
+            overlays_active_or_detaching: false,
+            drr_switch_pending: false,
+        };
+        assert_eq!(async_flip_block_reason(&gate), None);
+        assert!(async_flip_is_allowed(&gate));
+
+        gate.primary_yuv_active_or_changing = true;
+        assert_eq!(async_flip_block_reason(&gate), Some(AsyncFlipBlock::Color));
+        assert!(!async_flip_is_allowed(&gate));
+    }
+
+    #[test]
     fn async_flip_gate_blocks_when_overlays_are_active_or_detaching() {
         let geometry = primary_plane_geometry(1920, 1080);
         let cursor = RecordedCursor::Shown(CommittedCursor {
@@ -2737,6 +2791,7 @@ mod tests {
             hdr_dirty: false,
             content_type_dirty: false,
             plane_color_pipeline_active_or_changing: false,
+            primary_yuv_active_or_changing: false,
             committed_primary_blend_mode: Some(1),
             primary_blend_mode: Some(1),
             committed_vrr_enabled: Some(false),
@@ -2857,6 +2912,7 @@ mod tests {
             hdr_dirty: false,
             content_type_dirty: false,
             plane_color_pipeline_active_or_changing: false,
+            primary_yuv_active_or_changing: false,
             committed_primary_blend_mode: None,
             primary_blend_mode: None,
             committed_vrr_enabled: Some(false),

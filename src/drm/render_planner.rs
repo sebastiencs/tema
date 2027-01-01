@@ -302,6 +302,7 @@ pub(super) fn build_frame_plan_with_core(
                     color,
                     buffer_damage,
                     fully_opaque_buffer: items[0].fully_opaque_buffer,
+                    representation: items[0].state.representation,
                 })
         } else {
             None
@@ -2954,7 +2955,7 @@ mod tests {
                 false,
                 |_| None,
                 |_, _| Some(crate::render::inert_texture()),
-                |_| false,
+                |_, _| false,
                 |_| false,
                 false,
             );

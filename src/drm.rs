@@ -788,6 +788,8 @@ pub struct DrmOutput {
     committed_primary_geometry: Option<PrimaryPlaneGeometry>,
     /// Whether the currently committed primary plane uses a non-bypass `COLOR_PIPELINE`.
     committed_primary_color_pipeline: bool,
+    /// Whether the currently committed primary plane scans out a YUV framebuffer.
+    pub(super) committed_primary_is_yuv: bool,
     /// Last `pixel blend mode` enum value committed to KMS on the primary plane (`None` when
     /// unknown/reset or unsupported by the plane).
     pub(super) committed_primary_blend_mode: Option<u64>,
@@ -1367,6 +1369,7 @@ struct PendingDirectScanout {
     color: Option<ColorTransform>,
     buffer_damage: Option<DamageRegion>,
     fully_opaque_buffer: bool,
+    representation: crate::color::ColorRepresentation,
 }
 
 #[derive(Debug)]
@@ -1379,6 +1382,8 @@ struct DirectScanoutCandidate {
     release_token: Option<BufferReleaseToken>,
     color_pipeline: Option<color_pipeline::PlannedColorPipeline>,
     buffer_damage: Option<DamageRegion>,
+    color_encoding: Option<u64>,
+    color_range: Option<u64>,
     pixel_blend_mode: Option<u64>,
 }
 
@@ -2890,6 +2895,15 @@ impl YuvPlaneProps {
         };
         Some((encoding, range))
     }
+
+    pub(super) fn supports_any(&self) -> bool {
+        self.color_encoding.is_some()
+            && self.color_range.is_some()
+            && (self.encoding_bt601.is_some()
+                || self.encoding_bt709.is_some()
+                || self.encoding_bt2020.is_some())
+            && (self.range_limited.is_some() || self.range_full.is_some())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2994,6 +3008,26 @@ pub(super) fn resolve_plane_scanout_format(
         }
     }
     None
+}
+
+/// Resolve primary-plane format, blend mode, and optional YUV `(color_encoding, color_range)`.
+/// Calls `resolve_plane_scanout_format` (from M6a Phase 3) and, for `FormatKind::Yuv`,
+/// requires `plane.yuv.resolve(representation)` to succeed.
+fn resolve_primary_plane_scanout(
+    plane: &Plane,
+    dmabuf: &crate::dmabuf::DmaBuf,
+    is_fully_opaque: bool,
+    representation: crate::color::ColorRepresentation,
+) -> Option<(ResolvedScanoutFormat, Option<u64>, Option<u64>)> {
+    let resolved = resolve_plane_scanout_format(plane, dmabuf, is_fully_opaque)?;
+    let (color_encoding, color_range) = match dmabuf.format.kind {
+        FormatKind::Yuv { .. } => {
+            let (enc, range) = plane.yuv.resolve(representation)?;
+            (Some(enc), Some(range))
+        }
+        FormatKind::Rgb8 | FormatKind::Rgb10 | FormatKind::Fp16 => (None, None),
+    };
+    Some((resolved, color_encoding, color_range))
 }
 
 #[derive(Clone, Debug)]
@@ -3693,9 +3727,10 @@ pub struct InFormat {
 }
 
 /// Format/modifier pairs `plane` can scan out without alpha blending:
-/// non-alpha RGB formats supported directly by the plane, plus alpha-bearing RGB
+/// non-alpha RGB formats supported directly by the plane, alpha-bearing RGB
 /// formats eligible for Tier 1 (`pixel blend mode = None`) or Tier 2
-/// (explicitly uncompressed `XRGB`/`XBGR` FourCC aliasing).
+/// (explicitly uncompressed `XRGB`/`XBGR` FourCC aliasing), and YUV formats
+/// when `plane.yuv.supports_any()` holds.
 /// A plane that lists `INVALID` accepts every sample modifier of that format.
 pub(super) fn opaque_primary_scanout_pairs_for_plane(
     plane: &Plane,
@@ -3708,6 +3743,14 @@ pub(super) fn opaque_primary_scanout_pairs_for_plane(
             continue;
         };
         if matches!(mapped.kind, FormatKind::Yuv { .. }) {
+            if plane.yuv.supports_any() {
+                for &modifier in &sample.modifiers {
+                    let modifier = Modifier(modifier);
+                    if plane_supports_fourcc_modifier(plane, mapped.drm, modifier) {
+                        pairs.push((mapped.drm as u32, modifier.0));
+                    }
+                }
+            }
             continue;
         }
         if !mapped.has_alpha {
@@ -5027,6 +5070,7 @@ impl Drm {
         for output in self.outputs.values_mut() {
             output.committed_vrr_enabled = None;
             output.programmed_hdr = None;
+            output.committed_primary_is_yuv = false;
             output.committed_primary_blend_mode = None;
             output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
@@ -5091,6 +5135,7 @@ impl Drm {
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
             output.committed_primary_color_pipeline = false;
+            output.committed_primary_is_yuv = false;
             output.committed_primary_blend_mode = None;
             output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
@@ -5146,6 +5191,7 @@ impl Drm {
                 .color_state
                 .arm_for_crtc_properties(&output.in_use.crtc.color);
             output.committed_primary_color_pipeline = false;
+            output.committed_primary_is_yuv = false;
             output.committed_primary_blend_mode = None;
             output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
@@ -5860,6 +5906,7 @@ impl Drm {
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
             output.committed_primary_color_pipeline = false;
+            output.committed_primary_is_yuv = false;
             output.committed_primary_blend_mode = None;
             output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
@@ -6098,7 +6145,8 @@ impl Drm {
     }
 
     /// Opaque sample pairs the primary plane can also scan out (including opaque-alpha pairs
-    /// eligible via `pixel blend mode = None` or uncompressed `XRGB`/`XBGR` FourCC aliasing).
+    /// eligible via `pixel blend mode = None` or uncompressed `XRGB`/`XBGR` FourCC aliasing,
+    /// and YUV formats when the primary plane supports `COLOR_ENCODING`/`COLOR_RANGE`).
     /// A plane that lists `INVALID` accepts every sample modifier of that format.
     pub(crate) fn opaque_primary_scanout_pairs(&self, drm_crtc_id: u32) -> Vec<(u32, u64)> {
         let Some(output) = self.output(drm_crtc_id) else {
@@ -7140,6 +7188,7 @@ impl Drm {
             }),
             committed_primary_geometry: None,
             committed_primary_color_pipeline: false,
+            committed_primary_is_yuv: false,
             committed_primary_blend_mode: None,
             committed_overlay_blend_modes: BTreeMap::new(),
             committed_cursor: None,
@@ -11278,14 +11327,18 @@ impl DrmOutputModel {
                     None => Some(None),
                 };
                 let resolved = pending.buffer.dmabuf().and_then(|dmabuf| {
-                    resolve_plane_scanout_format(
+                    resolve_primary_plane_scanout(
                         drm.output(drm_crtc_id).unwrap().in_use.primary_plane().0,
                         dmabuf,
                         pending.fully_opaque_buffer,
+                        pending.representation,
                     )
                 });
-                if let (Some(color_pipeline), Some(dmabuf), Some(resolved)) =
-                    (color_pipeline, pending.buffer.dmabuf(), resolved)
+                if let (
+                    Some(color_pipeline),
+                    Some(dmabuf),
+                    Some((resolved, color_encoding, color_range)),
+                ) = (color_pipeline, pending.buffer.dmabuf(), resolved)
                 {
                     let dmabuf_id = dmabuf.id;
                     if drm
@@ -11327,6 +11380,8 @@ impl DrmOutputModel {
                                     release_token: pending.release_token,
                                     color_pipeline,
                                     buffer_damage: pending.buffer_damage,
+                                    color_encoding,
+                                    color_range,
                                     pixel_blend_mode: resolved.pixel_blend_mode,
                                 };
                                 let submitted_cursor = cursor_plane.is_some();
@@ -11345,6 +11400,7 @@ impl DrmOutputModel {
                                     cursor_plane.as_ref(),
                                     false,
                                     candidate.color_pipeline.is_some(),
+                                    candidate.color_encoding.is_some(),
                                     scanout_blend_mode,
                                     Instant::now(),
                                 );
@@ -11813,6 +11869,7 @@ impl DrmOutputModel {
                     cursor_plane.as_ref(),
                     !overlays.is_empty(),
                     false,
+                    false,
                     render_blend_mode,
                     Instant::now(),
                 );
@@ -11958,6 +12015,7 @@ impl DrmOutputModel {
                                 drm_crtc_id,
                                 fallback_geometry,
                                 None,
+                                false,
                                 false,
                                 false,
                                 fallback_blend_mode,
@@ -14622,10 +14680,15 @@ fn push_scene_items_from_snapshots(
         |buffer, wl| {
             import_client_texture_parts(single_pixel_textures, renderer.as_mut(), buffer, wl)
         },
-        |dmabuf| {
+        |dmabuf, representation| {
             output.is_some_and(|output| {
-                resolve_plane_scanout_format(output.in_use.primary_plane().0, dmabuf, true)
-                    .is_some()
+                resolve_primary_plane_scanout(
+                    output.in_use.primary_plane().0,
+                    dmabuf,
+                    true,
+                    representation,
+                )
+                .is_some()
             })
         },
         |transform| {
@@ -14714,7 +14777,10 @@ fn push_scene_items_from_snapshots_with(
         &crate::buffer_content::BufferContent,
         Option<&WlSurface>,
     ) -> Option<Rc<dyn Texture>>,
-    mut supports_direct_scanout: impl FnMut(&crate::dmabuf::DmaBuf) -> bool,
+    mut supports_direct_scanout: impl FnMut(
+        &crate::dmabuf::DmaBuf,
+        crate::color::ColorRepresentation,
+    ) -> bool,
     mut supports_primary_color_transform: impl FnMut(&ColorTransform) -> bool,
     has_overlay_color_pipelines: bool,
 ) {
@@ -14811,7 +14877,6 @@ fn push_scene_items_from_snapshots_with(
         let color = color_result.transform().map(Rc::new);
         // A singular transform has to stay off scanout; a non-identity transform requires
         // a matching hardware plane color pipeline (otherwise it runs in the GPU shader).
-        // YUV needs COLOR_ENCODING and COLOR_RANGE on the primary plane; keep it in the shader.
         let scanout_candidate = (color_result.is_identity()
             || color_result
                 .transform()
@@ -14820,7 +14885,6 @@ fn push_scene_items_from_snapshots_with(
             && surface_state
                 .representation
                 .allows_direct_scanout(!fully_opaque_surface)
-            && !matches!(buffer.format().kind, FormatKind::Yuv { .. })
             && surface_allows_direct_scanout(root_clip, alpha, surface_state.alpha_multiplier)
             && allow_direct_scanout
             && buffer.dmabuf().is_some()
@@ -14831,7 +14895,9 @@ fn push_scene_items_from_snapshots_with(
             && scanout_sync_ok;
         let scanout_buffer = if scanout_candidate
             && fully_opaque_surface
-            && buffer.dmabuf().is_some_and(&mut supports_direct_scanout)
+            && buffer
+                .dmabuf()
+                .is_some_and(|dmabuf| supports_direct_scanout(dmabuf, surface_state.representation))
         {
             Some(Rc::clone(buffer))
         } else {
@@ -18590,7 +18656,7 @@ mod window_animation_tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -21294,7 +21360,7 @@ mod render_recipe_tests {
                 import_calls += 1;
                 Some(crate::render::inert_texture())
             },
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -22256,6 +22322,7 @@ mod presentation_timing_tests {
             hdr_dirty: false,
             content_type_dirty: false,
             plane_color_pipeline_active_or_changing: false,
+            primary_yuv_active_or_changing: false,
             committed_primary_blend_mode: None,
             primary_blend_mode: None,
             committed_vrr_enabled: Some(false),
@@ -23333,7 +23400,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |_| true,
+            |_, _| true,
             |_| false,
             false,
         );
@@ -23364,7 +23431,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |_| true,
+            |_, _| true,
             |_| true,
             true,
         );
@@ -23487,7 +23554,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -23521,7 +23588,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -23664,7 +23731,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -23698,7 +23765,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_, _| None,
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -23734,7 +23801,7 @@ mod presentation_timing_tests {
             false,
             |_| Some(surface_rev),
             |_, _| Some(crate::render::inert_texture()),
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -23771,7 +23838,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -23852,7 +23919,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -28438,7 +28505,7 @@ mod tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |dmabuf| resolve_plane_scanout_format(&tier1_plane, dmabuf, true).is_some(),
+            |dmabuf, _| resolve_plane_scanout_format(&tier1_plane, dmabuf, true).is_some(),
             |_| false,
             false,
         );
@@ -28482,7 +28549,7 @@ mod tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |dmabuf| resolve_plane_scanout_format(&tier1_plane, dmabuf, true).is_some(),
+            |dmabuf, _| resolve_plane_scanout_format(&tier1_plane, dmabuf, true).is_some(),
             |_| false,
             false,
         );
@@ -28491,5 +28558,189 @@ mod tests {
         assert!(!translucent_items[0].scanout_candidate);
         assert!(translucent_items[0].scanout_buffer.is_none());
         assert!(translucent_items[0].overlay_buffer.is_none());
+    }
+
+    #[test]
+    fn primary_direct_scanout_accepts_supported_yuv_and_rejects_missing_yuv_props() {
+        use std::collections::{BTreeSet, HashMap};
+
+        use {
+            super::{
+                known_format, opaque_primary_scanout_pairs_for_plane,
+                resolve_primary_plane_scanout, DrmFourcc, Geometry, Modifier, PixelBlendModeProps,
+                Plane, PlaneFormat, Property, ResolvedScanoutFormat, YuvPlaneProps,
+            },
+            crate::{
+                color::{
+                    yuv::{CoefficientKind, Coefficients, VideoRange},
+                    ColorRepresentation,
+                },
+                dmabuf::{DmaBuf, DmaBufId, DmaBufPlane},
+                kms::{PlaneId, PlaneType, PropId},
+                render::FormatSupport,
+            },
+            std::os::fd::OwnedFd,
+        };
+
+        let prop = |id| PropId::new(id).unwrap();
+        let val = |id| Property { value: 0, handle: prop(id) };
+        let geom = || Geometry { x: val(1), y: val(2), width: val(3), height: val(4) };
+        let make_plane = |yuv: YuvPlaneProps| Plane {
+            handle: PlaneId::new(10).unwrap(),
+            kind: PlaneType::Primary,
+            crtc: geom(),
+            src: geom(),
+            formats: HashMap::from([
+                (
+                    DrmFourcc::Xrgb8888,
+                    PlaneFormat {
+                        format: known_format(DrmFourcc::Xrgb8888).unwrap().clone(),
+                        modifiers: BTreeSet::from([Modifier::LINEAR]),
+                    },
+                ),
+                (
+                    DrmFourcc::Nv12,
+                    PlaneFormat {
+                        format: known_format(DrmFourcc::Nv12).unwrap().clone(),
+                        modifiers: BTreeSet::from([Modifier::LINEAR]),
+                    },
+                ),
+            ]),
+            possible_crtcs: 1,
+            crtc_handle: None,
+            fb_id: prop(5),
+            crtc_id: prop(6),
+            in_fence_fd: None,
+            fb_damage_clips: None,
+            fb_handle: None,
+            hotspot_x: None,
+            hotspot_y: None,
+            size_hints: Vec::new(),
+            yuv,
+            zpos: None,
+            color_pipelines: Default::default(),
+            pixel_blend_mode: PixelBlendModeProps {
+                prop: Some(prop(20)),
+                premultiplied: Some(1),
+                none: Some(0),
+            },
+        };
+        let dummy_dmabuf = |fourcc: DrmFourcc| {
+            let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+            DmaBuf {
+                id: DmaBufId::next(),
+                width: 1920,
+                height: 1080,
+                format: known_format(fourcc).expect("known format"),
+                modifier: Modifier::LINEAR,
+                planes: Box::new([DmaBufPlane { offset: 0, stride: 1920, fd }]),
+                sampling_device: None,
+            }
+        };
+
+        let yuv_props = YuvPlaneProps {
+            color_encoding: Some(prop(30)),
+            encoding_bt601: Some(1),
+            encoding_bt709: Some(2),
+            encoding_bt2020: Some(3),
+            color_range: Some(prop(31)),
+            range_limited: Some(4),
+            range_full: Some(5),
+        };
+        let yuv_plane = make_plane(yuv_props);
+        let no_yuv_plane = make_plane(YuvPlaneProps::default());
+        let incomplete_yuv_plane = make_plane(YuvPlaneProps { color_range: None, ..yuv_props });
+
+        let nv12 = dummy_dmabuf(DrmFourcc::Nv12);
+        let xrgb = dummy_dmabuf(DrmFourcc::Xrgb8888);
+
+        let bt601_full = ColorRepresentation {
+            coefficients: Some(Coefficients {
+                kind: CoefficientKind::Bt601,
+                range: VideoRange::Full,
+            }),
+            ..Default::default()
+        };
+        let identity = ColorRepresentation {
+            coefficients: Some(Coefficients {
+                kind: CoefficientKind::Identity,
+                range: VideoRange::Full,
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            resolve_primary_plane_scanout(&yuv_plane, &nv12, true, ColorRepresentation::default()),
+            Some((
+                ResolvedScanoutFormat { fourcc: DrmFourcc::Nv12, pixel_blend_mode: Some(1) },
+                Some(2),
+                Some(4),
+            ))
+        );
+        assert_eq!(
+            resolve_primary_plane_scanout(&yuv_plane, &nv12, true, bt601_full),
+            Some((
+                ResolvedScanoutFormat { fourcc: DrmFourcc::Nv12, pixel_blend_mode: Some(1) },
+                Some(1),
+                Some(5),
+            ))
+        );
+        assert_eq!(resolve_primary_plane_scanout(&yuv_plane, &nv12, true, identity), None);
+        assert_eq!(
+            resolve_primary_plane_scanout(
+                &no_yuv_plane,
+                &nv12,
+                true,
+                ColorRepresentation::default()
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_primary_plane_scanout(
+                &incomplete_yuv_plane,
+                &nv12,
+                true,
+                ColorRepresentation::default()
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_primary_plane_scanout(
+                &no_yuv_plane,
+                &xrgb,
+                true,
+                ColorRepresentation::default()
+            ),
+            Some((
+                ResolvedScanoutFormat { fourcc: DrmFourcc::Xrgb8888, pixel_blend_mode: Some(1) },
+                None,
+                None,
+            ))
+        );
+
+        let sample_formats = vec![
+            FormatSupport {
+                fourcc: DrmFourcc::Xrgb8888,
+                modifiers: vec![Modifier::LINEAR.0],
+            },
+            FormatSupport { fourcc: DrmFourcc::Nv12, modifiers: vec![Modifier::LINEAR.0] },
+        ];
+        let mut expected_yuv = vec![
+            (DrmFourcc::Xrgb8888 as u32, Modifier::LINEAR.0),
+            (DrmFourcc::Nv12 as u32, Modifier::LINEAR.0),
+        ];
+        expected_yuv.sort_unstable();
+        assert_eq!(
+            opaque_primary_scanout_pairs_for_plane(&yuv_plane, &sample_formats),
+            expected_yuv
+        );
+        assert_eq!(
+            opaque_primary_scanout_pairs_for_plane(&no_yuv_plane, &sample_formats),
+            vec![(DrmFourcc::Xrgb8888 as u32, Modifier::LINEAR.0)]
+        );
+        assert_eq!(
+            opaque_primary_scanout_pairs_for_plane(&incomplete_yuv_plane, &sample_formats),
+            vec![(DrmFourcc::Xrgb8888 as u32, Modifier::LINEAR.0)]
+        );
     }
 }
