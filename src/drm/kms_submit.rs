@@ -1,5 +1,6 @@
 use std::{
     os::fd::{AsRawFd, OwnedFd, RawFd},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -20,10 +21,11 @@ use super::{
     einval_counts_as_content_type_rejection,
     overlay_alloc::PlannedOverlay,
     pending_modeset_scope, rejected_explicit_kms_sync, render_commit_attempts, retired_mode_blob,
-    stale_non_primary_planes, CursorPlaneCandidate, DirectScanoutCandidate, Drm, DrmOutput,
-    ExternalScanoutFb, OptionalColorEinval, PendingModesetScope, Plane, ProgrammedHdr,
+    stale_non_primary_planes, CursorPlaneCandidate, DirectScanoutCandidate, Drm, DrmFrameBuffer,
+    DrmOutput, ExternalScanoutFb, OptionalColorEinval, PendingModesetScope, Plane, ProgrammedHdr,
     PropertyBlobGuard, RecordedEffectState, RenderSyncMode, SceneItemState,
     SubmissionPresentationFeedback, SubmittedFrame, SubmittedFrameRegistration, SurfaceKey,
+    UnderlayOverlayRedraw,
 };
 
 /// CRTC and SRC rectangles for a primary plane. SRC is 16.16 fixed point.
@@ -137,6 +139,41 @@ pub(super) enum DirectScanoutSubmitError {
     ExportFence(std::io::Error),
     /// Atomic KMS commit (or pre-check) failed.
     Commit(std::io::Error),
+}
+
+#[allow(dead_code)] // removed in Phase 3
+#[derive(Debug)]
+pub(super) enum UnderlaySubmitError {
+    /// Failed to export a sync file from a timeline acquire point.
+    ExportFence(std::io::Error),
+    /// Atomic KMS commit (or pre-check) failed.
+    Commit(std::io::Error),
+}
+
+#[allow(dead_code)] // removed in Phase 3
+pub(super) struct UnderlayPrimarySubmit {
+    pub(super) surface_key: SurfaceKey,
+    pub(super) bounds: RectI,
+    pub(super) buffer_size: (u32, u32),
+    pub(super) sync: crate::sync::SurfaceSyncState,
+    pub(super) framebuffer: Rc<DrmFrameBuffer>,
+    pub(super) release_token: Option<BufferReleaseToken>,
+    pub(super) color_pipeline: Option<PlannedColorPipeline>,
+    pub(super) buffer_damage: Option<DamageRegion>,
+    pub(super) color_encoding: Option<u64>,
+    pub(super) color_range: Option<u64>,
+    pub(super) pixel_blend_mode: Option<u64>,
+}
+
+#[allow(dead_code)] // removed in Phase 3
+pub(super) struct UnderlayOverlaySubmit {
+    pub(super) buffer_index: usize,
+    pub(super) history_damage: DamageRegion,
+    pub(super) render_damage: DamageRegion,
+    pub(super) scene: Vec<SceneItemState>,
+    pub(super) effects: Vec<RecordedEffectState>,
+    pub(super) render_completion: crate::render::RenderCompletion,
+    pub(super) render_started_at: Instant,
 }
 
 pub(super) fn append_primary_plane_geometry(
@@ -664,6 +701,31 @@ pub(super) fn overlay_can_send_damage_clips(
         && committed_overlay_states
             .iter()
             .any(|&(p, s, g)| p == plane_id && s == surface_key && g == geometry)
+}
+
+/// Whether a steady-state underlay primary plane commit may send partial `FB_DAMAGE_CLIPS`
+/// instead of forcing `FB_DAMAGE_CLIPS = 0`.
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // removed in Phase 3
+pub(super) fn underlay_can_send_damage_clips(
+    allow_fb_damage_clips: bool,
+    plane_has_prop: bool,
+    color_pipeline_or_hdr_changing: bool,
+    committed_fb_kind: Option<CommittedFramebufferKind>,
+    committed_surface: Option<SurfaceKey>,
+    committed_geometry: Option<PrimaryPlaneGeometry>,
+    surface_key: SurfaceKey,
+    geometry: PrimaryPlaneGeometry,
+    rects_non_empty: bool,
+) -> bool {
+    ENABLE_DAMAGE
+        && allow_fb_damage_clips
+        && plane_has_prop
+        && !color_pipeline_or_hdr_changing
+        && committed_fb_kind == Some(CommittedFramebufferKind::Underlay)
+        && committed_surface == Some(surface_key)
+        && committed_geometry == Some(geometry)
+        && rects_non_empty
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2212,6 +2274,649 @@ impl Drm {
             hdr_rejected: false,
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)] // removed in Phase 3
+    fn submit_underlay(
+        &mut self,
+        drm_crtc_id: u32,
+        overlay_plane_id: PlaneId,
+        underlay_identity: (SurfaceKey, RectI),
+        test_key: UnderlayTestKey,
+        primary: Option<UnderlayPrimarySubmit>,
+        overlay: Option<UnderlayOverlaySubmit>,
+        output_id: Option<OutputId>,
+        scene: Vec<SceneItemState>,
+        effects: Vec<RecordedEffectState>,
+        in_frame_surfaces: Vec<SurfaceKey>,
+        surface_revisions: Vec<(SurfaceKey, u64)>,
+        presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
+        cursor_plane: &mut Option<CursorPlaneCandidate>,
+        release_tokens: Vec<BufferReleaseToken>,
+        scene_build_duration: Duration,
+    ) -> Result<SubmittedFrameRegistration, UnderlaySubmitError> {
+        let now = Instant::now();
+        let wait_overlay_fence = |drm: &mut Drm,
+                                  overlay: Option<&UnderlayOverlaySubmit>,
+                                  what: &str| {
+            if let Some(fence) = overlay.and_then(|ov| ov.render_completion.in_fence_fd.as_ref()) {
+                drm.wait_fence_dup(fence, what);
+            }
+        };
+
+        let Some(output) = self.output(drm_crtc_id) else {
+            wait_overlay_fence(
+                self,
+                overlay.as_ref(),
+                "underlay overlay render fence after missing DRM output",
+            );
+            return Err(UnderlaySubmitError::Commit(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing DRM output pipeline for underlay",
+            )));
+        };
+
+        let primary_plane = output.in_use.primary_plane().0.commit_props();
+        let Some(overlay_plane) = output
+            .in_use
+            .overlay_planes()
+            .find(|p| p.handle == overlay_plane_id)
+            .map(Plane::commit_props)
+        else {
+            wait_overlay_fence(
+                self,
+                overlay.as_ref(),
+                "underlay overlay render fence after missing overlay plane",
+            );
+            return Err(UnderlaySubmitError::Commit(std::io::Error::other(
+                "missing underlay overlay plane",
+            )));
+        };
+
+        let crtc = output.in_use.crtc.handle;
+        let output_bounds = output.output_bounds();
+        let (mode_w, mode_h) = output.drm_mode.size();
+        let overlay_geometry = primary_plane_geometry(u64::from(mode_w), u64::from(mode_h));
+        let overlay_desired_blend = overlay_plane.pixel_blend_mode_premultiplied;
+        let overlay_buffer = output
+            .pipeline
+            .underlay_overlay_render_buffer()
+            .map(|b| (b.drm_fb.id(), (b.width, b.height)));
+        let allow_in_fence_fd = output.allow_in_fence_fd;
+        let allow_fb_damage_clips = output.allow_fb_damage_clips;
+        let primary_allows_in_fence_fd = primary_plane.in_fence_fd.is_some() && allow_in_fence_fd;
+        let overlay_allows_in_fence_fd = overlay_plane.in_fence_fd.is_some() && allow_in_fence_fd;
+        let pending_modeset = output.pending_modeset.is_some();
+
+        let already_committed_on_this_overlay_plane = output.pipeline.is_underlay_active()
+            && output.committed_fb_kind == Some(CommittedFramebufferKind::Underlay)
+            && output.committed_overlay_planes.as_slice() == [overlay_plane_id];
+
+        if primary.is_none() && overlay.is_none() {
+            return Err(UnderlaySubmitError::Commit(std::io::Error::other(
+                "underlay commit requires primary or overlay update",
+            )));
+        }
+        if primary.is_none()
+            && !(output.pipeline.is_underlay_active()
+                && output.pipeline.displayed_external_fb_id().is_some())
+        {
+            wait_overlay_fence(
+                self,
+                overlay.as_ref(),
+                "underlay overlay render fence after missing active primary underlay fb",
+            );
+            return Err(UnderlaySubmitError::Commit(std::io::Error::other(
+                "overlay-only underlay requires active primary underlay fb",
+            )));
+        }
+        if overlay.is_none() && !already_committed_on_this_overlay_plane {
+            return Err(UnderlaySubmitError::Commit(std::io::Error::other(
+                "underlay-only commit requires already-committed overlay plane",
+            )));
+        }
+
+        let overlay_target = if overlay.is_some() {
+            let Some(target) = overlay_buffer else {
+                wait_overlay_fence(
+                    self,
+                    overlay.as_ref(),
+                    "underlay overlay render fence after missing overlay render buffer",
+                );
+                return Err(UnderlaySubmitError::Commit(std::io::Error::other(
+                    "missing underlay overlay render buffer",
+                )));
+            };
+            Some(target)
+        } else {
+            None
+        };
+
+        let detached_overlay_planes: Vec<(PlaneId, PropId, PropId)> = output
+            .committed_overlay_planes
+            .iter()
+            .filter(|handle| **handle != overlay_plane_id)
+            .filter_map(|handle| {
+                output
+                    .in_use
+                    .overlay_planes()
+                    .find(|plane| plane.handle == *handle)
+                    .map(|plane| (plane.handle, plane.fb_id, plane.crtc_id))
+            })
+            .collect();
+
+        let output_color_or_hdr_changing = output.hdr_update().is_some()
+            || output.color_state.gamma_dirty
+            || output.color_state.degamma_dirty
+            || output.color_state.ctm_dirty;
+        let committed_fb_kind = output.committed_fb_kind;
+        let committed_direct_scanout_surface = output.committed_direct_scanout_surface;
+        let committed_primary_geometry = output.committed_primary_geometry;
+        let committed_primary_color_pipeline = output.committed_primary_color_pipeline;
+        let committed_primary_is_yuv = output.committed_primary_is_yuv;
+        let committed_primary_blend_mode = output.committed_primary_blend_mode;
+        let committed_overlay_blend_modes = output.committed_overlay_blend_modes.clone();
+        let writes_content_type = output.content_type_update(now).is_some();
+        let pending_hdr_update = output.hdr_update();
+        let writes_hdr = pending_hdr_update.is_some();
+
+        let acquire_fence = if let Some(ref p) = primary {
+            match resolve_scanout_acquire_fence(&p.sync.acquire, primary_allows_in_fence_fd) {
+                Ok(fence) => fence,
+                Err(error) => {
+                    wait_overlay_fence(
+                        self,
+                        overlay.as_ref(),
+                        "underlay overlay render fence after primary acquire export error",
+                    );
+                    return Err(UnderlaySubmitError::ExportFence(error));
+                }
+            }
+        } else {
+            ScanoutAcquireFence::None
+        };
+        let mut cursor_plane = cursor_plane.take();
+
+        let (primary_geometry, primary_rects, want_primary_damage_clips) =
+            if let Some(ref p) = primary {
+                let geom = underlay_primary_geometry(p.bounds, p.buffer_size);
+                let primary_color_or_hdr_changing = output_color_or_hdr_changing
+                    || (p.color_pipeline.is_some() != committed_primary_color_pipeline)
+                    || (p.color_encoding.is_some() != committed_primary_is_yuv);
+                let rects = buffer_damage_to_mode_rects(
+                    p.buffer_damage.as_ref(),
+                    p.buffer_size.0,
+                    p.buffer_size.1,
+                );
+                let want_clips = underlay_can_send_damage_clips(
+                    allow_fb_damage_clips,
+                    primary_plane.fb_damage_clips.is_some(),
+                    primary_color_or_hdr_changing,
+                    committed_fb_kind,
+                    committed_direct_scanout_surface,
+                    committed_primary_geometry,
+                    p.surface_key,
+                    geom,
+                    !rects.is_empty(),
+                );
+                (Some(geom), rects, want_clips)
+            } else {
+                (None, Vec::new(), false)
+            };
+
+        let (overlay_rects, want_overlay_damage_clips) = if let Some(ref ov) = overlay {
+            let (_, overlay_buf_size) = overlay_target.expect("overlay target validated");
+            let rects = fb_damage_clips_rects(&ov.render_damage, output_bounds, overlay_buf_size);
+            let want_clips = ENABLE_DAMAGE
+                && allow_fb_damage_clips
+                && overlay_plane.fb_damage_clips.is_some()
+                && !rects.is_empty()
+                && already_committed_on_this_overlay_plane
+                && !output_color_or_hdr_changing;
+            (rects, want_clips)
+        } else {
+            (Vec::new(), false)
+        };
+
+        let want_damage_clips = want_primary_damage_clips || want_overlay_damage_clips;
+        let want_in_fence = allow_in_fence_fd
+            && ((primary_plane.in_fence_fd.is_some() && acquire_fence.as_fd().is_some())
+                || (overlay_plane.in_fence_fd.is_some()
+                    && overlay
+                        .as_ref()
+                        .is_some_and(|ov| ov.render_completion.in_fence_fd.is_some())));
+
+        let mut color_einval = OptionalColorEinval::default();
+        let mut last_error = None;
+        let mut waited_primary_fence = false;
+        let mut waited_overlay_fence = false;
+        let mut waited_cursor_fence = false;
+
+        for attempt in render_commit_attempts(
+            want_damage_clips,
+            want_in_fence,
+            writes_content_type,
+            writes_hdr,
+        ) {
+            if !waited_primary_fence && !attempt.in_fence {
+                waited_primary_fence = true;
+                if let Some(fence) = acquire_fence.as_fd() {
+                    self.wait_fence_dup(
+                        fence,
+                        "underlay primary acquire fence before a KMS commit without IN_FENCE_FD",
+                    );
+                }
+            }
+            if !waited_overlay_fence && (!attempt.in_fence || overlay_plane.in_fence_fd.is_none()) {
+                waited_overlay_fence = true;
+                wait_overlay_fence(
+                    self,
+                    overlay.as_ref(),
+                    "underlay overlay render fence before a KMS commit without IN_FENCE_FD",
+                );
+            }
+            if !waited_cursor_fence && !attempt.in_fence {
+                waited_cursor_fence = true;
+                if let Some(fence) = cursor_plane
+                    .as_ref()
+                    .filter(|c| !c.completion.used_blocking_fallback)
+                    .and_then(|c| c.completion.in_fence_fd.as_ref())
+                {
+                    self.wait_fence_dup(
+                        fence,
+                        "cursor render fence before a KMS commit without IN_FENCE_FD",
+                    );
+                }
+            }
+
+            let mut changes = AtomicReq::new();
+            let mut damage_blob_guards: Vec<PropertyBlobGuard> = Vec::new();
+            let mut plane_color_blobs: Vec<PropertyBlobGuard> = Vec::new();
+
+            if let Some(ref p) = primary {
+                let primary_damage_clips = if want_primary_damage_clips && attempt.damage_clips {
+                    if let Ok(blob_id) = self
+                        .fd
+                        .kms()
+                        .create_blob_slice(&primary_rects)
+                        .map(|id| u64::from(id.raw()))
+                    {
+                        damage_blob_guards.push(PropertyBlobGuard::new(self.fd.clone(), blob_id));
+                        Some(blob_id)
+                    } else {
+                        log::warn!(
+                            "drm submit_underlay: failed to create primary FB_DAMAGE_CLIPS blob, falling back to Blob(0)"
+                        );
+                        Some(0)
+                    }
+                } else {
+                    Some(0)
+                };
+                let primary_in_fence_fd = attempt
+                    .in_fence
+                    .then(|| acquire_fence.as_fd().map(|fd| fd.as_raw_fd() as i64))
+                    .flatten()
+                    .or_else(|| primary_allows_in_fence_fd.then_some(-1));
+                stage_plane_commit(
+                    &mut changes,
+                    &PlaneCommit::Attach {
+                        props: primary_plane,
+                        crtc: Some(crtc),
+                        fb: Some(p.framebuffer.id()),
+                        geometry: primary_geometry,
+                        in_fence_fd: primary_in_fence_fd,
+                        damage_clips: primary_damage_clips,
+                        hotspot: None,
+                        color_encoding: p.color_encoding,
+                        color_range: p.color_range,
+                        pixel_blend_mode: if committed_primary_blend_mode != p.pixel_blend_mode {
+                            p.pixel_blend_mode
+                        } else {
+                            None
+                        },
+                    },
+                );
+                match stage_color_pipeline(
+                    &self.fd,
+                    &mut changes,
+                    primary_plane.handle,
+                    primary_plane.color_pipeline,
+                    p.color_pipeline.as_ref(),
+                ) {
+                    Ok(blobs) => plane_color_blobs.extend(blobs),
+                    Err(error) => {
+                        if !waited_overlay_fence {
+                            wait_overlay_fence(
+                                self,
+                                overlay.as_ref(),
+                                "underlay overlay render fence after primary color pipeline staging error",
+                            );
+                        }
+                        self.wait_cursor_render_from(cursor_plane.take());
+                        return Err(UnderlaySubmitError::Commit(error));
+                    }
+                }
+            }
+
+            if let Some(ref ov) = overlay {
+                let (overlay_fb_id, _) = overlay_target.expect("overlay target validated");
+                let overlay_damage_clips = if want_overlay_damage_clips && attempt.damage_clips {
+                    if let Ok(blob_id) = self
+                        .fd
+                        .kms()
+                        .create_blob_slice(&overlay_rects)
+                        .map(|id| u64::from(id.raw()))
+                    {
+                        damage_blob_guards.push(PropertyBlobGuard::new(self.fd.clone(), blob_id));
+                        Some(blob_id)
+                    } else {
+                        log::warn!(
+                            "drm submit_underlay: failed to create overlay FB_DAMAGE_CLIPS blob, falling back to Blob(0)"
+                        );
+                        Some(0)
+                    }
+                } else {
+                    Some(0)
+                };
+                let overlay_in_fence_fd = (attempt.in_fence && overlay_plane.in_fence_fd.is_some())
+                    .then(|| {
+                        ov.render_completion
+                            .in_fence_fd
+                            .as_ref()
+                            .map(|fd| fd.as_raw_fd() as i64)
+                    })
+                    .flatten()
+                    .or_else(|| overlay_allows_in_fence_fd.then_some(-1));
+                stage_plane_commit(
+                    &mut changes,
+                    &PlaneCommit::Attach {
+                        props: overlay_plane,
+                        crtc: Some(crtc),
+                        fb: Some(overlay_fb_id),
+                        geometry: (!already_committed_on_this_overlay_plane)
+                            .then_some(overlay_geometry),
+                        in_fence_fd: overlay_in_fence_fd,
+                        damage_clips: overlay_damage_clips,
+                        hotspot: None,
+                        color_encoding: None,
+                        color_range: None,
+                        pixel_blend_mode: if !already_committed_on_this_overlay_plane
+                            || committed_overlay_blend_modes
+                                .get(&overlay_plane_id)
+                                .copied()
+                                != overlay_desired_blend
+                        {
+                            overlay_desired_blend
+                        } else {
+                            None
+                        },
+                    },
+                );
+                match stage_color_pipeline(
+                    &self.fd,
+                    &mut changes,
+                    overlay_plane.handle,
+                    overlay_plane.color_pipeline,
+                    None,
+                ) {
+                    Ok(blobs) => plane_color_blobs.extend(blobs),
+                    Err(error) => {
+                        if !waited_overlay_fence {
+                            wait_overlay_fence(
+                                self,
+                                overlay.as_ref(),
+                                "underlay overlay render fence after overlay color pipeline staging error",
+                            );
+                        }
+                        self.wait_cursor_render_from(cursor_plane.take());
+                        return Err(UnderlaySubmitError::Commit(error));
+                    }
+                }
+            }
+
+            for &(handle, fb_id, crtc_id) in &detached_overlay_planes {
+                stage_plane_commit(&mut changes, &PlaneCommit::Detach { handle, fb_id, crtc_id });
+            }
+            self.append_cursor_plane_changes(drm_crtc_id, &mut changes, cursor_plane.as_ref());
+
+            let color_blobs = match self.append_output_color_changes(
+                drm_crtc_id,
+                &mut changes,
+                attempt.hdr,
+                attempt.content_type,
+                now,
+            ) {
+                Ok(blobs) => blobs,
+                Err(error) => {
+                    if !waited_overlay_fence {
+                        wait_overlay_fence(
+                            self,
+                            overlay.as_ref(),
+                            "underlay overlay render fence after output color staging error",
+                        );
+                    }
+                    self.wait_cursor_render_from(cursor_plane.take());
+                    return Err(UnderlaySubmitError::Commit(error));
+                }
+            };
+            if let Err(error) = self.append_output_vrr_change(drm_crtc_id, &mut changes) {
+                if !waited_overlay_fence {
+                    wait_overlay_fence(
+                        self,
+                        overlay.as_ref(),
+                        "underlay overlay render fence after VRR staging error",
+                    );
+                }
+                self.wait_cursor_render_from(cursor_plane.take());
+                return Err(UnderlaySubmitError::Commit(error));
+            }
+
+            let commit_flags = render_buffer_commit_flags(
+                color_blobs.hdr_applied.is_some() || color_blobs.content_type_applied.is_some(),
+            );
+            let submission_id = self
+                .output_mut(drm_crtc_id)
+                .unwrap()
+                .allocate_submission_id();
+            let commit_started_at = Instant::now();
+            let (commit_result, drr_blob_guard) = self.commit_with_optional_drr_step_up(
+                drm_crtc_id,
+                changes,
+                commit_flags,
+                submission_id,
+                pending_modeset,
+            );
+            match commit_result {
+                Ok(()) => {
+                    drop(acquire_fence);
+                    self.finish_drr_step_up_blob(drm_crtc_id, drr_blob_guard);
+                    let damage_blobs: Vec<u64> = damage_blob_guards
+                        .iter_mut()
+                        .filter_map(PropertyBlobGuard::disarm)
+                        .collect();
+                    drop(plane_color_blobs);
+                    let submitted_at = Instant::now();
+                    let render_submit_duration = overlay.as_ref().map_or(Duration::ZERO, |ov| {
+                        commit_started_at.saturating_duration_since(ov.render_started_at)
+                    });
+                    let commit_duration = submitted_at.saturating_duration_since(commit_started_at);
+                    let content_type_landed = color_einval.content_type_rejected(attempt);
+                    let hdr_landed = color_einval.hdr_rejected(attempt);
+                    self.finish_output_color_commit(drm_crtc_id, color_blobs);
+                    if einval_counts_as_content_type_rejection(content_type_landed, commit_flags) {
+                        self.note_content_type_rejected(drm_crtc_id);
+                    }
+                    let mut hdr_rejected = false;
+                    if hdr_landed {
+                        match pending_hdr_update {
+                            Some(ProgrammedHdr::On(_)) => {
+                                self.note_hdr_rejected(
+                                    drm_crtc_id,
+                                    "atomic commit rejected HDR properties with EINVAL",
+                                );
+                                hdr_rejected = true;
+                            }
+                            Some(ProgrammedHdr::Off) => {
+                                let blob_to_destroy =
+                                    self.output_mut(drm_crtc_id).and_then(|output| {
+                                        output.programmed_hdr = Some(ProgrammedHdr::Off);
+                                        output.hdr_kms_rejected = true;
+                                        output.held_hdr_blob.take().map(|b| b.id)
+                                    });
+                                if let Some(blob_id) = blob_to_destroy {
+                                    self.fd.destroy_blob_u64(blob_id);
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    if want_damage_clips && !attempt.damage_clips {
+                        log::warn!(
+                            "drm submit_underlay: driver rejected FB_DAMAGE_CLIPS on {}, disabling output damage clips",
+                            self.driver.name
+                        );
+                        self.output_mut(drm_crtc_id).unwrap().allow_fb_damage_clips = false;
+                    }
+                    if rejected_explicit_kms_sync(want_in_fence, attempt.in_fence) {
+                        log::warn!(
+                            "drm submit_underlay: driver rejected IN_FENCE_FD on {}, disabling explicit KMS in-fences",
+                            self.driver.name
+                        );
+                        let output = self.output_mut(drm_crtc_id).unwrap();
+                        output.allow_in_fence_fd = false;
+                        output.render_sync_mode = RenderSyncMode::BlockingFinishFallback;
+                    }
+
+                    self.note_successful_commit(
+                        drm_crtc_id,
+                        primary_geometry,
+                        cursor_plane.as_ref(),
+                        CommittedFramebufferKind::Underlay,
+                    );
+                    let primary_state_update = primary.as_ref().map(|p| {
+                        (p.color_pipeline.is_some(), p.color_encoding.is_some(), p.pixel_blend_mode)
+                    });
+                    {
+                        let output = self.output_mut(drm_crtc_id).unwrap();
+                        output.committed_overlay_planes = vec![overlay_plane_id];
+                        output.last_overlay_surface_keys.clear();
+                        output.committed_overlay_states.clear();
+                        if let Some(blend) = overlay_desired_blend {
+                            output
+                                .committed_overlay_blend_modes
+                                .insert(overlay_plane_id, blend);
+                        }
+                        output.committed_direct_scanout_surface = Some(underlay_identity.0);
+                        if let Some((has_pipeline, is_yuv, blend_mode)) = primary_state_update {
+                            output.committed_primary_color_pipeline = has_pipeline;
+                            output.committed_primary_is_yuv = is_yuv;
+                            output.committed_primary_blend_mode = blend_mode;
+                        }
+                        output.committed_underlay_test_key = Some(test_key);
+                    }
+                    let overlay_was_none = overlay.is_none();
+                    let submission = self.output(drm_crtc_id).unwrap().build_submission(
+                        submission_id,
+                        output_id,
+                        scene,
+                        in_frame_surfaces,
+                        surface_revisions,
+                        presentation_feedbacks.clone(),
+                        overlay_was_none,
+                        effects,
+                        scene_build_duration,
+                        render_submit_duration,
+                        commit_duration,
+                        submitted_at,
+                        false,
+                        false,
+                    );
+                    let in_frame_surfaces = submission.in_frame_surfaces.clone();
+                    self.output_mut(drm_crtc_id).unwrap().mark_frame_submitted(
+                        SubmittedFrame::Underlay {
+                            submission,
+                            underlay_identity,
+                            underlay_scanout: primary.map(|p| ExternalScanoutFb {
+                                framebuffer: p.framebuffer,
+                                release_token: p.release_token,
+                            }),
+                            overlay_redraw: overlay.map(|ov| UnderlayOverlayRedraw {
+                                buffer_index: ov.buffer_index,
+                                damage: ov.history_damage,
+                                scene: ov.scene,
+                                effects: ov.effects,
+                            }),
+                            damage_blobs,
+                            cursor_slot: cursor_plane.map(|c| c.slot),
+                            release_tokens,
+                        },
+                    );
+                    return Ok(SubmittedFrameRegistration {
+                        in_frame_surfaces,
+                        submission_id,
+                        output_id,
+                        zero_copy: overlay_was_none,
+                        presentation_feedbacks,
+                        async_flip: false,
+                        is_modeset: commit_flags.contains(AtomicCommitFlags::ALLOW_MODESET),
+                        hdr_rejected,
+                    });
+                }
+                Err(error) => {
+                    let content_type_written = color_blobs.content_type_applied.is_some();
+                    let hdr_written = color_blobs.hdr_applied.is_some();
+                    drop(plane_color_blobs);
+                    drop(color_blobs);
+                    drop(damage_blob_guards);
+                    let einval = error.raw_os_error() == Some(libc::EINVAL);
+                    if einval {
+                        color_einval.record(attempt, content_type_written, hdr_written);
+                    }
+                    let retryable = einval
+                        && (content_type_written
+                            || hdr_written
+                            || (want_damage_clips && attempt.damage_clips)
+                            || (want_in_fence && attempt.in_fence));
+                    if retryable {
+                        log::warn!(
+                            "drm submit_underlay: atomic commit rejected optional props (damage_clips={}, in_fence={}, content_type={}, hdr={}) on {}: {:?}",
+                            attempt.damage_clips,
+                            attempt.in_fence,
+                            content_type_written,
+                            hdr_written,
+                            self.driver.name,
+                            error
+                        );
+                        last_error = Some(error);
+                        continue;
+                    }
+                    drop(acquire_fence);
+                    if !waited_overlay_fence {
+                        wait_overlay_fence(
+                            self,
+                            overlay.as_ref(),
+                            "underlay overlay render fence after atomic rejection",
+                        );
+                    }
+                    self.wait_cursor_render_from(cursor_plane.take());
+                    return Err(UnderlaySubmitError::Commit(error));
+                }
+            }
+        }
+
+        drop(acquire_fence);
+        let error = last_error
+            .unwrap_or_else(|| std::io::Error::other("no atomic commit attempt executed"));
+        if !waited_overlay_fence {
+            wait_overlay_fence(
+                self,
+                overlay.as_ref(),
+                "underlay overlay render fence after atomic rejection",
+            );
+        }
+        self.wait_cursor_render_from(cursor_plane.take());
+        Err(UnderlaySubmitError::Commit(error))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2397,6 +3102,45 @@ pub(super) fn submit_direct_scanout(
         scene_build_duration,
         render_started_at,
         async_flip,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // removed in Phase 3
+pub(super) fn submit_underlay(
+    drm: &mut Drm,
+    drm_crtc_id: u32,
+    overlay_plane_id: PlaneId,
+    underlay_identity: (SurfaceKey, RectI),
+    test_key: UnderlayTestKey,
+    primary: Option<UnderlayPrimarySubmit>,
+    overlay: Option<UnderlayOverlaySubmit>,
+    output_id: Option<OutputId>,
+    scene: Vec<SceneItemState>,
+    effects: Vec<RecordedEffectState>,
+    in_frame_surfaces: Vec<SurfaceKey>,
+    surface_revisions: Vec<(SurfaceKey, u64)>,
+    presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
+    cursor_plane: &mut Option<CursorPlaneCandidate>,
+    release_tokens: Vec<BufferReleaseToken>,
+    scene_build_duration: Duration,
+) -> Result<SubmittedFrameRegistration, UnderlaySubmitError> {
+    drm.submit_underlay(
+        drm_crtc_id,
+        overlay_plane_id,
+        underlay_identity,
+        test_key,
+        primary,
+        overlay,
+        output_id,
+        scene,
+        effects,
+        in_frame_surfaces,
+        surface_revisions,
+        presentation_feedbacks,
+        cursor_plane,
+        release_tokens,
+        scene_build_duration,
     )
 }
 
@@ -3632,6 +4376,122 @@ mod tests {
             surf,
             geom,
             true,
+        ));
+    }
+
+    #[test]
+    fn underlay_can_send_damage_clips_requires_steady_state_underlay_kind() {
+        use crate::{
+            clients::{ClientId, Resolved},
+            protocol_generated::WlSurfaceId,
+            state::ObjectId,
+        };
+
+        let surf_a =
+            Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(1), ObjectId::from(1usize));
+        let surf_b =
+            Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(2), ObjectId::from(2usize));
+        let geom_a = underlay_primary_geometry(RectI::new(10, 20, 1280, 720).unwrap(), (1280, 720));
+        let geom_b = underlay_primary_geometry(RectI::new(12, 20, 1280, 720).unwrap(), (1280, 720));
+
+        // Steady-state Underlay succeeds.
+        assert!(underlay_can_send_damage_clips(
+            true,
+            true,
+            false,
+            Some(CommittedFramebufferKind::Underlay),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+
+        // Transitions from DirectScanout, RenderBuffer, or None are rejected.
+        for kind in [
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(CommittedFramebufferKind::RenderBuffer),
+            None,
+        ] {
+            assert!(!underlay_can_send_damage_clips(
+                true,
+                true,
+                false,
+                kind,
+                Some(surf_a),
+                Some(geom_a),
+                surf_a,
+                geom_a,
+                true,
+            ));
+        }
+
+        // Disabled flag, missing prop, color/HDR change, surface change, geometry change, or empty rects are rejected.
+        assert!(!underlay_can_send_damage_clips(
+            false,
+            true,
+            false,
+            Some(CommittedFramebufferKind::Underlay),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!underlay_can_send_damage_clips(
+            true,
+            false,
+            false,
+            Some(CommittedFramebufferKind::Underlay),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!underlay_can_send_damage_clips(
+            true,
+            true,
+            true,
+            Some(CommittedFramebufferKind::Underlay),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!underlay_can_send_damage_clips(
+            true,
+            true,
+            false,
+            Some(CommittedFramebufferKind::Underlay),
+            Some(surf_b),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!underlay_can_send_damage_clips(
+            true,
+            true,
+            false,
+            Some(CommittedFramebufferKind::Underlay),
+            Some(surf_a),
+            Some(geom_b),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!underlay_can_send_damage_clips(
+            true,
+            true,
+            false,
+            Some(CommittedFramebufferKind::Underlay),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            false,
         ));
     }
 }
