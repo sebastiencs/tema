@@ -3989,3 +3989,54 @@ fn window_rule_workspace_layout_monocle_for_x11_window() {
     assert!(ws2.monocle);
     assert_eq!(ws2.monocle_window, Some(monocle.window));
 }
+
+#[test]
+fn new_tiled_xwayland_window_in_monocle_promotes_monocle_window_and_takes_focus() {
+    let (mut wm, mut state, mut dispatcher, mut surfaces) = open_wm();
+    let output = add_output(&mut state);
+    let workspace_id = state
+        .active_workspace_for_output(output)
+        .expect("active workspace");
+
+    let first = manage(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &mut surfaces,
+        Window(0x50),
+        80,
+        1,
+        "First",
+        "FirstApp",
+    );
+    {
+        let layout = &mut state.workspaces.try_get_mut(workspace_id).unwrap().layout;
+        assert!(layout.set_monocle(true));
+        assert!(layout.set_monocle_window(Some(first.window)));
+    }
+    state.relayout_dirty_workspaces();
+    assert_eq!(state.workspaces.get(workspace_id).layout.monocle_window, Some(first.window));
+    assert_eq!(
+        state.focused_root_surface_for_seat(crate::seats::SeatId::SEAT0),
+        Some(first.surface)
+    );
+
+    let second = manage(
+        &mut wm,
+        &mut state,
+        &mut dispatcher,
+        &mut surfaces,
+        Window(0x51),
+        81,
+        2,
+        "Second",
+        "SecondApp",
+    );
+    assert_eq!(state.workspaces.get(workspace_id).layout.monocle_window, Some(second.window));
+    assert_eq!(
+        state.focused_root_surface_for_seat(crate::seats::SeatId::SEAT0),
+        Some(second.surface)
+    );
+    assert!(crate::scene::visibility::root_is_globally_visible(&state, second.surface));
+    assert!(!crate::scene::visibility::root_is_globally_visible(&state, first.surface));
+}

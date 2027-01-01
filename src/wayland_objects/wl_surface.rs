@@ -14,7 +14,7 @@ use crate::{
         begin_managed_toplevel_close_id, kick_visual_animation_pump, request_active_output,
         request_outputs, request_outputs_for_rect, request_outputs_for_rects,
     },
-    input::{set_keyboard_focus_from_surface, SurfaceFocus},
+    input::SurfaceFocus,
     object::{Parser, RequestResult, WaylandObject},
     protocol_generated::{
         wl_pointer, wl_surface, wp_fractional_scale_v1, wp_linux_drm_syncobj_surface_v1,
@@ -28,7 +28,6 @@ use crate::{
         ZwpKeyboardShortcutsInhibitorV1Id, ZwpXwaylandKeyboardGrabV1Id,
     },
     region::{DamageRegion, RectI, RegionValue},
-    scene::visibility::root_participates_in_input,
     state::{FractionalScale, IndexMapKey, ObjectId, OutputId, State},
     sync::{
         self, BufferReleaseQueue, BufferReleaseToken, ReleasePoint, RetiredBufferCandidate,
@@ -173,6 +172,14 @@ pub(crate) fn surface_tree_descendant_depth(root: Resolved<WlSurfaceId>, state: 
     max_depth
 }
 
+fn root_surface_ready_for_map_focus(state: &State, root_surface: Resolved<WlSurfaceId>) -> bool {
+    state.root_surface_is_mapped(root_surface)
+        || (state.window_for_root(root_surface).is_some()
+            && root_surface
+                .try_ref(state)
+                .is_some_and(|surface| surface.global_logical_bounds().is_some()))
+}
+
 pub(crate) fn should_focus_new_toplevel_on_map(
     state: &State,
     seat: crate::seats::SeatId,
@@ -181,7 +188,7 @@ pub(crate) fn should_focus_new_toplevel_on_map(
     if !root_surface.exists(state) {
         return false;
     }
-    if !root_participates_in_input(state, root_surface) {
+    if !root_surface_ready_for_map_focus(state, root_surface) {
         return false;
     }
     if state.seats[seat].popup_grab_client().is_some() {
@@ -197,6 +204,9 @@ pub(crate) fn should_focus_new_toplevel_on_map(
     let Some(new_workspace_id) = state.root_surface_workspace(root_surface) else {
         return false;
     };
+    if !state.workspace_is_active(new_workspace_id) {
+        return false;
+    }
     let focused_workspace_id = state
         .focused_root_surface_for_seat(seat)
         .and_then(|focused_root| state.root_surface_workspace(focused_root));
@@ -220,6 +230,85 @@ pub(crate) fn should_focus_new_toplevel_on_map(
         }
     }
     true
+}
+
+pub(crate) fn promote_and_focus_new_toplevel(
+    state: &mut State,
+    dispatcher: &mut crate::runner::Dispatcher,
+    root_surface: Resolved<WlSurfaceId>,
+    seats: &[crate::seats::SeatId],
+) {
+    if seats.is_empty()
+        || !root_surface.exists(state)
+        || !root_surface_ready_for_map_focus(state, root_surface)
+    {
+        return;
+    }
+    if !state.session_lock.input_gated() {
+        let _ = crate::window_switcher::cancel(state, dispatcher);
+        if let Some(workspace_id) = state.root_surface_workspace(root_surface) {
+            let target_window = state.window_for_root(root_surface);
+            let target_is_tiled = target_window.is_some_and(|w| {
+                state
+                    .workspaces
+                    .try_get(workspace_id)
+                    .is_some_and(|ws| ws.layout.is_tiled_window(w))
+            });
+            let other_fullscreen: Vec<_> = state
+                .managed_window_states()
+                .filter_map(|(candidate, managed)| {
+                    (managed.workspace_id == workspace_id
+                        && managed.fullscreen
+                        && Some(candidate) != target_window)
+                        .then_some(candidate)
+                })
+                .collect();
+            let mut layout_changed = false;
+            for candidate in other_fullscreen {
+                if state.set_window_fullscreen(candidate, false) {
+                    layout_changed = true;
+                }
+            }
+            if target_is_tiled {
+                let other_maximized: Vec<_> = state
+                    .managed_window_states()
+                    .filter_map(|(candidate, managed)| {
+                        (managed.workspace_id == workspace_id
+                            && managed.maximized
+                            && Some(candidate) != target_window)
+                            .then_some(candidate)
+                    })
+                    .collect();
+                for candidate in other_maximized {
+                    if state.set_window_maximized(candidate, false) {
+                        layout_changed = true;
+                    }
+                }
+            }
+            if layout_changed {
+                let opened = state.relayout_dirty_workspaces();
+                if !opened.is_empty() {
+                    kick_visual_animation_pump(dispatcher);
+                }
+                let outputs = state.workspace_output_ids(workspace_id);
+                state.schedule_workspace_publish(dispatcher, outputs);
+            }
+            let _ = crate::input::focus::promote_monocle_window_for_root(
+                state,
+                dispatcher,
+                seats[0],
+                root_surface,
+            );
+        }
+    }
+    for &seat in seats {
+        crate::input::set_keyboard_focus(
+            state,
+            dispatcher,
+            seat,
+            Some(SurfaceFocus::new(root_surface)),
+        );
+    }
 }
 
 #[derive(Default)]
@@ -274,16 +363,13 @@ impl CommitTail {
                     crate::wayland_objects::xdg_dialog_v1::place_on_map(state, dispatcher, root);
                 }
                 CommitTailAction::FocusNewToplevel { root_surface } => {
-                    for seat in state.seats.ids() {
-                        if should_focus_new_toplevel_on_map(state, seat, root_surface) {
-                            set_keyboard_focus_from_surface(
-                                state,
-                                dispatcher,
-                                seat,
-                                Some(SurfaceFocus::new(root_surface)),
-                            );
-                        }
-                    }
+                    let seats: Vec<_> = state
+                        .seats
+                        .ids()
+                        .into_iter()
+                        .filter(|&seat| should_focus_new_toplevel_on_map(state, seat, root_surface))
+                        .collect();
+                    promote_and_focus_new_toplevel(state, dispatcher, root_surface, &seats);
                 }
                 CommitTailAction::ToplevelDragMapped { root } => {
                     crate::input::toplevel_drag::on_mapped(state, dispatcher, root);
@@ -10839,6 +10925,158 @@ mod tests {
             Some(SurfaceFocus::new(other)),
         );
         assert!(super::should_focus_new_toplevel_on_map(&state, transient, new_window));
+    }
+
+    #[test]
+    fn new_tiled_window_in_monocle_promotes_monocle_window_and_takes_focus() {
+        use crate::seats::SeatId;
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id =
+            state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
+        let workspace_id = state.active_workspace_for_output(output_id).unwrap();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+
+        let first_id = map_closing_candidate(&mut state, &mut client, &mut dispatcher, 500);
+        let first_root = root(&state, first_id);
+        let first_window = state.window_for_root(first_root).unwrap();
+        {
+            let layout = &mut state.workspaces.try_get_mut(workspace_id).unwrap().layout;
+            assert!(layout.set_monocle(true));
+            assert!(layout.set_monocle_window(Some(first_window)));
+        }
+        state.relayout_dirty_workspaces();
+        assert_eq!(
+            state
+                .workspaces
+                .try_get(workspace_id)
+                .unwrap()
+                .layout
+                .monocle_window,
+            Some(first_window)
+        );
+        assert_eq!(state.focused_root_surface_for_seat(SeatId::SEAT0), Some(first_root));
+
+        let second_id = map_closing_candidate(&mut state, &mut client, &mut dispatcher, 510);
+        let second_root = root(&state, second_id);
+        let second_window = state.window_for_root(second_root).unwrap();
+        assert_eq!(
+            state
+                .workspaces
+                .try_get(workspace_id)
+                .unwrap()
+                .layout
+                .monocle_window,
+            Some(second_window)
+        );
+        assert_eq!(state.focused_root_surface_for_seat(SeatId::SEAT0), Some(second_root));
+        assert!(crate::scene::visibility::root_is_globally_visible(&state, second_root));
+        assert!(!crate::scene::visibility::root_is_globally_visible(&state, first_root));
+    }
+
+    #[test]
+    fn new_tiled_window_exits_other_maximized_window_and_takes_focus() {
+        use crate::seats::SeatId;
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let _output_id =
+            state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+
+        let first_id = map_closing_candidate(&mut state, &mut client, &mut dispatcher, 520);
+        let first_root = root(&state, first_id);
+        let first_window = state.window_for_root(first_root).unwrap();
+        assert!(state.set_window_maximized(first_window, true));
+        assert!(state.window_is_maximized(first_window));
+
+        let second_id = map_closing_candidate(&mut state, &mut client, &mut dispatcher, 530);
+        let second_root = root(&state, second_id);
+        let second_window = state.window_for_root(second_root).unwrap();
+        assert!(state.window_is_tiled(second_window));
+        assert!(!state.window_is_maximized(first_window));
+        assert_eq!(state.focused_root_surface_for_seat(SeatId::SEAT0), Some(second_root));
+        assert!(crate::scene::visibility::root_is_globally_visible(&state, second_root));
+    }
+
+    #[test]
+    fn new_window_exits_other_fullscreen_window_and_takes_focus() {
+        use crate::seats::SeatId;
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let _output_id =
+            state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+
+        let first_id = map_closing_candidate(&mut state, &mut client, &mut dispatcher, 540);
+        let first_root = root(&state, first_id);
+        let first_window = state.window_for_root(first_root).unwrap();
+        assert!(state.set_window_fullscreen(first_window, true));
+        assert!(state.window_is_fullscreen(first_window));
+
+        let second_id = map_closing_candidate(&mut state, &mut client, &mut dispatcher, 550);
+        let second_root = root(&state, second_id);
+        assert!(!state.window_is_fullscreen(first_window));
+        assert_eq!(state.focused_root_surface_for_seat(SeatId::SEAT0), Some(second_root));
+        assert!(crate::scene::visibility::root_is_globally_visible(&state, second_root));
+    }
+
+    #[test]
+    fn new_window_on_inactive_workspace_does_not_steal_focus() {
+        use crate::seats::SeatId;
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id =
+            state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 1280, 720));
+        let group_id = state.workspace_group_for_output(output_id).unwrap();
+        let workspaces = state
+            .workspace_groups
+            .try_get(group_id)
+            .unwrap()
+            .workspaces
+            .clone();
+        assert!(workspaces.len() >= 2);
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+
+        let active_id = map_closing_candidate(&mut state, &mut client, &mut dispatcher, 560);
+        let active_root = root(&state, active_id);
+        assert_eq!(state.focused_root_surface_for_seat(SeatId::SEAT0), Some(active_root));
+
+        let inactive_id = create_root_xdg_toplevel(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            WlSurfaceId::from(570),
+            XdgSurfaceId::from(571),
+            XdgToplevelId::from(572),
+        );
+        commit_initial_xdg_toplevel(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            inactive_id,
+            XdgSurfaceId::from(571),
+        );
+        let inactive_root = root(&state, inactive_id);
+        assert!(state.assign_root_surface_to_workspace(inactive_root, workspaces[1]));
+
+        let buffer_object_id =
+            insert_test_shm_buffer(&mut state, client.client_id(), WlBufferId::from(573), 8, 8);
+        let attached_buffer = resolved_buffer(&state, buffer_object_id);
+        state
+            .objects
+            .get_mut(inactive_id)
+            .downcast_mut::<WlSurface>()
+            .unwrap()
+            .pending
+            .buffer = Some(Some(attached_buffer));
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            inactive_root.on_commit(&mut client, &mut state, &mut client_dispatcher);
+        }
+
+        assert_eq!(state.active_workspace_for_output(output_id), Some(workspaces[0]));
+        assert_eq!(state.focused_root_surface_for_seat(SeatId::SEAT0), Some(active_root));
+        assert!(!super::should_focus_new_toplevel_on_map(&state, SeatId::SEAT0, inactive_root));
     }
 
     struct BufferLifetime {

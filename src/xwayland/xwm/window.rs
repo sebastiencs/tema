@@ -1054,11 +1054,11 @@ impl Wm {
                     surface,
                 ))
         {
-            crate::input::set_keyboard_focus(
+            crate::wayland_objects::wl_surface::promote_and_focus_new_toplevel(
                 ctx.state,
                 ctx.dispatcher,
-                crate::seats::SeatId::SEAT0,
-                Some(crate::input::SurfaceFocus::new(surface)),
+                surface,
+                &[crate::seats::SeatId::SEAT0],
             );
         }
         self.refresh_transient_children(id, ctx);
