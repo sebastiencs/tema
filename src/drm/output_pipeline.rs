@@ -88,6 +88,14 @@ pub(super) struct OutputPipelineCore {
     overlay_last_underlay: Option<(SurfaceKey, RectI)>,
 }
 
+fn damage_region_pixels(damage: &DamageRegion) -> u64 {
+    damage
+        .rects()
+        .iter()
+        .map(|r| (r.width.max(0) as u64) * (r.height.max(0) as u64))
+        .sum()
+}
+
 #[derive(Clone, Debug)]
 struct PendingDamage {
     generation: u64,
@@ -976,6 +984,12 @@ impl OutputPipelineCore {
                 self.displayed_buffer_index = buffer_index;
                 self.render_buffer_index = if buffer_index == 0 { 1 } else { 0 };
                 self.rendered_buffer_present_id[buffer_index] = Some(self.present_count);
+                let mode = if !overlay_fbs.is_empty() {
+                    tema_ipc::PresentationMode::Overlay
+                } else {
+                    tema_ipc::PresentationMode::Composited
+                };
+                let damage_pixels = damage_region_pixels(&damage);
                 self.damage_history.push_front(damage);
                 while self.damage_history.len() > 4 {
                     self.damage_history.pop_back();
@@ -1015,7 +1029,14 @@ impl OutputPipelineCore {
                 self.last_presented_has_software_cursor = self.submitted_has_software_cursor;
                 self.submitted_has_software_cursor = false;
                 self.reset_underlay_overlay_state();
-                Some(CompletedSubmission { submission, damage_blobs, mode_fastset: false })
+                Some(CompletedSubmission {
+                    submission,
+                    damage_blobs,
+                    mode_fastset: false,
+                    mode,
+                    underlay_flip: None,
+                    damage_pixels,
+                })
             }
             Some(SubmittedFrame::DirectScanout {
                 submission,
@@ -1054,7 +1075,14 @@ impl OutputPipelineCore {
                 self.rendered_buffer_present_id = [None, None];
                 self.damage_history.clear();
                 self.reset_underlay_overlay_state();
-                Some(CompletedSubmission { submission, damage_blobs, mode_fastset: false })
+                Some(CompletedSubmission {
+                    submission,
+                    damage_blobs,
+                    mode_fastset: false,
+                    mode: tema_ipc::PresentationMode::Direct,
+                    underlay_flip: None,
+                    damage_pixels: 0,
+                })
             }
             Some(SubmittedFrame::Underlay {
                 submission,
@@ -1089,6 +1117,15 @@ impl OutputPipelineCore {
                 self.last_surface_revisions =
                     submission.surface_revisions.iter().copied().collect();
                 self.last_effects = submission.effects.clone();
+                let underlay_flip = match (underlay_scanout.is_some(), overlay_redraw.is_some()) {
+                    (true, false) => Some(tema_ipc::UnderlayFlipKind::UnderlayOnly),
+                    (false, true) => Some(tema_ipc::UnderlayFlipKind::OverlayOnly),
+                    (true, true) => Some(tema_ipc::UnderlayFlipKind::Combined),
+                    (false, false) => None,
+                };
+                let damage_pixels = overlay_redraw
+                    .as_ref()
+                    .map_or(0, |r| damage_region_pixels(&r.damage));
                 if let Some(scanout) = underlay_scanout {
                     self.displayed_external_fb = Some(scanout);
                 }
@@ -1114,7 +1151,14 @@ impl OutputPipelineCore {
                     self.overlay_last_effects = effects;
                     self.overlay_force_full_redraw = false;
                 }
-                Some(CompletedSubmission { submission, damage_blobs, mode_fastset: false })
+                Some(CompletedSubmission {
+                    submission,
+                    damage_blobs,
+                    mode_fastset: false,
+                    mode: tema_ipc::PresentationMode::Underlay,
+                    underlay_flip,
+                    damage_pixels,
+                })
             }
             Some(SubmittedFrame::CursorOnly {
                 submission,
@@ -1127,6 +1171,9 @@ impl OutputPipelineCore {
                     submission,
                     damage_blobs: Vec::new(),
                     mode_fastset: false,
+                    mode: tema_ipc::PresentationMode::CursorOnly,
+                    underlay_flip: None,
+                    damage_pixels: 0,
                 });
             }
             Some(SubmittedFrame::ModeFastset { submission }) => {
@@ -1134,6 +1181,9 @@ impl OutputPipelineCore {
                     submission,
                     damage_blobs: Vec::new(),
                     mode_fastset: true,
+                    mode: tema_ipc::PresentationMode::Idle,
+                    underlay_flip: None,
+                    damage_pixels: 0,
                 });
             }
             None => None,

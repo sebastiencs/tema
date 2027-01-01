@@ -160,6 +160,48 @@ pub(super) struct UnderlayPrimarySubmit {
     pub(super) color_encoding: Option<u64>,
     pub(super) color_range: Option<u64>,
     pub(super) pixel_blend_mode: Option<u64>,
+    pub(super) fourcc: DrmFourcc,
+}
+
+fn format_fourcc(fourcc: DrmFourcc) -> String {
+    let bytes = fourcc.as_u32().to_le_bytes();
+    std::str::from_utf8(&bytes)
+        .unwrap_or("????")
+        .trim_end()
+        .to_string()
+}
+
+fn set_active_planes(
+    output: &mut DrmOutput,
+    primary: Option<(u32, DrmFourcc)>,
+    overlays: &[(u32, DrmFourcc)],
+    has_cursor: bool,
+) {
+    let mut planes = Vec::with_capacity(1 + overlays.len() + usize::from(has_cursor));
+    if let Some((id, fourcc)) = primary {
+        planes.push(tema_ipc::ActivePlaneInfo {
+            role: "primary".to_string(),
+            id,
+            format: format_fourcc(fourcc),
+        });
+    }
+    for &(id, fourcc) in overlays {
+        planes.push(tema_ipc::ActivePlaneInfo {
+            role: "overlay".to_string(),
+            id,
+            format: format_fourcc(fourcc),
+        });
+    }
+    if has_cursor {
+        if let Some(cursor_plane) = output.in_use.cursor_plane() {
+            planes.push(tema_ipc::ActivePlaneInfo {
+                role: "cursor".to_string(),
+                id: cursor_plane.handle.raw(),
+                format: format_fourcc(DrmFourcc::Argb8888),
+            });
+        }
+    }
+    output.presentation_stats.active_planes = planes;
 }
 
 pub(super) struct UnderlayOverlaySubmit {
@@ -1374,8 +1416,17 @@ impl Drm {
                         if let Some(output) = self.output_mut(drm_crtc_id) {
                             output.committed_direct_scanout_surface = None;
                             output.committed_underlay_test_key = None;
+                            output.committed_underlay_primary_fourcc = None;
                             output.committed_overlay_states.clear();
                             output.committed_primary_blend_mode = desired_blend;
+                            let primary_fourcc =
+                                output.render_buffer().bo.dmabuf().map(|d| d.format.drm);
+                            set_active_planes(
+                                output,
+                                primary_fourcc.map(|f| (primary_plane.handle.raw(), f)),
+                                &[],
+                                cursor_plane.is_some(),
+                            );
                         }
                         let submitted_at = Instant::now();
                         let render_submit_duration =
@@ -1805,6 +1856,10 @@ impl Drm {
                                 .map(|blend| (overlay.plane_props.handle, blend))
                         })
                         .collect();
+                    let active_overlay_planes: Vec<(u32, DrmFourcc)> = overlays
+                        .iter()
+                        .map(|overlay| (overlay.plane_props.handle.raw(), overlay.fourcc))
+                        .collect();
                     let overlay_fbs: Vec<ExternalScanoutFb> = overlays
                         .into_iter()
                         .map(|overlay| ExternalScanoutFb {
@@ -1822,9 +1877,18 @@ impl Drm {
                         }
                         output.committed_direct_scanout_surface = None;
                         output.committed_underlay_test_key = None;
+                        output.committed_underlay_primary_fourcc = None;
                         output.committed_primary_color_pipeline = false;
                         output.committed_primary_is_yuv = false;
                         output.committed_primary_blend_mode = desired_blend;
+                        let primary_fourcc =
+                            output.render_buffer().bo.dmabuf().map(|d| d.format.drm);
+                        set_active_planes(
+                            output,
+                            primary_fourcc.map(|f| (primary_plane.handle.raw(), f)),
+                            &active_overlay_planes,
+                            cursor_plane.is_some(),
+                        );
                     }
                     let buffer_index = self.output(drm_crtc_id).unwrap().render_buffer_index();
                     let submission = self.output(drm_crtc_id).unwrap().build_submission(
@@ -1987,8 +2051,15 @@ impl Drm {
                     if let Some(output) = self.output_mut(drm_crtc_id) {
                         output.committed_direct_scanout_surface = Some(candidate.surface_key);
                         output.committed_underlay_test_key = None;
+                        output.committed_underlay_primary_fourcc = None;
                         output.committed_overlay_states.clear();
                         output.committed_primary_blend_mode = desired_blend;
+                        set_active_planes(
+                            output,
+                            Some((primary_plane.handle.raw(), candidate.fourcc)),
+                            &[],
+                            cursor_plane.is_some(),
+                        );
                     }
                     let submitted_at = Instant::now();
                     let render_submit_duration = Duration::ZERO;
@@ -2218,9 +2289,16 @@ impl Drm {
             output.committed_overlay_states.clear();
             output.committed_direct_scanout_surface = Some(candidate.surface_key);
             output.committed_underlay_test_key = None;
+            output.committed_underlay_primary_fourcc = None;
             output.committed_primary_color_pipeline = has_primary_color_pipeline;
             output.committed_primary_is_yuv = candidate.color_encoding.is_some();
             output.committed_primary_blend_mode = desired_blend;
+            set_active_planes(
+                output,
+                Some((primary_plane.handle.raw(), candidate.fourcc)),
+                &[],
+                cursor_plane.is_some(),
+            );
         }
         let submitted_at = Instant::now();
         let render_submit_duration = Duration::ZERO;
@@ -2786,6 +2864,7 @@ impl Drm {
                     let primary_state_update = primary.as_ref().map(|p| {
                         (p.color_pipeline.is_some(), p.color_encoding.is_some(), p.pixel_blend_mode)
                     });
+                    let primary_fourcc_update = primary.as_ref().map(|p| p.fourcc);
                     {
                         let output = self.output_mut(drm_crtc_id).unwrap();
                         output.committed_overlay_planes = vec![overlay_plane_id];
@@ -2803,6 +2882,23 @@ impl Drm {
                             output.committed_primary_blend_mode = blend_mode;
                         }
                         output.committed_underlay_test_key = Some(test_key);
+                        if let Some(fourcc) = primary_fourcc_update {
+                            output.committed_underlay_primary_fourcc = Some(fourcc);
+                        }
+                        let primary_fourcc =
+                            primary_fourcc_update.or(output.committed_underlay_primary_fourcc);
+                        let overlay_fourcc = output
+                            .pipeline
+                            .underlay_overlay_render_buffer()
+                            .and_then(|b| b.bo.dmabuf())
+                            .map(|d| d.format.drm)
+                            .unwrap_or(DrmFourcc::Argb8888);
+                        set_active_planes(
+                            output,
+                            primary_fourcc.map(|f| (primary_plane.handle.raw(), f)),
+                            &[(overlay_plane_id.raw(), overlay_fourcc)],
+                            cursor_plane.is_some(),
+                        );
                     }
                     let overlay_was_none = overlay.is_none();
                     let submission = self.output(drm_crtc_id).unwrap().build_submission(
@@ -3177,6 +3273,22 @@ pub(super) fn submit_cursor_only(
     let committed = recorded_cursor(cursor_plane.as_ref());
     let output = drm.output_mut(drm_crtc_id).unwrap();
     output.committed_cursor = Some(committed);
+    output
+        .presentation_stats
+        .active_planes
+        .retain(|p| p.role != "cursor");
+    if cursor_plane.is_some() {
+        if let Some(cp) = output.in_use.cursor_plane() {
+            output
+                .presentation_stats
+                .active_planes
+                .push(tema_ipc::ActivePlaneInfo {
+                    role: "cursor".to_string(),
+                    id: cp.handle.raw(),
+                    format: format_fourcc(DrmFourcc::Argb8888),
+                });
+        }
+    }
     let submission = output.build_submission(
         submission_id,
         output_id,

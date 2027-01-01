@@ -74,29 +74,49 @@ pub(super) fn collect_output_render_plan(
     let live_workspace_transition = state.output_has_live_workspace_transition(logical_output_id);
     let frame = {
         let drm = state.drm.get_mut(drm_id);
-        let underlay_allowed = drm.output(drm_crtc_id).is_some_and(|output| {
-            let hdr_or_ten_bit = output.desired_hdr.is_some()
-                || matches!(output.programmed_hdr, Some(super::ProgrammedHdr::On(_)))
-                || output
-                    .render_buffer()
-                    .bo
-                    .dmabuf()
-                    .is_some_and(|d| super::is_ten_bit_scanout_fourcc(d.format.drm));
-            let supersample_active = output.gpu_supersample_size.is_some()
-                || output.output_bounds() != output.crtc_bounds();
-            let has_argb8888_overlay_plane =
-                super::renderer_render_modifiers(drm.renderer.as_ref(), super::DrmFourcc::Argb8888)
-                    .is_some_and(|mods| output.in_use.underlay_overlay_plane(mods).is_some());
-            super::output_allows_underlay(
-                hdr_or_ten_bit,
-                output.pending_modeset.is_some(),
-                false,
-                live_workspace_transition,
-                supersample_active,
-                has_argb8888_overlay_plane,
-            )
-        });
-        build_frame_plan(
+        let (underlay_allowed, output_underlay_block_reason) =
+            drm.output(drm_crtc_id).map_or((false, None), |output| {
+                let hdr_or_ten_bit = output.desired_hdr.is_some()
+                    || matches!(output.programmed_hdr, Some(super::ProgrammedHdr::On(_)))
+                    || output
+                        .render_buffer()
+                        .bo
+                        .dmabuf()
+                        .is_some_and(|d| super::is_ten_bit_scanout_fourcc(d.format.drm));
+                let supersample_active = output.gpu_supersample_size.is_some()
+                    || output.output_bounds() != output.crtc_bounds();
+                let has_argb8888_overlay_plane = super::renderer_render_modifiers(
+                    drm.renderer.as_ref(),
+                    super::DrmFourcc::Argb8888,
+                )
+                .is_some_and(|mods| output.in_use.underlay_overlay_plane(mods).is_some());
+                let pending_modeset = output.pending_modeset.is_some();
+                let allowed = super::output_allows_underlay(
+                    hdr_or_ten_bit,
+                    pending_modeset,
+                    false,
+                    live_workspace_transition,
+                    supersample_active,
+                    has_argb8888_overlay_plane,
+                );
+                let reason = if allowed {
+                    None
+                } else if pending_modeset {
+                    Some("modeset")
+                } else if hdr_or_ten_bit {
+                    Some("hdr")
+                } else if supersample_active {
+                    Some("supersample")
+                } else if !has_argb8888_overlay_plane {
+                    Some("no_overlay_plane")
+                } else if live_workspace_transition {
+                    Some("transition")
+                } else {
+                    None
+                };
+                (allowed, reason)
+            });
+        let mut frame = build_frame_plan(
             drm.output_mut(drm_crtc_id)
                 .expect("missing DRM output pipeline for frame plan"),
             items,
@@ -106,7 +126,11 @@ pub(super) fn collect_output_render_plan(
             false,
             live_workspace_transition,
             underlay_allowed,
-        )
+        );
+        frame.underlay_fallback_reason = frame
+            .underlay_fallback_reason
+            .or(output_underlay_block_reason);
+        frame
     };
     let captured_frame_callbacks =
         super::take_plan_frame_callbacks(state, logical_output_id, &frame.in_frame_surfaces);
@@ -310,6 +334,8 @@ pub(super) fn build_frame_plan_with_core(
     // Select and split underlay BEFORE `compute_visible_item_damage`, which overwrites
     // unoccluded `item.damage` to full bounds whenever Primary swapchain is invalidated.
     let mut underlay = None;
+    let mut underlay_fallback_reason =
+        if direct_scanout.is_some() || sole_fullscreen { Some("direct_scanout") } else { None };
     if underlay_allowed && !sole_fullscreen && direct_scanout.is_none() {
         let underlay_feedback_candidate =
             select_underlay_candidate_index(output_bounds, &items, &blurs, core, false)
@@ -376,6 +402,9 @@ pub(super) fn build_frame_plan_with_core(
                         overlay,
                     });
                 }
+            } else {
+                underlay_fallback_reason =
+                    diagnose_underlay_rejection(output_bounds, &items, &blurs);
             }
         }
     }
@@ -397,6 +426,7 @@ pub(super) fn build_frame_plan_with_core(
         effects: current_effects,
         direct_scanout,
         underlay,
+        underlay_fallback_reason,
         scanout_candidate,
         cursor_plane,
         preserve_contents: crate::ENABLE_DAMAGE
@@ -1036,6 +1066,35 @@ pub(super) fn select_underlay_candidate_index(
         })
         .max_by_key(|&(_, score)| score)
         .map(|(idx, _)| idx)
+}
+
+fn diagnose_underlay_rejection(
+    output_bounds: RectI,
+    items: &[super::SceneItem],
+    blurs: &[(RectI, RectI)],
+) -> Option<&'static str> {
+    let out_area = (output_bounds.width as i64).saturating_mul(output_bounds.height as i64);
+    if out_area <= 0 {
+        return None;
+    }
+    let item = items
+        .iter()
+        .filter(|item| item.underlay_candidate && item.state.surface_key.is_some())
+        .max_by_key(|item| {
+            (item.state.bounds.width.max(0) as i64)
+                .saturating_mul(item.state.bounds.height.max(0) as i64)
+        })?;
+    let area = (item.state.bounds.width as i64).saturating_mul(item.state.bounds.height as i64);
+    if area.saturating_mul(4) < out_area {
+        return Some("small");
+    }
+    if blurs
+        .iter()
+        .any(|&(_, padded)| padded.intersects(item.state.bounds))
+    {
+        return Some("blur");
+    }
+    None
 }
 
 pub(super) fn split_scene_for_underlay(

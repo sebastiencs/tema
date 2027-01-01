@@ -3,7 +3,7 @@ use std::{os::fd::OwnedFd, rc::Rc};
 use crate::{
     color::{ColorRepresentation, ColorTransform},
     dmabuf::DmaBuf,
-    kms::{AtomicCommitFlags, AtomicReq, FbId, ModeRect},
+    kms::{AtomicCommitFlags, AtomicReq, DrmFourcc, FbId, ModeRect},
     region::RectI,
     sync::{AcquireSync, BufferReleaseToken},
 };
@@ -39,6 +39,7 @@ pub(super) struct PlannedOverlay {
     pub(super) color_pipeline: Option<PlannedColorPipeline>,
     pub(super) damage_rects: Vec<ModeRect>,
     pub(super) pixel_blend_mode: Option<u64>,
+    pub(super) fourcc: DrmFourcc,
 }
 
 pub(super) fn rect_contains_rect(outer: RectI, inner: RectI) -> bool {
@@ -369,6 +370,7 @@ pub(super) fn allocate_overlay_planes(
                 color_pipeline,
                 damage_rects,
                 pixel_blend_mode: resolved.pixel_blend_mode,
+                fourcc: resolved.fourcc,
             });
         }
     }

@@ -745,6 +745,124 @@ impl Drop for Drm {
     }
 }
 
+fn monotonic_now_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return 0;
+    }
+    (ts.tv_sec.max(0) as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec.max(0) as u64)
+}
+
+const PRESENTATION_TRACKER_CAPACITY: usize = 60;
+const PRESENTATION_FPS_WINDOW_NS: u64 = 1_000_000_000;
+
+#[derive(Clone, Copy, Debug)]
+struct PresentedFrameSample {
+    presented_at_ns: u64,
+    frametime_ms: f32,
+    zero_copy: bool,
+}
+
+#[derive(Debug, Default)]
+struct OutputPresentationTracker {
+    samples: std::collections::VecDeque<PresentedFrameSample>,
+    mode: tema_ipc::PresentationMode,
+    underlay_flip: Option<tema_ipc::UnderlayFlipKind>,
+    fallback_reason: Option<&'static str>,
+    build_ms: f32,
+    gpu_ms: f32,
+    kms_ms: f32,
+    last_damage_pct: f32,
+    last_async_flip: bool,
+    active_planes: Vec<tema_ipc::ActivePlaneInfo>,
+}
+
+impl OutputPresentationTracker {
+    #[allow(clippy::too_many_arguments)]
+    fn record_flip(
+        &mut self,
+        now_ns: u64,
+        mode: tema_ipc::PresentationMode,
+        underlay_flip: Option<tema_ipc::UnderlayFlipKind>,
+        zero_copy: bool,
+        async_flip: bool,
+        build_ms: f32,
+        gpu_ms: f32,
+        kms_ms: f32,
+        last_damage_pct: f32,
+    ) {
+        let frametime_ms = self
+            .samples
+            .back()
+            .map(|prev| ((now_ns.saturating_sub(prev.presented_at_ns)) as f64 / 1_000_000.0) as f32)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1000.0);
+        self.samples.push_back(PresentedFrameSample {
+            presented_at_ns: now_ns,
+            frametime_ms,
+            zero_copy,
+        });
+        while self.samples.len() > PRESENTATION_TRACKER_CAPACITY {
+            self.samples.pop_front();
+        }
+        self.mode = mode;
+        self.underlay_flip = underlay_flip;
+        self.build_ms = build_ms;
+        self.gpu_ms = gpu_ms;
+        self.kms_ms = kms_ms;
+        self.last_damage_pct = last_damage_pct;
+        self.last_async_flip = async_flip;
+    }
+
+    fn snapshot(
+        &self,
+        output: String,
+        now_ns: u64,
+        refresh_hz: f32,
+        sync_mode: tema_ipc::SyncMode,
+        fb_damage_clips: bool,
+    ) -> tema_ipc::OutputPresentationStats {
+        let window_start = now_ns.saturating_sub(PRESENTATION_FPS_WINDOW_NS);
+        let mut window_count = 0usize;
+        let mut zero_copy_count = 0usize;
+        for sample in &self.samples {
+            if sample.presented_at_ns >= window_start && sample.presented_at_ns <= now_ns {
+                window_count += 1;
+                if sample.zero_copy {
+                    zero_copy_count += 1;
+                }
+            }
+        }
+        let fps = window_count as f32;
+        let zero_copy_pct = if window_count > 0 {
+            ((zero_copy_count * 100 + window_count / 2) / window_count) as u8
+        } else {
+            self.samples
+                .back()
+                .map_or(0, |sample| if sample.zero_copy { 100 } else { 0 })
+        };
+        tema_ipc::OutputPresentationStats {
+            output,
+            mode: self.mode,
+            underlay_flip: self.underlay_flip,
+            fallback_reason: self.fallback_reason.map(str::to_string),
+            fps,
+            zero_copy_pct,
+            refresh_hz,
+            sync_mode,
+            build_ms: self.build_ms,
+            gpu_ms: self.gpu_ms,
+            kms_ms: self.kms_ms,
+            last_damage_pct: self.last_damage_pct,
+            fb_damage_clips,
+            active_planes: self.active_planes.clone(),
+            frametimes_ms: self.samples.iter().map(|s| s.frametime_ms).collect(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct DrmOutput {
     pub in_use: ConnectorInUse,
@@ -802,6 +920,7 @@ pub struct DrmOutput {
     committed_fb_kind: Option<CommittedFramebufferKind>,
     committed_direct_scanout_surface: Option<SurfaceKey>,
     committed_underlay_test_key: Option<kms_submit::UnderlayTestKey>,
+    committed_underlay_primary_fourcc: Option<DrmFourcc>,
     committed_overlay_planes: Vec<PlaneId>,
     last_overlay_surface_keys: Vec<SurfaceKey>,
     committed_overlay_states: Vec<(PlaneId, SurfaceKey, PrimaryPlaneGeometry)>,
@@ -840,6 +959,7 @@ pub struct DrmOutput {
     unplugged: bool,
     underlay_policy: UnderlayActivityPolicy,
     pub(crate) drr: DrrOutputState,
+    presentation_stats: OutputPresentationTracker,
 }
 
 const UNDERLAY_ENTRY_COMMITS: usize = 3;
@@ -1494,6 +1614,7 @@ struct DirectScanoutCandidate {
     color_encoding: Option<u64>,
     color_range: Option<u64>,
     pixel_blend_mode: Option<u64>,
+    fourcc: DrmFourcc,
 }
 
 /// Cursor scanout buffer. Drop deletes the GPU target, then the DRM framebuffer,
@@ -2242,6 +2363,7 @@ struct FramePlan {
     effects: Vec<RecordedEffectState>,
     direct_scanout: Option<PendingDirectScanout>,
     underlay: Option<PendingUnderlay>,
+    underlay_fallback_reason: Option<&'static str>,
     scanout_candidate: Option<Resolved<WlSurfaceId>>,
     cursor_plane: Option<CursorPlaneCandidate>,
     preserve_contents: bool,
@@ -2482,6 +2604,9 @@ struct CompletedSubmission {
     submission: OutputSubmission,
     damage_blobs: Vec<u64>,
     pub(super) mode_fastset: bool,
+    pub(super) mode: tema_ipc::PresentationMode,
+    pub(super) underlay_flip: Option<tema_ipc::UnderlayFlipKind>,
+    pub(super) damage_pixels: u64,
 }
 
 #[derive(Debug)]
@@ -2557,6 +2682,7 @@ impl DrmOutput {
 
     fn mark_render_failed(&mut self) {
         self.committed_underlay_test_key = None;
+        self.committed_underlay_primary_fourcc = None;
         self.underlay_policy.reset();
         self.pipeline.mark_render_failed();
     }
@@ -7473,6 +7599,7 @@ impl Drm {
             committed_fb_kind: None,
             committed_direct_scanout_surface: None,
             committed_underlay_test_key: None,
+            committed_underlay_primary_fourcc: None,
             committed_overlay_planes: Vec::new(),
             last_overlay_surface_keys: Vec::new(),
             committed_overlay_states: Vec::new(),
@@ -7497,6 +7624,7 @@ impl Drm {
             unplugged: false,
             underlay_policy: UnderlayActivityPolicy::default(),
             drr: DrrOutputState::default(),
+            presentation_stats: OutputPresentationTracker::default(),
         })
     }
 
@@ -9260,6 +9388,48 @@ pub(crate) fn build_system_info(state: &State) -> tema_ipc::SystemInfo {
         skipped_drm_devices: state.skipped_drm_devices.clone(),
         outputs,
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_presentation_stats(state: &State) -> tema_ipc::PresentationStatsSnapshot {
+    let now_ns = monotonic_now_ns();
+    let mut outputs: Vec<tema_ipc::OutputPresentationStats> = state
+        .outputs
+        .iter()
+        .filter_map(|(_, output)| {
+            if !output.enabled {
+                return None;
+            }
+            let OutputBackend::Drm { drm_id, crtc_id } = output.backend else {
+                return None;
+            };
+            let drm = state.drm.try_get(drm_id)?;
+            let drm_output = drm.output(crtc_id)?;
+            if drm_output.layout_disabled || drm_output.unplugged {
+                return None;
+            }
+            let refresh_hz = output.effective_refresh_millihz().max(0) as f32 / 1000.0;
+            let sync_mode = if drm_output.presentation_stats.last_async_flip {
+                tema_ipc::SyncMode::Async
+            } else if drm_output.committed_vrr_enabled == Some(true) {
+                tema_ipc::SyncMode::Vrr
+            } else if drm_output.drr.stepped_down {
+                tema_ipc::SyncMode::Drr
+            } else {
+                tema_ipc::SyncMode::Vsync
+            };
+            let fb_damage_clips = drm_output.primary_supports_damage_clips();
+            Some(drm_output.presentation_stats.snapshot(
+                output.name.clone(),
+                now_ns,
+                refresh_hz,
+                sync_mode,
+                fb_damage_clips,
+            ))
+        })
+        .collect();
+    outputs.sort_by(|left, right| left.output.cmp(&right.output));
+    tema_ipc::PresentationStatsSnapshot { outputs }
 }
 
 pub(crate) fn dispatch_output_render_frame(
@@ -11676,6 +11846,7 @@ impl DrmOutputModel {
                 mut effects,
                 mut direct_scanout,
                 mut underlay,
+                mut underlay_fallback_reason,
                 mut scanout_candidate,
                 mut cursor_plane,
                 mut preserve_contents,
@@ -11693,6 +11864,7 @@ impl DrmOutputModel {
             let capture_pending = crate::capture::output_capture_pending(state, self.output_id);
             let has_active_mirrors = state.output_has_active_mirrors(self.output_id);
             if capture_pending || has_active_mirrors {
+                underlay_fallback_reason = Some("capture");
                 direct_scanout = None;
                 underlay = None;
                 scanout_candidate = None;
@@ -11759,6 +11931,7 @@ impl DrmOutputModel {
                             .color_pipelines
                             .match_transform(transform);
                         if matched.is_none() {
+                            underlay_fallback_reason = Some("hdr");
                             log::debug!(
                                 "skipping direct scanout on {:?}: no matching primary plane color pipeline",
                                 self.output_id
@@ -11798,6 +11971,7 @@ impl DrmOutputModel {
                         .scanout_backoff
                         .is_backed_off(dmabuf_id)
                     {
+                        underlay_fallback_reason = Some("backoff");
                         log::debug!(
                             "skipping direct scanout on {:?}: dma-buf {:?} is in rejection backoff",
                             self.output_id,
@@ -11807,6 +11981,7 @@ impl DrmOutputModel {
                         match drm.get_or_create_scanout_fb(dmabuf, resolved.fourcc, &pending.buffer)
                         {
                             Err(error) => {
+                                underlay_fallback_reason = Some("backoff");
                                 log::debug!(
                                     "direct scanout add_framebuffer failed on {:?}: {error:?}",
                                     self.output_id
@@ -11831,6 +12006,7 @@ impl DrmOutputModel {
                                     color_encoding,
                                     color_range,
                                     pixel_blend_mode: resolved.pixel_blend_mode,
+                                    fourcc: resolved.fourcc,
                                 };
                                 let submitted_cursor = cursor_plane.is_some();
                                 let cursor_release_tokens = software_cursor_items
@@ -11870,15 +12046,16 @@ impl DrmOutputModel {
                                     tearing_eligible,
                                 ) {
                                     Ok(registration) => {
+                                        {
+                                            let output = drm.output_mut(drm_crtc_id).unwrap();
+                                            output.presentation_stats.fallback_reason = None;
+                                            output.scanout_backoff.record_success(dmabuf_id);
+                                        }
                                         clear_underlay_collapse_and_cancel(
                                             drm.output_mut(drm_crtc_id).unwrap(),
                                             self.output_id,
                                             dispatcher,
                                         );
-                                        drm.output_mut(drm_crtc_id)
-                                            .unwrap()
-                                            .scanout_backoff
-                                            .record_success(dmabuf_id);
                                         if let Some(output) =
                                             state.outputs.try_get_mut(self.output_id)
                                         {
@@ -11960,12 +12137,14 @@ impl DrmOutputModel {
                                         return;
                                     }
                                     Err(DirectScanoutSubmitError::ExportFence(error)) => {
+                                        underlay_fallback_reason = Some("backoff");
                                         log::debug!(
                                             "direct scanout fence export failed on {:?}, falling back to compositing: {error:?}",
                                             self.output_id
                                         );
                                     }
                                     Err(DirectScanoutSubmitError::Commit(error)) => {
+                                        underlay_fallback_reason = Some("backoff");
                                         if !is_transient_scanout_error(&error) {
                                             drm.output_mut(drm_crtc_id)
                                                 .unwrap()
@@ -12040,6 +12219,7 @@ impl DrmOutputModel {
                             Instant::now(),
                         );
                     if !underlay_activation_allows(drm.output(drm_crtc_id).unwrap(), &pending) {
+                        underlay_fallback_reason = Some("idle");
                         break 'underlay;
                     }
                     let PendingUnderlay {
@@ -12095,6 +12275,10 @@ impl DrmOutputModel {
                         && !need_overlay_redraw
                         && !kms_state_changed
                     {
+                        drm.output_mut(drm_crtc_id)
+                            .unwrap()
+                            .presentation_stats
+                            .fallback_reason = None;
                         drm.output_mut(drm_crtc_id).unwrap().mark_frame_idle();
                         drm.output_mut(drm_crtc_id)
                             .unwrap()
@@ -12172,6 +12356,7 @@ impl DrmOutputModel {
                                 .color_pipelines
                                 .match_transform(transform);
                             if matched.is_none() {
+                                underlay_fallback_reason = Some("hdr");
                                 log::debug!(
                                     "skipping underlay on {:?}: no matching primary plane color pipeline",
                                     self.output_id
@@ -12212,6 +12397,7 @@ impl DrmOutputModel {
                     {
                         Ok(Some(id)) => id,
                         Ok(None) => {
+                            underlay_fallback_reason = Some("no_overlay_plane");
                             log::debug!(
                                 "skipping underlay on {:?}: no ARGB8888 overlay plane swapchain",
                                 self.output_id
@@ -12219,6 +12405,7 @@ impl DrmOutputModel {
                             break 'underlay;
                         }
                         Err(error) => {
+                            underlay_fallback_reason = Some("no_overlay_plane");
                             log::debug!(
                                 "skipping underlay on {:?}: failed to create overlay swapchain: {error}",
                                 self.output_id
@@ -12251,6 +12438,7 @@ impl DrmOutputModel {
                             .underlay_backoff
                             .is_backed_off(dmabuf_id)
                     {
+                        underlay_fallback_reason = Some("backoff");
                         log::debug!(
                             "skipping underlay on {:?}: dma-buf {:?} is in rejection backoff",
                             self.output_id,
@@ -12262,6 +12450,7 @@ impl DrmOutputModel {
                         match drm.get_or_create_scanout_fb(dmabuf, resolved.fourcc, &ul_buffer) {
                             Ok(fb) => Some(fb),
                             Err(error) => {
+                                underlay_fallback_reason = Some("backoff");
                                 log::debug!(
                                     "underlay add_framebuffer failed on {:?}: {error:?}",
                                     self.output_id
@@ -12304,6 +12493,7 @@ impl DrmOutputModel {
                             test_overlay_fb,
                             cursor_plane.as_ref(),
                         ) {
+                            underlay_fallback_reason = Some("backoff");
                             log::debug!(
                                 "underlay TEST_ONLY rejected on {:?}, backing off dma-buf {:?}",
                                 self.output_id,
@@ -12369,6 +12559,7 @@ impl DrmOutputModel {
                                     return;
                                 }
                                 RenderFailureAction::DiscardAndRetry => {
+                                    underlay_fallback_reason = Some("backoff");
                                     log::warn!(
                                         "underlay overlay render failed on {:?}, falling back to composited: {error}",
                                         self.output_id
@@ -12395,6 +12586,7 @@ impl DrmOutputModel {
                             color_encoding,
                             color_range,
                             pixel_blend_mode: resolved.pixel_blend_mode,
+                            fourcc: resolved.fourcc,
                         })
                     } else {
                         None
@@ -12432,6 +12624,7 @@ impl DrmOutputModel {
                         Ok(registration) => {
                             {
                                 let output = drm.output_mut(drm_crtc_id).unwrap();
+                                output.presentation_stats.fallback_reason = None;
                                 output.underlay_backoff.record_success(dmabuf_id);
                                 if output.primary_supports_damage_clips()
                                     && (ul_candidate_committed || !was_underlay_active)
@@ -12488,12 +12681,14 @@ impl DrmOutputModel {
                             return;
                         }
                         Err(kms_submit::UnderlaySubmitError::ExportFence(error)) => {
+                            underlay_fallback_reason = Some("backoff");
                             log::debug!(
                                 "underlay fence export failed on {:?}, falling back to compositing: {error:?}",
                                 self.output_id
                             );
                         }
                         Err(kms_submit::UnderlaySubmitError::Commit(error)) => {
+                            underlay_fallback_reason = Some("backoff");
                             if !is_transient_scanout_error(&error) {
                                 drm.output_mut(drm_crtc_id)
                                     .unwrap()
@@ -13055,6 +13250,10 @@ impl DrmOutputModel {
                                 Vec::new(),
                             ) {
                                 Ok(registration) => {
+                                    drm.output_mut(drm_crtc_id)
+                                        .unwrap()
+                                        .presentation_stats
+                                        .fallback_reason = underlay_fallback_reason;
                                     clear_underlay_collapse_and_cancel(
                                         drm.output_mut(drm_crtc_id).unwrap(),
                                         self.output_id,
@@ -13315,6 +13514,10 @@ impl DrmOutputModel {
                     }
                 } else {
                     let registration = submit_result.expect("submit result already checked");
+                    drm.output_mut(drm_crtc_id)
+                        .unwrap()
+                        .presentation_stats
+                        .fallback_reason = underlay_fallback_reason;
                     clear_underlay_collapse_and_cancel(
                         drm.output_mut(drm_crtc_id).unwrap(),
                         self.output_id,
@@ -13434,6 +13637,28 @@ impl DrmOutputModel {
             resync_power_after_flip(state, dispatcher, self.drm_id, self.output_id);
             state.drain_pending_buffer_releases(dispatcher);
             return;
+        }
+        if let Some(ref c) = completed {
+            let drm_output = state
+                .drm
+                .get_mut(self.drm_id)
+                .output_mut(drm_crtc_id)
+                .unwrap();
+            let b = drm_output.output_bounds();
+            let output_area = (b.width.max(0) as u64) * (b.height.max(0) as u64);
+            let last_damage_pct =
+                (c.damage_pixels as f32 / output_area.max(1) as f32 * 100.0).clamp(0.0, 100.0);
+            drm_output.presentation_stats.record_flip(
+                monotonic_now_ns(),
+                c.mode,
+                c.underlay_flip,
+                c.submission.zero_copy,
+                c.submission.async_flip,
+                c.submission.scene_build_duration.as_secs_f32() * 1000.0,
+                c.submission.render_submit_duration.as_secs_f32() * 1000.0,
+                c.submission.commit_duration.as_secs_f32() * 1000.0,
+                last_damage_pct,
+            );
         }
         let drm_fd = state.drm.get(self.drm_id).fd.clone();
         let mut presentation = std::mem::take(&mut state.presentation);
@@ -30440,5 +30665,120 @@ mod tests {
         assert!(!policy.allows_underlay(true, true));
         policy.record_candidate(surf_a, true, t0 + Duration::from_millis(10));
         assert!(policy.allows_underlay(true, true));
+    }
+
+    #[test]
+    fn presentation_tracker_computes_fps_zero_copy_pct_and_drops_to_zero_when_idle() {
+        let mut tracker = super::OutputPresentationTracker::default();
+        let t0 = 10_000_000_000u64;
+        let frame_ns = 16_666_667u64;
+
+        // 4 frames in the last second: 3 zero-copy, 1 composited -> 75% ZC, 4 FPS.
+        for i in 0..4u64 {
+            let zero_copy = i < 3;
+            let mode = if zero_copy {
+                tema_ipc::PresentationMode::Underlay
+            } else {
+                tema_ipc::PresentationMode::Composited
+            };
+            let underlay_flip = zero_copy.then_some(tema_ipc::UnderlayFlipKind::UnderlayOnly);
+            tracker.record_flip(
+                t0 + i * frame_ns,
+                mode,
+                underlay_flip,
+                zero_copy,
+                false,
+                0.25,
+                0.0,
+                0.40,
+                if zero_copy { 0.0 } else { 12.5 },
+            );
+        }
+
+        let active = tracker.snapshot(
+            "DP-1".to_string(),
+            t0 + 3 * frame_ns + 1_000_000,
+            60.0,
+            tema_ipc::SyncMode::Vsync,
+            true,
+        );
+        assert_eq!(active.output, "DP-1");
+        assert_eq!(active.fps, 4.0);
+        assert_eq!(active.zero_copy_pct, 75);
+        assert_eq!(active.mode, tema_ipc::PresentationMode::Composited);
+        assert_eq!(active.underlay_flip, None);
+        assert!((active.last_damage_pct - 12.5).abs() < 1e-4);
+        assert!(active.fb_damage_clips);
+        assert_eq!(active.frametimes_ms.len(), 4);
+        assert_eq!(active.frametimes_ms[0], 0.0);
+        assert!((active.frametimes_ms[1] - 16.666_667).abs() < 0.01);
+
+        // 2 seconds later with no new flips: FPS drops to 0.0 and zero_copy_pct reflects last flip (0%).
+        let idle = tracker.snapshot(
+            "DP-1".to_string(),
+            t0 + 3 * frame_ns + 2_000_000_000,
+            60.0,
+            tema_ipc::SyncMode::Vsync,
+            true,
+        );
+        assert_eq!(idle.fps, 0.0);
+        assert_eq!(idle.zero_copy_pct, 0);
+
+        // If the last flip is zero-copy and then goes idle, zero_copy_pct falls back to 100%.
+        let mut zc_tracker = super::OutputPresentationTracker::default();
+        zc_tracker.record_flip(
+            t0,
+            tema_ipc::PresentationMode::Direct,
+            None,
+            true,
+            true,
+            0.1,
+            0.0,
+            0.2,
+            0.0,
+        );
+        let zc_idle = zc_tracker.snapshot(
+            "DP-1".to_string(),
+            t0 + 2_000_000_000,
+            120.0,
+            tema_ipc::SyncMode::Async,
+            false,
+        );
+        assert_eq!(zc_idle.fps, 0.0);
+        assert_eq!(zc_idle.zero_copy_pct, 100);
+        assert_eq!(zc_idle.sync_mode, tema_ipc::SyncMode::Async);
+    }
+
+    #[test]
+    fn presentation_tracker_caps_frametime_ring_at_60_samples() {
+        let mut tracker = super::OutputPresentationTracker::default();
+        let t0 = 5_000_000_000u64;
+        for i in 0..75u64 {
+            // Vary frametime slightly (10ms + (i % 5) ms) so we can verify newest-last order.
+            let dt_ns = (10 + (i % 5)) * 1_000_000;
+            let prev_ns = tracker.samples.back().map_or(t0, |s| s.presented_at_ns);
+            let now_ns = if i == 0 { t0 } else { prev_ns + dt_ns };
+            tracker.record_flip(
+                now_ns,
+                tema_ipc::PresentationMode::Composited,
+                None,
+                false,
+                false,
+                0.5,
+                1.0,
+                0.3,
+                5.0,
+            );
+        }
+        let now_ns = tracker.samples.back().unwrap().presented_at_ns;
+        let snap =
+            tracker.snapshot("eDP-1".to_string(), now_ns, 120.0, tema_ipc::SyncMode::Drr, true);
+        assert_eq!(snap.frametimes_ms.len(), 60);
+        // Samples 0..15 were evicted; index 15 had i=15 -> 10 + (15 % 5) = 10.0ms.
+        assert!((snap.frametimes_ms[0] - 10.0).abs() < 1e-4);
+        // Last sample had i=74 -> 10 + (74 % 5) = 14.0ms.
+        assert!((snap.frametimes_ms[59] - 14.0).abs() < 1e-4);
+        // All 60 samples are within ~720ms (< 1s), so FPS is 60.0.
+        assert_eq!(snap.fps, 60.0);
     }
 }
