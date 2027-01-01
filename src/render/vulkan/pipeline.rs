@@ -40,7 +40,7 @@ pub(super) fn downsample_filter_id(filter: crate::config::SupersampleFilter) -> 
     }
 }
 
-pub(super) type BlurScratchKey = (vk::Format, u32, u32);
+pub(super) type BlurScratchKey = (vk::Format, u32, u32, u8);
 
 pub(super) struct FrameRecycle {
     pub(super) ubo_buffers: Vec<AllocatedBuffer>,
@@ -545,8 +545,12 @@ impl DrawState {
         self.active_effects().shadow_set_layout
     }
 
-    pub(super) fn blur_pipeline(&self) -> vk::Pipeline {
-        self.active_effects().blur_pipeline
+    pub(super) fn blur_down_pipeline(&self) -> vk::Pipeline {
+        self.active_effects().blur_down_pipeline
+    }
+
+    pub(super) fn blur_up_pipeline(&self) -> vk::Pipeline {
+        self.active_effects().blur_up_pipeline
     }
 
     pub(super) fn dim_texture(&self) -> Rc<dyn Texture> {
@@ -1106,7 +1110,8 @@ struct EffectGpu {
     shadow_pipeline: vk::Pipeline,
     shadow_layout: vk::PipelineLayout,
     shadow_set_layout: vk::DescriptorSetLayout,
-    blur_pipeline: vk::Pipeline,
+    blur_down_pipeline: vk::Pipeline,
+    blur_up_pipeline: vk::Pipeline,
     dim: Rc<dyn Texture>,
 }
 
@@ -1134,12 +1139,12 @@ impl EffectGpu {
                 return Err(error);
             }
         };
-        let blur_pipeline = match graphics_pipeline(
+        let blur_down_pipeline = match graphics_pipeline(
             &device.device,
             texture_layout,
             render_pass,
             compiled_shaders::BLUR_VERT,
-            compiled_shaders::BLUR_FRAG,
+            compiled_shaders::BLUR_DOWN_FRAG,
             false,
             false,
             &[],
@@ -1151,10 +1156,31 @@ impl EffectGpu {
                 return Err(error);
             }
         };
+        let blur_up_pipeline = match graphics_pipeline(
+            &device.device,
+            texture_layout,
+            render_pass,
+            compiled_shaders::BLUR_VERT,
+            compiled_shaders::BLUR_UP_FRAG,
+            false,
+            false,
+            &[],
+        ) {
+            Ok(pipeline) => pipeline,
+            Err(error) => {
+                unsafe { device.device.destroy_pipeline(blur_down_pipeline, None) };
+                destroy_uniform(&device.device, shadow_pipeline, shadow_layout, shadow_set_layout);
+                destroy_uniform(&device.device, border_pipeline, border_layout, border_set_layout);
+                return Err(error);
+            }
+        };
         let dim = match texture::VulkanTexture::upload_rgba(device, &[0, 0, 0, 255], 1, 1) {
             Ok(texture) => Rc::new(texture) as Rc<dyn Texture>,
             Err(_) => {
-                unsafe { device.device.destroy_pipeline(blur_pipeline, None) };
+                unsafe {
+                    device.device.destroy_pipeline(blur_up_pipeline, None);
+                    device.device.destroy_pipeline(blur_down_pipeline, None);
+                }
                 destroy_uniform(&device.device, shadow_pipeline, shadow_layout, shadow_set_layout);
                 destroy_uniform(&device.device, border_pipeline, border_layout, border_set_layout);
                 return Err("vulkan dim texture failed".to_string());
@@ -1168,7 +1194,8 @@ impl EffectGpu {
             shadow_pipeline,
             shadow_layout,
             shadow_set_layout,
-            blur_pipeline,
+            blur_down_pipeline,
+            blur_up_pipeline,
             dim,
         })
     }
@@ -1176,9 +1203,13 @@ impl EffectGpu {
     fn destroy(&mut self) {
         unsafe {
             let device = &self.device.device;
-            if self.blur_pipeline != vk::Pipeline::null() {
-                device.destroy_pipeline(self.blur_pipeline, None);
-                self.blur_pipeline = vk::Pipeline::null();
+            if self.blur_up_pipeline != vk::Pipeline::null() {
+                device.destroy_pipeline(self.blur_up_pipeline, None);
+                self.blur_up_pipeline = vk::Pipeline::null();
+            }
+            if self.blur_down_pipeline != vk::Pipeline::null() {
+                device.destroy_pipeline(self.blur_down_pipeline, None);
+                self.blur_down_pipeline = vk::Pipeline::null();
             }
             if self.shadow_pipeline != vk::Pipeline::null() {
                 destroy_uniform(

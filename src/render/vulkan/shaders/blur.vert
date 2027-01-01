@@ -1,7 +1,7 @@
 #version 450
 layout(location = 0) in vec2 a_position;
 layout(location = 1) in vec2 a_texcoord;
-layout(std140, set = 0, binding = 1) uniform Blur {
+layout(set = 0, binding = 1, std140) uniform Blur {
     vec4 transform_c0;
     vec4 transform_c1;
     vec4 transform_c2;
@@ -9,9 +9,11 @@ layout(std140, set = 0, binding = 1) uniform Blur {
     vec4 tex_c1;
     vec4 tex_c2;
     vec2 item_size;
-    vec2 direction;
-    vec2 texel_size;
-    float radius;
+    vec2 halfpixel;
+    float offset;
+    float _pad0;
+    float _pad1;
+    float _pad2;
 } draw;
 layout(location = 0) out vec2 v_texcoord;
 void main() {

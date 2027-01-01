@@ -1,13 +1,16 @@
-//! Blur copies the color target out of the render pass, then ping-pongs scratch images.
+//! Blur copies the color target out of the render pass, then runs a Dual Kawase pyramid.
 //!
-//! GLES does the same with `CopyTexSubImage2D` and two `TextureFrameBuffer`s per call.
+//! GLES does the same with `CopyTexSubImage2D` and a pyramid of `TextureFrameBuffer`s per call.
 //! Jay's framebuffer images include `TRANSFER_SRC` so that copy is valid.
 
 use std::rc::Rc;
 
 use {ash::vk, gpu_alloc::UsageFlags};
 
-use crate::transform::{self, Mat3, OutputPresentationTransform};
+use crate::{
+    render::{BlurVisualStyle, DualKawasePlan},
+    transform::{self, Mat3, OutputPresentationTransform},
+};
 
 use super::{
     allocator::GpuAllocation,
@@ -26,20 +29,21 @@ struct BlurUniforms {
     tex_c1: [f32; 4],
     tex_c2: [f32; 4],
     item_size: [f32; 2],
-    direction: [f32; 2],
-    texel_size: [f32; 2],
-    radius: f32,
-    _pad: f32,
+    halfpixel: [f32; 2],
+    offset: f32,
+    _pad: [f32; 3],
 }
 
 const _: () = assert!(std::mem::size_of::<BlurUniforms>() == 128);
-const _: () = assert!(std::mem::offset_of!(BlurUniforms, direction) == 104);
-const _: () = assert!(std::mem::offset_of!(BlurUniforms, texel_size) == 112);
-const _: () = assert!(std::mem::offset_of!(BlurUniforms, radius) == 120);
+const _: () = assert!(std::mem::offset_of!(BlurUniforms, halfpixel) == 104);
+const _: () = assert!(std::mem::offset_of!(BlurUniforms, offset) == 112);
 
 struct BlurPass {
     set: vk::DescriptorSet,
-    target_a: bool,
+    dst_level: usize,
+    is_up: bool,
+    width: u32,
+    height: u32,
 }
 
 struct BlurRender {
@@ -157,18 +161,13 @@ impl Drop for BlurImage {
 
 pub(super) struct BlurScratch {
     pub(super) key: BlurScratchKey,
-    input: BlurImage,
-    scratch_a: BlurImage,
-    scratch_b: BlurImage,
+    levels: Vec<BlurImage>,
 }
 
 pub(super) struct BlurJob {
     scratch: Option<BlurScratch>,
-    pipeline: vk::Pipeline,
     passes: Vec<BlurPass>,
     copy: vk::Rect2D,
-    width: u32,
-    height: u32,
 }
 
 impl BlurJob {
@@ -193,120 +192,94 @@ impl BlurJob {
         let Ok(height) = u32::try_from(height) else {
             return None;
         };
-        if width == 0 || height == 0 {
-            return None;
-        }
+        let style = BlurVisualStyle { radius: radius.round() as i32, passes };
+        let plan = DualKawasePlan::new(width, height, style)?;
         let format = draw.active_format();
-        let pipeline = draw.blur_pipeline();
-        let key = (format, width, height);
+        let key = (format, width, height, plan.iterations);
         let scratch = match draw.take_blur_scratch(key) {
             Some(scratch) => scratch,
             None => {
-                let input = match BlurImage::new(
-                    device,
-                    width,
-                    height,
-                    format,
-                    vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
-                    None,
-                ) {
-                    Ok(image) => image,
-                    Err(error) => {
-                        log::error!("vulkan skipped blur: {error}");
-                        return None;
-                    }
-                };
-                let scratch_usage =
-                    vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
                 let render_pass = Some(draw.active_render_pass());
-                let scratch_a =
-                    match BlurImage::new(device, width, height, format, scratch_usage, render_pass)
-                    {
-                        Ok(image) => image,
+                let level_usage =
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
+                let mut levels = Vec::with_capacity(plan.levels.len());
+                for (index, &(lw, lh)) in plan.levels.iter().enumerate() {
+                    let usage = if index == 0 {
+                        vk::ImageUsageFlags::TRANSFER_DST | level_usage
+                    } else {
+                        level_usage
+                    };
+                    match BlurImage::new(device, lw, lh, format, usage, render_pass) {
+                        Ok(image) => levels.push(image),
                         Err(error) => {
                             log::error!("vulkan skipped blur: {error}");
                             return None;
                         }
-                    };
-                let scratch_b =
-                    match BlurImage::new(device, width, height, format, scratch_usage, render_pass)
-                    {
-                        Ok(image) => image,
-                        Err(error) => {
-                            log::error!("vulkan skipped blur: {error}");
-                            return None;
-                        }
-                    };
-                BlurScratch { key, input, scratch_a, scratch_b }
+                    }
+                }
+                BlurScratch { key, levels }
             }
         };
-        // Always ping-pong top-down in scratch space. On Normal presentation,
+        // Always blur top-down in scratch space. On Normal presentation,
         // `target` is bottom-up so pass 0 flips the copied input once and
         // subsequent passes stay identity.
-        let projection = transform::output_projection(
-            width as f32,
-            height as f32,
-            OutputPresentationTransform::FlipY,
-        );
-        let transform =
-            columns(transform::project_box(0.0, 0.0, width as f32, height as f32, projection));
         let first_tex = match presentation {
             OutputPresentationTransform::FlipY => columns(Mat3::identity()),
             OutputPresentationTransform::Normal => columns(transform::normalized_texcoord_flip_y()),
         };
         let identity_tex = columns(Mat3::identity());
-        let mut source = scratch.input.view();
-        let mut recorded = Vec::new();
-        for _ in 0..passes.max(1) {
-            for (target_a, direction) in [(true, [1.0_f32, 0.0]), (false, [0.0, 1.0])] {
-                let tex = if recorded.is_empty() { first_tex } else { identity_tex };
-                let uniforms = BlurUniforms {
-                    transform_c0: transform[0],
-                    transform_c1: transform[1],
-                    transform_c2: transform[2],
-                    tex_c0: tex[0],
-                    tex_c1: tex[1],
-                    tex_c2: tex[2],
-                    item_size: [width as f32, height as f32],
-                    direction,
-                    texel_size: [1.0 / width as f32, 1.0 / height as f32],
-                    radius: radius.max(1.0),
-                    _pad: 0.0,
-                };
-                let (buffer, offset, range) = match arena.alloc_uniform(draw, &uniforms) {
-                    Ok(alloc) => alloc,
-                    Err(error) => {
-                        log::error!("vulkan skipped blur: {error:?}");
-                        return None;
-                    }
-                };
-                let set = match draw.allocate_set() {
-                    Ok(set) => set,
-                    Err(error) => {
-                        log::error!("vulkan skipped blur: {error}");
-                        return None;
-                    }
-                };
-                write_blur_set(&device.device, set, draw.sampler(), source, buffer, offset, range);
-                recorded.push(BlurPass { set, target_a });
-                source = if target_a { scratch.scratch_a.view() } else { scratch.scratch_b.view() };
-            }
+        let mut recorded = Vec::with_capacity(plan.passes.len());
+        for (index, pass) in plan.passes.iter().enumerate() {
+            let dst_w = pass.dst_width as f32;
+            let dst_h = pass.dst_height as f32;
+            let projection =
+                transform::output_projection(dst_w, dst_h, OutputPresentationTransform::FlipY);
+            let transform = columns(transform::project_box(0.0, 0.0, dst_w, dst_h, projection));
+            let tex = if index == 0 { first_tex } else { identity_tex };
+            let uniforms = BlurUniforms {
+                transform_c0: transform[0],
+                transform_c1: transform[1],
+                transform_c2: transform[2],
+                tex_c0: tex[0],
+                tex_c1: tex[1],
+                tex_c2: tex[2],
+                item_size: [dst_w, dst_h],
+                halfpixel: pass.halfpixel,
+                offset: pass.offset,
+                _pad: [0.0; 3],
+            };
+            let (buffer, offset, range) = match arena.alloc_uniform(draw, &uniforms) {
+                Ok(alloc) => alloc,
+                Err(error) => {
+                    log::error!("vulkan skipped blur: {error:?}");
+                    return None;
+                }
+            };
+            let set = match draw.allocate_set() {
+                Ok(set) => set,
+                Err(error) => {
+                    log::error!("vulkan skipped blur: {error}");
+                    return None;
+                }
+            };
+            let source = scratch.levels[pass.src_level].view();
+            write_blur_set(&device.device, set, draw.sampler(), source, buffer, offset, range);
+            recorded.push(BlurPass {
+                set,
+                dst_level: pass.dst_level,
+                is_up: pass.is_up,
+                width: pass.dst_width,
+                height: pass.dst_height,
+            });
         }
-        Some(Self {
-            scratch: Some(scratch),
-            pipeline,
-            passes: recorded,
-            copy,
-            width,
-            height,
-        })
+        Some(Self { scratch: Some(scratch), passes: recorded, copy })
     }
 
     pub(super) fn result_view(&self) -> vk::ImageView {
         self.scratch
             .as_ref()
             .expect("blur scratch still owned while recording")
-            .scratch_b
+            .levels[0]
             .view()
     }
 
@@ -322,6 +295,7 @@ impl BlurJob {
             .scratch
             .as_ref()
             .expect("blur scratch still owned while recording");
+        let level0 = &scratch.levels[0];
         command::image_barrier(
             vulkan,
             command,
@@ -337,7 +311,7 @@ impl BlurJob {
         command::image_barrier(
             vulkan,
             command,
-            scratch.input.image(),
+            level0.image(),
             vk::ImageLayout::UNDEFINED,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -361,7 +335,7 @@ impl BlurJob {
                 command,
                 target,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                scratch.input.image(),
+                level0.image(),
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 std::slice::from_ref(&region),
             );
@@ -381,7 +355,7 @@ impl BlurJob {
         command::image_barrier(
             vulkan,
             command,
-            scratch.input.image(),
+            level0.image(),
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             vk::PipelineStageFlags::TRANSFER,
@@ -389,47 +363,28 @@ impl BlurJob {
             vk::AccessFlags::TRANSFER_WRITE,
             vk::AccessFlags::SHADER_READ,
         );
-        let mut layout_a = vk::ImageLayout::UNDEFINED;
-        let mut layout_b = vk::ImageLayout::UNDEFINED;
-        let viewport = vk::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: self.width as f32,
-            height: self.height as f32,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        };
-        let scissor = vk::Rect2D {
-            offset: vk::Offset2D::default(),
-            extent: vk::Extent2D { width: self.width, height: self.height },
-        };
+        let mut level_layouts = vec![vk::ImageLayout::UNDEFINED; scratch.levels.len()];
+        level_layouts[0] = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         unsafe {
-            vulkan.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
             vulkan.cmd_bind_vertex_buffers(
                 command,
                 0,
                 std::slice::from_ref(&draw.vertices()),
                 &[0],
             );
-            vulkan.cmd_set_viewport(command, 0, std::slice::from_ref(&viewport));
-            vulkan.cmd_set_scissor(command, 0, std::slice::from_ref(&scissor));
         }
+        let mut bound_pipeline: Option<vk::Pipeline> = None;
         for pass in &self.passes {
-            let (image, render_pass, framebuffer, current) = if pass.target_a {
-                (
-                    scratch.scratch_a.image(),
-                    scratch.scratch_a.render_pass(),
-                    scratch.scratch_a.framebuffer(),
-                    &mut layout_a,
-                )
-            } else {
-                (
-                    scratch.scratch_b.image(),
-                    scratch.scratch_b.render_pass(),
-                    scratch.scratch_b.framebuffer(),
-                    &mut layout_b,
-                )
-            };
+            let pipeline =
+                if pass.is_up { draw.blur_up_pipeline() } else { draw.blur_down_pipeline() };
+            if bound_pipeline != Some(pipeline) {
+                unsafe {
+                    vulkan.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                }
+                bound_pipeline = Some(pipeline);
+            }
+            let dst = &scratch.levels[pass.dst_level];
+            let current = &mut level_layouts[pass.dst_level];
             if *current != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
                 let (src_stage, src_access) = if *current == vk::ImageLayout::UNDEFINED {
                     (vk::PipelineStageFlags::TOP_OF_PIPE, vk::AccessFlags::empty())
@@ -439,7 +394,7 @@ impl BlurJob {
                 command::image_barrier(
                     vulkan,
                     command,
-                    image,
+                    dst.image(),
                     *current,
                     vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                     src_stage,
@@ -448,11 +403,25 @@ impl BlurJob {
                     vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
                 );
             }
+            let viewport = vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: pass.width as f32,
+                height: pass.height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            };
+            let scissor = vk::Rect2D {
+                offset: vk::Offset2D::default(),
+                extent: vk::Extent2D { width: pass.width, height: pass.height },
+            };
             let begin = vk::RenderPassBeginInfo::default()
-                .render_pass(render_pass)
-                .framebuffer(framebuffer)
+                .render_pass(dst.render_pass())
+                .framebuffer(dst.framebuffer())
                 .render_area(scissor);
             unsafe {
+                vulkan.cmd_set_viewport(command, 0, std::slice::from_ref(&viewport));
+                vulkan.cmd_set_scissor(command, 0, std::slice::from_ref(&scissor));
                 vulkan.cmd_begin_render_pass(command, &begin, vk::SubpassContents::INLINE);
                 vulkan.cmd_bind_descriptor_sets(
                     command,
@@ -468,7 +437,7 @@ impl BlurJob {
             command::image_barrier(
                 vulkan,
                 command,
-                image,
+                dst.image(),
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
