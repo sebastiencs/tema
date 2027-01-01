@@ -43,8 +43,7 @@ pub(super) const SESSION_CONN_ID: DbusConnectionId<SessionState> = DbusConnectio
 pub(super) const SYSTEM_CONN_ID: DbusConnectionId<SessionState> = DbusConnectionId::new(2);
 pub(super) const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const DBUS_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
-const NAME_OWNER_CHANGED_MATCH: &str =
-    "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
+const NAME_OWNER_CHANGED_MATCH: &str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'";
 
 pub(super) struct SessionState {
     pub(super) mode: DbusMode,
@@ -774,13 +773,13 @@ mod tests {
         let cmd_tx = rx.recv().unwrap();
 
         let mut req_names = 0usize;
-        let mut add_matches = 0usize;
+        let mut add_match_rules: Vec<String> = Vec::new();
         let mut list_names = 0usize;
         let mut subscribe = 0usize;
         let mut get_state = 0usize;
         let mut list_units = 0usize;
         while !(req_names == 2
-            && add_matches == 4
+            && add_match_rules.len() == 4
             && list_names == 1
             && subscribe == 1
             && get_state == 1
@@ -795,7 +794,9 @@ mod tests {
                         .arg(bus::REQUEST_NAME_REPLY_PRIMARY_OWNER)
                 }
                 Some("AddMatch") => {
-                    add_matches += 1;
+                    if let Some(Value::String(rule)) = req.body.first() {
+                        add_match_rules.push(rule.clone());
+                    }
                     Message::method_return(req.serial, req.sender)
                 }
                 Some("ListNames") => {
@@ -821,6 +822,9 @@ mod tests {
             };
             peer_stream.write_all(&reply.encode().unwrap()).unwrap();
         }
+        assert!(add_match_rules
+            .iter()
+            .any(|r| r == NAME_OWNER_CHANGED_MATCH));
 
         let ping = Message::method_call(":1.50", "/", "org.freedesktop.DBus.Peer", "Ping")
             .with_serial(10)

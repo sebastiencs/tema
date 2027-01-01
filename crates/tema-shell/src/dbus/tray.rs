@@ -97,6 +97,18 @@ pub(super) enum TrayAction {
         op: &'static str,
         result: CallResult,
     },
+    OwnerAddMatchReply {
+        name: String,
+        result: CallResult,
+    },
+    OwnerRemoveMatchReply {
+        name: String,
+        result: CallResult,
+    },
+    OwnerLivenessReply {
+        name: String,
+        result: CallResult,
+    },
     Stop,
 }
 
@@ -191,6 +203,8 @@ impl InterfaceHandler<SessionState> for StatusNotifierWatcherHandler {
 #[derive(Default)]
 pub(super) struct TrayModel {
     owner_senders: HashMap<(String, String), String>,
+    watched_owner_refs: HashMap<String, usize>,
+    item_watched_owners: HashMap<(String, String), Vec<String>>,
     in_flight_sni_refresh: HashSet<(String, String)>,
     dirty_sni_refresh: HashSet<(String, String)>,
     menu_gen: u64,
@@ -220,8 +234,10 @@ impl Model for TrayModel {
                 self.handle_command(state, state.session_conn_id(), dispatcher, cmd);
             }
             TrayAction::NameOwnerChanged(noc) => {
-                if let Some(emitter) = state.session_signal_emitter() {
-                    self.handle_name_owner_changed(state, emitter, dispatcher, &noc);
+                if let (Some(conn_id), Some(emitter)) =
+                    (state.session_conn_id(), state.session_signal_emitter())
+                {
+                    self.handle_name_owner_changed(state, conn_id, emitter, dispatcher, &noc);
                 }
             }
             TrayAction::SniSignal(msg) => {
@@ -475,9 +491,19 @@ impl TrayModel {
                 let mut still_registered = false;
 
                 if emit_registered {
-                    if let Some(sender) = owner_sender.filter(|s| !s.is_empty()) {
-                        self.owner_senders.insert(key.clone(), sender);
+                    let normalized_sender = owner_sender.filter(|s| !s.is_empty());
+                    if let Some(sender) = normalized_sender.as_ref() {
+                        self.owner_senders.insert(key.clone(), sender.clone());
+                    } else {
+                        self.owner_senders.remove(&key);
                     }
+                    self.sync_item_owner_watches(
+                        conn_id,
+                        &key,
+                        &bus_name,
+                        normalized_sender.as_deref(),
+                        dispatcher,
+                    );
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
                         let existing_idx =
                             snap.tray.items.iter().position(|i| {
@@ -634,6 +660,47 @@ impl TrayModel {
                     log::debug!("tray {op} failed: {err}");
                 }
             }
+            TrayAction::OwnerAddMatchReply { name, result } => match result {
+                Ok(_) => {
+                    if self.watched_owner_refs.get(&name).copied().unwrap_or(0) > 0 {
+                        let name_owned = name.clone();
+                        dispatcher.dispatch_to(
+                            conn_id,
+                            DbusAction::Call {
+                                msg: bus::name_has_owner(&name),
+                                fds: Vec::new(),
+                                timeout: DBUS_CALL_TIMEOUT,
+                                dispatch_to: Redispatcher::to::<TrayModel>(move |result| {
+                                    TrayAction::OwnerLivenessReply {
+                                        name: name_owned.clone(),
+                                        result,
+                                    }
+                                }),
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    log::debug!("tray AddMatch({name}) failed: {err}");
+                }
+            },
+            TrayAction::OwnerRemoveMatchReply { name, result } => {
+                if let Err(err) = result {
+                    log::debug!("tray RemoveMatch({name}) failed: {err}");
+                }
+            }
+            TrayAction::OwnerLivenessReply { name, result } => match result {
+                Ok(reply) => {
+                    if self.watched_owner_refs.get(&name).copied().unwrap_or(0) > 0
+                        && bus::decode_bool_reply(&reply.msg) == Ok(false)
+                    {
+                        self.handle_owner_vanished(state, conn_id, emitter, dispatcher, &name);
+                    }
+                }
+                Err(err) => {
+                    log::debug!("tray NameHasOwner({name}) failed: {err}");
+                }
+            },
             TrayAction::Start
             | TrayAction::Command(_)
             | TrayAction::NameOwnerChanged(_)
@@ -644,9 +711,104 @@ impl TrayModel {
         }
     }
 
+    fn decrement_owner_watch(
+        &mut self,
+        conn_id: DbusConnectionId<SessionState>,
+        name: &str,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) {
+        let Some(count) = self.watched_owner_refs.get_mut(name) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.watched_owner_refs.remove(name);
+            if let Some(rule) = owner_name_changed_match_rule(name) {
+                let name_owned = name.to_string();
+                dispatcher.dispatch_to(
+                    conn_id,
+                    DbusAction::Call {
+                        msg: bus::remove_match(&rule),
+                        fds: Vec::new(),
+                        timeout: DBUS_CALL_TIMEOUT,
+                        dispatch_to: Redispatcher::to::<TrayModel>(move |result| {
+                            TrayAction::OwnerRemoveMatchReply { name: name_owned.clone(), result }
+                        }),
+                    },
+                );
+            }
+        }
+    }
+
+    fn sync_item_owner_watches(
+        &mut self,
+        conn_id: DbusConnectionId<SessionState>,
+        key: &(String, String),
+        bus_name: &str,
+        owner_sender: Option<&str>,
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) {
+        let mut new_names: Vec<String> = Vec::new();
+        for candidate in std::iter::once(bus_name).chain(owner_sender) {
+            if owner_name_changed_match_rule(candidate).is_some()
+                && !new_names.iter().any(|existing| existing == candidate)
+            {
+                new_names.push(candidate.to_string());
+            }
+        }
+
+        let prev_names = if new_names.is_empty() {
+            self.item_watched_owners.remove(key)
+        } else {
+            self.item_watched_owners
+                .insert(key.clone(), new_names.clone())
+        }
+        .unwrap_or_default();
+
+        for name in prev_names.iter().filter(|n| !new_names.contains(*n)) {
+            self.decrement_owner_watch(conn_id, name, dispatcher);
+        }
+
+        for name in new_names.iter().filter(|n| !prev_names.contains(*n)) {
+            let count = self.watched_owner_refs.entry(name.clone()).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                if let Some(rule) = owner_name_changed_match_rule(name) {
+                    let name_owned = name.clone();
+                    dispatcher.dispatch_to(
+                        conn_id,
+                        DbusAction::Call {
+                            msg: bus::add_match(&rule),
+                            fds: Vec::new(),
+                            timeout: DBUS_CALL_TIMEOUT,
+                            dispatch_to: Redispatcher::to::<TrayModel>(move |result| {
+                                TrayAction::OwnerAddMatchReply { name: name_owned.clone(), result }
+                            }),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn release_item_owner_watches(
+        &mut self,
+        conn_id: DbusConnectionId<SessionState>,
+        key: &(String, String),
+        dispatcher: &mut Dispatcher<SessionState>,
+    ) {
+        let Some(names) = self.item_watched_owners.remove(key) else {
+            return;
+        };
+        for name in names {
+            self.decrement_owner_watch(conn_id, &name, dispatcher);
+        }
+    }
+
     pub(super) fn handle_name_owner_changed(
         &mut self,
         state: &SessionState,
+        conn_id: DbusConnectionId<SessionState>,
         emitter: SignalEmitter<SessionState>,
         dispatcher: &mut Dispatcher<SessionState>,
         noc: &NameOwnerChanged,
@@ -654,8 +816,18 @@ impl TrayModel {
         if !noc.new_owner.is_empty() {
             return;
         }
-        let vanished_name = noc.name.as_str();
-        let mut removed_services = Vec::new();
+        self.handle_owner_vanished(state, conn_id, emitter, dispatcher, &noc.name);
+    }
+
+    fn handle_owner_vanished(
+        &mut self,
+        state: &SessionState,
+        conn_id: DbusConnectionId<SessionState>,
+        emitter: SignalEmitter<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        vanished_name: &str,
+    ) {
+        let mut removed: Vec<((String, String), String)> = Vec::new();
         let mut menu_closed = false;
 
         update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
@@ -684,7 +856,10 @@ impl TrayModel {
                         .get(&(item.bus_name.clone(), item.object_path.clone()))
                         .is_some_and(|s| s == vanished_name);
                     if matches_bus || matches_sender {
-                        removed_services.push(item.service.clone());
+                        removed.push((
+                            (item.bus_name.clone(), item.object_path.clone()),
+                            item.service.clone(),
+                        ));
                         changed = true;
                         false
                     } else {
@@ -692,7 +867,10 @@ impl TrayModel {
                     }
                 });
             }
-            if has_matching_menu {
+            if tray.open_menu.as_ref().is_some_and(|m| {
+                m.bus_name == vanished_name
+                    || removed.iter().any(|((bus, _), _)| bus == &m.bus_name)
+            }) {
                 tray.open_menu = None;
                 menu_closed = true;
                 changed = true;
@@ -714,7 +892,11 @@ impl TrayModel {
         self.owner_senders
             .retain(|(bus, _), sender| bus != vanished_name && sender != vanished_name);
 
-        for service_id in removed_services {
+        for (removed_key, service_id) in removed {
+            self.owner_senders.remove(&removed_key);
+            self.dirty_sni_refresh.remove(&removed_key);
+            self.in_flight_sni_refresh.remove(&removed_key);
+            self.release_item_owner_watches(conn_id, &removed_key, dispatcher);
             emitter.emit(
                 dispatcher,
                 SNW_PATH,
@@ -812,6 +994,15 @@ impl TrayModel {
         };
         dispatch_get_layout(conn_id, dispatcher, self.menu_gen, menu_bus_name, menu_path, true);
     }
+}
+
+fn owner_name_changed_match_rule(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains('\'') {
+        return None;
+    }
+    Some(format!(
+        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{name}'"
+    ))
 }
 
 fn dispatch_get_sni_props(
@@ -1150,30 +1341,36 @@ mod tests {
         dispatch_to: Redispatcher<CallResult>,
     }
 
+    fn take_dbus_actions(
+        dispatcher: &mut Dispatcher<SessionState>,
+        conn_id: DbusConnectionId<SessionState>,
+    ) -> (Vec<DispatchedCall>, Vec<Message>) {
+        let mut calls = Vec::new();
+        let mut sent = Vec::new();
+        for action in dispatcher.test_take_actions_for::<DbusAction, _>(conn_id) {
+            match action {
+                DbusAction::Call { msg, dispatch_to, .. } => {
+                    calls.push(DispatchedCall { msg, dispatch_to });
+                }
+                DbusAction::Send { msg, .. } => sent.push(msg),
+                _ => {}
+            }
+        }
+        (calls, sent)
+    }
+
     fn take_calls(
         dispatcher: &mut Dispatcher<SessionState>,
         conn_id: DbusConnectionId<SessionState>,
     ) -> Vec<DispatchedCall> {
-        let mut out = Vec::new();
-        for action in dispatcher.test_take_actions_for::<DbusAction, _>(conn_id) {
-            if let DbusAction::Call { msg, dispatch_to, .. } = action {
-                out.push(DispatchedCall { msg, dispatch_to });
-            }
-        }
-        out
+        take_dbus_actions(dispatcher, conn_id).0
     }
 
     fn take_sent_messages(
         dispatcher: &mut Dispatcher<SessionState>,
         conn_id: DbusConnectionId<SessionState>,
     ) -> Vec<Message> {
-        let mut out = Vec::new();
-        for action in dispatcher.test_take_actions_for::<DbusAction, _>(conn_id) {
-            if let DbusAction::Send { msg, .. } = action {
-                out.push(msg);
-            }
-        }
-        out
+        take_dbus_actions(dispatcher, conn_id).1
     }
 
     #[test]
@@ -1403,7 +1600,13 @@ mod tests {
             mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
         }
 
-        let signals = take_sent_messages(&mut dispatcher, conn_id);
+        let (add_match_calls, signals) = take_dbus_actions(&mut dispatcher, conn_id);
+        assert_eq!(add_match_calls.len(), 1);
+        assert_eq!(add_match_calls[0].msg.member(), Some("AddMatch"));
+        assert_eq!(
+            add_match_calls[0].msg.body,
+            vec![Value::String(owner_name_changed_match_rule(":1.42").unwrap())]
+        );
         assert_eq!(signals.len(), 1);
         assert_eq!(signals[0].kind, MessageType::Signal);
         assert_eq!(signals[0].member(), Some("StatusNotifierItemRegistered"));
@@ -1508,7 +1711,27 @@ mod tests {
         for tray_action in dispatcher.test_take_queued_actions::<TrayAction>() {
             mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
         }
-        let _ = take_sent_messages(&mut dispatcher, conn_id);
+        let (add_match_calls, signals) = take_dbus_actions(&mut dispatcher, conn_id);
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].member(), Some("StatusNotifierItemRegistered"));
+        assert_eq!(add_match_calls.len(), 2);
+        assert!(add_match_calls
+            .iter()
+            .all(|c| c.msg.member() == Some("AddMatch")));
+        let add_rules: Vec<&str> = add_match_calls
+            .iter()
+            .filter_map(|c| match c.msg.body.first() {
+                Some(Value::String(rule)) => Some(rule.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            add_rules,
+            vec![
+                owner_name_changed_match_rule("org.example.App").unwrap(),
+                owner_name_changed_match_rule(":1.42").unwrap(),
+            ]
+        );
         assert_eq!(state.snapshot.lock().unwrap().tray.items.len(), 1);
 
         // Two NewTitle signals arrive while GetAll is in flight -> only 1 GetAll, second sets dirty.
@@ -1554,10 +1777,11 @@ mod tests {
         assert!(!mgr.dirty_sni_refresh.contains(&key));
         assert!(take_calls(&mut dispatcher, conn_id).is_empty());
 
-        // Vanish via unique sender removes item, clears dirty, emits StatusNotifierItemUnregistered.
+        // Vanish via unique sender removes item, clears dirty, emits RemoveMatch + StatusNotifierItemUnregistered.
         mgr.dirty_sni_refresh.insert(key.clone());
         mgr.handle_name_owner_changed(
             &state,
+            conn_id,
             emitter,
             &mut dispatcher,
             &NameOwnerChanged {
@@ -1568,12 +1792,363 @@ mod tests {
         );
         assert!(state.snapshot.lock().unwrap().tray.items.is_empty());
         assert!(!mgr.dirty_sni_refresh.contains(&key));
-        let unreg_signals = take_sent_messages(&mut dispatcher, conn_id);
+        let (remove_match_calls, unreg_signals) = take_dbus_actions(&mut dispatcher, conn_id);
+        assert_eq!(remove_match_calls.len(), 2);
+        assert!(remove_match_calls
+            .iter()
+            .all(|c| c.msg.member() == Some("RemoveMatch")));
+        let remove_rules: Vec<&str> = remove_match_calls
+            .iter()
+            .filter_map(|c| match c.msg.body.first() {
+                Some(Value::String(rule)) => Some(rule.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            remove_rules,
+            vec![
+                owner_name_changed_match_rule("org.example.App").unwrap(),
+                owner_name_changed_match_rule(":1.42").unwrap(),
+            ]
+        );
         assert_eq!(unreg_signals.len(), 1);
         assert_eq!(unreg_signals[0].member(), Some("StatusNotifierItemUnregistered"));
         assert_eq!(
             unreg_signals[0].body,
             vec![Value::String("org.example.App/StatusNotifierItem".to_string())]
+        );
+    }
+
+    fn register_test_item(
+        mgr: &mut TrayModel,
+        state: &SessionState,
+        conn_id: DbusConnectionId<SessionState>,
+        emitter: SignalEmitter<SessionState>,
+        dispatcher: &mut Dispatcher<SessionState>,
+        sender: &str,
+        service: &str,
+        id: &str,
+    ) -> (Vec<DispatchedCall>, Vec<Message>) {
+        mgr.handle_action(
+            state,
+            conn_id,
+            emitter,
+            dispatcher,
+            TrayAction::RegisterItem { sender: sender.to_string(), service: service.to_string() },
+        );
+        let reg_call = take_calls(dispatcher, conn_id).pop().unwrap();
+        dispatcher.redispatch_to(
+            reg_call.dispatch_to,
+            ok_reply(vec![Value::dict_sv(vec![
+                ("Id".to_string(), Value::from(id)),
+                ("Title".to_string(), Value::from(id)),
+                ("Menu".to_string(), Value::ObjectPath("/MenuBar".to_string())),
+            ])]),
+        );
+        for tray_action in dispatcher.test_take_queued_actions::<TrayAction>() {
+            mgr.handle_action(state, conn_id, emitter, dispatcher, tray_action);
+        }
+        take_dbus_actions(dispatcher, conn_id)
+    }
+
+    fn match_rules_for(calls: &[DispatchedCall], member: &str) -> Vec<String> {
+        calls
+            .iter()
+            .filter(|c| c.msg.member() == Some(member))
+            .filter_map(|c| match c.msg.body.first() {
+                Some(Value::String(rule)) => Some(rule.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dynamic_owner_watches_refcount_shared_senders_and_remove_matches_on_vanish() {
+        let conn_id = DbusConnectionId::<SessionState>::new(1);
+        let server = ObjectServer::new(conn_id);
+        let emitter = server.signal_emitter();
+        let state = SessionState::new_for_test(new_shared_snapshot(DbusSnapshot::default()), None);
+        let mut dispatcher = Dispatcher::<SessionState>::default();
+        let mut mgr = TrayModel::default();
+
+        // Register first well-known item from :1.42 -> AddMatch for org.example.App1 and :1.42.
+        let (calls1, sigs1) = register_test_item(
+            &mut mgr,
+            &state,
+            conn_id,
+            emitter,
+            &mut dispatcher,
+            ":1.42",
+            "org.example.App1",
+            "app1",
+        );
+        assert_eq!(sigs1.len(), 1);
+        assert_eq!(
+            match_rules_for(&calls1, "AddMatch"),
+            vec![
+                owner_name_changed_match_rule("org.example.App1").unwrap(),
+                owner_name_changed_match_rule(":1.42").unwrap(),
+            ]
+        );
+
+        // Register second well-known item sharing sender :1.42 -> only AddMatch for org.example.App2.
+        let (calls2, sigs2) = register_test_item(
+            &mut mgr,
+            &state,
+            conn_id,
+            emitter,
+            &mut dispatcher,
+            ":1.42",
+            "org.example.App2",
+            "app2",
+        );
+        assert_eq!(sigs2.len(), 1);
+        assert_eq!(
+            match_rules_for(&calls2, "AddMatch"),
+            vec![owner_name_changed_match_rule("org.example.App2").unwrap()]
+        );
+        assert_eq!(mgr.watched_owner_refs.get(":1.42"), Some(&2));
+
+        // Unique-name item where bus_name == sender deduplicates to a single ref.
+        let (calls_unique, _) = register_test_item(
+            &mut mgr,
+            &state,
+            conn_id,
+            emitter,
+            &mut dispatcher,
+            ":1.90",
+            "/StatusNotifierItem",
+            "unique",
+        );
+        assert_eq!(
+            match_rules_for(&calls_unique, "AddMatch"),
+            vec![owner_name_changed_match_rule(":1.90").unwrap()]
+        );
+        assert_eq!(mgr.watched_owner_refs.get(":1.90"), Some(&1));
+
+        // Re-register org.example.App1 from a new sender :1.43:
+        // :1.42 stays watched (refcount 2 -> 1), :1.43 gets AddMatch.
+        let (calls_re1, _) = register_test_item(
+            &mut mgr,
+            &state,
+            conn_id,
+            emitter,
+            &mut dispatcher,
+            ":1.43",
+            "org.example.App1",
+            "app1",
+        );
+        assert!(match_rules_for(&calls_re1, "RemoveMatch").is_empty());
+        assert_eq!(
+            match_rules_for(&calls_re1, "AddMatch"),
+            vec![owner_name_changed_match_rule(":1.43").unwrap()]
+        );
+        assert_eq!(mgr.watched_owner_refs.get(":1.42"), Some(&1));
+        assert_eq!(mgr.watched_owner_refs.get(":1.43"), Some(&1));
+
+        // Re-register org.example.App1 from :1.44:
+        // :1.43 drops 1 -> 0 (RemoveMatch for :1.43) and :1.44 gets AddMatch.
+        let (calls_re2, _) = register_test_item(
+            &mut mgr,
+            &state,
+            conn_id,
+            emitter,
+            &mut dispatcher,
+            ":1.44",
+            "org.example.App1",
+            "app1",
+        );
+        assert_eq!(
+            match_rules_for(&calls_re2, "RemoveMatch"),
+            vec![owner_name_changed_match_rule(":1.43").unwrap()]
+        );
+        assert_eq!(
+            match_rules_for(&calls_re2, "AddMatch"),
+            vec![owner_name_changed_match_rule(":1.44").unwrap()]
+        );
+
+        // Open menu for well-known item org.example.App2.
+        mgr.handle_command(
+            &state,
+            Some(conn_id),
+            &mut dispatcher,
+            TrayCommand::OpenMenu {
+                bus_name: "org.example.App2".to_string(),
+                menu_path: "/MenuBar".to_string(),
+            },
+        );
+        let gen_before = mgr.menu_gen;
+        let about_call = take_calls(&mut dispatcher, conn_id).pop().unwrap();
+        dispatcher.redispatch_to(about_call.dispatch_to, ok_reply(vec![Value::Boolean(false)]));
+        for tray_action in dispatcher.test_take_queued_actions::<TrayAction>() {
+            mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
+        }
+        let layout_call = take_calls(&mut dispatcher, conn_id).pop().unwrap();
+        let root_node = Value::Struct(vec![
+            Value::Int32(0),
+            Value::dict_sv(Vec::new()),
+            Value::Array { elem_sig: "v".to_string(), items: Vec::new() },
+        ]);
+        dispatcher
+            .redispatch_to(layout_call.dispatch_to, ok_reply(vec![Value::Uint32(1), root_node]));
+        for tray_action in dispatcher.test_take_queued_actions::<TrayAction>() {
+            mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
+        }
+        assert!(state.snapshot.lock().unwrap().tray.open_menu.is_some());
+
+        // Vanish unique sender :1.42 -> evicts org.example.App2, closes open_menu, bumps menu_gen,
+        // and emits RemoveMatch for both org.example.App2 and :1.42.
+        mgr.handle_name_owner_changed(
+            &state,
+            conn_id,
+            emitter,
+            &mut dispatcher,
+            &NameOwnerChanged {
+                name: ":1.42".to_string(),
+                old_owner: ":1.42".to_string(),
+                new_owner: String::new(),
+            },
+        );
+        assert_eq!(state.snapshot.lock().unwrap().tray.open_menu, None);
+        assert_eq!(mgr.menu_gen, gen_before.wrapping_add(1));
+        let (vanish_calls, vanish_sigs) = take_dbus_actions(&mut dispatcher, conn_id);
+        assert_eq!(
+            match_rules_for(&vanish_calls, "RemoveMatch"),
+            vec![
+                owner_name_changed_match_rule("org.example.App2").unwrap(),
+                owner_name_changed_match_rule(":1.42").unwrap(),
+            ]
+        );
+        assert_eq!(vanish_sigs.len(), 1);
+        assert_eq!(
+            vanish_sigs[0].body,
+            vec![Value::String("org.example.App2/StatusNotifierItem".to_string())]
+        );
+        assert!(!mgr.watched_owner_refs.contains_key(":1.42"));
+        assert!(!mgr.watched_owner_refs.contains_key("org.example.App2"));
+        assert_eq!(state.snapshot.lock().unwrap().tray.items.len(), 2);
+
+        // Unrelated owner vanish preserves the Arc<TrayState> pointer without CoW cloning.
+        let tray_ptr_before = Arc::clone(&state.snapshot.lock().unwrap().tray);
+        mgr.handle_name_owner_changed(
+            &state,
+            conn_id,
+            emitter,
+            &mut dispatcher,
+            &NameOwnerChanged {
+                name: ":1.999".to_string(),
+                old_owner: ":1.999".to_string(),
+                new_owner: String::new(),
+            },
+        );
+        assert!(Arc::ptr_eq(&tray_ptr_before, &state.snapshot.lock().unwrap().tray));
+    }
+
+    #[test]
+    fn post_add_match_liveness_check_removes_already_vanished_tray_item() {
+        let conn_id = DbusConnectionId::<SessionState>::new(1);
+        let server = ObjectServer::new(conn_id);
+        let emitter = server.signal_emitter();
+        let state = SessionState::new_for_test(new_shared_snapshot(DbusSnapshot::default()), None);
+        let mut dispatcher = Dispatcher::<SessionState>::default();
+        let mut mgr = TrayModel::default();
+
+        let (add_calls, _) = register_test_item(
+            &mut mgr,
+            &state,
+            conn_id,
+            emitter,
+            &mut dispatcher,
+            ":1.77",
+            "org.example.Race",
+            "race",
+        );
+        assert_eq!(add_calls.len(), 2);
+
+        // Open menu for org.example.Race so we verify eviction closes it.
+        update_snapshot(&state.snapshot, None, |snap| {
+            snap.tray_mut().open_menu = Some(OpenTrayMenu {
+                bus_name: "org.example.Race".to_string(),
+                menu_path: "/MenuBar".to_string(),
+                revision: 1,
+                items: Vec::new(),
+            });
+            true
+        });
+        let gen_before = mgr.menu_gen;
+
+        // First AddMatch (org.example.Race) succeeds -> dispatches NameHasOwner("org.example.Race").
+        let mut add_iter = add_calls.into_iter();
+        let add_well_known = add_iter.next().unwrap();
+        let add_unique = add_iter.next().unwrap();
+
+        dispatcher.redispatch_to(add_well_known.dispatch_to, ok_reply(Vec::new()));
+        for tray_action in dispatcher.test_take_queued_actions::<TrayAction>() {
+            mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
+        }
+        let liveness_well_known = take_calls(&mut dispatcher, conn_id).pop().unwrap();
+        assert_eq!(liveness_well_known.msg.member(), Some("NameHasOwner"));
+        assert_eq!(
+            liveness_well_known.msg.body,
+            vec![Value::String("org.example.Race".to_string())]
+        );
+
+        // Ok(true) keeps item registered and open_menu open.
+        dispatcher
+            .redispatch_to(liveness_well_known.dispatch_to, ok_reply(vec![Value::Boolean(true)]));
+        for tray_action in dispatcher.test_take_queued_actions::<TrayAction>() {
+            mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
+        }
+        assert_eq!(state.snapshot.lock().unwrap().tray.items.len(), 1);
+        assert!(state.snapshot.lock().unwrap().tray.open_menu.is_some());
+
+        // Transient NameHasOwner error does NOT evict the item.
+        mgr.handle_action(
+            &state,
+            conn_id,
+            emitter,
+            &mut dispatcher,
+            TrayAction::OwnerLivenessReply {
+                name: "org.example.Race".to_string(),
+                result: Err(tema_dbus::DbusError::TimedOut),
+            },
+        );
+        assert_eq!(state.snapshot.lock().unwrap().tray.items.len(), 1);
+        assert!(state.snapshot.lock().unwrap().tray.open_menu.is_some());
+
+        // Second AddMatch (:1.77) succeeds -> dispatches NameHasOwner(":1.77") -> Ok(false)
+        // evicts the item, closes open_menu, emits StatusNotifierItemUnregistered, and removes matches.
+        dispatcher.redispatch_to(add_unique.dispatch_to, ok_reply(Vec::new()));
+        for tray_action in dispatcher.test_take_queued_actions::<TrayAction>() {
+            mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
+        }
+        let liveness_unique = take_calls(&mut dispatcher, conn_id).pop().unwrap();
+        assert_eq!(liveness_unique.msg.member(), Some("NameHasOwner"));
+        assert_eq!(liveness_unique.msg.body, vec![Value::String(":1.77".to_string())]);
+
+        dispatcher
+            .redispatch_to(liveness_unique.dispatch_to, ok_reply(vec![Value::Boolean(false)]));
+        for tray_action in dispatcher.test_take_queued_actions::<TrayAction>() {
+            mgr.handle_action(&state, conn_id, emitter, &mut dispatcher, tray_action);
+        }
+
+        assert!(state.snapshot.lock().unwrap().tray.items.is_empty());
+        assert_eq!(state.snapshot.lock().unwrap().tray.open_menu, None);
+        assert_eq!(mgr.menu_gen, gen_before.wrapping_add(1));
+        assert!(mgr.watched_owner_refs.is_empty());
+        let (remove_calls, unreg_sigs) = take_dbus_actions(&mut dispatcher, conn_id);
+        assert_eq!(
+            match_rules_for(&remove_calls, "RemoveMatch"),
+            vec![
+                owner_name_changed_match_rule("org.example.Race").unwrap(),
+                owner_name_changed_match_rule(":1.77").unwrap(),
+            ]
+        );
+        assert_eq!(unreg_sigs.len(), 1);
+        assert_eq!(unreg_sigs[0].member(), Some("StatusNotifierItemUnregistered"));
+        assert_eq!(
+            unreg_sigs[0].body,
+            vec![Value::String("org.example.Race/StatusNotifierItem".to_string())]
         );
     }
 }
