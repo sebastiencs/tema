@@ -1,14 +1,6 @@
 #![feature(iter_array_chunks, arbitrary_self_types)]
 #![allow(dead_code)]
 
-// Production `tema` enforces `count_threads() == Ok(1)` before `become_reaped`/`spawn_forker`,
-// so `mimalloc` is safe at runtime. Under `#[cfg(test)]`, `libtest` runs multi-threaded while
-// `process::forker` tests call `fork()` without `exec`, which can deadlock on `mimalloc` locks
-// (no `pthread_atfork` handlers).
-#[cfg(not(test))]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 macro_rules! wayland_id {
     ($($name:ident,)+) => ($(
         #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::From, derive_more::Into)]
@@ -214,6 +206,7 @@ mod output_management;
 mod output_power;
 mod output_scale;
 mod process;
+#[cfg(test)]
 mod protocol;
 mod protocol_generated;
 mod queue;
