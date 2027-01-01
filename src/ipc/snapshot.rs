@@ -90,7 +90,9 @@ pub(crate) fn diff_and_update_topic(
         proto::Topic::Anr => diff_field(&mut last.anr, anr(state)),
         proto::Topic::SessionLock => diff_field(&mut last.session_locked, session_locked(state)),
         proto::Topic::KeyboardState => diff_field(&mut last.keyboard_state, keyboard_state(state)),
-        proto::Topic::Bell | proto::Topic::GlobalShortcuts => return None,
+        proto::Topic::Bell | proto::Topic::GlobalShortcuts | proto::Topic::PresentationStats => {
+            return None
+        }
     };
     changed.then(|| self::topic(last, topic)).flatten()
 }
@@ -173,6 +175,7 @@ pub(crate) fn topic(snapshot: &IpcSnapshot, topic: proto::Topic) -> Option<proto
         proto::Topic::KeyboardState => {
             Some(proto::Event::KeyboardState(snapshot.keyboard_state.clone()))
         }
+        proto::Topic::PresentationStats => None,
     }
 }
 

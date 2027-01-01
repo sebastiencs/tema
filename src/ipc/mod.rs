@@ -63,7 +63,9 @@ impl TopicMask {
             tema_ipc::Topic::Anr => Self::ANR,
             tema_ipc::Topic::SessionLock => Self::SESSION_LOCK,
             tema_ipc::Topic::KeyboardState => Self::KEYBOARD_STATE,
-            tema_ipc::Topic::Bell | tema_ipc::Topic::GlobalShortcuts => Self::empty(),
+            tema_ipc::Topic::Bell
+            | tema_ipc::Topic::GlobalShortcuts
+            | tema_ipc::Topic::PresentationStats => Self::empty(),
         }
     }
 

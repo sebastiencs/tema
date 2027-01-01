@@ -4,7 +4,7 @@
 use tema_ipc as proto;
 
 use std::{
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, IsTerminal, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -41,12 +41,13 @@ Commands:
   night-light on|off|toggle
   night-light set [--temp K] [--brightness B]
   config-errors [-j]
+  presentation-stats [-j] [--watch]
   subscribe [TOPIC...]
   waybar window [--format FMT] [--tooltip-format FMT] [--empty TEXT]
                 [--no-escape] [--once]
   -h, --help
 
-TOPIC is focused_window, windows, workspaces, outputs, night_light, window_switcher, config_errors, anr, session_lock, global_shortcuts, keyboard_state, or bell. With no topic, subscribe
+TOPIC is focused_window, windows, workspaces, outputs, night_light, window_switcher, config_errors, anr, session_lock, global_shortcuts, keyboard_state, presentation_stats, or bell. With no topic, subscribe
 to all of them.
 
 -j prints the ok value as one line of compact JSON.
@@ -83,6 +84,7 @@ enum Command {
     NightLightToggle,
     NightLightSet { enabled: Option<bool>, temperature: Option<u32>, brightness: Option<f32> },
     ConfigErrors { json: bool },
+    PresentationStats { json: bool, watch: bool },
     Subscribe { topics: Vec<proto::Topic> },
     WaybarWindow(WaybarWindow),
 }
@@ -259,6 +261,7 @@ fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Command, ()
         ["night-light", "set", flags @ ..] => parse_night_light_set_flags(flags),
         ["config-errors"] => Ok(Command::ConfigErrors { json: false }),
         ["config-errors", "-j"] => Ok(Command::ConfigErrors { json: true }),
+        ["presentation-stats", flags @ ..] => parse_presentation_stats_flags(flags),
         ["subscribe", topics @ ..] => {
             let mut parsed = Vec::with_capacity(topics.len());
             for topic in topics {
@@ -427,6 +430,29 @@ fn parse_night_light_set_flags(flags: &[&str]) -> Result<Command, ()> {
     Ok(Command::NightLightSet { enabled: None, temperature, brightness })
 }
 
+fn parse_presentation_stats_flags(flags: &[&str]) -> Result<Command, ()> {
+    let mut json = false;
+    let mut watch = false;
+    for &flag in flags {
+        match flag {
+            "-j" | "--json" => {
+                if json {
+                    return Err(());
+                }
+                json = true;
+            }
+            "-w" | "--watch" => {
+                if watch {
+                    return Err(());
+                }
+                watch = true;
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(Command::PresentationStats { json, watch })
+}
+
 fn parse_topic(name: &str) -> Result<proto::Topic, ()> {
     serde_json::from_value(serde_json::Value::String(name.to_string())).map_err(|_| ())
 }
@@ -556,6 +582,27 @@ fn execute(command: Command) -> Result<(), Failure> {
                 proto::Response::ConfigErrors(errors) => Some(format_config_errors(errors)),
                 _ => None,
             })
+        }
+        Command::PresentationStats { json, watch } => {
+            if watch {
+                watch_presentation_stats_at(
+                    &proto::socket_path(),
+                    json,
+                    io::stdout().is_terminal(),
+                    emit_stdout_raw,
+                )
+            } else {
+                show(
+                    request(&proto::Request::PresentationStats)?,
+                    json,
+                    |response| match response {
+                        proto::Response::PresentationStats(stats) => {
+                            Some(proto::format_presentation_stats(stats))
+                        }
+                        _ => None,
+                    },
+                )
+            }
         }
         Command::Subscribe { topics } => subscribe_at(&proto::socket_path(), &topics, emit_stdout),
         Command::WaybarWindow(opts) => run_waybar_window(&opts),
@@ -1297,6 +1344,78 @@ fn emit_stdout(line: &str) -> Result<(), Failure> {
     }
 }
 
+fn emit_stdout_raw(text: &str) -> Result<(), Failure> {
+    let mut stdout = io::stdout().lock();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Err(Failure::BrokenPipe),
+        Err(error) => Err(io_failure(error)),
+    }
+}
+
+fn watch_presentation_stats_at(
+    path: &Path,
+    json: bool,
+    is_tty: bool,
+    mut emit: impl FnMut(&str) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let mut stream = connect(path)?;
+    write_request(
+        &mut stream,
+        &proto::Request::Subscribe { events: vec![proto::Topic::PresentationStats] },
+    )?;
+    let mut lines = BufReader::new(stream).lines();
+    let ack = next_line(&mut lines)?;
+    match serde_json::from_str::<proto::Reply>(&ack) {
+        Ok(proto::Reply::Ok(proto::Response::Subscribed)) => {}
+        Ok(proto::Reply::Error(message)) => return Err(Failure::Reply(message)),
+        Ok(proto::Reply::Ok(_)) => return Err(Failure::Reply("unexpected reply".to_string())),
+        Err(_) => return Err(Failure::Reply("malformed reply".to_string())),
+    }
+    for line in lines {
+        let line = line.map_err(io_failure)?;
+        let Some(snapshot) = presentation_stats_event(&line)? else {
+            continue;
+        };
+        let rendered = render_presentation_stats_watch(&snapshot, json, is_tty);
+        emit(&rendered)?;
+    }
+    Ok(())
+}
+
+fn presentation_stats_event(
+    line: &str,
+) -> Result<Option<proto::PresentationStatsSnapshot>, Failure> {
+    match serde_json::from_str::<proto::Event>(line) {
+        Ok(proto::Event::PresentationStats(snapshot)) => Ok(Some(snapshot)),
+        Ok(_) => Ok(None),
+        Err(_) => {
+            accept_event_line(line)?;
+            Ok(None)
+        }
+    }
+}
+
+fn render_presentation_stats_watch(
+    snapshot: &proto::PresentationStatsSnapshot,
+    json: bool,
+    is_tty: bool,
+) -> String {
+    if json {
+        format!("{}\n", serde_json::to_string(snapshot).expect("presentation stats serialize"))
+    } else {
+        let formatted = proto::format_presentation_stats(snapshot);
+        if is_tty {
+            format!("\x1b[2J\x1b[H{formatted}")
+        } else {
+            formatted
+        }
+    }
+}
+
 fn io_failure(error: io::Error) -> Failure {
     if error.kind() == io::ErrorKind::BrokenPipe {
         Failure::BrokenPipe
@@ -1356,6 +1475,7 @@ mod tests {
             proto::Topic::SessionLock => "session_lock",
             proto::Topic::GlobalShortcuts => "global_shortcuts",
             proto::Topic::KeyboardState => "keyboard_state",
+            proto::Topic::PresentationStats => "presentation_stats",
         }
     }
 
@@ -1762,6 +1882,7 @@ Seat transient-1
             proto::Topic::SessionLock,
             proto::Topic::GlobalShortcuts,
             proto::Topic::KeyboardState,
+            proto::Topic::PresentationStats,
         ] {
             let name = protocol_name(topic);
             assert_eq!(serde_json::to_value(topic).unwrap(), name);
@@ -2426,5 +2547,117 @@ Workspace 2 (active, focused)
         let json = json_line(&response);
         assert!(json.starts_with(r#"{"info":{"compositor_version":"0.1.0""#));
         assert!(json.ends_with('\n'));
+    }
+
+    #[test]
+    fn parse_and_watch_presentation_stats() {
+        assert_eq!(
+            parse_args(["presentation-stats"]).unwrap(),
+            Command::PresentationStats { json: false, watch: false }
+        );
+        assert_eq!(
+            parse_args(["presentation-stats", "-j"]).unwrap(),
+            Command::PresentationStats { json: true, watch: false }
+        );
+        assert_eq!(
+            parse_args(["presentation-stats", "--json"]).unwrap(),
+            Command::PresentationStats { json: true, watch: false }
+        );
+        assert_eq!(
+            parse_args(["presentation-stats", "-w"]).unwrap(),
+            Command::PresentationStats { json: false, watch: true }
+        );
+        assert_eq!(
+            parse_args(["presentation-stats", "--watch"]).unwrap(),
+            Command::PresentationStats { json: false, watch: true }
+        );
+        assert_eq!(
+            parse_args(["presentation-stats", "-j", "--watch"]).unwrap(),
+            Command::PresentationStats { json: true, watch: true }
+        );
+        assert_eq!(
+            parse_args(["presentation-stats", "-w", "--json"]).unwrap(),
+            Command::PresentationStats { json: true, watch: true }
+        );
+        assert!(parse_args(["presentation-stats", "-j", "--json"]).is_err());
+        assert!(parse_args(["presentation-stats", "-w", "--watch"]).is_err());
+        assert!(parse_args(["presentation-stats", "--bogus"]).is_err());
+        assert!(parse_args(["presentation-stats", "extra"]).is_err());
+        assert!(USAGE.contains("presentation-stats [-j] [--watch]"));
+
+        let snap = proto::PresentationStatsSnapshot {
+            outputs: vec![proto::OutputPresentationStats {
+                output: "eDP-1".to_string(),
+                mode: proto::PresentationMode::Direct,
+                underlay_flip: None,
+                fallback_reason: None,
+                fps: 120.0,
+                zero_copy_pct: 100,
+                refresh_hz: 120.0,
+                sync_mode: proto::SyncMode::Vsync,
+                build_ms: 0.1,
+                gpu_ms: 0.0,
+                kms_ms: 0.2,
+                last_damage_pct: 0.0,
+                fb_damage_clips: false,
+                active_planes: vec![proto::ActivePlaneInfo {
+                    role: "primary".to_string(),
+                    id: 35,
+                    format: "AR24".to_string(),
+                }],
+                frametimes_ms: vec![8.33],
+            }],
+        };
+
+        let sock_json = serve("pstats-json", {
+            let snap = snap.clone();
+            move |mut stream| {
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                assert_eq!(
+                    line,
+                    "{\"request\":\"subscribe\",\"events\":[\"presentation_stats\"]}\n"
+                );
+                let mut bytes = proto::encode_line(&proto::Reply::Ok(proto::Response::Subscribed));
+                bytes.extend(proto::encode_line(&proto::Event::PresentationStats(snap)));
+                stream.write_all(&bytes).unwrap();
+            }
+        });
+        let mut json_out = Vec::new();
+        watch_presentation_stats_at(&sock_json, true, false, |s| {
+            json_out.push(s.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(json_out, vec![format!("{}\n", serde_json::to_string(&snap).unwrap())]);
+
+        let sock_tty = serve("pstats-tty", {
+            let snap = snap.clone();
+            move |mut stream| {
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let mut bytes = proto::encode_line(&proto::Reply::Ok(proto::Response::Subscribed));
+                bytes.extend(proto::encode_line(&proto::Event::PresentationStats(snap)));
+                stream.write_all(&bytes).unwrap();
+            }
+        });
+        let mut tty_out = Vec::new();
+        watch_presentation_stats_at(&sock_tty, false, true, |s| {
+            tty_out.push(s.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            tty_out,
+            vec![format!("\x1b[2J\x1b[H{}", proto::format_presentation_stats(&snap))]
+        );
+
+        let non_tty = render_presentation_stats_watch(&snap, false, false);
+        assert!(!non_tty.starts_with("\x1b[2J\x1b[H"));
+        assert_eq!(non_tty, proto::format_presentation_stats(&snap));
     }
 }

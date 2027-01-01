@@ -121,6 +121,7 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reverse: bool,
     },
+    PresentationStats,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +165,7 @@ pub enum Topic {
     SessionLock,
     GlobalShortcuts,
     KeyboardState,
+    PresentationStats,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -194,6 +196,7 @@ pub enum Response {
     VirtualOutputCreated {
         name: String,
     },
+    PresentationStats(PresentationStatsSnapshot),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -212,6 +215,67 @@ pub enum Event {
     GlobalShortcutActivated { session_id: String, shortcut_id: String, timestamp_ms: u64 },
     GlobalShortcutDeactivated { session_id: String, shortcut_id: String, timestamp_ms: u64 },
     KeyboardState(KeyboardStateInfo),
+    PresentationStats(PresentationStatsSnapshot),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresentationMode {
+    #[default]
+    Idle,
+    Direct,
+    Underlay,
+    Overlay,
+    Composited,
+    CursorOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnderlayFlipKind {
+    UnderlayOnly,
+    OverlayOnly,
+    Combined,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    Vsync,
+    Drr,
+    Vrr,
+    Async,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivePlaneInfo {
+    pub role: String, // "primary" | "overlay" | "cursor"
+    pub id: u32,
+    pub format: String, // e.g. "AR24", "XR24", "NV12"
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OutputPresentationStats {
+    pub output: String,
+    pub mode: PresentationMode,
+    pub underlay_flip: Option<UnderlayFlipKind>,
+    pub fallback_reason: Option<String>,
+    pub fps: f32,
+    pub zero_copy_pct: u8,
+    pub refresh_hz: f32,
+    pub sync_mode: SyncMode,
+    pub build_ms: f32,
+    pub gpu_ms: f32,
+    pub kms_ms: f32,
+    pub last_damage_pct: f32,
+    pub fb_damage_clips: bool,
+    pub active_planes: Vec<ActivePlaneInfo>,
+    pub frametimes_ms: Vec<f32>, // newest-last, up to 60 samples
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PresentationStatsSnapshot {
+    pub outputs: Vec<OutputPresentationStats>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -579,6 +643,100 @@ pub fn format_system_info(info: &SystemInfo) -> String {
         }
     }
 
+    out
+}
+
+pub fn format_presentation_stats(snapshot: &PresentationStatsSnapshot) -> String {
+    use std::fmt::Write as _;
+
+    if snapshot.outputs.is_empty() {
+        return "No active DRM outputs\n".to_string();
+    }
+
+    let mut out = String::new();
+    for (idx, o) in snapshot.outputs.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let mode_label = match (o.mode, o.underlay_flip) {
+            (PresentationMode::Idle, _) => "IDLE",
+            (PresentationMode::Direct, _) => "DIRECT",
+            (PresentationMode::Underlay, Some(UnderlayFlipKind::UnderlayOnly)) => {
+                "UNDERLAY (UL-ONLY)"
+            }
+            (PresentationMode::Underlay, Some(UnderlayFlipKind::OverlayOnly)) => {
+                "UNDERLAY (OV-ONLY)"
+            }
+            (PresentationMode::Underlay, Some(UnderlayFlipKind::Combined)) => "UNDERLAY (COMBINED)",
+            (PresentationMode::Underlay, None) => "UNDERLAY",
+            (PresentationMode::Overlay, _) => "OVERLAY",
+            (PresentationMode::Composited, _) => "COMPOSITED",
+            (PresentationMode::CursorOnly, _) => "CURSOR",
+        };
+        let sync_label = match o.sync_mode {
+            SyncMode::Vsync => "VSync",
+            SyncMode::Drr => "DRR",
+            SyncMode::Vrr => "VRR",
+            SyncMode::Async => "Async",
+        };
+        let _ = write!(
+            out,
+            "{}: {}  {:.1} FPS  {}% ZC  {:.2} Hz {}",
+            o.output, mode_label, o.fps, o.zero_copy_pct, o.refresh_hz, sync_label
+        );
+        if let Some(reason) = o.fallback_reason.as_deref() {
+            let _ = write!(out, "  [fallback: {reason}]");
+        }
+        out.push('\n');
+
+        let dc = if o.fb_damage_clips { " DC" } else { "" };
+        let _ = writeln!(
+            out,
+            "  timings: build={:.2}ms gpu={:.2}ms kms={:.2}ms  damage={:.1}%{dc}",
+            o.build_ms, o.gpu_ms, o.kms_ms, o.last_damage_pct
+        );
+
+        let planes = if o.active_planes.is_empty() {
+            "none".to_string()
+        } else {
+            o.active_planes
+                .iter()
+                .map(|p| {
+                    let prefix = match p.role.as_str() {
+                        "primary" => "P",
+                        "overlay" => "O",
+                        "cursor" => "C",
+                        other => other,
+                    };
+                    format!("{prefix}{} {}", p.id, p.format)
+                })
+                .collect::<Vec<_>>()
+                .join(" + ")
+        };
+        let _ = writeln!(out, "  planes:  {planes}");
+
+        if !o.frametimes_ms.is_empty() {
+            let mut min = f32::INFINITY;
+            let mut max = f32::NEG_INFINITY;
+            let mut sum = 0.0f32;
+            let mut count = 0usize;
+            for &ft in &o.frametimes_ms {
+                if ft.is_finite() {
+                    min = min.min(ft);
+                    max = max.max(ft);
+                    sum += ft;
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let avg = sum / count as f32;
+                let _ = writeln!(
+                    out,
+                    "  frame:   min={min:.2}ms avg={avg:.2}ms max={max:.2}ms ({count} samples)"
+                );
+            }
+        }
+    }
     out
 }
 
@@ -1702,6 +1860,100 @@ mod tests {
                 r#""scale":2.0,"enabled":true,"supersample":"hw-kms (5760x3240 -> 3840x2160)","#,
                 r#""hw_cursor":false,"hw_cursor_disabled_reason":"no ARGB8888 cursor plane","vrr_enabled":true}]}}}"#,
             ),
+        );
+    }
+
+    #[test]
+    fn presentation_stats_protocol_and_formatter_round_trip() {
+        assert_eq!(PresentationMode::default(), PresentationMode::Idle);
+        assert_json(&Request::PresentationStats, r#"{"request":"presentation_stats"}"#);
+        assert_json(&Topic::PresentationStats, r#""presentation_stats""#);
+
+        let empty_snap = PresentationStatsSnapshot::default();
+        assert_json(
+            &Reply::Ok(Response::PresentationStats(empty_snap.clone())),
+            r#"{"ok":{"presentation_stats":{"outputs":[]}}}"#,
+        );
+        assert_json(
+            &Event::PresentationStats(empty_snap.clone()),
+            r#"{"event":"presentation_stats","outputs":[]}"#,
+        );
+        assert_eq!(format_presentation_stats(&empty_snap), "No active DRM outputs\n");
+
+        let snap = PresentationStatsSnapshot {
+            outputs: vec![
+                OutputPresentationStats {
+                    output: "eDP-1".to_string(),
+                    mode: PresentationMode::Underlay,
+                    underlay_flip: Some(UnderlayFlipKind::UnderlayOnly),
+                    fallback_reason: None,
+                    fps: 60.0,
+                    zero_copy_pct: 100,
+                    refresh_hz: 120.0,
+                    sync_mode: SyncMode::Drr,
+                    build_ms: 0.15,
+                    gpu_ms: 0.0,
+                    kms_ms: 0.42,
+                    last_damage_pct: 0.0,
+                    fb_damage_clips: true,
+                    active_planes: vec![
+                        ActivePlaneInfo {
+                            role: "primary".to_string(),
+                            id: 35,
+                            format: "AR24".to_string(),
+                        },
+                        ActivePlaneInfo {
+                            role: "overlay".to_string(),
+                            id: 41,
+                            format: "AR24".to_string(),
+                        },
+                    ],
+                    frametimes_ms: vec![16.5, 16.75],
+                },
+                OutputPresentationStats {
+                    output: "DP-1".to_string(),
+                    mode: PresentationMode::Composited,
+                    underlay_flip: None,
+                    fallback_reason: Some("blur".to_string()),
+                    fps: 119.5,
+                    zero_copy_pct: 0,
+                    refresh_hz: 120.0,
+                    sync_mode: SyncMode::Vrr,
+                    build_ms: 0.5,
+                    gpu_ms: 1.25,
+                    kms_ms: 0.35,
+                    last_damage_pct: 42.5,
+                    fb_damage_clips: false,
+                    active_planes: Vec::new(),
+                    frametimes_ms: Vec::new(),
+                },
+            ],
+        };
+
+        let req_json =
+            serde_json::to_string(&Reply::Ok(Response::PresentationStats(snap.clone()))).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Reply>(&req_json).unwrap(),
+            Reply::Ok(Response::PresentationStats(snap.clone()))
+        );
+        let ev_json = serde_json::to_string(&Event::PresentationStats(snap.clone())).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Event>(&ev_json).unwrap(),
+            Event::PresentationStats(snap.clone())
+        );
+
+        assert_eq!(
+            format_presentation_stats(&snap),
+            concat!(
+                "eDP-1: UNDERLAY (UL-ONLY)  60.0 FPS  100% ZC  120.00 Hz DRR\n",
+                "  timings: build=0.15ms gpu=0.00ms kms=0.42ms  damage=0.0% DC\n",
+                "  planes:  P35 AR24 + O41 AR24\n",
+                "  frame:   min=16.50ms avg=16.62ms max=16.75ms (2 samples)\n",
+                "\n",
+                "DP-1: COMPOSITED  119.5 FPS  0% ZC  120.00 Hz VRR  [fallback: blur]\n",
+                "  timings: build=0.50ms gpu=1.25ms kms=0.35ms  damage=42.5%\n",
+                "  planes:  none\n",
+            )
         );
     }
 }

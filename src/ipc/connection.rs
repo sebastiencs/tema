@@ -544,6 +544,7 @@ fn handle_request(state: &State, request: Request) -> Reply {
         Request::CycleMonocle { .. } => {
             Reply::Error("cycle_monocle needs a connection".to_string())
         }
+        Request::PresentationStats => Reply::Ok(Response::PresentationStats(Default::default())),
     }
 }
 
@@ -611,7 +612,8 @@ fn request_error(line: &str) -> String {
         | "register_global_shortcuts"
         | "unregister_global_shortcuts"
         | "toggle_monocle"
-        | "cycle_monocle" => "malformed request".to_string(),
+        | "cycle_monocle"
+        | "presentation_stats" => "malformed request".to_string(),
         other => format!("unknown request `{other}`"),
     }
 }

@@ -10,8 +10,8 @@ use std::{
 
 use tema_ipc::{
     encode_line, socket_path, AnrWindow, Event, KeyboardStateInfo, LineBuffer, LineError,
-    NightLightInfo, Output, Reply, Request, Response, Topic, Window, WindowSwitcherState,
-    Workspace, MAX_LINE,
+    NightLightInfo, Output, PresentationStatsSnapshot, Reply, Request, Response, Topic, Window,
+    WindowSwitcherState, Workspace, MAX_LINE,
 };
 
 const INITIAL_BACKOFF_MS: u64 = 250;
@@ -44,6 +44,7 @@ pub struct TemaState {
     pub anr_windows: Vec<AnrWindow>,
     pub session_locked: bool,
     pub keyboard_state: Option<KeyboardStateInfo>,
+    pub presentation_stats: Option<PresentationStatsSnapshot>,
 }
 
 pub struct TemaIpcClient {
@@ -395,11 +396,13 @@ impl TemaIpcClient {
         let cleared = self.state.window_switcher != WindowSwitcherState::default()
             || !self.state.anr_windows.is_empty()
             || self.state.session_locked
-            || self.state.keyboard_state.is_some();
+            || self.state.keyboard_state.is_some()
+            || self.state.presentation_stats.is_some();
         self.state.window_switcher = WindowSwitcherState::default();
         self.state.anr_windows.clear();
         self.state.session_locked = false;
         self.state.keyboard_state = None;
+        self.state.presentation_stats = None;
         cleared
     }
 }
@@ -500,6 +503,14 @@ fn apply_event(state: &mut TemaState, event: Event) -> bool {
         Event::KeyboardState(info) => {
             if state.keyboard_state.as_ref() != Some(&info) {
                 state.keyboard_state = Some(info);
+                true
+            } else {
+                false
+            }
+        }
+        Event::PresentationStats(snap) => {
+            if state.presentation_stats.as_ref() != Some(&snap) {
+                state.presentation_stats = Some(snap);
                 true
             } else {
                 false
