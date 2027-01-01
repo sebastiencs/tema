@@ -87,16 +87,37 @@ impl Rgba {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BarModule {
     Tray,
-    Workspaces { count: Option<u32>, preview_enabled: bool, preview_live: bool, card_width: u32 },
+    Workspaces {
+        count: Option<u32>,
+        preview_enabled: bool,
+        preview_live: bool,
+        card_width: u32,
+    },
     Title,
     Media,
-    Stats { interval_ms: u32, show_cpu: bool, show_memory: bool, show_temp: bool, show_net: bool },
-    Audio { step: u32 },
-    Battery { warn_below: u32 },
-    Clock { format: String },
+    Stats {
+        interval_ms: Option<u32>,
+        quantize: bool,
+        show_cpu: bool,
+        show_memory: bool,
+        show_temp: bool,
+        show_net: bool,
+    },
+    Audio {
+        step: u32,
+    },
+    Battery {
+        warn_below: u32,
+    },
+    Clock {
+        format: String,
+    },
     ControlCenter,
     Drives,
-    Pill { spacing: u32, children: Vec<BarModule> },
+    Pill {
+        spacing: u32,
+        children: Vec<BarModule>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -129,7 +150,8 @@ impl Default for BarConfig {
             right: vec![
                 BarModule::Drives,
                 BarModule::Stats {
-                    interval_ms: 1000,
+                    interval_ms: None,
+                    quantize: true,
                     show_cpu: true,
                     show_memory: true,
                     show_temp: true,
@@ -1601,7 +1623,8 @@ fn parse_bar_module_shorthand(name: &str, field: &str) -> Result<BarModule, Conf
         "title" => Ok(BarModule::Title),
         "media" => Ok(BarModule::Media),
         "stats" => Ok(BarModule::Stats {
-            interval_ms: 1000,
+            interval_ms: None,
+            quantize: true,
             show_cpu: true,
             show_memory: true,
             show_temp: true,
@@ -1725,7 +1748,8 @@ fn parse_workspaces_node(node: &KdlNode, field: &str) -> Result<BarModule, Confi
 }
 
 fn parse_stats_node(node: &KdlNode, field: &str) -> Result<BarModule, ConfigError> {
-    let mut interval_ms = 1000;
+    let mut interval_ms = None;
+    let mut quantize = true;
     let mut show_cpu = true;
     let mut show_memory = true;
     let mut show_temp = true;
@@ -1737,8 +1761,9 @@ fn parse_stats_node(node: &KdlNode, field: &str) -> Result<BarModule, ConfigErro
         };
         match normalize_key(prop.value()).as_str() {
             "interval_ms" => {
-                interval_ms = expect_u32(&format!("{field}.interval_ms"), entry.value())?
+                interval_ms = Some(expect_u32(&format!("{field}.interval_ms"), entry.value())?)
             }
+            "quantize" => quantize = expect_bool(&format!("{field}.quantize"), entry.value())?,
             other => {
                 return Err(invalid(
                     format!("{field}.{other}"),
@@ -1784,7 +1809,14 @@ fn parse_stats_node(node: &KdlNode, field: &str) -> Result<BarModule, ConfigErro
         }
     }
 
-    Ok(BarModule::Stats { interval_ms, show_cpu, show_memory, show_temp, show_net })
+    Ok(BarModule::Stats {
+        interval_ms,
+        quantize,
+        show_cpu,
+        show_memory,
+        show_temp,
+        show_net,
+    })
 }
 
 fn parse_audio_node(node: &KdlNode, field: &str) -> Result<BarModule, ConfigError> {
@@ -3696,7 +3728,8 @@ mod tests {
             vec![
                 BarModule::Drives,
                 BarModule::Stats {
-                    interval_ms: 500,
+                    interval_ms: Some(500),
+                    quantize: true,
                     show_cpu: true,
                     show_memory: false,
                     show_temp: true,
@@ -3713,6 +3746,91 @@ mod tests {
                 BarModule::ControlCenter,
             ]
         );
+    }
+
+    #[test]
+    fn parse_stats_node_defaults_to_adaptive_quantized_and_accepts_overrides() {
+        let default_cfg = parse_kdl(
+            r#"
+            bar {
+                right "stats"
+            }
+            "#,
+        )
+        .expect("shorthand stats");
+        assert_eq!(
+            default_cfg.bar.right,
+            vec![BarModule::Stats {
+                interval_ms: None,
+                quantize: true,
+                show_cpu: true,
+                show_memory: true,
+                show_temp: true,
+                show_net: true,
+            }]
+        );
+
+        let node_defaults = parse_kdl(
+            r#"
+            bar {
+                right {
+                    stats
+                }
+            }
+            "#,
+        )
+        .expect("node stats with defaults");
+        assert_eq!(node_defaults.bar.right, default_cfg.bar.right);
+
+        let overrides = parse_kdl(
+            r#"
+            bar {
+                left {
+                    stats interval_ms=500 quantize=#false
+                }
+                right {
+                    stats interval-ms=2500 quantize=#true {
+                        metrics "cpu" "net"
+                    }
+                }
+            }
+            "#,
+        )
+        .expect("stats with overrides");
+        assert_eq!(
+            overrides.bar.left,
+            vec![BarModule::Stats {
+                interval_ms: Some(500),
+                quantize: false,
+                show_cpu: true,
+                show_memory: true,
+                show_temp: true,
+                show_net: true,
+            }]
+        );
+        assert_eq!(
+            overrides.bar.right,
+            vec![BarModule::Stats {
+                interval_ms: Some(2500),
+                quantize: true,
+                show_cpu: true,
+                show_memory: false,
+                show_temp: false,
+                show_net: true,
+            }]
+        );
+
+        let err = parse_kdl(
+            r#"
+            bar {
+                right {
+                    stats quantize="yes"
+                }
+            }
+            "#,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidValue { .. }));
     }
 
     #[test]

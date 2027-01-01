@@ -40,6 +40,236 @@ const TRAY_ICON_SENTINEL_BASE: u64 = u64::MAX - 1_000_000;
 const MEDIA_ART_SENTINEL: HitId = HitId(u64::MAX - 2_000_000);
 const WARN_AMBER: Rgba = Rgba::rgb(0xF0, 0xB4, 0x4C);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CpuQuantState {
+    Under5,
+    Step5(u32), // 5, 10, 15, 20
+    Exact(u32), // > 20
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NetQuantState {
+    Under10K,
+    Under50K,
+    Under500K,
+    Under1M,
+    Exact(u64), // >= 1_000_000 B/s
+}
+
+/// Pre-layout cache key representing the visible text and alert severities of [`BarModule::Stats`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BarStatsDisplayKey {
+    pub cpu_text: Option<String>,
+    pub ram_text: Option<String>,
+    pub temp_text: Option<String>,
+    pub net_text: Option<String>,
+    pub cpu_severity: ResourceSeverity,
+    pub ram_severity: ResourceSeverity,
+    pub thermal_severity: ResourceSeverity,
+}
+
+#[derive(Clone, Debug, Default)]
+struct BarStatsQuantizer {
+    cpu: Option<CpuQuantState>,
+    temp_c: Option<i32>,
+    net_rx: Option<NetQuantState>,
+    net_tx: Option<NetQuantState>,
+}
+
+fn net_nominal_bucket(bps: u64) -> NetQuantState {
+    if bps < 10_000 {
+        NetQuantState::Under10K
+    } else if bps < 50_000 {
+        NetQuantState::Under50K
+    } else if bps < 500_000 {
+        NetQuantState::Under500K
+    } else if bps < 1_000_000 {
+        NetQuantState::Under1M
+    } else {
+        NetQuantState::Exact(bps)
+    }
+}
+
+fn net_downward_bucket(bps: u64) -> NetQuantState {
+    if bps < 8_000 {
+        NetQuantState::Under10K
+    } else if bps < 40_000 {
+        NetQuantState::Under50K
+    } else if bps < 400_000 {
+        NetQuantState::Under500K
+    } else {
+        NetQuantState::Under1M
+    }
+}
+
+impl BarStatsQuantizer {
+    fn update_cpu(&mut self, pct: f32, severity: ResourceSeverity) -> String {
+        let pct = if pct.is_finite() { pct.clamp(0.0, 100.0) } else { 0.0 };
+        if severity != ResourceSeverity::Normal {
+            let exact = pct.round() as u32;
+            self.cpu = Some(CpuQuantState::Exact(exact));
+            return format!("\u{f4bc}  {:>2}%", exact);
+        }
+
+        let snap_step5 = |v: f32| -> u32 { ((v / 5.0).round() as u32 * 5).clamp(5, 20) };
+
+        let next = match self.cpu {
+            None => {
+                if pct < 5.0 {
+                    CpuQuantState::Under5
+                } else if pct <= 20.0 {
+                    CpuQuantState::Step5(snap_step5(pct))
+                } else {
+                    CpuQuantState::Exact(pct.round() as u32)
+                }
+            }
+            Some(CpuQuantState::Under5) => {
+                if pct < 6.0 {
+                    CpuQuantState::Under5
+                } else if pct <= 20.0 {
+                    CpuQuantState::Step5(snap_step5(pct))
+                } else {
+                    CpuQuantState::Exact(pct.round() as u32)
+                }
+            }
+            Some(CpuQuantState::Step5(cur)) => {
+                if pct < 4.0 {
+                    CpuQuantState::Under5
+                } else if pct >= 22.0 {
+                    CpuQuantState::Exact(pct.round() as u32)
+                } else if (pct - cur as f32).abs() >= 3.5 {
+                    CpuQuantState::Step5(snap_step5(pct))
+                } else {
+                    CpuQuantState::Step5(cur)
+                }
+            }
+            Some(CpuQuantState::Exact(shown)) => {
+                if pct < 4.0 {
+                    CpuQuantState::Under5
+                } else if pct <= 18.5 {
+                    CpuQuantState::Step5(snap_step5(pct))
+                } else if (pct - shown as f32).abs() >= 2.0 {
+                    CpuQuantState::Exact(pct.round() as u32)
+                } else {
+                    CpuQuantState::Exact(shown)
+                }
+            }
+        };
+        self.cpu = Some(next);
+        match next {
+            CpuQuantState::Under5 => "\u{f4bc}  <5%".to_string(),
+            CpuQuantState::Step5(step) | CpuQuantState::Exact(step) => {
+                format!("\u{f4bc}  {:>2}%", step)
+            }
+        }
+    }
+
+    fn update_temp(&mut self, temp_c: Option<f32>, severity: ResourceSeverity) -> Option<String> {
+        let Some(t) = temp_c.filter(|t| t.is_finite()) else {
+            self.temp_c = None;
+            return None;
+        };
+        let should_update = severity != ResourceSeverity::Normal
+            || self
+                .temp_c
+                .is_none_or(|prev| (t - prev as f32).abs() >= 2.0);
+        let shown = if should_update {
+            let rounded = t.round() as i32;
+            self.temp_c = Some(rounded);
+            rounded
+        } else {
+            self.temp_c.unwrap_or_else(|| t.round() as i32)
+        };
+        Some(format!("\u{f2c9}  {:>2}°C", shown))
+    }
+
+    fn update_net_rate(slot: &mut Option<NetQuantState>, bps: u64) -> String {
+        let next = match *slot {
+            None => net_nominal_bucket(bps),
+            Some(NetQuantState::Under10K) => {
+                if bps < 12_000 {
+                    NetQuantState::Under10K
+                } else {
+                    net_nominal_bucket(bps)
+                }
+            }
+            Some(NetQuantState::Under50K) => {
+                if bps < 8_000 {
+                    net_downward_bucket(bps)
+                } else if bps < 60_000 {
+                    NetQuantState::Under50K
+                } else {
+                    net_nominal_bucket(bps)
+                }
+            }
+            Some(NetQuantState::Under500K) => {
+                if bps < 40_000 {
+                    net_downward_bucket(bps)
+                } else if bps < 600_000 {
+                    NetQuantState::Under500K
+                } else {
+                    net_nominal_bucket(bps)
+                }
+            }
+            Some(NetQuantState::Under1M) => {
+                if bps < 400_000 {
+                    net_downward_bucket(bps)
+                } else if bps < 1_200_000 {
+                    NetQuantState::Under1M
+                } else {
+                    NetQuantState::Exact(bps)
+                }
+            }
+            Some(NetQuantState::Exact(shown)) => {
+                if bps < 800_000 {
+                    net_downward_bucket(bps)
+                } else if (bps.abs_diff(shown) as u128) * 10 >= (shown as u128) {
+                    NetQuantState::Exact(bps)
+                } else {
+                    NetQuantState::Exact(shown)
+                }
+            }
+        };
+        *slot = Some(next);
+        match next {
+            NetQuantState::Under10K => " <10K".to_string(),
+            NetQuantState::Under50K => " <50K".to_string(),
+            NetQuantState::Under500K => "<500K".to_string(),
+            NetQuantState::Under1M => "  <1M".to_string(),
+            NetQuantState::Exact(shown) => format_rate_bps_fixed(shown),
+        }
+    }
+
+    fn update_net(&mut self, rx_bps: u64, tx_bps: u64) -> String {
+        let rx_str = Self::update_net_rate(&mut self.net_rx, rx_bps);
+        let tx_str = Self::update_net_rate(&mut self.net_tx, tx_bps);
+        format!("↓{} ↑{}", rx_str, tx_str)
+    }
+}
+
+fn find_stats_module(modules: &[BarModule]) -> Option<(bool, bool, bool, bool, bool)> {
+    for module in modules {
+        match module {
+            BarModule::Stats { quantize, show_cpu, show_memory, show_temp, show_net, .. } => {
+                return Some((*quantize, *show_cpu, *show_memory, *show_temp, *show_net));
+            }
+            BarModule::Pill { children, .. } => {
+                if let Some(found) = find_stats_module(children) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn bar_config_stats_flags(bar_cfg: &BarConfig) -> Option<(bool, bool, bool, bool, bool)> {
+    [&bar_cfg.left, &bar_cfg.center, &bar_cfg.right]
+        .into_iter()
+        .find_map(|section| find_stats_module(section))
+}
+
 /// Semantic action associated with an interactive [`BarView`] hit target.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BarAction {
@@ -69,6 +299,8 @@ pub struct BarView {
     last_focused_window: Option<CachedFocusedWindow>,
     stats: TelemetrySnapshot,
     resource_health: ResourceHealthSnapshot,
+    stats_quantizer: BarStatsQuantizer,
+    last_stats_key: Option<BarStatsDisplayKey>,
     layout_scratch: LayoutScratch,
     last_layout: LayoutOutput,
     audio: AudioState,
@@ -100,6 +332,8 @@ impl BarView {
             last_focused_window: None,
             stats: TelemetrySnapshot::default(),
             resource_health: ResourceHealthSnapshot::default(),
+            stats_quantizer: BarStatsQuantizer::default(),
+            last_stats_key: None,
             layout_scratch: LayoutScratch::new(),
             last_layout: LayoutOutput::default(),
             audio: AudioState::default(),
@@ -133,11 +367,108 @@ impl BarView {
     /// Update the live [`TelemetrySnapshot`] rendered by [`BarModule::Stats`].
     pub fn set_telemetry(&mut self, snapshot: TelemetrySnapshot) {
         self.stats = snapshot;
+        self.last_stats_key = None;
     }
 
     /// Update the live [`ResourceHealthSnapshot`] rendered by [`BarModule::Stats`].
     pub fn set_resource_health(&mut self, health: ResourceHealthSnapshot) {
         self.resource_health = health;
+        self.last_stats_key = None;
+    }
+
+    /// Update telemetry and resource health together, returning `true` when the displayed
+    /// [`BarStatsDisplayKey`] (formatted text or visible alert severities) changed.
+    pub fn set_telemetry_and_health(
+        &mut self,
+        snapshot: TelemetrySnapshot,
+        health: ResourceHealthSnapshot,
+        bar_cfg: &BarConfig,
+    ) -> bool {
+        self.stats = snapshot;
+        self.resource_health = health;
+
+        let Some((quantize, show_cpu, show_memory, show_temp, show_net)) =
+            bar_config_stats_flags(bar_cfg)
+        else {
+            self.last_stats_key = None;
+            return false;
+        };
+
+        let key = if quantize {
+            let cpu_text = show_cpu.then(|| {
+                self.stats_quantizer
+                    .update_cpu(self.stats.cpu_pct, self.resource_health.cpu)
+            });
+            let ram_text = show_memory.then(|| format!("\u{efc5}  {:>2.0}%", self.stats.ram_pct));
+            let temp_text = if show_temp {
+                self.stats_quantizer
+                    .update_temp(self.stats.temp_c, self.resource_health.thermal)
+            } else {
+                None
+            };
+            let net_text = show_net.then(|| {
+                self.stats_quantizer
+                    .update_net(self.stats.net_rx_bps, self.stats.net_tx_bps)
+            });
+            BarStatsDisplayKey {
+                cpu_text,
+                ram_text,
+                temp_text,
+                net_text,
+                cpu_severity: if show_cpu {
+                    self.resource_health.cpu
+                } else {
+                    ResourceSeverity::Normal
+                },
+                ram_severity: if show_memory {
+                    self.resource_health.memory
+                } else {
+                    ResourceSeverity::Normal
+                },
+                thermal_severity: if show_temp {
+                    self.resource_health.thermal
+                } else {
+                    ResourceSeverity::Normal
+                },
+            }
+        } else {
+            self.stats_quantizer = BarStatsQuantizer::default();
+            BarStatsDisplayKey {
+                cpu_text: show_cpu.then(|| format!("\u{f4bc}  {:>2.0}%", self.stats.cpu_pct)),
+                ram_text: show_memory.then(|| format!("\u{efc5}  {:>2.0}%", self.stats.ram_pct)),
+                temp_text: if show_temp {
+                    self.stats.temp_c.map(|t| format!("\u{f2c9}  {:>2.0}°C", t))
+                } else {
+                    None
+                },
+                net_text: show_net.then(|| {
+                    format!(
+                        "↓{} ↑{}",
+                        format_rate_bps_fixed(self.stats.net_rx_bps),
+                        format_rate_bps_fixed(self.stats.net_tx_bps),
+                    )
+                }),
+                cpu_severity: if show_cpu {
+                    self.resource_health.cpu
+                } else {
+                    ResourceSeverity::Normal
+                },
+                ram_severity: if show_memory {
+                    self.resource_health.memory
+                } else {
+                    ResourceSeverity::Normal
+                },
+                thermal_severity: if show_temp {
+                    self.resource_health.thermal
+                } else {
+                    ResourceSeverity::Normal
+                },
+            }
+        };
+
+        let changed = self.last_stats_key.as_ref() != Some(&key);
+        self.last_stats_key = Some(key);
+        changed
     }
 
     /// Update the live [`WeatherSnapshot`] rendered alongside [`BarModule::Clock`].
@@ -1485,7 +1816,7 @@ impl BarView {
                     content: UiContent::Container(vec![left_node, label_node]),
                 })
             }
-            BarModule::Stats { show_cpu, show_memory, show_temp, show_net, .. } => {
+            BarModule::Stats { quantize, show_cpu, show_memory, show_temp, show_net, .. } => {
                 let severity_style = |sev: ResourceSeverity| match sev {
                     ResourceSeverity::Normal => (config.theme.text, false),
                     ResourceSeverity::Warning => (WARN_AMBER, false),
@@ -1503,43 +1834,76 @@ impl BarView {
                         color,
                     }),
                 };
+                let mut fallback_quantizer =
+                    if *quantize { Some(BarStatsQuantizer::default()) } else { None };
                 let mut segments = Vec::with_capacity(4);
                 if *show_cpu {
                     let (color, bold) = severity_style(self.resource_health.cpu);
-                    segments.push(make_text_node(
-                        format!("\u{f4bc}  {:>2.0}%", self.stats.cpu_pct),
-                        color,
-                        bold,
-                    ));
+                    let label = if *quantize {
+                        self.last_stats_key
+                            .as_ref()
+                            .and_then(|k| k.cpu_text.clone())
+                            .unwrap_or_else(|| {
+                                fallback_quantizer
+                                    .as_mut()
+                                    .expect("quantizer")
+                                    .update_cpu(self.stats.cpu_pct, self.resource_health.cpu)
+                            })
+                    } else {
+                        format!("\u{f4bc}  {:>2.0}%", self.stats.cpu_pct)
+                    };
+                    segments.push(make_text_node(label, color, bold));
                 }
                 if *show_memory {
                     let (color, bold) = severity_style(self.resource_health.memory);
-                    segments.push(make_text_node(
-                        format!("\u{efc5}  {:>2.0}%", self.stats.ram_pct),
-                        color,
-                        bold,
-                    ));
+                    let label = if *quantize {
+                        self.last_stats_key
+                            .as_ref()
+                            .and_then(|k| k.ram_text.clone())
+                            .unwrap_or_else(|| format!("\u{efc5}  {:>2.0}%", self.stats.ram_pct))
+                    } else {
+                        format!("\u{efc5}  {:>2.0}%", self.stats.ram_pct)
+                    };
+                    segments.push(make_text_node(label, color, bold));
                 }
                 if *show_temp {
-                    if let Some(t) = self.stats.temp_c {
+                    let label = if *quantize {
+                        self.last_stats_key
+                            .as_ref()
+                            .and_then(|k| k.temp_text.clone())
+                            .or_else(|| {
+                                fallback_quantizer
+                                    .as_mut()
+                                    .expect("quantizer")
+                                    .update_temp(self.stats.temp_c, self.resource_health.thermal)
+                            })
+                    } else {
+                        self.stats.temp_c.map(|t| format!("\u{f2c9}  {:>2.0}°C", t))
+                    };
+                    if let Some(label) = label {
                         let (color, bold) = severity_style(self.resource_health.thermal);
-                        segments.push(make_text_node(
-                            format!("\u{f2c9}  {:>2.0}°C", t),
-                            color,
-                            bold,
-                        ));
+                        segments.push(make_text_node(label, color, bold));
                     }
                 }
                 if *show_net {
-                    segments.push(make_text_node(
+                    let label = if *quantize {
+                        self.last_stats_key
+                            .as_ref()
+                            .and_then(|k| k.net_text.clone())
+                            .unwrap_or_else(|| {
+                                fallback_quantizer
+                                    .as_mut()
+                                    .expect("quantizer")
+                                    .update_net(self.stats.net_rx_bps, self.stats.net_tx_bps)
+                            })
+                    } else {
                         format!(
                             "↓{} ↑{}",
                             format_rate_bps_fixed(self.stats.net_rx_bps),
                             format_rate_bps_fixed(self.stats.net_tx_bps),
-                        ),
-                        config.theme.text,
-                        false,
-                    ));
+                        )
+                    };
+                    segments.push(make_text_node(label, config.theme.text, false));
                 }
                 if segments.is_empty() {
                     segments.push(make_text_node("Stats".to_string(), config.theme.text, false));
@@ -2431,7 +2795,8 @@ mod tests {
         bar_cfg.right = vec![BarModule::Pill {
             spacing: 8,
             children: vec![BarModule::Stats {
-                interval_ms: 1000,
+                interval_ms: None,
+                quantize: false,
                 show_cpu: true,
                 show_memory: true,
                 show_temp: true,
@@ -2475,7 +2840,8 @@ mod tests {
         bar_cfg.left.clear();
         bar_cfg.center.clear();
         bar_cfg.right = vec![BarModule::Stats {
-            interval_ms: 1000,
+            interval_ms: None,
+            quantize: true,
             show_cpu: true,
             show_memory: true,
             show_temp: true,
@@ -3402,7 +3768,8 @@ mod tests {
         }];
         bar_cfg.right = vec![
             BarModule::Stats {
-                interval_ms: 1000,
+                interval_ms: None,
+                quantize: true,
                 show_cpu: true,
                 show_memory: true,
                 show_temp: true,
@@ -3591,5 +3958,130 @@ mod tests {
             }
             other => panic!("expected RoundedRect, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bar_stats_quantizer_stabilizes_idle_noise_and_bypasses_hysteresis_on_alerts() {
+        let mut q = BarStatsQuantizer::default();
+
+        // CPU: <5% quiet floor, 6.0% exit hysteresis, 4.0% re-entry hysteresis.
+        assert_eq!(q.update_cpu(1.2, ResourceSeverity::Normal), "\u{f4bc}  <5%");
+        assert_eq!(q.update_cpu(4.9, ResourceSeverity::Normal), "\u{f4bc}  <5%");
+        assert_eq!(q.update_cpu(5.9, ResourceSeverity::Normal), "\u{f4bc}  <5%");
+        assert_eq!(q.update_cpu(6.0, ResourceSeverity::Normal), "\u{f4bc}   5%");
+        assert_eq!(q.update_cpu(4.1, ResourceSeverity::Normal), "\u{f4bc}   5%");
+        assert_eq!(q.update_cpu(8.4, ResourceSeverity::Normal), "\u{f4bc}   5%");
+        assert_eq!(q.update_cpu(8.5, ResourceSeverity::Normal), "\u{f4bc}  10%");
+        assert_eq!(q.update_cpu(13.4, ResourceSeverity::Normal), "\u{f4bc}  10%");
+        assert_eq!(q.update_cpu(13.5, ResourceSeverity::Normal), "\u{f4bc}  15%");
+        assert_eq!(q.update_cpu(18.5, ResourceSeverity::Normal), "\u{f4bc}  20%");
+        assert_eq!(q.update_cpu(21.9, ResourceSeverity::Normal), "\u{f4bc}  20%");
+        assert_eq!(q.update_cpu(22.0, ResourceSeverity::Normal), "\u{f4bc}  22%");
+        assert_eq!(q.update_cpu(23.9, ResourceSeverity::Normal), "\u{f4bc}  22%");
+        assert_eq!(q.update_cpu(24.0, ResourceSeverity::Normal), "\u{f4bc}  24%");
+        assert_eq!(q.update_cpu(18.5, ResourceSeverity::Normal), "\u{f4bc}  20%");
+        assert_eq!(q.update_cpu(3.9, ResourceSeverity::Normal), "\u{f4bc}  <5%");
+
+        // Alert severity bypasses hysteresis immediately with exact percentage.
+        assert_eq!(q.update_cpu(22.4, ResourceSeverity::Warning), "\u{f4bc}  22%");
+        assert_eq!(q.update_cpu(23.1, ResourceSeverity::Critical), "\u{f4bc}  23%");
+        assert_eq!(q.update_cpu(2.0, ResourceSeverity::Normal), "\u{f4bc}  <5%");
+
+        // Temp: ±2°C hysteresis, immediate update on Warning/Critical, None clears state.
+        assert_eq!(
+            q.update_temp(Some(45.2), ResourceSeverity::Normal),
+            Some("\u{f2c9}  45°C".into())
+        );
+        assert_eq!(
+            q.update_temp(Some(46.9), ResourceSeverity::Normal),
+            Some("\u{f2c9}  45°C".into())
+        );
+        assert_eq!(
+            q.update_temp(Some(47.0), ResourceSeverity::Normal),
+            Some("\u{f2c9}  47°C".into())
+        );
+        assert_eq!(
+            q.update_temp(Some(47.6), ResourceSeverity::Warning),
+            Some("\u{f2c9}  48°C".into())
+        );
+        assert_eq!(q.update_temp(None, ResourceSeverity::Normal), None);
+        assert_eq!(
+            q.update_temp(Some(41.0), ResourceSeverity::Normal),
+            Some("\u{f2c9}  41°C".into())
+        );
+
+        // Net: 20% upward/downward bucket hysteresis + multi-bucket downward jumps + >=10% exact.
+        assert_eq!(q.update_net(500, 9_999), "↓ <10K ↑ <10K");
+        assert_eq!(q.update_net(11_999, 11_999), "↓ <10K ↑ <10K");
+        assert_eq!(q.update_net(11_999, 12_000), "↓ <10K ↑ <50K");
+        assert_eq!(q.update_net(12_000, 8_000), "↓ <50K ↑ <50K");
+        assert_eq!(q.update_net(59_999, 7_999), "↓ <50K ↑ <10K");
+        assert_eq!(q.update_net(60_000, 600_000), "↓<500K ↑  <1M");
+        assert_eq!(q.update_net(1_200_000, 1_500_000), "↓1.2M/s ↑1.5M/s");
+        assert_eq!(q.update_net(1_280_000, 1_640_000), "↓1.2M/s ↑1.5M/s");
+        assert_eq!(q.update_net(1_320_000, 1_660_000), "↓1.3M/s ↑1.7M/s");
+        // Multi-bucket downward jump directly from Exact to Under10K / Under50K in one tick.
+        assert_eq!(q.update_net(7_999, 39_999), "↓ <10K ↑ <50K");
+    }
+
+    #[test]
+    fn set_telemetry_and_health_returns_false_when_quantized_display_key_unchanged() {
+        let mut bar_cfg = BarConfig::default();
+        bar_cfg.left.clear();
+        bar_cfg.center.clear();
+        bar_cfg.right = vec![BarModule::Pill {
+            spacing: 8,
+            children: vec![BarModule::Stats {
+                interval_ms: None,
+                quantize: true,
+                show_cpu: false,
+                show_memory: true,
+                show_temp: true,
+                show_net: true,
+            }],
+        }];
+
+        let mut bar = BarView::new();
+        let base_snap = TelemetrySnapshot {
+            cpu_pct: 2.0,
+            ram_pct: 40.2,
+            temp_c: Some(45.0),
+            net_rx_bps: 1_200,
+            net_tx_bps: 500,
+            ..Default::default()
+        };
+        let base_health = ResourceHealthSnapshot::default();
+
+        // First call initializes last_stats_key -> changed.
+        assert!(bar.set_telemetry_and_health(base_snap.clone(), base_health.clone(), &bar_cfg));
+
+        // Noisy changes within quantization bounds -> unchanged (returns false).
+        let noisy_snap = TelemetrySnapshot {
+            cpu_pct: 3.5,
+            ram_pct: 40.4,
+            temp_c: Some(46.2),
+            net_rx_bps: 9_500,
+            net_tx_bps: 4_200,
+            ..Default::default()
+        };
+        assert!(!bar.set_telemetry_and_health(noisy_snap.clone(), base_health.clone(), &bar_cfg));
+
+        // Severity change on hidden metric (show_cpu == false) must NOT trigger redraw.
+        let hidden_alert =
+            ResourceHealthSnapshot { cpu: ResourceSeverity::Critical, ..Default::default() };
+        assert!(!bar.set_telemetry_and_health(noisy_snap.clone(), hidden_alert.clone(), &bar_cfg));
+
+        // Temp crossing >= 2°C -> changed.
+        let warmer_snap = TelemetrySnapshot { temp_c: Some(47.2), ..noisy_snap.clone() };
+        assert!(bar.set_telemetry_and_health(warmer_snap.clone(), hidden_alert.clone(), &bar_cfg));
+
+        // Severity change on visible metric (show_memory == true) -> changed.
+        let mem_alert =
+            ResourceHealthSnapshot { memory: ResourceSeverity::Warning, ..hidden_alert };
+        assert!(bar.set_telemetry_and_health(warmer_snap, mem_alert, &bar_cfg));
+
+        // Direct set_telemetry clears last_stats_key, so next set_telemetry_and_health returns true.
+        bar.set_telemetry(base_snap.clone());
+        assert!(bar.set_telemetry_and_health(base_snap, base_health, &bar_cfg));
     }
 }

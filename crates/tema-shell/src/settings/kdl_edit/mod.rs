@@ -915,7 +915,8 @@ shell {
             cfg_existing.bar.right,
             vec![
                 BarModule::Stats {
-                    interval_ms: 1000,
+                    interval_ms: None,
+                    quantize: true,
                     show_cpu: true,
                     show_memory: true,
                     show_temp: true,
@@ -971,7 +972,8 @@ shell {
             cfg_shorthand.bar.right,
             vec![
                 BarModule::Stats {
-                    interval_ms: 1000,
+                    interval_ms: None,
+                    quantize: true,
                     show_cpu: true,
                     show_memory: true,
                     show_temp: true,
@@ -1003,7 +1005,8 @@ shell {
             cfg_right.bar.right,
             vec![
                 BarModule::Stats {
-                    interval_ms: 1000,
+                    interval_ms: None,
+                    quantize: true,
                     show_cpu: true,
                     show_memory: true,
                     show_temp: true,
@@ -1033,7 +1036,8 @@ shell {
             vec![
                 BarModule::Drives,
                 BarModule::Stats {
-                    interval_ms: 1000,
+                    interval_ms: None,
+                    quantize: true,
                     show_cpu: true,
                     show_memory: true,
                     show_temp: true,
@@ -1068,7 +1072,8 @@ shell {
             vec![
                 BarModule::Drives,
                 BarModule::Stats {
-                    interval_ms: 1000,
+                    interval_ms: None,
+                    quantize: true,
                     show_cpu: true,
                     show_memory: true,
                     show_temp: true,

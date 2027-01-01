@@ -302,11 +302,19 @@ fn bar_clock_format(config: &ShellConfig) -> &str {
     first.unwrap_or("%H:%M")
 }
 
-fn find_min_stats_interval(modules: &[BarModule]) -> Option<u32> {
-    let mut min_ms: Option<u32> = None;
+fn modules_contain_stats(modules: &[BarModule]) -> bool {
+    modules.iter().any(|module| match module {
+        BarModule::Stats { .. } => true,
+        BarModule::Pill { children, .. } => modules_contain_stats(children),
+        _ => false,
+    })
+}
+
+fn find_min_stats_interval(modules: &[BarModule]) -> Option<u64> {
+    let mut min_ms: Option<u64> = None;
     for module in modules {
         let candidate = match module {
-            BarModule::Stats { interval_ms, .. } => Some(*interval_ms),
+            BarModule::Stats { interval_ms, .. } => interval_ms.map(u64::from),
             BarModule::Pill { children, .. } => find_min_stats_interval(children),
             _ => None,
         };
@@ -318,18 +326,18 @@ fn find_min_stats_interval(modules: &[BarModule]) -> Option<u32> {
 }
 
 fn stats_interval_ms(config: &ShellConfig) -> u64 {
-    let raw = [&config.bar.left, &config.bar.center, &config.bar.right]
+    [&config.bar.left, &config.bar.center, &config.bar.right]
         .into_iter()
         .filter_map(|section| find_min_stats_interval(section))
         .min()
-        .unwrap_or(1000);
-    u64::from(raw.clamp(250, 60_000))
+        .unwrap_or(1000)
+        .clamp(250, 60_000)
 }
 
 fn has_bar_stats_module(config: &ShellConfig) -> bool {
     [&config.bar.left, &config.bar.center, &config.bar.right]
         .into_iter()
-        .any(|mods| find_min_stats_interval(mods).is_some())
+        .any(|mods| modules_contain_stats(mods))
 }
 
 fn is_shell_display_paused(session_locked: bool, outputs: &[tema_ipc::Output]) -> bool {
@@ -33840,7 +33848,8 @@ mod tests {
         cfg.bar.left = vec![BarModule::Pill {
             spacing: 8,
             children: vec![BarModule::Stats {
-                interval_ms: 500,
+                interval_ms: Some(500),
+                quantize: true,
                 show_cpu: true,
                 show_memory: true,
                 show_temp: true,
@@ -33850,7 +33859,8 @@ mod tests {
         assert_eq!(stats_interval_ms(&cfg), 500);
 
         cfg.bar.center = vec![BarModule::Stats {
-            interval_ms: 50,
+            interval_ms: Some(50),
+            quantize: true,
             show_cpu: true,
             show_memory: false,
             show_temp: false,
@@ -33861,7 +33871,8 @@ mod tests {
         cfg.bar.left.clear();
         cfg.bar.center.clear();
         cfg.bar.right = vec![BarModule::Stats {
-            interval_ms: 120_000,
+            interval_ms: Some(120_000),
+            quantize: true,
             show_cpu: true,
             show_memory: false,
             show_temp: false,
@@ -36357,7 +36368,8 @@ mod tests {
         assert!(!has_bar_stats_module(&cfg));
 
         let stats = BarModule::Stats {
-            interval_ms: 1000,
+            interval_ms: None,
+            quantize: true,
             show_cpu: true,
             show_memory: true,
             show_temp: false,
