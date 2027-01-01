@@ -293,6 +293,7 @@ fn prepare_linear_pass(
         blur_reference: frame.blur_reference,
         linear_blend: Some(output_tf),
         supersample: None,
+        supersample_damage: None,
     };
     let mut blend_ops = Vec::new();
     append_elements(
@@ -323,6 +324,7 @@ fn prepare_linear_pass(
             blur_reference: frame.blur_reference,
             linear_blend: None,
             supersample: None,
+            supersample_damage: None,
         };
         append_elements(
             device,
@@ -384,6 +386,7 @@ fn prepare_blend_copy(
         blur_reference: None,
         linear_blend: None,
         supersample: None,
+        supersample_damage: None,
     };
     prepare_sampled(
         device,
@@ -675,6 +678,7 @@ fn prepare_supersample_pass(
         blur_reference: frame.blur_reference,
         linear_blend: Some(ss.output_tf),
         supersample: None,
+        supersample_damage: None,
     };
     let mut scene_ops = Vec::new();
     append_elements(
@@ -2367,6 +2371,7 @@ mod tests {
             blur_reference: Some((55, 50)),
             linear_blend: None,
             supersample: None,
+            supersample_damage: None,
         };
         let (padded_bounds, surviving) =
             surviving_surface_blur_rects(&target, &overlapping_frame, &region, style)
@@ -2387,6 +2392,7 @@ mod tests {
             blur_reference: Some((55, 50)),
             linear_blend: None,
             supersample: None,
+            supersample_damage: None,
         };
         assert!(surviving_surface_blur_rects(&target, &disjoint_frame, &region, style).is_none());
     }

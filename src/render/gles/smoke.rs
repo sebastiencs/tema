@@ -134,6 +134,7 @@ fn render_solid(
                 clear_color: None,
                 linear_blend: None,
                 supersample: None,
+                supersample_damage: None,
             },
         )
         .expect("render")
@@ -295,6 +296,7 @@ fn effects_darken_and_damage_keeps_untouched_pixels() {
                 clear_color: None,
                 linear_blend: None,
                 supersample: None,
+                supersample_damage: None,
             },
         )
         .expect("effect render");
@@ -354,6 +356,7 @@ fn effects_darken_and_damage_keeps_untouched_pixels() {
                 clear_color: None,
                 linear_blend: None,
                 supersample: None,
+                supersample_damage: None,
             },
         )
         .expect("damage clear");
@@ -582,6 +585,7 @@ fn render_cursor_image(
                 clear_color: Some([0.0, 0.0, 0.0, 0.0]),
                 linear_blend: None,
                 supersample: None,
+                supersample_damage: None,
             },
         )
         .expect("cursor render");
@@ -735,6 +739,7 @@ fn surface_blur_covers_its_rects_and_leaves_the_gap() {
                     clear_color: None,
                     linear_blend: None,
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("render");
@@ -883,6 +888,7 @@ fn identity_texture_renders_after_variant_shader_in_same_batch() {
                 clear_color: None,
                 linear_blend: None,
                 supersample: None,
+                supersample_damage: None,
             },
         )
         .expect("render");
@@ -1008,6 +1014,7 @@ fn normal_transform_blur_matches_flipped_flip_y_blur() {
                     clear_color: None,
                     linear_blend: None,
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("render");
@@ -1079,6 +1086,7 @@ fn offscreen_target_respects_damage_preserve_contents_clear_color_and_sync() {
                 blur_reference: None,
                 linear_blend: None,
                 supersample: None,
+                supersample_damage: None,
             },
         )
         .expect("red clear render");
@@ -1098,6 +1106,7 @@ fn offscreen_target_respects_damage_preserve_contents_clear_color_and_sync() {
                 blur_reference: None,
                 linear_blend: None,
                 supersample: None,
+                supersample_damage: None,
             },
         )
         .expect("partial green clear render");
@@ -1143,6 +1152,7 @@ fn target_device_id_mismatch_is_rejected() {
                 blur_reference: None,
                 linear_blend: None,
                 supersample: None,
+                supersample_damage: None,
             },
         )
         .unwrap_err();
@@ -1458,6 +1468,7 @@ fn gles_blur_pool_reuses_scratch_targets_and_renders_identically() {
                     clear_color: None,
                     linear_blend: None,
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("blur render");

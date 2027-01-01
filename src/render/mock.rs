@@ -536,6 +536,7 @@ fn composite_imported_frame(renderer: &mut dyn Renderer) {
                 clear_color: None,
                 linear_blend: None,
                 supersample: None,
+                supersample_damage: None,
             },
         )
         .expect("render");

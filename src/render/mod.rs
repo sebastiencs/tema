@@ -36,7 +36,7 @@ pub use {
     backend::{
         FormatSupport, GpuSupersampleFrame, GraphicsApi, OffscreenTarget, RenderCompletion,
         RenderDeviceId, RenderFrame, RenderSyncMode, RenderTarget, Renderer, RendererCapabilities,
-        RendererError, ShmImage, ShmTextureKey, ShmUploadDamage, Texture,
+        RendererError, ShmImage, ShmTextureKey, ShmUploadDamage, SupersampleDamagePlan, Texture,
     },
     recipe::{
         effective_alpha, EffectElement, FrameElement, FramePhase, OutputFrameRecipe,

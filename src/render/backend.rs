@@ -394,6 +394,79 @@ pub fn supersample_kernel_weight(filter: crate::config::SupersampleFilter, x: f3
     }
 }
 
+/// Exact damage regions for two-pass GPU supersampling (Catmull/Mitchell/Lanczos2,
+/// 8-tap `i ∈ [-3, 4]` shader loop, support `|x| < 2.0`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SupersampleDamagePlan {
+    /// Physical output damage (`[0, phys_w] × [0, phys_h]`) for Pass 3 and KMS `FB_DAMAGE_CLIPS`.
+    pub phys_damage: DamageRegion,
+    /// Horizontal-pass damage (`[0, phys_w] × [0, render_h]`) for Pass 2 (`horiz_image`).
+    pub horiz_damage: DamageRegion,
+    /// Backward-expanded 2× source damage (`[0, render_w] × [0, render_h]`) for Pass 1 (`full_image`).
+    pub scene_damage: DamageRegion,
+}
+
+/// Computes forward/backward filter-halo damage regions for two-pass GPU supersampling.
+pub fn supersample_damage_plan(
+    accumulated_2x: &DamageRegion,
+    render_size: (i32, i32),
+    phys_size: (i32, i32),
+) -> SupersampleDamagePlan {
+    let (render_w, render_h) = render_size;
+    let (phys_w, phys_h) = phys_size;
+    let mut phys_damage = DamageRegion::new();
+    let mut horiz_damage = DamageRegion::new();
+    let mut scene_damage = DamageRegion::new();
+    if render_w <= 0 || render_h <= 0 || phys_w <= 0 || phys_h <= 0 {
+        return SupersampleDamagePlan { phys_damage, horiz_damage, scene_damage };
+    }
+
+    for &r in accumulated_2x.rects() {
+        // Forward 2× -> physical (±2 px halo).
+        let px1 =
+            ((r.x as i64 * phys_w as i64).div_euclid(render_w as i64) as i32 - 2).clamp(0, phys_w);
+        let py1 =
+            ((r.y as i64 * phys_h as i64).div_euclid(render_h as i64) as i32 - 2).clamp(0, phys_h);
+        let px2 = ((((r.x + r.width) as i64 * phys_w as i64 + render_w as i64 - 1)
+            .div_euclid(render_w as i64)) as i32
+            + 2)
+        .clamp(0, phys_w);
+        let py2 = ((((r.y + r.height) as i64 * phys_h as i64 + render_h as i64 - 1)
+            .div_euclid(render_h as i64)) as i32
+            + 2)
+        .clamp(0, phys_h);
+        if px2 <= px1 || py2 <= py1 {
+            continue;
+        }
+        if let Some(rect) = RectI::new(px1, py1, px2 - px1, py2 - py1) {
+            phys_damage.add_rect(rect);
+        }
+
+        // Backward physical -> 2× (covers all `i ∈ [-3, 4]` shader taps plus ±1 texel
+        // `f32`/`f64` `floor()` safety margin so `0.0 * NaN` cannot occur).
+        let rx1 = ((((px1 as f64 + 0.5) * render_w as f64 / phys_w as f64) - 0.5).floor() as i32
+            - 4)
+        .clamp(0, render_w);
+        let rx2 = ((((px2 as f64 - 0.5) * render_w as f64 / phys_w as f64) - 0.5).floor() as i32
+            + 6)
+        .clamp(0, render_w);
+        let ry1 = ((((py1 as f64 + 0.5) * render_h as f64 / phys_h as f64) - 0.5).floor() as i32
+            - 4)
+        .clamp(0, render_h);
+        let ry2 = ((((py2 as f64 - 0.5) * render_h as f64 / phys_h as f64) - 0.5).floor() as i32
+            + 6)
+        .clamp(0, render_h);
+        if let Some(rect) = RectI::new(px1, ry1, px2 - px1, ry2 - ry1) {
+            horiz_damage.add_rect(rect);
+        }
+        if let Some(rect) = RectI::new(rx1, ry1, rx2 - rx1, ry2 - ry1) {
+            scene_damage.add_rect(rect);
+        }
+    }
+
+    SupersampleDamagePlan { phys_damage, horiz_damage, scene_damage }
+}
+
 /// One composited draw into an existing target.
 ///
 /// The backend builds its projection from the target size and
@@ -418,6 +491,8 @@ pub struct RenderFrame<'a> {
     pub linear_blend: Option<crate::color::TransferFunction>,
     /// Linear-light two-pass separable GPU downsample parameters (`gpu-2pass`).
     pub supersample: Option<GpuSupersampleFrame>,
+    /// Precomputed filter-halo damage regions for partial `gpu-2pass` supersampling.
+    pub supersample_damage: Option<&'a SupersampleDamagePlan>,
 }
 
 /// One renderer for one DRM device.
@@ -693,6 +768,102 @@ mod tests {
                     (sum - 1.0).abs() < 1e-5,
                     "{filter:?} partition of unity failed at f={f}: sum={sum}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn supersample_damage_plan_covers_forward_halo_and_all_backward_taps() {
+        use crate::{
+            config::SupersampleFilter,
+            region::{DamageRegion, RectI},
+        };
+
+        let empty = super::supersample_damage_plan(
+            &DamageRegion::from_rect(RectI::new(10, 10, 20, 20).unwrap()),
+            (0, 100),
+            (100, 100),
+        );
+        assert!(empty.phys_damage.is_empty());
+        assert!(empty.horiz_damage.is_empty());
+        assert!(empty.scene_damage.is_empty());
+
+        let cases = [
+            ("1.25x", (400, 320), (250, 200)),
+            ("1.5x", (320, 240), (240, 180)),
+            ("1.75x", (320, 240), (280, 210)),
+        ];
+        for (label, (render_w, render_h), (phys_w, phys_h)) in cases {
+            let rects = [
+                RectI::new(0, 0, 12, 9).unwrap(),
+                RectI::new(111, 77, 19, 13).unwrap(),
+                RectI::new(render_w - 15, render_h - 11, 15, 11).unwrap(),
+            ];
+            for rect in rects {
+                let acc = DamageRegion::from_rect(rect);
+                let plan =
+                    super::supersample_damage_plan(&acc, (render_w, render_h), (phys_w, phys_h));
+                assert!(!plan.phys_damage.is_empty(), "{label} phys_damage empty");
+
+                let scale_x = (render_w as f32 / phys_w as f32).max(1.0);
+                let scale_y = (render_h as f32 / phys_h as f32).max(1.0);
+                let in_region = |region: &DamageRegion, x: i32, y: i32| {
+                    region
+                        .rects()
+                        .iter()
+                        .any(|r| x >= r.x && x < r.x2() && y >= r.y && y < r.y2())
+                };
+
+                for py in 0..phys_h {
+                    let src_pos_y = ((py as f32 + 0.5) / phys_h as f32) * render_h as f32 - 0.5;
+                    let base_y = src_pos_y.floor();
+                    for px in 0..phys_w {
+                        let src_pos_x = ((px as f32 + 0.5) / phys_w as f32) * render_w as f32 - 0.5;
+                        let base_x = src_pos_x.floor();
+                        let mut touches_acc_with_nonzero_weight = false;
+                        for j in -3..=4 {
+                            let tap_y = (base_y as i32 + j).clamp(0, render_h - 1);
+                            let dy = (base_y + j as f32 - src_pos_y).abs() / scale_y;
+                            for i in -3..=4 {
+                                let tap_x = (base_x as i32 + i).clamp(0, render_w - 1);
+                                let dx = (base_x + i as f32 - src_pos_x).abs() / scale_x;
+                                for filter in [
+                                    SupersampleFilter::Catmull,
+                                    SupersampleFilter::Mitchell,
+                                    SupersampleFilter::Lanczos2,
+                                ] {
+                                    let wx = super::supersample_kernel_weight(filter, dx);
+                                    let wy = super::supersample_kernel_weight(filter, dy);
+                                    if wx != 0.0 && wy != 0.0 && in_region(&acc, tap_x, tap_y) {
+                                        touches_acc_with_nonzero_weight = true;
+                                    }
+                                }
+                            }
+                        }
+                        if touches_acc_with_nonzero_weight {
+                            assert!(
+                                in_region(&plan.phys_damage, px, py),
+                                "{label} rect={rect:?}: physical pixel ({px},{py}) has non-zero weight on damaged tap but is outside phys_damage"
+                            );
+                        }
+                        if in_region(&plan.phys_damage, px, py) {
+                            for j in -3..=4 {
+                                let tap_y = (base_y as i32 + j).clamp(0, render_h - 1);
+                                assert!(
+                                    in_region(&plan.horiz_damage, px, tap_y),
+                                    "{label} rect={rect:?}: horiz_damage missing ({px},{tap_y}) for phys ({px},{py})"
+                                );
+                                for i in -3..=4 {
+                                    let tap_x = (base_x as i32 + i).clamp(0, render_w - 1);
+                                    assert!(
+                                        in_region(&plan.scene_damage, tap_x, tap_y),
+                                        "{label} rect={rect:?}: scene_damage missing ({tap_x},{tap_y}) for phys ({px},{py})"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
