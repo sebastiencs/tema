@@ -453,6 +453,24 @@ impl WallpaperGpu {
     }
 }
 
+fn max_wallpaper_physical_dims(
+    outputs: &[OutputInfo],
+    wallpapers: &[WallpaperSurface],
+) -> Option<(u32, u32)> {
+    let mut best = tema_shell::ui::wallpaper::max_output_physical_dims(outputs);
+    for wp in wallpapers {
+        if let Some((w, h)) = wp.configured {
+            let (_scale, phys_w, phys_h) =
+                compute_surface_size(&wp.ids, wp.scale_120, w.max(1), h.max(1));
+            best = Some(match best {
+                Some((bw, bh)) => (bw.max(phys_w), bh.max(phys_h)),
+                None => (phys_w, phys_h),
+            });
+        }
+    }
+    best
+}
+
 fn init_wallpaper_gpu(
     client: &WaylandClient,
     wallpaper_mode: &WallpaperMode,
@@ -494,7 +512,8 @@ fn init_wallpaper_gpu(
     };
     renderer.set_text_rendering(text_rendering);
 
-    let wallpaper = WallpaperRenderer::from_config(wallpaper_mode, &mut renderer);
+    let max_dims = max_wallpaper_physical_dims(client.outputs(), &[]);
+    let wallpaper = WallpaperRenderer::from_config_bounded(wallpaper_mode, max_dims, &mut renderer);
 
     log::info!("initialized GLES3 GPU renderer via GBM + zwp_linux_dmabuf_v1");
     Some(WallpaperGpu { gbm, drm_device: dev, wallpaper, renderer, text_rendering })
@@ -7847,6 +7866,7 @@ fn present_wallpaper_parts(
 
         let wl_buffer_id = wp.swapchain.slot(slot_idx).wl_buffer_id;
         client.present_buffer(&wp.ids, serial, wl_buffer_id, logical_w, logical_h, phys_w, phys_h);
+        wp.targets.clear();
     } else {
         let buf = client
             .ack_and_present_solid(
@@ -14869,9 +14889,12 @@ fn reload_config(
                 notif_hover_pause.resume(&dbus_snap.notifications.active, Instant::now());
             }
             if let Some(gpu) = gpu.as_deref_mut() {
-                gpu.wallpaper =
-                    WallpaperRenderer::from_config(&config.wallpaper, &mut gpu.renderer);
-                tema_shell::mem_hygiene::trim_glibc_heap();
+                let max_dims = max_wallpaper_physical_dims(client.outputs(), wallpapers);
+                gpu.wallpaper = WallpaperRenderer::from_config_bounded(
+                    &config.wallpaper,
+                    max_dims,
+                    &mut gpu.renderer,
+                );
                 gpu.renderer.set_text_rendering(config.theme.text_rendering);
                 gpu.text.set_text_rendering(config.theme.text_rendering);
                 gpu.text.ensure_font_family(&config.theme.font);
@@ -14881,6 +14904,10 @@ fn reload_config(
                     present_wallpaper(client, gpu.as_deref_mut(), wp, config, None, w, h)?;
                 }
             }
+            if let Some(gpu) = gpu.as_deref_mut() {
+                gpu.wallpaper.release_texture();
+            }
+            tema_shell::mem_hygiene::trim_glibc_heap();
             for bar in bars.iter_mut() {
                 let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
                 let anchor = bar_anchor(bar_cfg.position);
@@ -18055,22 +18082,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         {
             match event {
                 ShellEvent::FractionalScale { surface_id, scale_120 } => {
-                    if let Some(wp) = wallpapers
-                        .iter_mut()
-                        .find(|w| w.ids.surface_id == surface_id)
+                    if let Some(wp_idx) = wallpapers
+                        .iter()
+                        .position(|w| w.ids.surface_id == surface_id)
                     {
                         log::debug!(
                             "fractional scale: surface={surface_id} scale_120={scale_120} ({:.2}x)",
                             scale_120 as f64 / 120.0
                         );
-                        wp.scale_120 = scale_120;
-                        if let Some((w, h)) = wp.configured {
+                        wallpapers[wp_idx].scale_120 = scale_120;
+                        if let Some((w, h)) = wallpapers[wp_idx].configured {
+                            if let Some(g) = wallpaper_gpu.as_mut() {
+                                let max_dims =
+                                    max_wallpaper_physical_dims(client.outputs(), &wallpapers);
+                                g.wallpaper.set_max_dims(max_dims);
+                            }
                             let gpu_parts = wallpaper_gpu
                                 .as_mut()
                                 .map(|g| (&*g.gbm, &mut g.renderer, &mut g.wallpaper));
                             present_wallpaper_parts(
                                 &mut client,
-                                wp,
+                                &mut wallpapers[wp_idx],
                                 gpu_parts,
                                 &config,
                                 None,
@@ -18085,20 +18117,25 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                 }
                 ShellEvent::LayerConfigured { surface_id, serial, width, height } => {
-                    if let Some(wp) = wallpapers
-                        .iter_mut()
-                        .find(|w| w.ids.surface_id == surface_id)
+                    if let Some(wp_idx) = wallpapers
+                        .iter()
+                        .position(|w| w.ids.surface_id == surface_id)
                     {
                         log::debug!(
                             "layer configured: surface={surface_id} serial={serial} {width}x{height}"
                         );
-                        wp.configured = Some((width, height));
+                        wallpapers[wp_idx].configured = Some((width, height));
+                        if let Some(g) = wallpaper_gpu.as_mut() {
+                            let max_dims =
+                                max_wallpaper_physical_dims(client.outputs(), &wallpapers);
+                            g.wallpaper.set_max_dims(max_dims);
+                        }
                         let gpu_parts = wallpaper_gpu
                             .as_mut()
                             .map(|g| (&*g.gbm, &mut g.renderer, &mut g.wallpaper));
                         present_wallpaper_parts(
                             &mut client,
-                            wp,
+                            &mut wallpapers[wp_idx],
                             gpu_parts,
                             &config,
                             Some(serial),
@@ -18121,6 +18158,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     }
 
     let mut gpu = wallpaper_gpu.map(|wg| wg.into_gpu_state(&config.theme.font));
+    if let Some(gpu) = gpu.as_mut() {
+        gpu.wallpaper.release_texture();
+    }
     tema_shell::mem_hygiene::trim_glibc_heap();
 
     let mut watcher =
@@ -20118,20 +20158,29 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             height,
                             bar.view.has_active_animations(),
                         )?;
-                    } else if let Some(wp) = wallpapers
-                        .iter_mut()
-                        .find(|w| w.ids.surface_id == surface_id)
+                    } else if let Some(wp_idx) = wallpapers
+                        .iter()
+                        .position(|w| w.ids.surface_id == surface_id)
                     {
-                        wp.configured = Some((width, height));
+                        wallpapers[wp_idx].configured = Some((width, height));
+                        if let Some(gpu) = gpu.as_mut() {
+                            let max_dims =
+                                max_wallpaper_physical_dims(client.outputs(), &wallpapers);
+                            gpu.wallpaper.set_max_dims(max_dims);
+                        }
                         present_wallpaper(
                             &mut client,
                             gpu.as_mut(),
-                            wp,
+                            &mut wallpapers[wp_idx],
                             &config,
                             Some(serial),
                             width,
                             height,
                         )?;
+                        if let Some(gpu) = gpu.as_mut() {
+                            gpu.wallpaper.release_texture();
+                        }
+                        tema_shell::mem_hygiene::trim_glibc_heap();
                     } else if let Some(monitor) = monitor_popup
                         .as_mut()
                         .filter(|m| m.host.surface_id() == surface_id)
@@ -21302,13 +21351,30 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 bar.view.has_active_animations(),
                             )?;
                         }
-                    } else if let Some(wp) = wallpapers
-                        .iter_mut()
-                        .find(|w| w.ids.surface_id == surface_id)
+                    } else if let Some(wp_idx) = wallpapers
+                        .iter()
+                        .position(|w| w.ids.surface_id == surface_id)
                     {
-                        wp.scale_120 = scale_120;
-                        if let Some((w, h)) = wp.configured {
-                            present_wallpaper(&mut client, gpu.as_mut(), wp, &config, None, w, h)?;
+                        wallpapers[wp_idx].scale_120 = scale_120;
+                        if let Some((w, h)) = wallpapers[wp_idx].configured {
+                            if let Some(gpu) = gpu.as_mut() {
+                                let max_dims =
+                                    max_wallpaper_physical_dims(client.outputs(), &wallpapers);
+                                gpu.wallpaper.set_max_dims(max_dims);
+                            }
+                            present_wallpaper(
+                                &mut client,
+                                gpu.as_mut(),
+                                &mut wallpapers[wp_idx],
+                                &config,
+                                None,
+                                w,
+                                h,
+                            )?;
+                            if let Some(gpu) = gpu.as_mut() {
+                                gpu.wallpaper.release_texture();
+                            }
+                            tema_shell::mem_hygiene::trim_glibc_heap();
                         }
                     } else if let Some(monitor) = monitor_popup
                         .as_mut()

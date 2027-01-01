@@ -466,7 +466,8 @@ fn init_gpu(
     };
     renderer.set_text_rendering(text_rendering);
 
-    let wallpaper = WallpaperRenderer::from_config(wallpaper_mode, &mut renderer);
+    let max_dims = tema_shell::ui::wallpaper::max_output_physical_dims(client.outputs());
+    let wallpaper = WallpaperRenderer::from_config_bounded(wallpaper_mode, max_dims, &mut renderer);
     let mut text = TextEngine::with_config(primary_font, COMPACT_ATLAS_SIZE);
     text.set_text_rendering(text_rendering);
 
@@ -1354,6 +1355,11 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                     break 'main_loop Err("compositor terminated session lock".to_string());
                 }
                 ShellEvent::OutputReady(info) => {
+                    if let Some(gpu) = gpu.as_mut() {
+                        gpu.wallpaper.set_max_dims(
+                            tema_shell::ui::wallpaper::max_output_physical_dims(client.outputs()),
+                        );
+                    }
                     if !surfaces.iter().any(|s| s.output_id == info.wl_output_id) {
                         log::info!(
                             "hotplugged output ready while locked: id={} name={:?}",
