@@ -48,6 +48,7 @@ pub struct TemaState {
 
 pub struct TemaIpcClient {
     socket_path: PathBuf,
+    topics: Vec<Topic>,
     event_stream: Option<UnixStream>,
     read_buf: LineBuffer,
     state: TemaState,
@@ -57,8 +58,13 @@ pub struct TemaIpcClient {
 
 impl TemaIpcClient {
     pub fn new(socket_path: PathBuf) -> Self {
+        Self::new_with_topics(socket_path, SUBSCRIBED_TOPICS.to_vec())
+    }
+
+    pub fn new_with_topics(socket_path: PathBuf, topics: Vec<Topic>) -> Self {
         Self {
             socket_path,
+            topics,
             event_stream: None,
             read_buf: LineBuffer::default(),
             state: TemaState::default(),
@@ -68,7 +74,11 @@ impl TemaIpcClient {
     }
 
     pub fn connect_default() -> Self {
-        let mut client = Self::new(socket_path());
+        Self::connect_default_topics(SUBSCRIBED_TOPICS.to_vec())
+    }
+
+    pub fn connect_default_topics(topics: Vec<Topic>) -> Self {
+        let mut client = Self::new_with_topics(socket_path(), topics);
         client.try_connect(Instant::now());
         client
     }
@@ -285,7 +295,7 @@ impl TemaIpcClient {
             .map_err(|err| format!("set write timeout failed: {err}"))?;
 
         self.read_buf = LineBuffer::default();
-        let subscribe_req = Request::Subscribe { events: SUBSCRIBED_TOPICS.to_vec() };
+        let subscribe_req = Request::Subscribe { events: self.topics.clone() };
         stream
             .write_all(&encode_line(&subscribe_req))
             .map_err(|err| format!("write subscribe failed: {err}"))?;
@@ -321,29 +331,41 @@ impl TemaIpcClient {
     }
 
     fn fetch_initial_snapshots(&mut self) -> Result<(), String> {
-        match self.send_request(&Request::Workspaces)? {
-            Response::Workspaces(workspaces) => self.state.workspaces = workspaces,
-            other => return Err(format!("unexpected Workspaces reply: {other:?}")),
+        if self.topics.contains(&Topic::Workspaces) {
+            match self.send_request(&Request::Workspaces)? {
+                Response::Workspaces(workspaces) => self.state.workspaces = workspaces,
+                other => return Err(format!("unexpected Workspaces reply: {other:?}")),
+            }
         }
-        match self.send_request(&Request::Windows)? {
-            Response::Windows(windows) => self.state.windows = windows,
-            other => return Err(format!("unexpected Windows reply: {other:?}")),
+        if self.topics.contains(&Topic::Windows) {
+            match self.send_request(&Request::Windows)? {
+                Response::Windows(windows) => self.state.windows = windows,
+                other => return Err(format!("unexpected Windows reply: {other:?}")),
+            }
         }
-        match self.send_request(&Request::FocusedWindow { seat: None })? {
-            Response::FocusedWindow(focused) => self.state.focused_window = focused,
-            other => return Err(format!("unexpected FocusedWindow reply: {other:?}")),
+        if self.topics.contains(&Topic::FocusedWindow) {
+            match self.send_request(&Request::FocusedWindow { seat: None })? {
+                Response::FocusedWindow(focused) => self.state.focused_window = focused,
+                other => return Err(format!("unexpected FocusedWindow reply: {other:?}")),
+            }
         }
-        match self.send_request(&Request::Outputs)? {
-            Response::Outputs(outputs) => self.state.outputs = outputs,
-            other => return Err(format!("unexpected Outputs reply: {other:?}")),
+        if self.topics.contains(&Topic::Outputs) {
+            match self.send_request(&Request::Outputs)? {
+                Response::Outputs(outputs) => self.state.outputs = outputs,
+                other => return Err(format!("unexpected Outputs reply: {other:?}")),
+            }
         }
-        match self.send_request(&Request::GetNightLight)? {
-            Response::NightLight(info) => self.state.night_light = info,
-            other => return Err(format!("unexpected GetNightLight reply: {other:?}")),
+        if self.topics.contains(&Topic::NightLight) {
+            match self.send_request(&Request::GetNightLight)? {
+                Response::NightLight(info) => self.state.night_light = info,
+                other => return Err(format!("unexpected GetNightLight reply: {other:?}")),
+            }
         }
-        match self.send_request(&Request::ConfigErrors)? {
-            Response::ConfigErrors(errors) => self.state.config_errors = errors,
-            other => return Err(format!("unexpected ConfigErrors reply: {other:?}")),
+        if self.topics.contains(&Topic::ConfigErrors) {
+            match self.send_request(&Request::ConfigErrors)? {
+                Response::ConfigErrors(errors) => self.state.config_errors = errors,
+                other => return Err(format!("unexpected ConfigErrors reply: {other:?}")),
+            }
         }
         Ok(())
     }
@@ -1362,6 +1384,60 @@ mod tests {
         assert_eq!(raw, r#"{"request":"cycle_monocle","reverse":true}"#);
         assert_eq!(req, Request::CycleMonocle { output: None, reverse: true });
 
+        server.join().expect("server thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn topic_scoped_client_subscribes_and_fetches_only_requested_topics() {
+        let dir = unique_temp_dir("ipc-topic-scoped");
+        let sock_path = dir.join("tema.ipc.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock listener");
+
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let initial_out = sample_output("eDP-1");
+        let mut unpowered_out = sample_output("eDP-1");
+        unpowered_out.powered = false;
+        let expected_unpowered = unpowered_out.clone();
+
+        let server = std::thread::spawn(move || {
+            let (mut event_stream, _) = listener.accept().expect("accept subscribe");
+            let sub_req = read_json_line(&mut event_stream);
+            assert_eq!(sub_req, Request::Subscribe { events: vec![Topic::Outputs] });
+
+            event_stream
+                .write_all(&encode_line(&Reply::Ok(Response::Subscribed)))
+                .expect("write subscribed");
+            event_stream.flush().expect("flush subscribed");
+
+            // Only Request::Outputs should arrive — no Workspaces/Windows/FocusedWindow/NightLight/ConfigErrors.
+            let (mut cmd_stream, _) = listener.accept().expect("accept outputs snapshot");
+            let req = read_json_line(&mut cmd_stream);
+            assert_eq!(req, Request::Outputs);
+            cmd_stream
+                .write_all(&encode_line(&Reply::Ok(Response::Outputs(vec![initial_out]))))
+                .expect("write outputs reply");
+            cmd_stream.flush().expect("flush outputs reply");
+
+            event_stream
+                .write_all(&encode_line(&Event::Outputs { outputs: vec![unpowered_out] }))
+                .expect("write outputs event");
+            event_stream.flush().expect("flush outputs event");
+
+            done_rx.recv().expect("wait for client check");
+            drop(event_stream);
+        });
+
+        let mut client = TemaIpcClient::new_with_topics(sock_path, vec![Topic::Outputs]);
+        assert!(client.try_connect(Instant::now()));
+        assert_eq!(client.state().outputs.len(), 1);
+        assert!(client.state().outputs[0].powered);
+
+        wait_readable(client.as_raw_fd().expect("connected fd"));
+        assert!(client.drain_events(Instant::now()));
+        assert_eq!(client.state().outputs, vec![expected_unpowered]);
+
+        done_tx.send(()).expect("signal server finish");
         server.join().expect("server thread");
         let _ = std::fs::remove_dir_all(&dir);
     }

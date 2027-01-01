@@ -16548,6 +16548,13 @@ fn run_ctl(req: CtlRequest) -> ExitCode {
     }
 }
 
+fn lock_notification_body(mode: LockScreenNotificationMode, body: &str) -> Option<String> {
+    match mode {
+        LockScreenNotificationMode::Full if !body.trim().is_empty() => Some(body.to_string()),
+        _ => None,
+    }
+}
+
 fn collect_lock_notification_items<'a>(
     mode: LockScreenNotificationMode,
     source: impl ExactSizeIterator<Item = &'a Notification>,
@@ -16556,23 +16563,58 @@ fn collect_lock_notification_items<'a>(
     let total_count = source.len();
     let items = source
         .take(3)
-        .map(|n| {
-            let body = match mode {
-                LockScreenNotificationMode::Full if !n.body.trim().is_empty() => {
-                    Some(n.body.clone())
-                }
-                _ => None,
-            };
-            LockNotificationItem {
-                app_name: n.app_name.clone(),
-                summary: n.summary.clone(),
-                body,
-                urgency: n.urgency as u8,
-                age_secs: now.saturating_duration_since(n.created_at).as_secs(),
-            }
+        .map(|n| LockNotificationItem {
+            app_name: n.app_name.clone(),
+            summary: n.summary.clone(),
+            body: lock_notification_body(mode, &n.body),
+            urgency: n.urgency as u8,
+            age_secs: now.saturating_duration_since(n.created_at).as_secs(),
         })
         .collect();
     (total_count, items)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LockNotificationsFingerprint {
+    mode: LockScreenNotificationMode,
+    total_count: usize,
+    items: Vec<(u32, String, String, Option<String>, u8, Instant)>,
+}
+
+fn collect_lock_notification_fingerprint_items<'a>(
+    mode: LockScreenNotificationMode,
+    source: impl ExactSizeIterator<Item = &'a Notification>,
+) -> (usize, Vec<(u32, String, String, Option<String>, u8, Instant)>) {
+    let total_count = source.len();
+    let items = source
+        .take(3)
+        .map(|n| {
+            (
+                n.id,
+                n.app_name.clone(),
+                n.summary.clone(),
+                lock_notification_body(mode, &n.body),
+                n.urgency as u8,
+                n.created_at,
+            )
+        })
+        .collect();
+    (total_count, items)
+}
+
+fn lock_notifications_fingerprint(
+    mode: LockScreenNotificationMode,
+    state: &NotificationState,
+) -> LockNotificationsFingerprint {
+    if mode == LockScreenNotificationMode::Off {
+        return LockNotificationsFingerprint { mode, total_count: 0, items: Vec::new() };
+    }
+    let (total_count, items) = if state.policy.history_limit > 0 {
+        collect_lock_notification_fingerprint_items(mode, state.history.iter())
+    } else {
+        collect_lock_notification_fingerprint_items(mode, state.active.iter().rev())
+    };
+    LockNotificationsFingerprint { mode, total_count, items }
 }
 
 fn build_lock_notifications_reply(
@@ -18424,6 +18466,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
     }
 
+    let mut last_pushed_lock_notifs: Option<LockNotificationsFingerprint> = None;
+
     'main_loop: while RUNNING.load(Ordering::SeqCst) {
         client.flush().map_err(|e| format!("Wayland flush: {e}"))?;
 
@@ -18528,6 +18572,13 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
             idx
         });
+        let sub_fds = ctl_server.lock_notification_subscriber_fds();
+        let sub_poll_start = pollfds.len();
+        for &raw_fd in &sub_fds {
+            let fd = unsafe { BorrowedFd::borrow_raw(raw_fd) };
+            pollfds.push(PollFd::new(fd, PollFlags::empty()));
+        }
+        let sub_poll_end = pollfds.len();
 
         let now = Instant::now();
         let display_paused_pre_poll =
@@ -18815,8 +18866,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         let reaper_ready = reaper_poll_idx
             .and_then(|idx| pollfds[idx].revents())
             .is_some_and(|flags| flags.intersects(PollFlags::POLLIN));
+        let sub_hup = pollfds[sub_poll_start..sub_poll_end].iter().any(|pfd| {
+            pfd.revents().is_some_and(|flags| {
+                flags.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
+            })
+        });
         drop(pollfds);
 
+        if sub_hup {
+            ctl_server.prune_closed_lock_notification_subscribers();
+        }
         if reaper_ready {
             let _ = tema_shell::reaper::global().reap_ready();
         }
@@ -32108,6 +32167,23 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         Instant::now(),
                     ));
                 }
+                CtlRequest::SubscribeLockNotifications => {
+                    if let Some(stream) = pending.take_stream() {
+                        let had_subscribers = ctl_server.has_lock_notification_subscribers();
+                        let reply = build_lock_notifications_reply(
+                            config.notifications.lock_screen,
+                            &dbus_snap.notifications,
+                            Instant::now(),
+                        );
+                        ctl_server.add_lock_notification_subscriber(stream, &reply);
+                        if !had_subscribers && ctl_server.has_lock_notification_subscribers() {
+                            last_pushed_lock_notifs = Some(lock_notifications_fingerprint(
+                                config.notifications.lock_screen,
+                                &dbus_snap.notifications,
+                            ));
+                        }
+                    }
+                }
                 CtlRequest::Reload => {
                     log::info!("ctl reload requested");
                     apply_reload_config(
@@ -33409,6 +33485,22 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     )?;
                 }
             }
+        }
+        if ctl_server.has_lock_notification_subscribers() {
+            let fp = lock_notifications_fingerprint(
+                config.notifications.lock_screen,
+                &dbus_snap.notifications,
+            );
+            if last_pushed_lock_notifs.as_ref() != Some(&fp) {
+                ctl_server.broadcast_lock_notifications(&build_lock_notifications_reply(
+                    config.notifications.lock_screen,
+                    &dbus_snap.notifications,
+                    Instant::now(),
+                ));
+                last_pushed_lock_notifs = Some(fp);
+            }
+        } else {
+            last_pushed_lock_notifs = None;
         }
     }
 
@@ -35119,6 +35211,87 @@ mod tests {
                 ],
             }
         );
+    }
+
+    #[test]
+    fn lock_notifications_fingerprint_ignores_wall_clock_and_tracks_mode_and_content() {
+        use tema_shell::notifications::Urgency;
+
+        let t0 = Instant::now();
+        let mut state = NotificationState::default();
+        state.push_or_replace(
+            0,
+            "Mail".into(),
+            "First".into(),
+            "Secret body".into(),
+            Urgency::Normal,
+            false,
+            vec![],
+            None,
+            -1,
+            t0,
+        );
+
+        let fp_private =
+            lock_notifications_fingerprint(LockScreenNotificationMode::Private, &state);
+        assert_eq!(fp_private.total_count, 1);
+        assert_eq!(fp_private.items.len(), 1);
+        assert_eq!(fp_private.items[0].3, None);
+
+        // Advancing wall-clock time does not change the fingerprint (unlike age_secs in CtlReply).
+        let fp_private_later =
+            lock_notifications_fingerprint(LockScreenNotificationMode::Private, &state);
+        assert_eq!(fp_private, fp_private_later);
+        assert_ne!(
+            build_lock_notifications_reply(
+                LockScreenNotificationMode::Private,
+                &state,
+                t0 + Duration::from_secs(10),
+            ),
+            build_lock_notifications_reply(
+                LockScreenNotificationMode::Private,
+                &state,
+                t0 + Duration::from_secs(70),
+            )
+        );
+
+        // Mode changes (Off / Private / Full) are reflected.
+        let fp_off = lock_notifications_fingerprint(LockScreenNotificationMode::Off, &state);
+        assert_eq!(fp_off.total_count, 0);
+        assert!(fp_off.items.is_empty());
+        assert_ne!(fp_off, fp_private);
+
+        let fp_full = lock_notifications_fingerprint(LockScreenNotificationMode::Full, &state);
+        assert_eq!(fp_full.items[0].3.as_deref(), Some("Secret body"));
+        assert_ne!(fp_full, fp_private);
+
+        // New notification changes the fingerprint.
+        state.push_or_replace(
+            0,
+            "Chat".into(),
+            "Second".into(),
+            "Ping".into(),
+            Urgency::Critical,
+            false,
+            vec![],
+            None,
+            -1,
+            t0 + Duration::from_secs(5),
+        );
+        let fp_after_push =
+            lock_notifications_fingerprint(LockScreenNotificationMode::Full, &state);
+        assert_ne!(fp_after_push, fp_full);
+        assert_eq!(fp_after_push.total_count, 2);
+
+        // history_limit == 0 falls back to active.iter().rev(), matching build_lock_notifications_reply.
+        let mut no_hist_cfg = NotificationsConfig::default();
+        no_hist_cfg.history_limit = 0;
+        let _ = state.set_policy(NotificationPolicy::from(&no_hist_cfg));
+        assert!(state.history.is_empty());
+        let fp_no_hist = lock_notifications_fingerprint(LockScreenNotificationMode::Full, &state);
+        assert_eq!(fp_no_hist.total_count, 2);
+        assert_eq!(fp_no_hist.items[0].2, "Second");
+        assert_eq!(fp_no_hist.items[1].2, "First");
     }
 
     #[test]

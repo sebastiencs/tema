@@ -3,18 +3,26 @@ use std::{
     net::Shutdown,
     os::unix::{
         fs::PermissionsExt,
-        io::{AsRawFd, RawFd},
+        io::{AsRawFd, BorrowedFd, RawFd},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use serde::{Deserialize, Serialize};
+use {
+    nix::{
+        errno::Errno,
+        poll::{poll, PollFd, PollFlags, PollTimeout},
+    },
+    serde::{Deserialize, Serialize},
+};
 
 use crate::screenshot::ScreenshotMode;
 
 const MAX_REQUEST_LINE_BYTES: u64 = 4096;
+const MAX_STREAM_LINE_BYTES: usize = 64 * 1024;
+const MAX_LOCK_NOTIFICATION_SUBSCRIBERS: usize = 8;
 const SERVER_IO_TIMEOUT: Duration = Duration::from_millis(200);
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -94,6 +102,7 @@ pub enum CtlRequest {
     ListNotificationApps,
     PreviewNotificationSound,
     GetLockNotifications,
+    SubscribeLockNotifications,
     Screenshot {
         mode: ScreenshotMode,
         #[serde(default)]
@@ -158,6 +167,11 @@ impl PendingCtlRequest {
         if let Some(stream) = self.stream.take() {
             write_ctl_reply(stream, &reply);
         }
+    }
+
+    /// Take ownership of the underlying client stream without sending [`CtlReply::Ok`] on drop.
+    pub fn take_stream(mut self) -> Option<UnixStream> {
+        self.stream.take()
     }
 }
 
@@ -521,6 +535,7 @@ fn parse_record_ctl_args(args: &[String]) -> Result<CtlRequest, String> {
 pub struct CtlServer {
     listener: UnixListener,
     path: PathBuf,
+    lock_notif_subscribers: Vec<UnixStream>,
 }
 
 impl CtlServer {
@@ -534,11 +549,56 @@ impl CtlServer {
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
-        Ok(Self { listener, path })
+        Ok(Self { listener, path, lock_notif_subscribers: Vec::new() })
     }
 
     pub fn as_raw_fd(&self) -> RawFd {
         self.listener.as_raw_fd()
+    }
+
+    /// Register a new lock-notification subscriber after sending the initial snapshot non-blockingly.
+    pub fn add_lock_notification_subscriber(&mut self, stream: UnixStream, initial: &CtlReply) {
+        let Some(json) = serialize_reply_line(initial) else {
+            return;
+        };
+        if stream.set_nonblocking(true).is_err() {
+            return;
+        }
+        if !write_stream_line_nonblocking(&stream, &json) {
+            return;
+        }
+        if self.lock_notif_subscribers.len() >= MAX_LOCK_NOTIFICATION_SUBSCRIBERS {
+            self.lock_notif_subscribers.remove(0);
+        }
+        self.lock_notif_subscribers.push(stream);
+    }
+
+    pub fn has_lock_notification_subscribers(&self) -> bool {
+        !self.lock_notif_subscribers.is_empty()
+    }
+
+    pub fn lock_notification_subscriber_fds(&self) -> Vec<RawFd> {
+        self.lock_notif_subscribers
+            .iter()
+            .map(AsRawFd::as_raw_fd)
+            .collect()
+    }
+
+    /// Drop any subscriber whose socket has closed or errored.
+    pub fn prune_closed_lock_notification_subscribers(&mut self) {
+        self.lock_notif_subscribers.retain(is_subscriber_open);
+    }
+
+    /// Broadcast a lock-notification snapshot non-blockingly to all active subscribers.
+    pub fn broadcast_lock_notifications(&mut self, reply: &CtlReply) {
+        if self.lock_notif_subscribers.is_empty() {
+            return;
+        }
+        let Some(json) = serialize_reply_line(reply) else {
+            return;
+        };
+        self.lock_notif_subscribers
+            .retain(|stream| write_stream_line_nonblocking(stream, &json));
     }
 
     pub fn drain_requests(&mut self) -> Vec<CtlRequest> {
@@ -656,11 +716,170 @@ pub fn send_ctl_request_with_timeout(
         .map_err(|err| format!("invalid server reply: {err}"))
 }
 
+fn serialize_reply_line(reply: &CtlReply) -> Option<String> {
+    let mut json = serde_json::to_string(reply).ok()?;
+    json.push('\n');
+    Some(json)
+}
+
+fn write_stream_line_nonblocking(stream: &UnixStream, line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut written = 0usize;
+    let fd = stream.as_raw_fd();
+    while written < bytes.len() {
+        let rc = unsafe {
+            libc::send(
+                fd,
+                bytes[written..].as_ptr().cast::<libc::c_void>(),
+                bytes.len() - written,
+                libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+            )
+        };
+        if rc > 0 {
+            written += rc as usize;
+        } else if rc == 0 {
+            return false;
+        } else {
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            if errno == Some(libc::EINTR) {
+                continue;
+            }
+            return false;
+        }
+    }
+    true
+}
+
+fn is_subscriber_open(stream: &UnixStream) -> bool {
+    let fd = stream.as_raw_fd();
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    let mut fds = [PollFd::new(borrowed, PollFlags::empty())];
+    loop {
+        match poll(&mut fds, PollTimeout::ZERO) {
+            Ok(_) => break,
+            Err(Errno::EINTR) => continue,
+            Err(_) => return false,
+        }
+    }
+    if fds[0].revents().is_some_and(|rev| {
+        rev.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
+    }) {
+        return false;
+    }
+
+    let mut byte = 0u8;
+    loop {
+        let rc = unsafe {
+            libc::recv(
+                fd,
+                (&mut byte as *mut u8).cast::<libc::c_void>(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if rc == 0 {
+            return false;
+        }
+        if rc > 0 {
+            return true;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return err.kind() == ErrorKind::WouldBlock;
+    }
+}
+
+/// Non-blocking client stream for `CtlRequest::SubscribeLockNotifications`.
+#[derive(Debug)]
+pub struct LockNotificationsStream {
+    stream: UnixStream,
+    buf: Vec<u8>,
+}
+
+impl LockNotificationsStream {
+    /// Connect to `path`, send `CtlRequest::SubscribeLockNotifications`, and switch to non-blocking reads.
+    pub fn connect(path: &Path, timeout: Duration) -> Result<Self, String> {
+        let mut stream = UnixStream::connect(path)
+            .map_err(|err| format!("failed to connect to {}: {err}", path.display()))?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|err| format!("failed to set read timeout: {err}"))?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|err| format!("failed to set write timeout: {err}"))?;
+
+        let mut payload = serde_json::to_string(&CtlRequest::SubscribeLockNotifications)
+            .map_err(|err| format!("failed to serialize request: {err}"))?;
+        payload.push('\n');
+        stream
+            .write_all(payload.as_bytes())
+            .map_err(|err| format!("failed to write request: {err}"))?;
+        stream
+            .flush()
+            .map_err(|err| format!("failed to flush request: {err}"))?;
+        stream
+            .set_nonblocking(true)
+            .map_err(|err| format!("failed to set nonblocking: {err}"))?;
+
+        Ok(Self { stream, buf: Vec::new() })
+    }
+
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+
+    /// Drain all complete `CtlReply::LockNotifications` lines currently available without blocking.
+    /// Returns `Ok(replies)` on success (possibly empty on `WouldBlock`), or `Err(reason)` on EOF/error.
+    pub fn drain_replies(&mut self) -> Result<Vec<CtlReply>, String> {
+        let mut replies = Vec::new();
+        let mut chunk = [0u8; 4096];
+
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    if replies.is_empty() {
+                        return Err("eof".to_string());
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    self.buf.extend_from_slice(&chunk[..n]);
+                    while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                        if pos > MAX_STREAM_LINE_BYTES {
+                            return Err(format!(
+                                "stream reply line exceeded {MAX_STREAM_LINE_BYTES} bytes"
+                            ));
+                        }
+                        let parsed = {
+                            let line_str = std::str::from_utf8(&self.buf[..pos])
+                                .map_err(|err| format!("invalid utf-8 in stream reply: {err}"))?;
+                            serde_json::from_str::<CtlReply>(line_str.trim())
+                                .map_err(|err| format!("invalid server reply: {err}"))
+                        };
+                        self.buf.drain(..=pos);
+                        replies.push(parsed?);
+                    }
+                    if self.buf.len() > MAX_STREAM_LINE_BYTES {
+                        return Err(format!(
+                            "stream reply line exceeded {MAX_STREAM_LINE_BYTES} bytes"
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) => return Err(format!("failed to read stream reply: {err}")),
+            }
+        }
+
+        Ok(replies)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
-
-    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 
     use super::*;
 
@@ -1486,5 +1705,106 @@ mod tests {
         assert_eq!(json, r#"{"command":"toggle-calendar"}"#);
         let decoded: CtlRequest = serde_json::from_str(&json).expect("deserialize toggle-calendar");
         assert_eq!(decoded, CtlRequest::ToggleCalendar);
+    }
+
+    #[test]
+    fn subscribe_lock_notifications_streams_initial_updates_and_prunes_closed_client() {
+        let json = serde_json::to_string(&CtlRequest::SubscribeLockNotifications)
+            .expect("serialize subscribe-lock-notifications");
+        assert_eq!(json, r#"{"command":"subscribe-lock-notifications"}"#);
+        let decoded: CtlRequest =
+            serde_json::from_str(&json).expect("deserialize subscribe-lock-notifications");
+        assert_eq!(decoded, CtlRequest::SubscribeLockNotifications);
+
+        let dir = unique_temp_dir("ctl-subscribe-lock-notifs");
+        let sock_path = dir.join("tema-shell.sock");
+        let mut server = CtlServer::bind(sock_path.clone()).expect("bind ctl server");
+
+        let mut client = LockNotificationsStream::connect(&sock_path, Duration::from_millis(500))
+            .expect("connect stream");
+
+        let mut pending_reqs = Vec::new();
+        for _ in 0..20 {
+            pending_reqs.extend(server.drain_pending_requests());
+            if !pending_reqs.is_empty() {
+                break;
+            }
+            let borrowed = unsafe { BorrowedFd::borrow_raw(server.as_raw_fd()) };
+            let mut fds = [PollFd::new(borrowed, PollFlags::POLLIN)];
+            let _ = poll(&mut fds, PollTimeout::from(100u16));
+        }
+        assert_eq!(pending_reqs.len(), 1);
+        let pending = pending_reqs.pop().expect("pending request");
+        assert_eq!(pending.request, CtlRequest::SubscribeLockNotifications);
+        let stream = pending.take_stream().expect("take stream");
+
+        let initial = CtlReply::LockNotifications {
+            mode: "private".to_string(),
+            total_count: 1,
+            items: vec![LockNotificationItem {
+                app_name: "Signal".to_string(),
+                summary: "New message".to_string(),
+                body: None,
+                urgency: 1,
+                age_secs: 0,
+            }],
+        };
+        server.add_lock_notification_subscriber(stream, &initial);
+        assert!(server.has_lock_notification_subscribers());
+        assert_eq!(server.lock_notification_subscriber_fds().len(), 1);
+
+        let mut got_initial = Vec::new();
+        for _ in 0..20 {
+            got_initial.extend(client.drain_replies().expect("drain initial"));
+            if !got_initial.is_empty() {
+                break;
+            }
+            let borrowed = unsafe { BorrowedFd::borrow_raw(client.as_raw_fd()) };
+            let mut fds = [PollFd::new(borrowed, PollFlags::POLLIN)];
+            let _ = poll(&mut fds, PollTimeout::from(100u16));
+        }
+        assert_eq!(got_initial, vec![initial]);
+
+        let update = CtlReply::LockNotifications {
+            mode: "full".to_string(),
+            total_count: 2,
+            items: vec![LockNotificationItem {
+                app_name: "Battery".to_string(),
+                summary: "Low battery".to_string(),
+                body: Some("10% remaining".to_string()),
+                urgency: 2,
+                age_secs: 3,
+            }],
+        };
+        server.broadcast_lock_notifications(&update);
+
+        let mut got_update = Vec::new();
+        for _ in 0..20 {
+            got_update.extend(client.drain_replies().expect("drain update"));
+            if !got_update.is_empty() {
+                break;
+            }
+            let borrowed = unsafe { BorrowedFd::borrow_raw(client.as_raw_fd()) };
+            let mut fds = [PollFd::new(borrowed, PollFlags::POLLIN)];
+            let _ = poll(&mut fds, PollTimeout::from(100u16));
+        }
+        assert_eq!(got_update, vec![update]);
+
+        // Write a stray trailing byte and drop the client so POLLHUP triggers pruning even with unread data.
+        client.stream.write_all(b"!").expect("write stray byte");
+        client.stream.flush().expect("flush stray byte");
+        let sub_fd = server.lock_notification_subscriber_fds()[0];
+        drop(client);
+
+        let borrowed = unsafe { BorrowedFd::borrow_raw(sub_fd) };
+        let mut fds = [PollFd::new(borrowed, PollFlags::empty())];
+        let _ = poll(&mut fds, PollTimeout::from(500u16));
+
+        server.prune_closed_lock_notification_subscribers();
+        assert!(!server.has_lock_notification_subscribers());
+        assert!(server.lock_notification_subscriber_fds().is_empty());
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
