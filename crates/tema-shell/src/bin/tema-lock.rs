@@ -2,12 +2,10 @@ use std::{
     env,
     ffi::OsString,
     io::Write,
-    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
     path::PathBuf,
     process::ExitCode,
     rc::Rc,
-    sync::{Arc, Condvar, Mutex},
-    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -26,10 +24,8 @@ use tema_shell::{
     config::{
         self, LockScreenNotificationMode, Rgba, ShellConfig, TextRenderingMode, WallpaperMode,
     },
-    ctl::{
-        default_ctl_socket_path, send_ctl_request_with_timeout, CtlReply, CtlRequest,
-        LockNotificationItem,
-    },
+    ctl::{default_ctl_socket_path, CtlReply, LockNotificationItem, LockNotificationsStream},
+    ipc::TemaIpcClient,
     lock_auth::{LockAuthController, LockAuthOutcome},
     pam,
     render::{
@@ -241,25 +237,41 @@ fn drain_wakeup_pipe(read_fd: BorrowedFd<'_>) {
     }
 }
 
-fn signal_wakeup_pipe(fd: &OwnedFd) {
-    let byte = [1u8; 1];
-    loop {
-        let n = unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
-        if n >= 0 {
-            break;
-        }
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        break;
-    }
-}
-
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct LockNotificationsSnapshot {
     total_count: usize,
     items: Vec<LockNotificationItem>,
+    received_at: Instant,
+}
+
+impl Default for LockNotificationsSnapshot {
+    fn default() -> Self {
+        Self {
+            total_count: 0,
+            items: Vec::new(),
+            received_at: Instant::now(),
+        }
+    }
+}
+
+impl LockNotificationsSnapshot {
+    fn effective_age_secs(&self, item: &LockNotificationItem, now: Instant) -> u64 {
+        item.age_secs
+            .saturating_add(now.saturating_duration_since(self.received_at).as_secs())
+    }
+
+    fn same_visible_content(&self, other: &Self, now: Instant) -> bool {
+        self.total_count == other.total_count
+            && self.items.len() == other.items.len()
+            && self.items.iter().zip(&other.items).all(|(a, b)| {
+                a.app_name == b.app_name
+                    && a.summary == b.summary
+                    && a.body == b.body
+                    && a.urgency == b.urgency
+                    && format_relative_age(self.effective_age_secs(a, now))
+                        == format_relative_age(other.effective_age_secs(b, now))
+            })
+    }
 }
 
 impl PartialEq for LockNotificationsSnapshot {
@@ -278,88 +290,147 @@ impl PartialEq for LockNotificationsSnapshot {
 
 impl Eq for LockNotificationsSnapshot {}
 
-struct LockNotifPoller {
-    shared: Arc<Mutex<LockNotificationsSnapshot>>,
-    stop: Arc<(Mutex<bool>, Condvar)>,
-    thread: Option<thread::JoinHandle<()>>,
+const NOTIF_RECONNECT_INITIAL: Duration = Duration::from_secs(1);
+const NOTIF_RECONNECT_MAX: Duration = Duration::from_secs(10);
+
+fn ms_until_deadline(deadline: Instant, now: Instant) -> u64 {
+    let rem = deadline.saturating_duration_since(now);
+    if rem.is_zero() {
+        0
+    } else {
+        let ms = rem.as_millis() as u64;
+        if rem.subsec_nanos() % 1_000_000 != 0 {
+            ms.saturating_add(1)
+        } else {
+            ms.max(1)
+        }
+    }
 }
 
-impl LockNotifPoller {
-    fn start(mode: LockScreenNotificationMode, wakeup_write: &OwnedFd) -> Option<Self> {
-        if mode == LockScreenNotificationMode::Off {
+fn min_timeout(acc: &mut Option<u64>, ms: u64) {
+    *acc = Some(match *acc {
+        Some(cur) => cur.min(ms),
+        None => ms,
+    });
+}
+
+fn all_outputs_dpms_off(ipc_connected: bool, outputs: &[tema_ipc::Output]) -> bool {
+    ipc_connected && !outputs.is_empty() && outputs.iter().all(|o| !o.powered)
+}
+
+fn compute_lock_poll_timeout_ms(
+    animating_and_ready: bool,
+    dpms_off: bool,
+    millis_to_next_minute: u64,
+    ipc_reconnect_ms: Option<u64>,
+    notif_reconnect_ms: Option<u64>,
+    has_buffered_wayland_events: bool,
+) -> Option<u64> {
+    if has_buffered_wayland_events {
+        return Some(0);
+    }
+    if animating_and_ready {
+        return Some(16);
+    }
+    let mut timeout_ms: Option<u64> = None;
+    if !dpms_off {
+        min_timeout(&mut timeout_ms, millis_to_next_minute);
+    }
+    if let Some(ms) = ipc_reconnect_ms {
+        min_timeout(&mut timeout_ms, ms);
+    }
+    if let Some(ms) = notif_reconnect_ms {
+        min_timeout(&mut timeout_ms, ms);
+    }
+    timeout_ms
+}
+
+struct LockNotifSubscriber {
+    enabled: bool,
+    socket_path: PathBuf,
+    stream: Option<LockNotificationsStream>,
+    next_reconnect: Option<Instant>,
+    backoff: Duration,
+}
+
+impl LockNotifSubscriber {
+    fn new(mode: LockScreenNotificationMode) -> Self {
+        Self {
+            enabled: mode != LockScreenNotificationMode::Off,
+            socket_path: default_ctl_socket_path(),
+            stream: None,
+            next_reconnect: None,
+            backoff: NOTIF_RECONNECT_INITIAL,
+        }
+    }
+
+    fn as_raw_fd(&self) -> Option<RawFd> {
+        self.stream.as_ref().map(LockNotificationsStream::as_raw_fd)
+    }
+
+    fn ms_until_reconnect(&self, now: Instant) -> Option<u64> {
+        if !self.enabled || self.stream.is_some() {
             return None;
         }
-        let wakeup_fd = match wakeup_write.try_clone() {
-            Ok(fd) => fd,
-            Err(err) => {
-                log::warn!("failed to clone wakeup pipe for lock notification poller: {err}");
-                return None;
+        Some(match self.next_reconnect {
+            Some(deadline) => ms_until_deadline(deadline, now),
+            None => 0,
+        })
+    }
+
+    fn schedule_reconnect(&mut self, now: Instant) {
+        self.stream = None;
+        self.next_reconnect = Some(now + self.backoff);
+        self.backoff = self.backoff.saturating_mul(2).min(NOTIF_RECONNECT_MAX);
+    }
+
+    fn try_connect(&mut self, now: Instant) {
+        if !self.enabled || self.stream.is_some() {
+            return;
+        }
+        if let Some(deadline) = self.next_reconnect {
+            if now < deadline {
+                return;
             }
-        };
+        }
+        match LockNotificationsStream::connect(&self.socket_path, Duration::from_millis(150)) {
+            Ok(stream) => {
+                self.stream = Some(stream);
+                self.backoff = NOTIF_RECONNECT_INITIAL;
+                self.next_reconnect = None;
+            }
+            Err(err) => {
+                log::debug!("lock notification stream connect failed: {err}");
+                self.schedule_reconnect(now);
+            }
+        }
+    }
 
-        let shared = Arc::new(Mutex::new(LockNotificationsSnapshot::default()));
-        let stop = Arc::new((Mutex::new(false), Condvar::new()));
-
-        let shared_worker = Arc::clone(&shared);
-        let stop_worker = Arc::clone(&stop);
-        let sock_path = default_ctl_socket_path();
-
-        let thread = thread::Builder::new()
-            .name("tema-lock-notifs".to_string())
-            .spawn(move || {
-                let (stop_lock, cvar) = &*stop_worker;
-                loop {
-                    let next = match send_ctl_request_with_timeout(
-                        &sock_path,
-                        &CtlRequest::GetLockNotifications,
-                        Duration::from_millis(150),
-                    ) {
-                        Ok(CtlReply::LockNotifications { total_count, items, .. }) => {
-                            LockNotificationsSnapshot { total_count, items }
-                        }
-                        _ => LockNotificationsSnapshot::default(),
-                    };
-
-                    {
-                        let mut guard = shared_worker.lock().unwrap_or_else(|e| e.into_inner());
-                        if *guard != next {
-                            *guard = next;
-                            signal_wakeup_pipe(&wakeup_fd);
-                        }
-                    }
-
-                    let stopped = stop_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let (guard, _) = cvar
-                        .wait_timeout_while(stopped, Duration::from_secs(2), |s| !*s)
-                        .unwrap_or_else(|e| e.into_inner());
-                    if *guard {
-                        break;
+    fn drain(&mut self, now: Instant) -> Option<LockNotificationsSnapshot> {
+        let stream = self.stream.as_mut()?;
+        match stream.drain_replies() {
+            Ok(replies) => {
+                let mut latest = None;
+                for reply in replies {
+                    if let CtlReply::LockNotifications { mode, total_count, items } = reply {
+                        latest = Some(if mode == "off" {
+                            LockNotificationsSnapshot {
+                                total_count: 0,
+                                items: Vec::new(),
+                                received_at: now,
+                            }
+                        } else {
+                            LockNotificationsSnapshot { total_count, items, received_at: now }
+                        });
                     }
                 }
-            })
-            .ok()?;
-
-        Some(Self { shared, stop, thread: Some(thread) })
-    }
-
-    fn snapshot(&self) -> LockNotificationsSnapshot {
-        self.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-}
-
-impl Drop for LockNotifPoller {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.stop;
-        {
-            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *stopped = true;
-        }
-        cvar.notify_one();
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+                latest
+            }
+            Err(err) => {
+                log::debug!("lock notification stream disconnected: {err}");
+                self.schedule_reconnect(now);
+                None
+            }
         }
     }
 }
@@ -624,6 +695,7 @@ fn build_lock_card_tree(
     clock_time: &str,
     clock_date: &str,
     lock_notifs: &LockNotificationsSnapshot,
+    now: Instant,
     phys_w: f32,
     phys_h: f32,
     scale: f32,
@@ -881,7 +953,7 @@ fn build_lock_card_tree(
             } else {
                 sanitize_and_truncate(&item.app_name, 26)
             };
-            let age_label = format_relative_age(item.age_secs);
+            let age_label = format_relative_age(lock_notifs.effective_age_secs(item, now));
             let top_line = UiNode {
                 style: Style {
                     display: Display::Flex,
@@ -1096,6 +1168,7 @@ fn present_lock_surface(
     password: &PasswordInput,
     prompt_placeholder: Option<&str>,
     lock_notifs: &LockNotificationsSnapshot,
+    now: Instant,
 ) -> Result<(), String> {
     let Some((logical_w, logical_h)) = surface.configured else {
         return Ok(());
@@ -1143,6 +1216,7 @@ fn present_lock_surface(
             &clock_time,
             &clock_date,
             lock_notifs,
+            now,
             phys_w as f32,
             phys_h as f32,
             scale,
@@ -1202,6 +1276,7 @@ fn redraw_configured_surfaces(
     password: &PasswordInput,
     prompt_placeholder: Option<&str>,
     lock_notifs: &LockNotificationsSnapshot,
+    now: Instant,
 ) -> Result<(), String> {
     for surface in surfaces.iter_mut() {
         if surface.configured.is_some() {
@@ -1214,6 +1289,7 @@ fn redraw_configured_surfaces(
                 password,
                 prompt_placeholder,
                 lock_notifs,
+                now,
             )?;
         }
     }
@@ -1273,7 +1349,9 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
     let mut auth = LockAuthController::new(opts.pam_service.clone(), username.clone());
     auth.start_fprint(Some(&wakeup_write));
     let mut last_clock_minute = format_local_time(b"%H:%M\0");
-    let notif_poller = LockNotifPoller::start(config.notifications.lock_screen, &wakeup_write);
+    let mut tema_ipc = TemaIpcClient::connect_default_topics(vec![tema_ipc::Topic::Outputs]);
+    let mut notif_sub = LockNotifSubscriber::new(config.notifications.lock_screen);
+    notif_sub.try_connect(Instant::now());
     let mut lock_notifs = LockNotificationsSnapshot::default();
 
     let loop_result: Result<(), String> = 'main_loop: loop {
@@ -1288,15 +1366,43 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
         };
         let wl_fd = unsafe { BorrowedFd::borrow_raw(client.as_raw_fd()) };
         let wake_fd = unsafe { BorrowedFd::borrow_raw(wakeup_read.as_raw_fd()) };
-        let mut pollfds = [PollFd::new(wl_fd, wl_events), PollFd::new(wake_fd, PollFlags::POLLIN)];
+        let ipc_fd = tema_ipc
+            .as_raw_fd()
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
+        let notif_fd = notif_sub
+            .as_raw_fd()
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
 
+        let mut pollfds = Vec::with_capacity(4);
+        pollfds.push(PollFd::new(wl_fd, wl_events));
+        pollfds.push(PollFd::new(wake_fd, PollFlags::POLLIN));
+        let ipc_poll_idx = ipc_fd.map(|fd| {
+            let idx = pollfds.len();
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+            idx
+        });
+        let notif_poll_idx = notif_fd.map(|fd| {
+            let idx = pollfds.len();
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+            idx
+        });
+
+        let now = Instant::now();
         let any_frame_pending = surfaces
             .iter()
             .any(|s| s.configured.is_some() && s.frame_pending);
-        let timeout = if auth.is_animating() && !any_frame_pending {
-            PollTimeout::from(16u16)
-        } else {
-            PollTimeout::from(millis_until_next_minute())
+        let animating_and_ready = auth.is_animating() && !any_frame_pending;
+        let dpms_off = all_outputs_dpms_off(tema_ipc.is_connected(), &tema_ipc.state().outputs);
+        let timeout = match compute_lock_poll_timeout_ms(
+            animating_and_ready,
+            dpms_off,
+            u64::from(millis_until_next_minute()),
+            tema_ipc.ms_until_reconnect(now),
+            notif_sub.ms_until_reconnect(now),
+            client.has_buffered_events(),
+        ) {
+            None => PollTimeout::NONE,
+            Some(ms) => PollTimeout::try_from(ms).unwrap_or(PollTimeout::MAX),
         };
 
         match poll(&mut pollfds, timeout) {
@@ -1307,26 +1413,33 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
 
         let wakeup_ready = pollfds[1]
             .revents()
-            .is_some_and(|flags| flags.contains(PollFlags::POLLIN));
+            .is_some_and(|flags| flags.intersects(PollFlags::POLLIN));
+        let ipc_revents = ipc_poll_idx
+            .and_then(|idx| pollfds[idx].revents())
+            .unwrap_or_else(PollFlags::empty);
+        let notif_revents = notif_poll_idx
+            .and_then(|idx| pollfds[idx].revents())
+            .unwrap_or_else(PollFlags::empty);
+        drop(pollfds);
+
         if wakeup_ready {
-            drain_wakeup_pipe(wake_fd);
-            if let Some(poller) = &notif_poller {
-                let next = poller.snapshot();
-                if next != lock_notifs {
-                    lock_notifs = next;
-                    if let Err(err) = redraw_configured_surfaces(
-                        &mut client,
-                        gpu.as_mut(),
-                        &mut surfaces,
-                        &config,
-                        &username,
-                        auth.password(),
-                        auth.prompt_placeholder(),
-                        &lock_notifs,
-                    ) {
-                        break 'main_loop Err(err);
-                    }
-                }
+            drain_wakeup_pipe(unsafe { BorrowedFd::borrow_raw(wakeup_read.as_raw_fd()) });
+        }
+
+        let now = Instant::now();
+        let _ = tema_ipc.try_connect(now);
+        if ipc_revents.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR) {
+            let _ = tema_ipc.drain_events(now);
+        }
+        let new_dpms_off = all_outputs_dpms_off(tema_ipc.is_connected(), &tema_ipc.state().outputs);
+
+        let mut clock_or_notif_redraw = false;
+        notif_sub.try_connect(now);
+        if notif_revents.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR) {
+            if let Some(next) = notif_sub.drain(now) {
+                let visible_changed = !lock_notifs.same_visible_content(&next, now);
+                lock_notifs = next;
+                clock_or_notif_redraw |= visible_changed;
             }
         }
 
@@ -1404,6 +1517,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                             auth.password(),
                             auth.prompt_placeholder(),
                             &lock_notifs,
+                            now,
                         ) {
                             break 'main_loop Err(err);
                         }
@@ -1424,6 +1538,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                                 auth.password(),
                                 auth.prompt_placeholder(),
                                 &lock_notifs,
+                                now,
                             ) {
                                 break 'main_loop Err(err);
                             }
@@ -1469,6 +1584,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                                 auth.password(),
                                 auth.prompt_placeholder(),
                                 &lock_notifs,
+                                now,
                             ) {
                                 break 'main_loop Err(err);
                             }
@@ -1487,6 +1603,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                                 auth.password(),
                                 auth.prompt_placeholder(),
                                 &lock_notifs,
+                                now,
                             ) {
                                 break 'main_loop Err(err);
                             }
@@ -1530,7 +1647,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
             }
         }
 
-        match auth.poll_auth(Instant::now()) {
+        match auth.poll_auth(now) {
             LockAuthOutcome::UnlockNow => {
                 if let Err(err) = perform_unlock(&mut client, lock_id, &mut surfaces) {
                     break 'main_loop Err(err);
@@ -1547,6 +1664,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                     auth.password(),
                     auth.prompt_placeholder(),
                     &lock_notifs,
+                    now,
                 ) {
                     break 'main_loop Err(err);
                 }
@@ -1557,17 +1675,20 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
         let any_frame_pending = surfaces
             .iter()
             .any(|s| s.configured.is_some() && s.frame_pending);
-        let anim_redraw =
-            auth.step_animation(Instant::now(), frame_done_received || !any_frame_pending);
+        let anim_redraw = auth.step_animation(now, frame_done_received || !any_frame_pending);
 
-        let mut clock_redraw = false;
-        let current_clock_minute = format_local_time(b"%H:%M\0");
-        if current_clock_minute != last_clock_minute {
-            last_clock_minute = current_clock_minute;
-            clock_redraw = true;
+        if dpms_off && !new_dpms_off {
+            last_clock_minute = format_local_time(b"%H:%M\0");
+            clock_or_notif_redraw = true;
+        } else if !new_dpms_off {
+            let current_clock_minute = format_local_time(b"%H:%M\0");
+            if current_clock_minute != last_clock_minute {
+                last_clock_minute = current_clock_minute;
+                clock_or_notif_redraw = true;
+            }
         }
 
-        if clock_redraw {
+        if clock_or_notif_redraw && !new_dpms_off {
             if let Err(err) = redraw_configured_surfaces(
                 &mut client,
                 gpu.as_mut(),
@@ -1577,6 +1698,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                 auth.password(),
                 auth.prompt_placeholder(),
                 &lock_notifs,
+                now,
             ) {
                 break 'main_loop Err(err);
             }
@@ -1602,6 +1724,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
                         auth.password(),
                         auth.prompt_placeholder(),
                         &lock_notifs,
+                        now,
                     ) {
                         break 'main_loop Err(err);
                     }
@@ -1708,6 +1831,7 @@ mod tests {
         let mut pw = PasswordInput::new();
 
         // Placeholder state.
+        let now = Instant::now();
         let empty_notifs = LockNotificationsSnapshot::default();
         let tree_idle = build_lock_card_tree(
             &config,
@@ -1717,6 +1841,7 @@ mod tests {
             "12:34",
             "Monday, May 04",
             &empty_notifs,
+            now,
             1920.0,
             1080.0,
             1.0,
@@ -1743,6 +1868,7 @@ mod tests {
             "12:34",
             "Monday, May 04",
             &empty_notifs,
+            now,
             1920.0,
             1080.0,
             1.0,
@@ -1763,6 +1889,7 @@ mod tests {
             "12:34",
             "Monday, May 04",
             &empty_notifs,
+            now,
             1920.0,
             1080.0,
             1.0,
@@ -1785,6 +1912,7 @@ mod tests {
             "12:34",
             "Monday, May 04",
             &empty_notifs,
+            now,
             1920.0,
             1080.0,
             1.0,
@@ -1810,6 +1938,7 @@ mod tests {
                 }
             }
             UiContent::Text(spec) | UiContent::Icon(spec) => out.push(spec.text.clone()),
+            UiContent::SvgIcon { .. } => {}
         }
     }
 
@@ -1818,6 +1947,7 @@ mod tests {
         let config = ShellConfig::default();
         let mut text = TextEngine::new();
         let pw = PasswordInput::new();
+        let now = Instant::now();
 
         // 1. Empty snapshot renders only the lock card + password pill (2 RoundedRects).
         let empty = LockNotificationsSnapshot::default();
@@ -1829,6 +1959,7 @@ mod tests {
             "12:34",
             "Monday, May 04",
             &empty,
+            now,
             1920.0,
             1080.0,
             1.0,
@@ -1864,6 +1995,7 @@ mod tests {
                     age_secs: 300,
                 },
             ],
+            received_at: now,
         };
         let private_tree = build_lock_card_tree(
             &config,
@@ -1873,6 +2005,7 @@ mod tests {
             "12:34",
             "Monday, May 04",
             &private,
+            now,
             1920.0,
             1080.0,
             1.0,
@@ -1914,6 +2047,7 @@ mod tests {
                 urgency: 2,
                 age_secs: 7200,
             }],
+            received_at: now,
         };
         let full_tree = build_lock_card_tree(
             &config,
@@ -1923,6 +2057,7 @@ mod tests {
             "12:34",
             "Monday, May 04",
             &full,
+            now,
             1920.0,
             1080.0,
             1.0,
@@ -1966,6 +2101,7 @@ mod tests {
                     age_secs: 3600,
                 },
             ],
+            received_at: now,
         };
         let overflow_tree = build_lock_card_tree(
             &config,
@@ -1975,6 +2111,7 @@ mod tests {
             "12:34",
             "Monday, May 04",
             &overflow,
+            now,
             1920.0,
             1080.0,
             1.0,
@@ -1986,13 +2123,15 @@ mod tests {
         assert!(overflow_texts.contains(&"Notifications (5)".to_string()));
         assert!(overflow_texts.contains(&"+2 more".to_string()));
 
-        // Off mode returns None immediately from LockNotifPoller::start.
-        let (_r, w) = create_wakeup_pipe().expect("wakeup pipe");
-        assert!(LockNotifPoller::start(LockScreenNotificationMode::Off, &w).is_none());
+        // Off mode never connects or schedules reconnects.
+        let off_sub = LockNotifSubscriber::new(LockScreenNotificationMode::Off);
+        assert!(off_sub.as_raw_fd().is_none());
+        assert!(off_sub.ms_until_reconnect(now).is_none());
     }
 
     #[test]
     fn lock_notifications_snapshot_eq_uses_coarse_age_buckets() {
+        let now = Instant::now();
         let make_snapshot = |age_secs| LockNotificationsSnapshot {
             total_count: 1,
             items: vec![LockNotificationItem {
@@ -2002,6 +2141,7 @@ mod tests {
                 urgency: 1,
                 age_secs,
             }],
+            received_at: now,
         };
 
         assert_eq!(make_snapshot(5), make_snapshot(45));
@@ -2013,6 +2153,7 @@ mod tests {
         let config = ShellConfig::default();
         let mut text = TextEngine::new();
         let mut pw = PasswordInput::new();
+        let now = Instant::now();
         let empty_notifs = LockNotificationsSnapshot::default();
 
         pw.set_echo_visible(true);
@@ -2028,6 +2169,7 @@ mod tests {
             "12:34",
             "Monday, May 04",
             &empty_notifs,
+            now,
             1920.0,
             1080.0,
             1.0,
@@ -2051,6 +2193,7 @@ mod tests {
             "12:34",
             "Monday, May 04",
             &empty_notifs,
+            now,
             1920.0,
             1080.0,
             1.0,
@@ -2071,6 +2214,7 @@ mod tests {
     fn lock_card_layout_uses_prompt_placeholder_when_empty() {
         let config = ShellConfig::default();
         let pw = PasswordInput::new();
+        let now = Instant::now();
         let empty_notifs = LockNotificationsSnapshot::default();
 
         let default_tree = build_lock_card_tree(
@@ -2081,6 +2225,7 @@ mod tests {
             "12:34",
             "Monday, May 04",
             &empty_notifs,
+            now,
             1920.0,
             1080.0,
             1.0,
@@ -2097,6 +2242,7 @@ mod tests {
             "12:34",
             "Monday, May 04",
             &empty_notifs,
+            now,
             1920.0,
             1080.0,
             1.0,
@@ -2105,5 +2251,128 @@ mod tests {
         collect_node_texts(&custom_tree, &mut custom_texts);
         assert!(custom_texts.contains(&"Enter OTP".to_string()));
         assert!(!custom_texts.contains(&"Enter password".to_string()));
+    }
+
+    #[test]
+    fn lock_notifications_effective_age_advances_with_elapsed_time_from_received_at() {
+        let t0 = Instant::now();
+        let prev = LockNotificationsSnapshot {
+            total_count: 1,
+            items: vec![LockNotificationItem {
+                app_name: "Signal".to_string(),
+                summary: "New notification".to_string(),
+                body: None,
+                urgency: 1,
+                age_secs: 0,
+            }],
+            received_at: t0,
+        };
+
+        assert_eq!(prev.effective_age_secs(&prev.items[0], t0), 0);
+        assert_eq!(format_relative_age(prev.effective_age_secs(&prev.items[0], t0)), "just now");
+
+        let t5m = t0 + Duration::from_secs(300);
+        assert_eq!(prev.effective_age_secs(&prev.items[0], t5m), 300);
+        assert_eq!(format_relative_age(prev.effective_age_secs(&prev.items[0], t5m)), "5m ago");
+
+        // Fresh Private-mode notification with identical summary/app_name and age_secs: 0 arriving
+        // 5 minutes later must differ visually from the prior "5m ago" display.
+        let fresh = LockNotificationsSnapshot {
+            total_count: 1,
+            items: vec![LockNotificationItem {
+                app_name: "Signal".to_string(),
+                summary: "New notification".to_string(),
+                body: None,
+                urgency: 1,
+                age_secs: 0,
+            }],
+            received_at: t5m,
+        };
+        assert!(!prev.same_visible_content(&fresh, t5m));
+        assert!(prev.same_visible_content(&fresh, t0));
+
+        // Rendered card reflects elapsed time from `received_at`.
+        let config = ShellConfig::default();
+        let pw = PasswordInput::new();
+        let tree = build_lock_card_tree(
+            &config,
+            "alice",
+            &pw,
+            None,
+            "12:34",
+            "Monday, May 04",
+            &prev,
+            t5m,
+            1920.0,
+            1080.0,
+            1.0,
+        );
+        let mut texts = Vec::new();
+        collect_node_texts(&tree, &mut texts);
+        assert!(texts.contains(&"5m ago".to_string()));
+        assert!(!texts.contains(&"just now".to_string()));
+    }
+
+    #[test]
+    fn lock_poll_timeout_blocks_indefinitely_when_dpms_off_and_connected_and_wakes_on_minute_when_on(
+    ) {
+        assert_eq!(compute_lock_poll_timeout_ms(false, true, 42_000, None, None, false), None);
+        assert_eq!(
+            compute_lock_poll_timeout_ms(false, false, 42_000, None, None, false),
+            Some(42_000)
+        );
+        assert_eq!(
+            compute_lock_poll_timeout_ms(false, true, 42_000, Some(250), None, false),
+            Some(250)
+        );
+        assert_eq!(
+            compute_lock_poll_timeout_ms(false, true, 42_000, Some(2_000), Some(1_000), false),
+            Some(1_000)
+        );
+        assert_eq!(
+            compute_lock_poll_timeout_ms(false, false, 500, Some(2_000), Some(1_000), false),
+            Some(500)
+        );
+        assert_eq!(
+            compute_lock_poll_timeout_ms(true, true, 42_000, Some(50), Some(50), false),
+            Some(16)
+        );
+        assert_eq!(
+            compute_lock_poll_timeout_ms(true, true, 42_000, Some(50), Some(50), true),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn all_outputs_dpms_off_requires_connected_ipc_and_all_outputs_unpowered() {
+        let make_output = |name: &str, powered: bool| tema_ipc::Output {
+            name: name.to_string(),
+            make: String::new(),
+            model: String::new(),
+            description: String::new(),
+            enabled: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale: 1.0,
+            active_workspace: None,
+            powered,
+            modes: Vec::new(),
+            mirror_of: None,
+            supersample: None,
+        };
+
+        assert!(!all_outputs_dpms_off(false, &[make_output("DP-1", false)]));
+        assert!(!all_outputs_dpms_off(true, &[]));
+        assert!(!all_outputs_dpms_off(
+            true,
+            &[make_output("DP-1", false), make_output("HDMI-A-1", true)]
+        ));
+        assert!(all_outputs_dpms_off(
+            true,
+            &[make_output("DP-1", false), make_output("HDMI-A-1", false)]
+        ));
     }
 }
