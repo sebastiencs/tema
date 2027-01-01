@@ -155,6 +155,7 @@ const NOTIF_MARGIN_GAP: i32 = 12;
 const POPUP_BAR_GAP: i32 = 8;
 const BRIGHTNESS_DRAG_THROTTLE: Duration = Duration::from_millis(30);
 const BTN_MIDDLE: u32 = 0x112;
+const IDLE_POPUP_CACHE_TRIM_DELAY: Duration = Duration::from_secs(60);
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -333,6 +334,42 @@ fn has_bar_stats_module(config: &ShellConfig) -> bool {
 
 fn is_shell_display_paused(session_locked: bool, outputs: &[tema_ipc::Output]) -> bool {
     session_locked || (!outputs.is_empty() && outputs.iter().all(|o| !o.powered))
+}
+
+fn trim_shell_idle_caches(
+    preview_texture_cache: &mut HashMap<String, Rc<GlesTexture>>,
+    launcher_icons: &mut LauncherIconCache,
+    gpu: &mut Option<GpuState>,
+) {
+    preview_texture_cache.clear();
+    launcher_icons.clear();
+    if let Some(gpu) = gpu.as_mut() {
+        gpu.renderer.trim_caches();
+        gpu.text.trim_caches();
+    }
+    tema_shell::mem_hygiene::trim_glibc_heap();
+}
+
+/// Pure transition helper for unit testing the 60 s post-popup idle trim timer.
+fn update_idle_popup_trim_deadline(
+    prev_any_open: bool,
+    any_open: bool,
+    display_paused: bool,
+    current_deadline: Option<Instant>,
+    now: Instant,
+) -> (Option<Instant>, bool) {
+    if display_paused || any_open {
+        return (None, false);
+    }
+    if prev_any_open {
+        return (Some(now + IDLE_POPUP_CACHE_TRIM_DELAY), false);
+    }
+    if let Some(deadline) = current_deadline {
+        if now >= deadline {
+            return (None, true);
+        }
+    }
+    (current_deadline, false)
 }
 
 fn min_timeout(acc: &mut Option<u64>, ms: u64) {
@@ -18324,6 +18361,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut prev_session_locked = tema_ipc.state().session_locked;
     let mut prev_display_paused =
         is_shell_display_paused(tema_ipc.state().session_locked, &tema_ipc.state().outputs);
+    let mut prev_any_popup_open = false;
+    let mut idle_cache_trim_at: Option<Instant> = None;
     let mut battery_alert_toast_id: Option<u32> = None;
     let mut last_power_error_seq: u64 = 0;
     let mut power_policy = PowerPolicyEngine::new(config.power);
@@ -18496,6 +18535,41 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         let now = Instant::now();
         let display_paused_pre_poll =
             is_shell_display_paused(tema_ipc.state().session_locked, &tema_ipc.state().outputs);
+        let any_popup_open = pinentry_modal.is_some()
+            || monitor_popup.is_some()
+            || media_popup.is_some()
+            || control_center.is_some()
+            || audio_popup.is_some()
+            || calendar_popup.is_some()
+            || systemd_popup.is_some()
+            || preview_popup.is_some()
+            || switcher_popup.is_some()
+            || tray_menu_popup.is_some()
+            || notif_surface.is_some()
+            || polkit_modal.is_some()
+            || anr_modal.is_some()
+            || luks_modal.is_some()
+            || screenshot_overlay.is_some()
+            || screenshot_countdown.is_some()
+            || screenshot_feedback.is_some()
+            || window_inspector.is_some()
+            || launcher_popup.is_some()
+            || clipboard_popup.is_some()
+            || emoji_popup.is_some()
+            || osd.is_visible()
+            || osd_surface.as_ref().is_some_and(|o| o.mapped);
+        let (next_trim_at, should_trim_idle) = update_idle_popup_trim_deadline(
+            prev_any_popup_open,
+            any_popup_open,
+            display_paused_pre_poll,
+            idle_cache_trim_at,
+            now,
+        );
+        idle_cache_trim_at = next_trim_at;
+        prev_any_popup_open = any_popup_open;
+        if should_trim_idle {
+            trim_shell_idle_caches(&mut preview_texture_cache, &mut launcher_icons, &mut gpu);
+        }
         let telemetry_needed = has_bar_stats_module(&config) || monitor_popup.is_some();
         let mut timeout_ms: Option<u64> = None;
         if !display_paused_pre_poll {
@@ -18503,6 +18577,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             if telemetry_needed {
                 min_timeout(&mut timeout_ms, ms_until_deadline(next_sample_at, now));
             }
+        }
+        if let Some(deadline) = idle_cache_trim_at {
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(reconnect_ms) = tema_ipc.ms_until_reconnect(now) {
             min_timeout(&mut timeout_ms, reconnect_ms);
@@ -18847,13 +18924,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             }
             bars_dirty = true;
         } else if !prev_display_paused && display_paused {
-            preview_texture_cache.clear();
-            launcher_icons.clear();
-            if let Some(gpu) = gpu.as_mut() {
-                gpu.renderer.trim_caches();
-                gpu.text.trim_caches();
-            }
-            tema_shell::mem_hygiene::trim_glibc_heap();
+            trim_shell_idle_caches(&mut preview_texture_cache, &mut launcher_icons, &mut gpu);
         }
         prev_display_paused = display_paused;
         if ipc_changed {
@@ -36100,5 +36171,53 @@ mod tests {
 
         cfg.bar.left = vec![BarModule::Pill { spacing: 8, children: vec![stats] }];
         assert!(has_bar_stats_module(&cfg));
+    }
+
+    #[test]
+    fn idle_popup_trim_deadline_arms_on_close_cancels_on_reopen_and_fires_once() {
+        let t0 = Instant::now();
+
+        // Initially closed -> stays None, does not fire.
+        assert_eq!(update_idle_popup_trim_deadline(false, false, false, None, t0), (None, false));
+
+        // Opening a popup -> stays None.
+        assert_eq!(update_idle_popup_trim_deadline(false, true, false, None, t0), (None, false));
+
+        // Closing last popup -> arms deadline at now + 60 s.
+        let armed = Some(t0 + IDLE_POPUP_CACHE_TRIM_DELAY);
+        assert_eq!(update_idle_popup_trim_deadline(true, false, false, None, t0), (armed, false));
+
+        // Before 60 s while still closed -> keeps deadline, does not fire.
+        let t_mid = t0 + Duration::from_secs(30);
+        assert_eq!(
+            update_idle_popup_trim_deadline(false, false, false, armed, t_mid),
+            (armed, false)
+        );
+
+        // Reopening before 60 s -> cancels deadline.
+        assert_eq!(
+            update_idle_popup_trim_deadline(false, true, false, armed, t_mid),
+            (None, false)
+        );
+
+        // Display paused while armed -> cancels deadline.
+        assert_eq!(
+            update_idle_popup_trim_deadline(false, false, true, armed, t_mid),
+            (None, false)
+        );
+
+        // After 60 s -> fires once and clears deadline.
+        let t_due = t0 + IDLE_POPUP_CACHE_TRIM_DELAY;
+        assert_eq!(
+            update_idle_popup_trim_deadline(false, false, false, armed, t_due),
+            (None, true)
+        );
+
+        // Subsequent ticks stay disarmed and do not re-fire.
+        let t_after = t_due + Duration::from_secs(10);
+        assert_eq!(
+            update_idle_popup_trim_deadline(false, false, false, None, t_after),
+            (None, false)
+        );
     }
 }
