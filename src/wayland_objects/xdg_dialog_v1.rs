@@ -1,5 +1,6 @@
-//! `xdg_wm_dialog_v1` / `xdg_dialog_v1`. Modal is a stored hint. A dialog with a
-//! parent floats at its first initial commit. See `XDG_DIALOG_PLAN.md`.
+//! `xdg_wm_dialog_v1` / `xdg_dialog_v1`. Modal is a stored hint. Standalone dialogs,
+//! parented toplevels, and fixed-size toplevels auto-float at their first initial commit.
+//! See `XDG_DIALOG_PLAN.md`.
 
 use crate::{
     clients::{Client, ClientDispatcher, RawRequest, Resolved},
@@ -852,6 +853,26 @@ mod tests {
                 .unwrap();
         }
 
+        /// `xdg_toplevel.set_max_size(w, h)` on the child (opcode 7).
+        fn set_max_size(&mut self, w: i32, h: i32) {
+            let mut event = RawEvent::new(WaylandId::from(13), 7, 2);
+            event.int(w);
+            event.int(h);
+            let object = self.toplevel.object_id();
+            self.dispatch(object, 13, raw_request_from_event(event))
+                .unwrap();
+        }
+
+        /// `xdg_toplevel.set_min_size(w, h)` on the child (opcode 8).
+        fn set_min_size(&mut self, w: i32, h: i32) {
+            let mut event = RawEvent::new(WaylandId::from(13), 8, 2);
+            event.int(w);
+            event.int(h);
+            let object = self.toplevel.object_id();
+            self.dispatch(object, 13, raw_request_from_event(event))
+                .unwrap();
+        }
+
         fn initial_configure_size(&mut self) -> Option<(i32, i32)> {
             let xdg = self.xdg();
             let mut client_dispatcher = self.client.test_dispatcher(&mut self.dispatcher);
@@ -933,21 +954,65 @@ mod tests {
     }
 
     #[test]
-    fn a_dialog_without_a_parent_tiles() {
+    fn a_dialog_without_a_parent_floats_and_centers_on_output() {
         let mut fixture = MapFixture::new();
         fixture.setup();
         fixture.make_dialog();
-        assert_ne!(fixture.initial_configure_size(), Some((0, 0)));
-        assert!(fixture.is_tiled());
+        assert_eq!(fixture.initial_configure_size(), Some((0, 0)));
+        assert!(fixture.is_floating());
+        assert!(fixture.center_pending());
+        fixture.map_child();
+
+        let workspace = fixture
+            .state
+            .managed_window_state(fixture.window)
+            .unwrap()
+            .workspace_id;
+        let output = fixture.state.workspace_output_id(workspace).unwrap();
+        let b = crate::wayland_objects::zwlr_layer_surface_v1::output_usable_bounds(
+            &fixture.state,
+            output,
+        )
+        .unwrap();
+        let c = fixture.child_geometry();
+        assert_eq!(c.x, b.x + (b.width - c.width) / 2);
+        assert_eq!(c.y, b.y + (b.height - c.height) / 2);
+        assert!(!fixture.center_pending());
     }
 
     #[test]
-    fn a_parented_toplevel_without_a_dialog_tiles() {
+    fn a_parented_toplevel_without_a_dialog_floats() {
         let mut fixture = MapFixture::new();
         fixture.setup();
         fixture.set_parent(41);
-        assert_ne!(fixture.initial_configure_size(), Some((0, 0)));
-        assert!(fixture.is_tiled());
+        assert_eq!(fixture.initial_configure_size(), Some((0, 0)));
+        assert!(fixture.is_floating());
+        assert!(fixture.center_pending());
+    }
+
+    #[test]
+    fn a_fixed_size_toplevel_floats_on_initial_commit() {
+        let mut fixed = MapFixture::new();
+        fixed.setup();
+        fixed.set_min_size(300, 120);
+        fixed.set_max_size(300, 120);
+        assert_eq!(fixed.initial_configure_size(), Some((0, 0)));
+        assert!(fixed.is_floating());
+        assert!(fixed.center_pending());
+
+        let mut unequal = MapFixture::new();
+        unequal.setup();
+        unequal.set_min_size(200, 100);
+        unequal.set_max_size(400, 300);
+        assert_ne!(unequal.initial_configure_size(), Some((0, 0)));
+        assert!(unequal.is_tiled());
+
+        let mut zero_axis = MapFixture::new();
+        zero_axis.setup();
+        zero_axis.set_min_size(0, 0);
+        zero_axis.set_max_size(0, 0);
+        assert_ne!(zero_axis.initial_configure_size(), Some((0, 0)));
+        assert!(zero_axis.is_tiled());
     }
 
     #[test]

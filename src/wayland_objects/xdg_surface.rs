@@ -1838,9 +1838,21 @@ pub mod xdg_toplevel {
             }
         }
 
-        /// A live `xdg_dialog_v1` and a parent: floats at the first initial commit.
+        /// True when the client committed equal, non-zero minimum and maximum sizes.
+        pub(crate) fn is_fixed_size(&self) -> bool {
+            matches!(
+                (self.min_size, self.max_size),
+                (Some((min_w, min_h)), Some((max_w, max_h)))
+                    if min_w > 0 && min_h > 0 && min_w == max_w && min_h == max_h
+            )
+        }
+
+        /// A live `xdg_dialog_v1`, a live parent toplevel, or equal non-zero min/max size:
+        /// floats at the first initial commit unless overridden by a `window-rule`.
         pub(crate) fn floats_as_dialog(&self) -> bool {
-            self.dialog.is_some() && self.parent.is_some() && self.parent_window.is_some()
+            self.dialog.is_some()
+                || (self.parent.is_some() && self.parent_window.is_some())
+                || self.is_fixed_size()
         }
 
         /// Parent window, `None` once `set_parent(null)` or an unmap cleared `parent`.
