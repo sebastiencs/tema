@@ -37,6 +37,7 @@ pub mod printers;
 pub mod process_ctl;
 pub mod recorder;
 pub mod render;
+pub mod resource_health;
 pub mod screenshot;
 pub mod settings;
 pub mod storage;
