@@ -202,6 +202,7 @@ pub fn test_output(
         current_mode: OutputMode { width, height, refresh_millihz: 60_000 },
         preferred_mode: None,
         drr_refresh_millihz: None,
+        drr_stepped_down: false,
         color_description: crate::color::ColorManager::new().srgb_gamma22(),
         management: Default::default(),
         mirror_of: None,

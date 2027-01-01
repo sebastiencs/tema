@@ -77,6 +77,13 @@ impl ModelInstanceId for OutputSchedulerId {
     }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ArmedTimer {
+    Disarmed,
+    Armed(Instant),
+    Unknown,
+}
+
 #[derive(Debug)]
 pub struct OutputScheduler {
     output_id: OutputId,
@@ -97,6 +104,10 @@ pub struct OutputScheduler {
     animation_wakeup: Option<Instant>,
     drr_idle_deadline: Option<Instant>,
     drr_stepped_down: bool,
+    last_output_activity: Option<Instant>,
+    armed_timer: ArmedTimer,
+    #[cfg(test)]
+    timer_updates: usize,
     watchdog_timeouts: u64,
     last_predicted_present: Option<Instant>,
     last_actual_present: Option<Instant>,
@@ -199,6 +210,10 @@ impl OutputScheduler {
             animation_wakeup: None,
             drr_idle_deadline: None,
             drr_stepped_down: false,
+            last_output_activity: None,
+            armed_timer: ArmedTimer::Disarmed,
+            #[cfg(test)]
+            timer_updates: 0,
             watchdog_timeouts: 0,
             last_predicted_present: None,
             last_actual_present: None,
@@ -301,24 +316,33 @@ impl OutputScheduler {
         }
     }
 
-    fn note_drr_activity(&mut self, state: &State, dispatcher: &mut Dispatcher, now: Instant) {
-        if self.drr_stepped_down {
-            self.drr_stepped_down = false;
-            crate::drm::dispatch_output_drr_step_up(state, self.output_id, dispatcher);
-        }
-        if self.session_active && state.output_drr_eligible(self.output_id) {
-            self.drr_idle_deadline =
-                Some(now + Duration::from_millis(u64::from(state.config.general.drr_idle_ms)));
-        } else {
-            self.drr_idle_deadline = None;
+    fn set_drr_stepped_down(&mut self, state: &mut State, stepped_down: bool) {
+        self.drr_stepped_down = stepped_down;
+        if let Some(output) = state.outputs.try_get_mut(self.output_id) {
+            output.drr_stepped_down = stepped_down;
         }
     }
 
-    fn on_drr_policy_changed(&mut self, state: &State, dispatcher: &mut Dispatcher) {
+    fn note_drr_activity(&mut self, state: &mut State, dispatcher: &mut Dispatcher, now: Instant) {
+        self.last_output_activity = Some(now);
+        let was_stepped_down = self.drr_stepped_down;
+        if was_stepped_down {
+            self.set_drr_stepped_down(state, false);
+            crate::drm::dispatch_output_drr_step_up(state, self.output_id, dispatcher);
+        }
+        if !self.session_active || !state.output_drr_eligible(self.output_id) {
+            self.drr_idle_deadline = None;
+        } else if was_stepped_down || self.drr_idle_deadline.is_none_or(|d| d <= now) {
+            self.drr_idle_deadline =
+                Some(now + Duration::from_millis(u64::from(state.config.general.drr_idle_ms)));
+        }
+    }
+
+    fn on_drr_policy_changed(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
         if !self.session_active || !state.output_drr_eligible(self.output_id) {
             self.drr_idle_deadline = None;
             if self.drr_stepped_down {
-                self.drr_stepped_down = false;
+                self.set_drr_stepped_down(state, false);
                 crate::drm::dispatch_output_drr_step_up(state, self.output_id, dispatcher);
             }
         } else if !self.drr_stepped_down && self.drr_idle_deadline.is_none() {
@@ -331,7 +355,7 @@ impl OutputScheduler {
 
     fn request_frame(
         &mut self,
-        state: &State,
+        state: &mut State,
         dispatcher: &mut Dispatcher,
         reason: RequestFrameReason,
     ) {
@@ -344,7 +368,7 @@ impl OutputScheduler {
 
     fn schedule_animation(
         &mut self,
-        state: &State,
+        state: &mut State,
         dispatcher: &mut Dispatcher,
         delay_msec: Option<u32>,
     ) {
@@ -366,66 +390,45 @@ impl OutputScheduler {
     }
 
     fn arm_from_clock(&mut self, dispatcher: &mut Dispatcher) {
-        if self.render_dispatched {
-            let _ = self.set_expiration(None);
-            return;
-        }
-        let expiration = if self.blocked_on_pipeline {
-            match self.flip_watchdog_deadline {
-                Some(deadline) => one_shot_expiration(deadline, Instant::now()),
-                None => {
-                    let _ = self.set_expiration(None);
-                    return;
-                }
-            }
+        let target = if self.render_dispatched {
+            None
+        } else if self.blocked_on_pipeline {
+            self.flip_watchdog_deadline
+        } else if !self.session_active {
+            None
         } else {
-            if !self.session_active {
-                let _ = self.set_expiration(None);
-                return;
-            }
-            if self
-                .retry_backoff_until
-                .is_some_and(|until| Instant::now() >= until)
-            {
+            let now = Instant::now();
+            if self.retry_backoff_until.is_some_and(|until| now >= until) {
                 self.retry_backoff_until = None;
             }
-            if self
-                .startup_hold_until
-                .is_some_and(|until| Instant::now() >= until)
-            {
+            if self.startup_hold_until.is_some_and(|until| now >= until) {
                 self.startup_hold_until = None;
             }
             if let Some(until) = self.retry_backoff_until {
-                one_shot_expiration(until, Instant::now())
+                Some(until)
             } else if let Some(until) = self.startup_hold_until {
-                one_shot_expiration(until, Instant::now())
+                Some(until)
             } else {
                 let next_deadline = match (self.clock.next_deadline(), self.animation_wakeup) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 };
-                let next_deadline = if !self.clock.pending_work() && self.animation_wakeup.is_none()
-                {
+                if !self.clock.pending_work() && self.animation_wakeup.is_none() {
                     match (next_deadline, self.drr_idle_deadline) {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (a, b) => a.or(b),
                     }
                 } else {
                     next_deadline
-                };
-                match next_deadline {
-                    Some(deadline) => one_shot_expiration(deadline, Instant::now()),
-                    None => {
-                        let _ = self.set_expiration(None);
-                        return;
-                    }
                 }
             }
         };
-        if let Err(error) = self.timer_fd.set(expiration, TimerSetTimeFlags::empty()) {
+        if let Err(error) = self.set_expiration(target) {
             log::warn!("failed to arm output scheduler timer: {:?}", error);
         }
-        self.dispatch_read(dispatcher);
+        if target.is_some() {
+            self.dispatch_read(dispatcher);
+        }
     }
 
     fn disarm_clock(&mut self, state: &mut State) {
@@ -438,7 +441,7 @@ impl OutputScheduler {
         self.startup_hold_until = None;
         self.animation_wakeup = None;
         self.drr_idle_deadline = None;
-        self.drr_stepped_down = false;
+        self.set_drr_stepped_down(state, false);
         if let Some(out) = state.outputs.try_get_mut(self.output_id) {
             out.drr_refresh_millihz = None;
         }
@@ -546,7 +549,7 @@ impl OutputScheduler {
 
     fn on_frame_completed(
         &mut self,
-        state: &State,
+        state: &mut State,
         dispatcher: &mut Dispatcher,
         outcome: FrameCompletionOutcome,
     ) {
@@ -676,13 +679,36 @@ impl OutputScheduler {
         });
     }
 
-    fn set_expiration(&mut self, expiration: Option<Expiration>) -> std::io::Result<()> {
-        self.timer_fd
-            .set(
-                expiration.unwrap_or_else(|| Expiration::OneShot(Duration::ZERO.into())),
-                TimerSetTimeFlags::empty(),
-            )
-            .map_err(std::io::Error::other)
+    fn set_expiration(&mut self, expiration: Option<Instant>) -> std::io::Result<()> {
+        match (self.armed_timer, expiration) {
+            (ArmedTimer::Disarmed, None) => return Ok(()),
+            (ArmedTimer::Armed(armed), Some(target)) if armed == target => return Ok(()),
+            _ => {}
+        }
+        let result = match expiration {
+            Some(deadline) => self
+                .timer_fd
+                .set(one_shot_expiration(deadline, Instant::now()), TimerSetTimeFlags::empty())
+                .map_err(std::io::Error::other),
+            None => self.timer_fd.unset().map_err(std::io::Error::other),
+        };
+        match result {
+            Ok(()) => {
+                #[cfg(test)]
+                {
+                    self.timer_updates += 1;
+                }
+                self.armed_timer = match expiration {
+                    Some(deadline) => ArmedTimer::Armed(deadline),
+                    None => ArmedTimer::Disarmed,
+                };
+                Ok(())
+            }
+            Err(error) => {
+                self.armed_timer = ArmedTimer::Unknown;
+                Err(error)
+            }
+        }
     }
 }
 
@@ -771,6 +797,7 @@ impl Model for OutputScheduler {
             OutputSchedulerAction::Disarm => self.disarm_clock(state),
             OutputSchedulerAction::Fired => {
                 self.read_op_id = None;
+                self.armed_timer = ArmedTimer::Unknown;
                 let now = Instant::now();
                 if self.blocked_on_pipeline
                     && self
@@ -800,12 +827,25 @@ impl Model for OutputScheduler {
                             && state.output_drr_eligible(self.output_id)
                             && !self.drr_stepped_down
                         {
-                            self.drr_stepped_down = true;
-                            crate::drm::dispatch_output_drr_step_down(
-                                state,
-                                self.output_id,
-                                dispatcher,
-                            );
+                            let drr_idle =
+                                Duration::from_millis(u64::from(state.config.general.drr_idle_ms));
+                            let latest = state
+                                .last_input_activity
+                                .into_iter()
+                                .chain(self.last_output_activity)
+                                .max();
+                            if let Some(defer_until) =
+                                latest.map(|t| t + drr_idle).filter(|&until| until > now)
+                            {
+                                self.drr_idle_deadline = Some(defer_until);
+                            } else {
+                                self.set_drr_stepped_down(state, true);
+                                crate::drm::dispatch_output_drr_step_down(
+                                    state,
+                                    self.output_id,
+                                    dispatcher,
+                                );
+                            }
                         }
                     }
                     self.try_dispatch_render(state, dispatcher);
@@ -820,7 +860,7 @@ impl Model for OutputScheduler {
             OutputSchedulerAction::Stop => {
                 self.animation_wakeup = None;
                 self.drr_idle_deadline = None;
-                self.drr_stepped_down = false;
+                self.set_drr_stepped_down(state, false);
                 let _ = self.set_expiration(None);
                 if let Some(read_op_id) = self.read_op_id.take() {
                     dispatcher.dispatch(IoUringAction::Cancel { target: read_op_id });
@@ -1958,6 +1998,7 @@ mod tests {
         );
 
         // When the idle deadline elapses while idle, step down once and disarm TimerFd.
+        scheduler.last_output_activity = None;
         scheduler.drr_idle_deadline = Some(Instant::now() - Duration::from_millis(1));
         scheduler
             .process(&mut state, OutputSchedulerAction::Fired, &mut dispatcher)
@@ -2028,6 +2069,7 @@ mod tests {
         assert!(scheduler.drr_idle_deadline.is_some());
 
         // Step down again, then verify RequestFrame also steps back up immediately.
+        scheduler.last_output_activity = None;
         scheduler.drr_idle_deadline = Some(Instant::now() - Duration::from_millis(1));
         scheduler
             .process(&mut state, OutputSchedulerAction::Fired, &mut dispatcher)
@@ -2154,6 +2196,121 @@ mod tests {
                 .unwrap()
                 .drr_refresh_millihz,
             None
+        );
+    }
+
+    #[test]
+    fn drr_activity_while_active_skips_note_activity_and_defers_step_down_on_expiry() {
+        let mut state = state_for_tests();
+        state.on_battery = true;
+        state.config.general.drr = crate::config::DrrMode::Battery;
+        state.config.general.drr_idle_ms = 500;
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "eDP-1",
+        ));
+        state
+            .outputs
+            .try_get_mut(output_id)
+            .unwrap()
+            .current_mode
+            .refresh_millihz = 120_000;
+
+        let mut scheduler = OutputScheduler::new(output_id);
+        let mut dispatcher = Dispatcher::default();
+
+        // First NoteActivity arms the DRR idle deadline once.
+        scheduler
+            .process(&mut state, OutputSchedulerAction::NoteActivity, &mut dispatcher)
+            .unwrap();
+        let initial_deadline = scheduler.drr_idle_deadline.unwrap();
+        assert_eq!(scheduler.timer_updates, 1);
+        assert!(!scheduler.drr_stepped_down);
+        assert!(!state.outputs.try_get(output_id).unwrap().drr_stepped_down);
+
+        // Seat activity while active (not stepped down) dispatches zero NoteActivity actions.
+        let t_recent = Instant::now();
+        crate::seats::note_seat_activity(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            t_recent,
+        );
+        assert_eq!(
+            dispatcher.test_count_queued_action(|a: &OutputSchedulerAction| matches!(
+                a,
+                OutputSchedulerAction::NoteActivity
+            )),
+            0
+        );
+
+        // Repeated NoteActivity while active does not change drr_idle_deadline or touch timerfd.
+        scheduler
+            .process(&mut state, OutputSchedulerAction::NoteActivity, &mut dispatcher)
+            .unwrap();
+        assert_eq!(scheduler.drr_idle_deadline, Some(initial_deadline));
+        assert_eq!(scheduler.timer_updates, 1);
+
+        // If the original deadline expires while recent input/output activity is still within
+        // drr_idle_ms, Fired lazily defers drr_idle_deadline instead of stepping down.
+        let t_fresh = Instant::now();
+        state.last_input_activity = Some(t_fresh);
+        scheduler.last_output_activity = Some(t_fresh - Duration::from_millis(100));
+        scheduler.drr_idle_deadline = Some(t_fresh - Duration::from_millis(1));
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Fired, &mut dispatcher)
+            .unwrap();
+        assert!(!scheduler.drr_stepped_down);
+        assert!(!state.outputs.try_get(output_id).unwrap().drr_stepped_down);
+        assert_eq!(scheduler.drr_idle_deadline, Some(t_fresh + Duration::from_millis(500)));
+        assert_eq!(
+            dispatcher
+                .test_count_queued_action(|a: &DrmAction| matches!(a, DrmAction::DrrStepDown)),
+            0
+        );
+
+        // Once both input and output activity are older than drr_idle_ms, Fired steps down and
+        // mirrors drr_stepped_down onto Output.
+        let stale = Instant::now() - Duration::from_secs(1);
+        state.last_input_activity = Some(stale);
+        scheduler.last_output_activity = Some(stale);
+        scheduler.drr_idle_deadline = Some(Instant::now() - Duration::from_millis(1));
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Fired, &mut dispatcher)
+            .unwrap();
+        assert!(scheduler.drr_stepped_down);
+        assert!(state.outputs.try_get(output_id).unwrap().drr_stepped_down);
+        assert_eq!(
+            dispatcher
+                .test_count_queued_action(|a: &DrmAction| matches!(a, DrmAction::DrrStepDown)),
+            1
+        );
+
+        // Now that Output::drr_stepped_down is true, note_seat_activity dispatches NoteActivity
+        // to wake the output immediately.
+        crate::seats::note_seat_activity(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            Instant::now(),
+        );
+        let note_actions = dispatcher.test_take_queued_actions::<OutputSchedulerAction>();
+        assert_eq!(note_actions.len(), 1);
+        for action in note_actions {
+            scheduler
+                .process(&mut state, action, &mut dispatcher)
+                .unwrap();
+        }
+        assert!(!scheduler.drr_stepped_down);
+        assert!(!state.outputs.try_get(output_id).unwrap().drr_stepped_down);
+        assert_eq!(
+            dispatcher.test_count_queued_action(|a: &DrmAction| matches!(a, DrmAction::DrrStepUp)),
+            1
         );
     }
 }

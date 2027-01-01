@@ -47,6 +47,7 @@ pub struct ExtIdleNotificationV1 {
     obey_inhibitors: bool,
     idle: bool,
     deadline: Option<Instant>,
+    last_activity: Option<Instant>,
     deadline_id: IdleDeadlineId,
 }
 
@@ -68,6 +69,7 @@ impl ExtIdleNotificationV1 {
             obey_inhibitors,
             idle: false,
             deadline: None,
+            last_activity: None,
             deadline_id: IdleDeadlineId::from_raw(0),
         }
     }
@@ -136,8 +138,11 @@ impl ExtIdleNotificationV1 {
     }
 
     fn handle_activity(&mut self, dispatcher: &mut Dispatcher, now: Instant, inhibited: bool) {
+        self.last_activity = Some(now);
         if self.obey_inhibitors && inhibited {
-            self.inhibit(dispatcher);
+            if self.idle || self.deadline.is_some() {
+                self.inhibit(dispatcher);
+            }
             return;
         }
         if self.idle {
@@ -145,7 +150,9 @@ impl ExtIdleNotificationV1 {
             self.deadline = None;
             self.emit(dispatcher, IdleNotice::Resumed);
         }
-        self.arm_from(dispatcher, now);
+        if self.deadline.is_none() || self.timeout.is_zero() {
+            self.arm_from(dispatcher, now);
+        }
     }
 
     fn evaluate_at(&mut self, dispatcher: &mut Dispatcher, now: Instant, inhibited: bool) {
@@ -158,7 +165,18 @@ impl ExtIdleNotificationV1 {
         if self.idle || deadline > now {
             return;
         }
-        self.mark_idle(dispatcher);
+        let effective = self
+            .last_activity
+            .map(|t| t + self.timeout)
+            .unwrap_or(deadline)
+            .max(deadline);
+        if effective > now {
+            self.deadline = Some(effective);
+            dispatcher
+                .dispatch(IdleSchedulerAction::SetDeadline { id: self.deadline_id, at: effective });
+        } else {
+            self.mark_idle(dispatcher);
+        }
     }
 
     pub(crate) fn inhibit(&mut self, dispatcher: &mut Dispatcher) {
@@ -169,8 +187,9 @@ impl ExtIdleNotificationV1 {
             self.idle = false;
             self.emit(dispatcher, IdleNotice::Resumed);
         }
-        self.deadline = None;
-        dispatcher.dispatch(IdleSchedulerAction::ClearDeadline { id: self.deadline_id });
+        if self.deadline.take().is_some() {
+            dispatcher.dispatch(IdleSchedulerAction::ClearDeadline { id: self.deadline_id });
+        }
     }
 
     pub(crate) fn resume_after_inhibition(&mut self, dispatcher: &mut Dispatcher, now: Instant) {
@@ -202,16 +221,14 @@ pub(crate) fn on_activity(
     seat: SeatId,
     now: Instant,
 ) {
+    if state.idle_notifications.is_empty() {
+        return;
+    }
     let inhibited = state.idle_inhibitors_honored;
-    let object_ids: Vec<ObjectId> = state
-        .idle_notifications
-        .iter()
-        .map(|notification| notification.object_id())
-        .collect();
-    for object_id in object_ids {
+    for notification_ref in &state.idle_notifications {
         let Some(notification) = state
             .objects
-            .try_ref_object_mut::<ExtIdleNotificationV1>(object_id)
+            .try_ref_object_mut::<ExtIdleNotificationV1>(notification_ref.object_id())
         else {
             continue;
         };
