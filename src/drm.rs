@@ -2956,6 +2956,16 @@ pub(super) fn plane_supports_fourcc_modifier(
     })
 }
 
+/// Tier 1b (`U-D3`): strictly on the bottom-most `Primary` plane (`zpos == Some(0)`,
+/// nothing behind it except black CRTC background `C_bg = 0`), `"Pre-multiplied"`
+/// blending yields `C_out = C_src + (1 - a_src) * 0 = C_src`, so opaque alpha-bearing
+/// RGB surfaces can scan out with their real FourCC and compressed modifier.
+pub(super) fn plane_supports_bottom_primary_opaque_alpha(plane: &Plane) -> bool {
+    plane.kind == PlaneType::Primary
+        && plane.zpos == Some(0)
+        && (plane.pixel_blend_mode.prop.is_none() || plane.pixel_blend_mode.premultiplied.is_some())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ResolvedScanoutFormat {
     pub(super) fourcc: DrmFourcc,
@@ -2969,6 +2979,8 @@ pub(super) struct ResolvedScanoutFormat {
 ///   - Tier 1 (preferred, modifier-safe): keep real `(dmabuf.format.drm, dmabuf.modifier)` and
 ///     stage `plane.pixel_blend_mode.none_value()` (requires `prop`, `none`, AND `premultiplied`
 ///     all present so fallback can always restore `"Pre-multiplied"`!).
+///   - Tier 1b (modifier-safe, bottom-most Primary `zpos == Some(0)`): keep real
+///     `(dmabuf.format.drm, dmabuf.modifier)` and stage `plane.pixel_blend_mode.premultiplied_value()`.
 ///   - Tier 2 (fallback): alias to `opaque_fourcc_alias(dmabuf.format.drm)` strictly when
 ///     `is_explicitly_uncompressed_modifier(dmabuf.modifier)` and `plane` supports `(alias, modifier)`,
 ///     staging `plane.pixel_blend_mode.premultiplied_value()` (restoring `"Pre-multiplied"` if previously `"None"`!).
@@ -2996,6 +3008,14 @@ pub(super) fn resolve_plane_scanout_format(
                 pixel_blend_mode: Some(none),
             });
         }
+    }
+    if plane_supports_bottom_primary_opaque_alpha(plane)
+        && plane_supports_fourcc_modifier(plane, dmabuf.format.drm, dmabuf.modifier)
+    {
+        return Some(ResolvedScanoutFormat {
+            fourcc: dmabuf.format.drm,
+            pixel_blend_mode: plane.pixel_blend_mode.premultiplied_value(),
+        });
     }
     if is_explicitly_uncompressed_modifier(dmabuf.modifier) {
         if let Some(alias) = opaque_fourcc_alias(dmabuf.format.drm) {
@@ -3728,15 +3748,17 @@ pub struct InFormat {
 
 /// Format/modifier pairs `plane` can scan out without alpha blending:
 /// non-alpha RGB formats supported directly by the plane, alpha-bearing RGB
-/// formats eligible for Tier 1 (`pixel blend mode = None`) or Tier 2
-/// (explicitly uncompressed `XRGB`/`XBGR` FourCC aliasing), and YUV formats
-/// when `plane.yuv.supports_any()` holds.
+/// formats eligible for Tier 1 (`pixel blend mode = None`), Tier 1b
+/// (bottom-most `Primary` with `zpos == Some(0)` using `"Pre-multiplied"`),
+/// or Tier 2 (explicitly uncompressed `XRGB`/`XBGR` FourCC aliasing), and YUV
+/// formats when `plane.yuv.supports_any()` holds.
 /// A plane that lists `INVALID` accepts every sample modifier of that format.
 pub(super) fn opaque_primary_scanout_pairs_for_plane(
     plane: &Plane,
     sample_formats: &[crate::render::FormatSupport],
 ) -> Vec<(u32, u64)> {
     let supports_blend_none = plane.pixel_blend_mode.none_value().is_some();
+    let supports_bottom_primary_premult = plane_supports_bottom_primary_opaque_alpha(plane);
     let mut pairs = Vec::new();
     for sample in sample_formats {
         let Some(mapped) = client_format(sample.fourcc) else {
@@ -3767,10 +3789,12 @@ pub(super) fn opaque_primary_scanout_pairs_for_plane(
             let modifier = Modifier(modifier);
             let tier1 =
                 supports_blend_none && plane_supports_fourcc_modifier(plane, mapped.drm, modifier);
+            let tier1b = supports_bottom_primary_premult
+                && plane_supports_fourcc_modifier(plane, mapped.drm, modifier);
             let tier2 = is_explicitly_uncompressed_modifier(modifier)
                 && alias
                     .is_some_and(|alias| plane_supports_fourcc_modifier(plane, alias, modifier));
-            if tier1 || tier2 {
+            if tier1 || tier1b || tier2 {
                 pairs.push((mapped.drm as u32, modifier.0));
             }
         }
@@ -28385,6 +28409,176 @@ mod tests {
                 pixel_blend_mode: Some(1),
             })
         );
+    }
+
+    #[test]
+    fn resolve_plane_scanout_format_tier1b_accepts_bottom_primary_compressed_opaque_alpha_only() {
+        use std::collections::{BTreeSet, HashMap};
+
+        use {
+            super::{
+                known_format, resolve_plane_scanout_format, DrmFourcc, Geometry, Modifier,
+                PixelBlendModeProps, Plane, PlaneFormat, Property, ResolvedScanoutFormat,
+            },
+            crate::{
+                dmabuf::{DmaBuf, DmaBufId, DmaBufPlane},
+                kms::{PlaneId, PlaneType, PropId},
+            },
+            std::os::fd::OwnedFd,
+        };
+
+        let prop = |id| PropId::new(id).unwrap();
+        let val = |id| Property { value: 0, handle: prop(id) };
+        let geom = || Geometry { x: val(1), y: val(2), width: val(3), height: val(4) };
+        let apple_interchange = Modifier(0x0c00_0000_0000_0003);
+        let make_plane = |kind: PlaneType, zpos: Option<u64>, blend: PixelBlendModeProps| Plane {
+            handle: PlaneId::new(10).unwrap(),
+            kind,
+            crtc: geom(),
+            src: geom(),
+            formats: [(
+                DrmFourcc::Argb8888,
+                PlaneFormat {
+                    format: known_format(DrmFourcc::Argb8888).unwrap().clone(),
+                    modifiers: [apple_interchange].into_iter().collect::<BTreeSet<_>>(),
+                },
+            )]
+            .into_iter()
+            .collect::<HashMap<_, _>>(),
+            possible_crtcs: 1,
+            crtc_handle: None,
+            fb_id: prop(5),
+            crtc_id: prop(6),
+            in_fence_fd: None,
+            fb_damage_clips: None,
+            fb_handle: None,
+            hotspot_x: None,
+            hotspot_y: None,
+            size_hints: Vec::new(),
+            yuv: Default::default(),
+            zpos,
+            color_pipelines: Default::default(),
+            pixel_blend_mode: blend,
+        };
+
+        let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let argb_compressed = DmaBuf {
+            id: DmaBufId::next(),
+            width: 100,
+            height: 100,
+            format: known_format(DrmFourcc::Argb8888).expect("known format"),
+            modifier: apple_interchange,
+            planes: Box::new([DmaBufPlane { offset: 0, stride: 400, fd }]),
+            sampling_device: None,
+        };
+
+        let premult_only =
+            PixelBlendModeProps { prop: Some(prop(20)), premultiplied: Some(1), none: None };
+        let no_blend_prop = PixelBlendModeProps::default();
+        let prop_without_premult =
+            PixelBlendModeProps { prop: Some(prop(20)), premultiplied: None, none: None };
+
+        // Bottom-most Primary (zpos=0) without "None" accepts compressed opaque AR24 via Tier 1b.
+        let bottom_primary = make_plane(PlaneType::Primary, Some(0), premult_only);
+        assert_eq!(
+            resolve_plane_scanout_format(&bottom_primary, &argb_compressed, true),
+            Some(ResolvedScanoutFormat { fourcc: DrmFourcc::Argb8888, pixel_blend_mode: Some(1) })
+        );
+        // Translucent AR24 is still rejected.
+        assert_eq!(resolve_plane_scanout_format(&bottom_primary, &argb_compressed, false), None);
+
+        // When pixel_blend_mode property is absent, hardware defaults to Pre-multiplied (None).
+        let bottom_primary_no_prop = make_plane(PlaneType::Primary, Some(0), no_blend_prop);
+        assert_eq!(
+            resolve_plane_scanout_format(&bottom_primary_no_prop, &argb_compressed, true),
+            Some(ResolvedScanoutFormat { fourcc: DrmFourcc::Argb8888, pixel_blend_mode: None })
+        );
+
+        // When pixel_blend_mode property exists but "Pre-multiplied" is absent, Tier 1b is disallowed.
+        let bottom_primary_missing_premult =
+            make_plane(PlaneType::Primary, Some(0), prop_without_premult);
+        assert_eq!(
+            resolve_plane_scanout_format(&bottom_primary_missing_premult, &argb_compressed, true),
+            None
+        );
+
+        // Overlay (even with zpos=0) and Primary with zpos=1 or zpos=None reject compressed AR24.
+        let overlay_z0 = make_plane(PlaneType::Overlay, Some(0), premult_only);
+        let primary_z1 = make_plane(PlaneType::Primary, Some(1), premult_only);
+        let primary_znone = make_plane(PlaneType::Primary, None, premult_only);
+        assert_eq!(resolve_plane_scanout_format(&overlay_z0, &argb_compressed, true), None);
+        assert_eq!(resolve_plane_scanout_format(&primary_z1, &argb_compressed, true), None);
+        assert_eq!(resolve_plane_scanout_format(&primary_znone, &argb_compressed, true), None);
+    }
+
+    #[test]
+    fn opaque_primary_scanout_pairs_exposes_tier1b_bottom_primary_compressed_alpha() {
+        use std::collections::{BTreeSet, HashMap};
+
+        use {
+            super::{
+                known_format, opaque_primary_scanout_pairs_for_plane, DrmFourcc, Geometry,
+                Modifier, PixelBlendModeProps, Plane, PlaneFormat, Property,
+            },
+            crate::{
+                kms::{PlaneId, PlaneType, PropId},
+                render::FormatSupport,
+            },
+        };
+
+        let prop = |id| PropId::new(id).unwrap();
+        let val = |id| Property { value: 0, handle: prop(id) };
+        let geom = || Geometry { x: val(1), y: val(2), width: val(3), height: val(4) };
+        let apple_interchange = Modifier(0x0c00_0000_0000_0003);
+        let make_plane = |kind: PlaneType, zpos: Option<u64>, blend: PixelBlendModeProps| Plane {
+            handle: PlaneId::new(10).unwrap(),
+            kind,
+            crtc: geom(),
+            src: geom(),
+            formats: [(
+                DrmFourcc::Argb8888,
+                PlaneFormat {
+                    format: known_format(DrmFourcc::Argb8888).unwrap().clone(),
+                    modifiers: [apple_interchange].into_iter().collect::<BTreeSet<_>>(),
+                },
+            )]
+            .into_iter()
+            .collect::<HashMap<_, _>>(),
+            possible_crtcs: 1,
+            crtc_handle: None,
+            fb_id: prop(5),
+            crtc_id: prop(6),
+            in_fence_fd: None,
+            fb_damage_clips: None,
+            fb_handle: None,
+            hotspot_x: None,
+            hotspot_y: None,
+            size_hints: Vec::new(),
+            yuv: Default::default(),
+            zpos,
+            color_pipelines: Default::default(),
+            pixel_blend_mode: blend,
+        };
+
+        let sample_formats = vec![FormatSupport {
+            fourcc: DrmFourcc::Argb8888,
+            modifiers: vec![Modifier::LINEAR.0, apple_interchange.0],
+        }];
+        let premult_only =
+            PixelBlendModeProps { prop: Some(prop(20)), premultiplied: Some(1), none: None };
+
+        let bottom_primary = make_plane(PlaneType::Primary, Some(0), premult_only);
+        assert_eq!(
+            opaque_primary_scanout_pairs_for_plane(&bottom_primary, &sample_formats),
+            vec![(DrmFourcc::Argb8888 as u32, apple_interchange.0)]
+        );
+
+        let overlay_z0 = make_plane(PlaneType::Overlay, Some(0), premult_only);
+        let primary_z1 = make_plane(PlaneType::Primary, Some(1), premult_only);
+        let primary_znone = make_plane(PlaneType::Primary, None, premult_only);
+        assert!(opaque_primary_scanout_pairs_for_plane(&overlay_z0, &sample_formats).is_empty());
+        assert!(opaque_primary_scanout_pairs_for_plane(&primary_z1, &sample_formats).is_empty());
+        assert!(opaque_primary_scanout_pairs_for_plane(&primary_znone, &sample_formats).is_empty());
     }
 
     #[test]
