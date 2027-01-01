@@ -368,6 +368,7 @@ enum PortalCommand {
     Shutdown,
     ConfigReloaded(ShellConfig),
     SessionClosed(String),
+    WaylandWorkerExited(u64),
     InputCaptureEvent(InputCapturePathEvent),
     ScreenshotFinished { handle: String, reply: ScreenshotReply },
     ScreenCastFinished { handle: String, reply: ScreenCastStartReply },
@@ -766,6 +767,11 @@ impl PortalDaemonModel {
                 log::info!("closing ScreenCast session from backend: {path}");
                 state.close_session_from_backend(&mut self.server, dispatcher, &path);
             }
+            PortalCommand::WaylandWorkerExited(generation) => {
+                if let Some(ws) = self.wayland_sender.as_ref() {
+                    ws.reap_exited(generation);
+                }
+            }
             PortalCommand::InputCaptureEvent(ev) => {
                 input_capture::emit_input_capture_event(
                     self.server.signal_emitter(),
@@ -1140,21 +1146,17 @@ fn run() -> Result<(), String> {
     .map_err(|e| format!("failed to create command bridge: {e}"))?;
 
     let session_closed_tx = cmd_tx.clone();
-    let mut wayland_handle = match PortalWaylandHandle::spawn(
+    let worker_exit_tx = cmd_tx.clone();
+    let mut wayland_handle = PortalWaylandHandle::new_lazy(
         initial_config.clone(),
         Arc::new(move |path| {
             let _ = session_closed_tx.send(PortalCommand::SessionClosed(path));
         }),
-    ) {
-        Ok(handle) => Some(handle),
-        Err(err) => {
-            log::warn!(
-                "Wayland unavailable ({err}); serving Settings/Inhibit portals without Screenshot/PickColor/ScreenCast/idle-inhibit"
-            );
-            None
-        }
-    };
-    let wayland_sender = wayland_handle.as_ref().map(|handle| handle.sender());
+        Arc::new(move |generation| {
+            let _ = worker_exit_tx.send(PortalCommand::WaylandWorkerExited(generation));
+        }),
+    );
+    let wayland_sender = Some(wayland_handle.sender());
 
     let exit_error = Arc::new(Mutex::new(None));
     let (model, gs_store) = PortalDaemonModel::new(
@@ -1168,9 +1170,7 @@ fn run() -> Result<(), String> {
 
     let (sig_read_fd, sig_write_fd) = create_signal_pipe()?;
     if let Err(err) = install_signal_handlers(sig_write_fd.as_fd()) {
-        if let Some(handle) = wayland_handle.as_mut() {
-            handle.shutdown();
-        }
+        wayland_handle.shutdown();
         return Err(err);
     }
 
@@ -1219,9 +1219,7 @@ fn run() -> Result<(), String> {
 
     SIGNAL_PIPE_WRITE_FD.store(-1, Ordering::Release);
     drop(sig_write_fd);
-    if let Some(handle) = wayland_handle.as_mut() {
-        handle.shutdown();
-    }
+    wayland_handle.shutdown();
 
     if let Some(err) = exit_error.lock().unwrap_or_else(|p| p.into_inner()).take() {
         return Err(err);
