@@ -2982,7 +2982,7 @@ fn build_power_footer(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::{sync::Arc, time::Instant};
 
     use tema_ipc::NightLightInfo;
 
@@ -3115,7 +3115,7 @@ mod tests {
 
         DbusSnapshot {
             battery: BatteryState { is_present: true, percentage: 86.0, ..Default::default() },
-            notifications,
+            notifications: Arc::new(notifications),
             brightness: if with_brightness {
                 BrightnessState {
                     device: Some("intel_backlight".to_string()),
@@ -4130,11 +4130,11 @@ mod tests {
         let mut dbus = sample_dbus(true, false);
         let drive_path = "/org/freedesktop/UDisks2/drives/SanDisk_Ultra";
         let drive2_path = "/org/freedesktop/UDisks2/drives/Backup_SSD";
-        dbus.storage.drives = vec![
+        dbus.storage_mut().drives = vec![
             sample_drive(drive_path, "SanDisk", "Ultra", 16_000_000_000),
             sample_drive(drive2_path, "Samsung", "T7", 500_000_000_000),
         ];
-        dbus.storage.volumes = vec![
+        dbus.storage_mut().volumes = vec![
             sample_volume(
                 "/org/freedesktop/UDisks2/block_devices/sdb1",
                 drive_path,
@@ -4229,7 +4229,7 @@ mod tests {
 
         // Verify 6-row cap and HiDPI layout bounds when >6 rows are present.
         for idx in 0..4 {
-            dbus.storage.volumes.push(sample_volume(
+            dbus.storage_mut().volumes.push(sample_volume(
                 &format!("/org/freedesktop/UDisks2/block_devices/sdc{}", idx + 2),
                 drive2_path,
                 &format!("PART{}", idx + 2),

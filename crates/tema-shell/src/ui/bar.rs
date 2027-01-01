@@ -2814,7 +2814,7 @@ mod tests {
 
         // Passive-only tray items -> still omitted completely.
         bar.set_dbus_snapshot(Arc::new(DbusSnapshot {
-            tray: TrayState {
+            tray: Arc::new(TrayState {
                 items: vec![TrayItem {
                     service: ":1.10/StatusNotifierItem".into(),
                     bus_name: ":1.10".into(),
@@ -2828,7 +2828,7 @@ mod tests {
                     passive: true,
                 }],
                 open_menu: None,
-            },
+            }),
             ..Default::default()
         }));
         bar.layout(&config, &tray_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
@@ -2839,7 +2839,7 @@ mod tests {
         // Mix of icon-backed, monogram-fallback, and passive items on standalone Tray bar.
         tray_cfg.left = vec![BarModule::Tray];
         bar.set_dbus_snapshot(Arc::new(DbusSnapshot {
-            tray: TrayState {
+            tray: Arc::new(TrayState {
                 items: vec![
                     TrayItem {
                         service: ":1.10/StatusNotifierItem".into(),
@@ -2879,7 +2879,7 @@ mod tests {
                     },
                 ],
                 open_menu: None,
-            },
+            }),
             ..Default::default()
         }));
         bar.layout(&config, &tray_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
@@ -3050,7 +3050,7 @@ mod tests {
 
         // One removable drive renders the USB icon pill with BarAction::ToggleDrives.
         bar.set_dbus_snapshot(Arc::new(DbusSnapshot {
-            storage: StorageState { drives: vec![make_drive(0)], ..Default::default() },
+            storage: Arc::new(StorageState { drives: vec![make_drive(0)], ..Default::default() }),
             ..Default::default()
         }));
         bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
@@ -3070,10 +3070,10 @@ mod tests {
 
         // Two removable drives render the icon + count label.
         bar.set_dbus_snapshot(Arc::new(DbusSnapshot {
-            storage: StorageState {
+            storage: Arc::new(StorageState {
                 drives: vec![make_drive(0), make_drive(1)],
                 ..Default::default()
-            },
+            }),
             ..Default::default()
         }));
         bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
@@ -3533,7 +3533,7 @@ mod tests {
 
         // Starting: blue highlight pill with "starting" label.
         let mut snap = DbusSnapshot::default();
-        snap.systemd_health.system_state = SystemdManagerState::Starting;
+        snap.systemd_health_mut().system_state = SystemdManagerState::Starting;
         bar.set_dbus_snapshot(Arc::new(snap.clone()));
         bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         assert_eq!(bar.last_layout().hit_rects.len(), 2);
@@ -3548,8 +3548,8 @@ mod tests {
         }
 
         // Degraded with 2 failed units: amber pill preceding ControlCenter.
-        snap.systemd_health.system_state = SystemdManagerState::Degraded;
-        snap.systemd_health.failed_units = vec![
+        snap.systemd_health_mut().system_state = SystemdManagerState::Degraded;
+        snap.systemd_health_mut().failed_units = vec![
             FailedSystemdUnit {
                 scope: SystemdScope::System,
                 name: "foo.service".into(),
@@ -3578,7 +3578,7 @@ mod tests {
         }
 
         // Critical (Maintenance): danger pill.
-        snap.systemd_health.system_state = SystemdManagerState::Maintenance;
+        snap.systemd_health_mut().system_state = SystemdManagerState::Maintenance;
         bar.set_dbus_snapshot(Arc::new(snap));
         bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         assert_eq!(

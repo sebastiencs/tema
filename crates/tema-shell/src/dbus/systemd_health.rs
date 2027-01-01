@@ -237,18 +237,19 @@ impl Model for SystemdHealthModel {
                                 &state.snapshot,
                                 state.wakeup_write_fd.as_deref(),
                                 |snap| {
-                                    let slot = match scope {
-                                        SystemdScope::System => {
-                                            &mut snap.systemd_health.system_state
-                                        }
-                                        SystemdScope::User => &mut snap.systemd_health.user_state,
+                                    let current = match scope {
+                                        SystemdScope::System => snap.systemd_health.system_state,
+                                        SystemdScope::User => snap.systemd_health.user_state,
                                     };
-                                    if *slot != parsed {
-                                        *slot = parsed;
-                                        true
-                                    } else {
-                                        false
+                                    if current == parsed {
+                                        return false;
                                     }
+                                    let health = snap.systemd_health_mut();
+                                    match scope {
+                                        SystemdScope::System => health.system_state = parsed,
+                                        SystemdScope::User => health.user_state = parsed,
+                                    }
+                                    true
                                 },
                             );
                         } else {
@@ -280,23 +281,26 @@ impl Model for SystemdHealthModel {
                                 &state.snapshot,
                                 state.wakeup_write_fd.as_deref(),
                                 |snap| {
-                                    let prev = snap.systemd_health.clone();
-                                    snap.systemd_health
-                                        .failed_units
-                                        .retain(|u| u.scope != scope);
-                                    snap.systemd_health.failed_units.extend(units);
-                                    snap.systemd_health.failed_units.sort_by(|a, b| {
+                                    let mut next = (*snap.systemd_health).clone();
+                                    next.failed_units.retain(|u| u.scope != scope);
+                                    next.failed_units.extend(units);
+                                    next.failed_units.sort_by(|a, b| {
                                         a.scope.cmp(&b.scope).then_with(|| a.name.cmp(&b.name))
                                     });
                                     match scope {
                                         SystemdScope::System => {
-                                            snap.systemd_health.system_initialized = true;
+                                            next.system_initialized = true;
                                         }
                                         SystemdScope::User => {
-                                            snap.systemd_health.user_initialized = true;
+                                            next.user_initialized = true;
                                         }
                                     }
-                                    snap.systemd_health != prev
+                                    if *snap.systemd_health != next {
+                                        snap.systemd_health = Arc::new(next);
+                                        true
+                                    } else {
+                                        false
+                                    }
                                 },
                             );
                         }
@@ -404,21 +408,24 @@ impl Model for SystemdHealthModel {
                 *self.in_flight_mut(scope) = 0;
                 *self.pending_refresh_mut(scope) = false;
                 update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                    let prev = snap.systemd_health.clone();
+                    let mut next = (*snap.systemd_health).clone();
                     match scope {
                         SystemdScope::System => {
-                            snap.systemd_health.system_state = SystemdManagerState::Unknown;
-                            snap.systemd_health.system_initialized = false;
+                            next.system_state = SystemdManagerState::Unknown;
+                            next.system_initialized = false;
                         }
                         SystemdScope::User => {
-                            snap.systemd_health.user_state = SystemdManagerState::Unknown;
-                            snap.systemd_health.user_initialized = false;
+                            next.user_state = SystemdManagerState::Unknown;
+                            next.user_initialized = false;
                         }
                     }
-                    snap.systemd_health
-                        .failed_units
-                        .retain(|u| u.scope != scope);
-                    snap.systemd_health != prev
+                    next.failed_units.retain(|u| u.scope != scope);
+                    if *snap.systemd_health != next {
+                        snap.systemd_health = Arc::new(next);
+                        true
+                    } else {
+                        false
+                    }
                 });
             }
             SystemdHealthAction::Stop => {

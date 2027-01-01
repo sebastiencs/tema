@@ -93,15 +93,15 @@ pub struct DbusSnapshot {
     pub power_capabilities: PowerCapabilities,
     pub last_power_error: Option<(u64, PowerAction, String)>,
     pub media: MediaState,
-    pub tray: TrayState,
-    pub notifications: NotificationState,
+    pub tray: Arc<TrayState>,
+    pub notifications: Arc<NotificationState>,
     pub polkit: PolkitState,
     pub brightness: BrightnessState,
     pub power_profile: PowerProfileState,
     pub datetime: DateTimeState,
     pub wifi: WifiState,
     pub bluetooth: BluetoothState,
-    pub storage: StorageState,
+    pub storage: Arc<StorageState>,
     pub gaming_batteries: Vec<PeripheralBattery>,
     pub printers: PrintersState,
     pub vpn: VpnServicesState,
@@ -111,9 +111,27 @@ pub struct DbusSnapshot {
     pub firmware: FirmwareState,
     pub firewall: FirewallState,
     pub sharing: SharingState,
-    pub systemd_health: crate::systemd_health::SystemdHealthState,
+    pub systemd_health: Arc<crate::systemd_health::SystemdHealthState>,
     pub network_online: bool,
     pub network_reconnect_seq: u64,
+}
+
+impl DbusSnapshot {
+    pub fn tray_mut(&mut self) -> &mut TrayState {
+        Arc::make_mut(&mut self.tray)
+    }
+
+    pub fn notifications_mut(&mut self) -> &mut NotificationState {
+        Arc::make_mut(&mut self.notifications)
+    }
+
+    pub fn storage_mut(&mut self) -> &mut StorageState {
+        Arc::make_mut(&mut self.storage)
+    }
+
+    pub fn systemd_health_mut(&mut self) -> &mut crate::systemd_health::SystemdHealthState {
+        Arc::make_mut(&mut self.systemd_health)
+    }
 }
 
 /// Operating mode for [`DbusRuntime`].
@@ -220,7 +238,7 @@ impl DbusRuntime {
     fn start_with_mode(mode: DbusMode, initial_policy: Option<NotificationPolicy>) -> Self {
         let mut initial_snapshot = DbusSnapshot::default();
         if let Some(policy) = initial_policy {
-            initial_snapshot.notifications.policy = policy;
+            initial_snapshot.notifications_mut().policy = policy;
         }
         let snapshot = new_shared_snapshot(initial_snapshot);
         let (wakeup_read_fd, wakeup_write_fd) = match create_wakeup_pipe() {
@@ -334,7 +352,7 @@ impl DbusRuntime {
                     (false, false)
                 } else {
                     let was_internal = guard.notifications.is_internal(id);
-                    (Arc::make_mut(&mut *guard).notifications.dismiss(id), was_internal)
+                    (Arc::make_mut(&mut *guard).notifications_mut().dismiss(id), was_internal)
                 }
             };
             if removed {
@@ -365,11 +383,9 @@ impl DbusRuntime {
                 .snapshot
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Arc::make_mut(&mut *guard).notifications.push_internal(
-                spec,
-                session_locked,
-                Instant::now(),
-            )
+            Arc::make_mut(&mut *guard)
+                .notifications_mut()
+                .push_internal(spec, session_locked, Instant::now())
         };
         if id.is_some() {
             self.wakeup_handle().wake();
@@ -392,7 +408,7 @@ impl DbusRuntime {
             {
                 return false;
             }
-            Arc::make_mut(&mut *guard).notifications.dismiss(id)
+            Arc::make_mut(&mut *guard).notifications_mut().dismiss(id)
         };
         if removed {
             self.wakeup_handle().wake();
@@ -668,7 +684,7 @@ mod tests {
         assert!(snap.bluetooth.devices.is_empty());
         assert_eq!(snap.bluetooth.last_error, None);
         assert_eq!(snap.bluetooth.pending_pairing, None);
-        assert_eq!(snap.storage, StorageState::default());
+        assert_eq!(*snap.storage, StorageState::default());
         assert!(!snap.storage.initial_sync_done);
         assert!(snap.storage.drives.is_empty());
         assert!(snap.storage.volumes.is_empty());
@@ -1028,7 +1044,7 @@ mod tests {
 
         // External notification cannot be dismissed via dismiss_internal_notification.
         let ext_id = with_snapshot_mut_for_test(&snapshot, |snap| {
-            snap.notifications.push_or_replace(
+            snap.notifications_mut().push_or_replace(
                 0,
                 "ext".to_string(),
                 "External".to_string(),
@@ -1088,7 +1104,7 @@ mod tests {
 
         // External notification: Dismiss removes it synchronously, wakes UI, and queues EmitClosed.
         let ext_id = with_snapshot_mut_for_test(&snapshot, |snap| {
-            snap.notifications.push_or_replace(
+            snap.notifications_mut().push_or_replace(
                 0,
                 "ext".to_string(),
                 "External".to_string(),

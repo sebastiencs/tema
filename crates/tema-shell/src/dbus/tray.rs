@@ -300,7 +300,11 @@ impl TrayModel {
             TrayCommand::CloseMenu => {
                 self.menu_gen = self.menu_gen.wrapping_add(1);
                 update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                    snap.tray.open_menu.take().is_some()
+                    if snap.tray.open_menu.is_none() {
+                        return false;
+                    }
+                    snap.tray_mut().open_menu = None;
+                    true
                 });
             }
             TrayCommand::ClickMenuItem { bus_name, menu_path, id } => {
@@ -324,7 +328,11 @@ impl TrayModel {
                 }
                 self.menu_gen = self.menu_gen.wrapping_add(1);
                 update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                    snap.tray.open_menu.take().is_some()
+                    if snap.tray.open_menu.is_none() {
+                        return false;
+                    }
+                    snap.tray_mut().open_menu = None;
+                    true
                 });
             }
             TrayCommand::Activate { bus_name, object_path, x, y } => {
@@ -471,21 +479,23 @@ impl TrayModel {
                         self.owner_senders.insert(key.clone(), sender);
                     }
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        if let Some(existing) = snap
-                            .tray
-                            .items
-                            .iter_mut()
-                            .find(|i| i.bus_name == bus_name && i.object_path == object_path)
-                        {
-                            if *existing != item {
-                                *existing = item;
-                                true
-                            } else {
-                                false
+                        let existing_idx =
+                            snap.tray.items.iter().position(|i| {
+                                i.bus_name == bus_name && i.object_path == object_path
+                            });
+                        match existing_idx {
+                            Some(idx) => {
+                                if snap.tray.items[idx] != item {
+                                    snap.tray_mut().items[idx] = item;
+                                    true
+                                } else {
+                                    false
+                                }
                             }
-                        } else {
-                            snap.tray.items.push(item);
-                            true
+                            None => {
+                                snap.tray_mut().items.push(item);
+                                true
+                            }
                         }
                     });
                     still_registered = true;
@@ -498,19 +508,17 @@ impl TrayModel {
                     );
                 } else {
                     update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                        if let Some(existing) = snap
-                            .tray
-                            .items
-                            .iter_mut()
-                            .find(|i| i.bus_name == bus_name && i.object_path == object_path)
-                        {
-                            still_registered = true;
-                            if *existing != item {
-                                *existing = item;
-                                true
-                            } else {
-                                false
-                            }
+                        let Some(idx) =
+                            snap.tray.items.iter().position(|i| {
+                                i.bus_name == bus_name && i.object_path == object_path
+                            })
+                        else {
+                            return false;
+                        };
+                        still_registered = true;
+                        if snap.tray.items[idx] != item {
+                            snap.tray_mut().items[idx] = item;
+                            true
                         } else {
                             false
                         }
@@ -568,13 +576,13 @@ impl TrayModel {
                                 && current.menu_path == menu_path
                                 && *current != menu
                             {
-                                snap.tray.open_menu = Some(menu);
+                                snap.tray_mut().open_menu = Some(menu);
                                 return true;
                             }
                         }
                         false
                     } else if snap.tray.open_menu.as_ref() != Some(&menu) {
-                        snap.tray.open_menu = Some(menu);
+                        snap.tray_mut().open_menu = Some(menu);
                         true
                     } else {
                         false
@@ -651,28 +659,41 @@ impl TrayModel {
         let mut menu_closed = false;
 
         update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-            let mut changed = false;
-            snap.tray.items.retain(|item| {
-                let matches_bus = item.bus_name == vanished_name;
-                let matches_sender = self
-                    .owner_senders
-                    .get(&(item.bus_name.clone(), item.object_path.clone()))
-                    .is_some_and(|s| s == vanished_name);
-                if matches_bus || matches_sender {
-                    removed_services.push(item.service.clone());
-                    changed = true;
-                    false
-                } else {
-                    true
-                }
+            let has_matching_item = snap.tray.items.iter().any(|item| {
+                item.bus_name == vanished_name
+                    || self
+                        .owner_senders
+                        .get(&(item.bus_name.clone(), item.object_path.clone()))
+                        .is_some_and(|s| s == vanished_name)
             });
-            if snap
+            let has_matching_menu = snap
                 .tray
                 .open_menu
                 .as_ref()
-                .is_some_and(|m| m.bus_name == vanished_name)
-            {
-                snap.tray.open_menu = None;
+                .is_some_and(|m| m.bus_name == vanished_name);
+            if !has_matching_item && !has_matching_menu {
+                return false;
+            }
+            let tray = snap.tray_mut();
+            let mut changed = false;
+            if has_matching_item {
+                tray.items.retain(|item| {
+                    let matches_bus = item.bus_name == vanished_name;
+                    let matches_sender = self
+                        .owner_senders
+                        .get(&(item.bus_name.clone(), item.object_path.clone()))
+                        .is_some_and(|s| s == vanished_name);
+                    if matches_bus || matches_sender {
+                        removed_services.push(item.service.clone());
+                        changed = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            if has_matching_menu {
+                tray.open_menu = None;
                 menu_closed = true;
                 changed = true;
             }

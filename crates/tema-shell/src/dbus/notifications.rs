@@ -175,7 +175,7 @@ impl InterfaceHandler<SessionState> for NotificationsHandler {
                 let now = Instant::now();
                 let mut assigned_id = 0;
                 update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                    assigned_id = snap.notifications.push_or_replace_with_sound(
+                    assigned_id = snap.notifications_mut().push_or_replace_with_sound(
                         replaces_id,
                         app_name,
                         summary,
@@ -198,7 +198,15 @@ impl InterfaceHandler<SessionState> for NotificationsHandler {
                 };
                 let mut removed = false;
                 update_snapshot(&state.snapshot, state.wakeup_write_fd.as_deref(), |snap| {
-                    removed = snap.notifications.dismiss_external(id);
+                    if !snap
+                        .notifications
+                        .active
+                        .iter()
+                        .any(|n| n.id == id && !n.internal)
+                    {
+                        return false;
+                    }
+                    removed = snap.notifications_mut().dismiss_external(id);
                     removed
                 });
                 if removed {
@@ -323,8 +331,11 @@ pub(super) fn handle_notification_command(
             let mut removed = false;
             let mut was_internal = false;
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
+                if !snap.notifications.active.iter().any(|n| n.id == id) {
+                    return false;
+                }
                 was_internal = snap.notifications.is_internal(id);
-                removed = snap.notifications.dismiss(id);
+                removed = snap.notifications_mut().dismiss(id);
                 removed
             });
             if removed && !was_internal {
@@ -345,7 +356,7 @@ pub(super) fn handle_notification_command(
                     should_dismiss = !notif.resident;
                 }
                 if should_dismiss {
-                    snap.notifications.dismiss(id)
+                    snap.notifications_mut().dismiss(id)
                 } else {
                     false
                 }
@@ -360,7 +371,7 @@ pub(super) fn handle_notification_command(
         NotificationCommand::SetDnd(dnd) => {
             let mut pruned_ids = Vec::new();
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                let (changed, pruned) = snap.notifications.set_dnd(dnd);
+                let (changed, pruned) = snap.notifications_mut().set_dnd(dnd);
                 pruned_ids = pruned;
                 changed
             });
@@ -372,7 +383,7 @@ pub(super) fn handle_notification_command(
             let mut pruned_ids = Vec::new();
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
                 let next_dnd = !snap.notifications.dnd;
-                let (changed, pruned) = snap.notifications.set_dnd(next_dnd);
+                let (changed, pruned) = snap.notifications_mut().set_dnd(next_dnd);
                 pruned_ids = pruned;
                 changed
             });
@@ -385,7 +396,7 @@ pub(super) fn handle_notification_command(
                 if snap.notifications.history.is_empty() {
                     false
                 } else {
-                    snap.notifications.history.clear();
+                    snap.notifications_mut().history.clear();
                     true
                 }
             });
@@ -393,7 +404,7 @@ pub(super) fn handle_notification_command(
         NotificationCommand::SetPolicy(policy) => {
             let mut pruned_ids = Vec::new();
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                let (changed, pruned) = snap.notifications.set_policy(policy);
+                let (changed, pruned) = snap.notifications_mut().set_policy(policy);
                 pruned_ids = pruned;
                 changed
             });
@@ -404,7 +415,7 @@ pub(super) fn handle_notification_command(
         NotificationCommand::SetFullscreen(fullscreen) => {
             let mut pruned_ids = Vec::new();
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                let (changed, pruned) = snap.notifications.set_fullscreen(fullscreen);
+                let (changed, pruned) = snap.notifications_mut().set_fullscreen(fullscreen);
                 pruned_ids = pruned;
                 changed
             });
@@ -414,7 +425,7 @@ pub(super) fn handle_notification_command(
         }
         NotificationCommand::SendTest => {
             update_snapshot(snapshot, wakeup_write_fd, |snap| {
-                snap.notifications.push_test(Instant::now());
+                snap.notifications_mut().push_test(Instant::now());
                 true
             });
         }
@@ -649,7 +660,8 @@ mod tests {
         let (id_transient, id_resident, id_internal) =
             with_snapshot_mut_for_test(&state.snapshot, |snap| {
                 let now = Instant::now();
-                let id_transient = snap.notifications.push_or_replace(
+                let notifs = snap.notifications_mut();
+                let id_transient = notifs.push_or_replace(
                     0,
                     "app1".into(),
                     "Transient".into(),
@@ -661,7 +673,7 @@ mod tests {
                     -1,
                     now,
                 );
-                let id_resident = snap.notifications.push_or_replace(
+                let id_resident = notifs.push_or_replace(
                     0,
                     "app2".into(),
                     "Resident".into(),
@@ -673,8 +685,7 @@ mod tests {
                     -1,
                     now,
                 );
-                let id_internal = snap
-                    .notifications
+                let id_internal = notifs
                     .push_internal(
                         InternalNotificationSpec {
                             replaces_id: 0,
