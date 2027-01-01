@@ -827,6 +827,18 @@ pub struct DrmOutput {
     /// The connector was unplugged: the CRTC is off and `drop_unplugged_output` removes
     /// this entry once the output's models have stopped.
     unplugged: bool,
+    pub(crate) drr: DrrOutputState,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DrrOutputState {
+    pub(crate) low_mode: Option<(Mode, i32)>,
+    /// `None` = not yet probed, `Some(true)` = seamless fastset works, `Some(false)` = permanently disabled for this mode pair.
+    pub(crate) fastset_supported: Option<bool>,
+    /// `true` while CRTC is currently scanned out at `low_mode`.
+    pub(crate) stepped_down: bool,
+    /// Pending target mode to apply via seamless `MODE_ID` on next commit (`Some(true)` = step down, `Some(false)` = step up).
+    pub(crate) pending_step_down: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2250,12 +2262,16 @@ enum SubmittedFrame {
         cursor_slot: Option<usize>,
         cursor_release_tokens: Vec<BufferReleaseToken>,
     },
+    ModeFastset {
+        submission: OutputSubmission,
+    },
 }
 
 #[derive(Debug)]
 struct CompletedSubmission {
     submission: OutputSubmission,
     damage_blob: Option<u64>,
+    pub(super) mode_fastset: bool,
 }
 
 #[derive(Debug)]
@@ -4577,6 +4593,7 @@ impl Drm {
             }
             if let Some(connector) = connectors.get(&output.in_use.connector.handler) {
                 output.in_use.connector = connector.clone();
+                output.drr = DrrOutputState::default();
             }
         }
         let bad_link_crtcs: Vec<(u32, String)> = if arm_retrains {
@@ -4792,6 +4809,7 @@ impl Drm {
             output
                 .color_state
                 .arm_for_crtc_properties(&output.in_use.crtc.color);
+            output.drr = DrrOutputState::default();
         }
     }
 
@@ -4851,6 +4869,7 @@ impl Drm {
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
             output.pipeline.clear_external_scanout_fbs();
+            output.drr = DrrOutputState::default();
         }
         Ok(())
     }
@@ -4881,6 +4900,7 @@ impl Drm {
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
             output.pipeline.clear_external_scanout_fbs();
+            output.drr = DrrOutputState::default();
             let pending = output
                 .pending_modeset
                 .take()
@@ -5413,6 +5433,7 @@ impl Drm {
                 });
             output.scanout_max_bpc = staged_scanout_max_bpc;
             output.gpu_supersample_size = None;
+            output.drr = DrrOutputState::default();
             (to_drop, previous_blob)
         };
         if to_drop.is_some() {
@@ -5459,6 +5480,7 @@ impl Drm {
             output.committed_primary_geometry = retired.geometry;
             output.scanout_max_bpc = retired.scanout_max_bpc;
             output.gpu_supersample_size = None;
+            output.drr = DrrOutputState::default();
             output.scanout_backoff.clear();
             let pending_blob = output
                 .pending_modeset
@@ -5583,6 +5605,7 @@ impl Drm {
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
             output.scanout_backoff.clear();
+            output.drr = DrrOutputState::default();
             let bounds = output.output_bounds();
             let reset = output.pipeline.reset_after_session_resume();
             output.pipeline.resume_commits();
@@ -5603,6 +5626,68 @@ impl Drm {
 
     pub(crate) fn destroy_mode_blob(&self, mode_blob_id: u64) {
         self.fd.destroy_blob_u64(mode_blob_id);
+    }
+
+    /// Probes whether seamless `MODE_ID` switching without `ALLOW_MODESET` is supported
+    /// for the output's active mode and its DRR low-refresh candidate.
+    pub(crate) fn probe_drr_fastset(&mut self, drm_crtc_id: u32) -> bool {
+        let (cached, active_mode, modes, crtc_handle, mode_id_prop, inactive) = {
+            let Some(output) = self.output(drm_crtc_id) else {
+                return false;
+            };
+            let inactive = !output.crtc_powered
+                || output.layout_disabled
+                || output.unplugged
+                || output.pending_modeset.is_some();
+            (
+                output.drr.fastset_supported,
+                output.drm_mode,
+                output.in_use.connector.modes.clone(),
+                output.in_use.crtc.handle,
+                output.in_use.crtc.mode_id_prop,
+                inactive,
+            )
+        };
+        if let Some(supported) = cached {
+            return supported;
+        }
+        if inactive {
+            return false;
+        }
+        let Some(low_mode) = select_drr_low_mode(&active_mode, &modes) else {
+            if let Some(output) = self.output_mut(drm_crtc_id) {
+                output.drr.fastset_supported = Some(false);
+                output.drr.low_mode = None;
+            }
+            return false;
+        };
+        let Some(mode_id_prop) = mode_id_prop else {
+            if let Some(output) = self.output_mut(drm_crtc_id) {
+                output.drr.fastset_supported = Some(false);
+                output.drr.low_mode = None;
+            }
+            return false;
+        };
+        let blob_id = match self.fd.kms().create_blob_typed(low_mode.0.raw()) {
+            Ok(id) => u64::from(id.raw()),
+            Err(error) => {
+                log::debug!("drm probe_drr_fastset: failed to create MODE_ID blob: {error}");
+                return false;
+            }
+        };
+        let guard = PropertyBlobGuard::new(self.fd.clone(), blob_id);
+        let req = build_drr_mode_fastset_req(crtc_handle, mode_id_prop, blob_id);
+        let ok = self
+            .fd
+            .kms()
+            .atomic_commit(&req, AtomicCommitFlags::TEST_ONLY, 0)
+            .is_ok();
+        drop(guard);
+        if let Some(output) = self.output_mut(drm_crtc_id) {
+            output.drr.fastset_supported = Some(ok);
+            output.drr.low_mode = ok.then_some(low_mode);
+        }
+        ok
     }
 
     fn refresh_retained_output_from_resources(&mut self, drm_crtc_id: u32) -> Result<(), String> {
@@ -6830,6 +6915,7 @@ impl Drm {
             crtc_powered: true,
             layout_disabled: false,
             unplugged: false,
+            drr: DrrOutputState::default(),
         })
     }
 
@@ -7722,6 +7808,30 @@ fn filter_supported_connector_modes(modes: &[Mode]) -> (Vec<Mode>, Option<Mode>)
         .into_iter()
         .next();
     (supported, preferred)
+}
+
+/// Pure candidate selector: given an active mode (> 65 Hz) and connector modes,
+/// pick the same-resolution supported mode with refresh in [48_000, 65_000] mHz
+/// closest to 60_000 mHz (tie-break: higher refresh).
+pub(crate) fn select_drr_low_mode(active_mode: &Mode, modes: &[Mode]) -> Option<(Mode, i32)> {
+    let active = OutputMode::from_drm_mode(active_mode)?;
+    if active.refresh_millihz <= 65_000 {
+        return None;
+    }
+    modes
+        .iter()
+        .copied()
+        .filter_map(|candidate| {
+            let parsed = OutputMode::from_drm_mode(&candidate)?;
+            if parsed.width != active.width || parsed.height != active.height {
+                return None;
+            }
+            if !(48_000..=65_000).contains(&parsed.refresh_millihz) {
+                return None;
+            }
+            Some((candidate, parsed.refresh_millihz))
+        })
+        .min_by_key(|&(_, refresh)| ((refresh - 60_000).abs(), std::cmp::Reverse(refresh)))
 }
 
 fn connector_hdr_properties(
@@ -10908,6 +11018,7 @@ impl DrmOutputModel {
                         == Some(protected),
                     cursor_changed,
                     has_cursor_plane: output.in_use.cursor_plane().is_some(),
+                    drr_switch_pending: output.drr.pending_step_down.is_some(),
                 }
             };
             let cursor_decision = cursor_gate.decide();
@@ -10938,7 +11049,13 @@ impl DrmOutputModel {
                 || (cursor_decision == kms_submit::CursorOnlyDecision::FullPath
                     && damage.is_empty()
                     && cursor_plane.is_none()
-                    && !drm.output(drm_crtc_id).unwrap().has_displayed_cursor_slot())
+                    && !drm.output(drm_crtc_id).unwrap().has_displayed_cursor_slot()
+                    && drm
+                        .output(drm_crtc_id)
+                        .unwrap()
+                        .drr
+                        .pending_step_down
+                        .is_none())
             {
                 drm.output_mut(drm_crtc_id).unwrap().mark_frame_idle();
                 dispatch_submission_frame_callbacks(
@@ -11924,6 +12041,7 @@ pub(crate) fn quiesce_output(
         else {
             return;
         };
+        output.drr = DrrOutputState::default();
         output.pipeline.quiesce()
     };
     settle_pipeline_reset(state, dispatcher, drm_id, output_id, feedbacks, damage_blob);
@@ -21149,6 +21267,7 @@ mod presentation_timing_tests {
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
             overlays_active_or_detaching: false,
+            drr_switch_pending: false,
         }
     }
 
@@ -26347,5 +26466,103 @@ mod phase_tests {
             [native_rects[0].x1, native_rects[0].y1, native_rects[0].x2, native_rects[0].y2],
             [10, 20, 110, 70]
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::select_drr_low_mode,
+        crate::{
+            kms::{Mode, ModeFlags, ModeInfo},
+            state::OutputMode,
+        },
+    };
+
+    fn test_mode(width: u16, height: u16, refresh_hz: u32, flags: u32) -> Mode {
+        let htotal = width + 160;
+        let vtotal = height + 40;
+        // clock (kHz) = round(refresh_hz * htotal * vtotal / 1000)
+        let clock =
+            ((u64::from(refresh_hz) * u64::from(htotal) * u64::from(vtotal) + 500) / 1000) as u32;
+        Mode::from_raw(ModeInfo {
+            clock,
+            hdisplay: width,
+            vdisplay: height,
+            htotal,
+            vtotal,
+            flags,
+            ..ModeInfo::default()
+        })
+    }
+
+    fn test_mode_millihz(width: u16, height: u16, refresh_millihz: u32) -> Mode {
+        let htotal = 2500u16;
+        let vtotal = 1200u16;
+        let clock = refresh_millihz * 3;
+        Mode::from_raw(ModeInfo {
+            clock,
+            hdisplay: width,
+            vdisplay: height,
+            htotal,
+            vtotal,
+            ..ModeInfo::default()
+        })
+    }
+
+    #[test]
+    fn select_drr_low_mode_picks_60hz_for_120hz_and_ignores_60hz_panels() {
+        let mode_120 = test_mode(1920, 1080, 120, 0);
+        let mode_60 = test_mode(1920, 1080, 60, 0);
+        let mode_50 = test_mode(1920, 1080, 50, 0);
+        let mode_48 = test_mode(1920, 1080, 48, 0);
+        let mode_30 = test_mode(1920, 1080, 30, 0);
+        let mode_720p_60 = test_mode(1280, 720, 60, 0);
+
+        let expected_60_mhz = OutputMode::from_drm_mode(&mode_60).unwrap().refresh_millihz;
+        assert_eq!(
+            select_drr_low_mode(
+                &mode_120,
+                &[mode_120, mode_30, mode_48, mode_50, mode_60, mode_720p_60]
+            ),
+            Some((mode_60, expected_60_mhz))
+        );
+
+        // <= 65 Hz panels are ignored.
+        assert_eq!(select_drr_low_mode(&mode_60, &[mode_60, mode_48]), None);
+        let mode_65 = test_mode(1920, 1080, 65, 0);
+        assert_eq!(select_drr_low_mode(&mode_65, &[mode_65, mode_60]), None);
+
+        // Interlaced 60 Hz is ignored; falls back to progressive 50 Hz.
+        let interlaced_60 = test_mode(1920, 1080, 60, ModeFlags::INTERLACE.bits());
+        let expected_50_mhz = OutputMode::from_drm_mode(&mode_50).unwrap().refresh_millihz;
+        assert_eq!(
+            select_drr_low_mode(&mode_120, &[mode_120, interlaced_60, mode_50]),
+            Some((mode_50, expected_50_mhz))
+        );
+
+        // Tie-break: equidistant from 60_000 mHz prefers higher refresh.
+        let m_59_940 = test_mode_millihz(1920, 1080, 59_940);
+        let m_60_060 = test_mode_millihz(1920, 1080, 60_060);
+        let m_144_000 = test_mode_millihz(1920, 1080, 144_000);
+        assert_eq!(
+            OutputMode::from_drm_mode(&m_59_940)
+                .unwrap()
+                .refresh_millihz,
+            59_940
+        );
+        assert_eq!(
+            OutputMode::from_drm_mode(&m_60_060)
+                .unwrap()
+                .refresh_millihz,
+            60_060
+        );
+        assert_eq!(
+            select_drr_low_mode(&m_144_000, &[m_144_000, m_59_940, m_60_060]),
+            Some((m_60_060, 60_060))
+        );
+
+        // Only out-of-range or different-resolution modes -> None.
+        assert_eq!(select_drr_low_mode(&mode_120, &[mode_120, mode_30, mode_720p_60]), None);
     }
 }
