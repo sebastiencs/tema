@@ -2902,7 +2902,6 @@ impl State {
             workspace.root_surfaces.remove(&surface);
             if let Some(window) = window {
                 workspace.layout.remove_window(window);
-                workspace.layout.release_rule_monocle_window(window);
             }
         }
         self.root_geometry_cache.remove(&surface);
@@ -11467,5 +11466,57 @@ mod tests {
         assert!(state
             .workspace_divider_rect_for_output(output_id, output_bounds)
             .is_some());
+    }
+
+    #[test]
+    fn rule_monocle_survives_detach_but_reverts_on_workspace_move_and_drop() {
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(crate::test_support::test_output_drm0_wh(1000, 600));
+        let workspaces = group_workspaces(&state, output_id);
+        let ws0 = workspaces[0];
+        let ws1 = workspaces[1];
+
+        let obj_id = state.insert_object(WlSurface::new(
+            WlSurfaceId::from(101u32),
+            ClientId::from_raw(11),
+            6,
+        ));
+        let surface = root(&state, obj_id);
+        state.register_root_surface(surface);
+        let window = crate::test_support::insert_window(&mut state, surface);
+        assert_eq!(state.root_surface_workspace(surface), Some(ws0));
+
+        assert!(state
+            .workspaces
+            .try_get_mut(ws0)
+            .unwrap()
+            .layout
+            .apply_rule_monocle(window));
+        assert!(state.workspaces.try_get(ws0).unwrap().layout.monocle);
+
+        // Raising/re-registering detaches and re-attaches on the same workspace.
+        state.register_root_surface(surface);
+        assert_eq!(state.root_surface_workspace(surface), Some(ws0));
+        assert!(state.workspaces.try_get(ws0).unwrap().layout.monocle);
+
+        // Direct detach preserves rule-induced monocle too.
+        assert_eq!(state.detach_root_surface_from_workspace(surface), Some(ws0));
+        assert!(state.workspaces.try_get(ws0).unwrap().layout.monocle);
+        state.register_root_surface(surface);
+
+        // Moving to another workspace reverts rule-induced monocle on the source workspace.
+        assert!(state.assign_root_surface_to_workspace(surface, ws1));
+        assert!(!state.workspaces.try_get(ws0).unwrap().layout.monocle);
+
+        // Closing the window reverts rule-induced monocle on its workspace.
+        assert!(state
+            .workspaces
+            .try_get_mut(ws1)
+            .unwrap()
+            .layout
+            .apply_rule_monocle(window));
+        assert!(state.workspaces.try_get(ws1).unwrap().layout.monocle);
+        state.drop_managed_window(window, surface);
+        assert!(!state.workspaces.try_get(ws1).unwrap().layout.monocle);
     }
 }

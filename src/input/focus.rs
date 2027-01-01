@@ -57,7 +57,11 @@ fn set_keyboard_focus_with_snapshot(
             if let Some(root_focus) = requested_root {
                 if current_root != Some(root_focus)
                     && state.window_for_root(root_focus.surface).is_some()
-                    && state.root_surface_is_mapped(root_focus.surface)
+                    && (state.root_surface_is_mapped(root_focus.surface)
+                        || root_focus
+                            .surface
+                            .try_ref(state)
+                            .is_some_and(|surface| surface.global_logical_bounds().is_some()))
                     && state.seats[seat].popup_grab_client().is_none()
                 {
                     state.seats[seat].remember_keyboard_focus(root_focus);
