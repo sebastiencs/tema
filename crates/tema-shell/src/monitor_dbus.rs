@@ -124,18 +124,10 @@ pub fn decode_udisks_mount_points(val: &Value) -> Vec<String> {
     let arrays: Vec<Vec<u8>> = items
         .iter()
         .filter_map(|elem| {
-            let Value::Array { items: bytes, .. } = unwrap_variant(elem) else {
+            let Value::Bytes(bytes) = unwrap_variant(elem) else {
                 return None;
             };
-            let mut out = Vec::with_capacity(bytes.len());
-            for b in bytes {
-                if let Value::Byte(byte) = unwrap_variant(b) {
-                    out.push(*byte);
-                } else {
-                    return None;
-                }
-            }
-            Some(out)
+            Some(bytes.clone())
         })
         .collect();
     crate::storage::decode_udisks_mount_points(&arrays)
@@ -587,13 +579,7 @@ mod tests {
         ];
         let val = Value::Variant(Box::new(Value::Array {
             elem_sig: "ay".to_string(),
-            items: raw
-                .into_iter()
-                .map(|bytes| Value::Array {
-                    elem_sig: "y".to_string(),
-                    items: bytes.into_iter().map(Value::Byte).collect(),
-                })
-                .collect(),
+            items: raw.into_iter().map(Value::Bytes).collect(),
         }));
         assert_eq!(
             decode_udisks_mount_points(&val),

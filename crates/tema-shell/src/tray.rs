@@ -179,18 +179,10 @@ fn parse_dbusmenu_shortcut(v: &Value) -> Option<String> {
 }
 
 fn parse_dbusmenu_icon_data(v: &Value) -> Option<Arc<[u8]>> {
-    let Value::Array { items, .. } = unwrap_value(v) else {
+    let Value::Bytes(bytes) = unwrap_value(v) else {
         return None;
     };
-    let bytes: Option<Vec<u8>> = items
-        .iter()
-        .map(|item| match unwrap_value(item) {
-            Value::Byte(b) => Some(*b),
-            _ => None,
-        })
-        .collect();
-    let bytes = bytes?;
-    (!bytes.is_empty()).then(|| Arc::from(bytes.into_boxed_slice()))
+    (!bytes.is_empty()).then(|| Arc::from(bytes.as_slice()))
 }
 
 fn parse_dbusmenu_node_depth(
@@ -424,10 +416,7 @@ mod tests {
     }
 
     fn make_bytes_value(bytes: Vec<u8>) -> Value {
-        Value::Array {
-            elem_sig: "y".to_string(),
-            items: bytes.into_iter().map(Value::Byte).collect(),
-        }
+        Value::Bytes(bytes)
     }
 
     #[test]

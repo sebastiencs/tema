@@ -3782,11 +3782,7 @@ mod tests {
     }
 
     fn wire_bytes(bytes: &[u8]) -> tema_dbus::wire::Value {
-        use tema_dbus::wire::Value;
-        Value::Array {
-            elem_sig: "y".to_string(),
-            items: bytes.iter().copied().map(Value::Byte).collect(),
-        }
+        tema_dbus::wire::Value::Bytes(bytes.to_vec())
     }
 
     fn wire_ip4_msg(addr: &str, prefix: u32, gw: Option<&str>, dns: &[&str]) -> Message {

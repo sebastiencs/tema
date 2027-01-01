@@ -26,7 +26,7 @@ use {
 
 use crate::{
     address::{connect_any, connect_unix, resolve_bus_addresses, BusAddress, BusKind},
-    blocking::{DbusError, ReceivedMessage},
+    blocking::{maybe_shrink_read_buffers, DbusError, ReceivedMessage},
     handshake::{perform_handshake, HandshakeResult},
     wire::{Message, MessageType, Value, FLAG_NO_REPLY_EXPECTED},
 };
@@ -343,6 +343,7 @@ impl<S: RunnerState> DbusConnection<S> {
                 }
             }
         }
+        maybe_shrink_read_buffers(&mut self.read_buf, &mut self.read_fds);
     }
 
     fn sweep_expired(&mut self, dispatcher: &mut Dispatcher<S>) {
@@ -360,6 +361,9 @@ impl<S: RunnerState> DbusConnection<S> {
     }
 
     fn disarm_timer(&mut self) {
+        if self.armed_deadline.is_none() {
+            return;
+        }
         let zero = Itimerspec {
             it_interval: Timespec::default(),
             it_value: Timespec::default(),
@@ -426,6 +430,10 @@ impl<S: RunnerState> DbusConnection<S> {
         }
         self.disarm_timer();
         self.send_queue.clear();
+        self.read_buf.clear();
+        self.read_buf.shrink_to(0);
+        self.read_fds.clear();
+        self.read_fds.shrink_to(0);
     }
 
     fn fail_all_pending(&mut self, dispatcher: &mut Dispatcher<S>) {
@@ -632,7 +640,10 @@ mod tests {
     use {
         super::{CallResult, DbusAction, DbusCallbacks, DbusConnection, DbusConnectionId},
         crate::{
-            blocking::{DbusError, ReceivedMessage},
+            blocking::{
+                maybe_shrink_read_buffers, DbusError, ReceivedMessage, READ_BUF_SHRINK_TARGET,
+                READ_BUF_SHRINK_THRESHOLD, READ_FDS_SHRINK_THRESHOLD,
+            },
             handshake::HandshakeResult,
             wire::{Message, Value},
         },
@@ -1053,5 +1064,110 @@ mod tests {
         ));
         assert_eq!(rec.calls[1].as_ref().unwrap().msg.body(), &[Value::Uint32(7)]);
         assert_eq!(rec.disconnects.len(), 1);
+    }
+
+    #[test]
+    fn maybe_shrink_read_buffers_shrinks_only_when_empty_and_oversized() {
+        // Non-empty buffers are never shrunk even when oversized.
+        let mut buf = Vec::with_capacity(READ_BUF_SHRINK_THRESHOLD + 4096);
+        buf.push(1);
+        let non_empty_cap = buf.capacity();
+        let (tx, _rx) = UnixStream::pair().unwrap();
+        let mut fds = VecDeque::with_capacity(READ_FDS_SHRINK_THRESHOLD + 8);
+        fds.push_back(OwnedFd::from(tx));
+        let non_empty_fds_cap = fds.capacity();
+
+        maybe_shrink_read_buffers(&mut buf, &mut fds);
+        assert_eq!(buf.capacity(), non_empty_cap);
+        assert_eq!(fds.capacity(), non_empty_fds_cap);
+
+        // Empty buffers below/at threshold are not shrunk.
+        let mut small_buf = Vec::with_capacity(READ_BUF_SHRINK_THRESHOLD);
+        let small_buf_cap = small_buf.capacity();
+        let mut small_fds = VecDeque::with_capacity(READ_FDS_SHRINK_THRESHOLD);
+        let small_fds_cap = small_fds.capacity();
+
+        maybe_shrink_read_buffers(&mut small_buf, &mut small_fds);
+        assert_eq!(small_buf.capacity(), small_buf_cap);
+        assert_eq!(small_fds.capacity(), small_fds_cap);
+
+        // Empty oversized buffers shrink: read_buf -> READ_BUF_SHRINK_TARGET, read_fds -> 0.
+        buf.clear();
+        fds.clear();
+        maybe_shrink_read_buffers(&mut buf, &mut fds);
+        assert!(buf.capacity() >= READ_BUF_SHRINK_TARGET);
+        assert!(buf.capacity() <= READ_BUF_SHRINK_THRESHOLD);
+        assert_eq!(fds.capacity(), 0);
+    }
+
+    #[test]
+    fn cancel_active_io_clears_and_shrinks_read_buffers_to_zero() {
+        let (client_stream, _server_stream) = UnixStream::pair().unwrap();
+        let mut buffered_bytes = Vec::with_capacity(READ_BUF_SHRINK_THRESHOLD * 2);
+        buffered_bytes.extend_from_slice(&[1, 2, 3, 4]);
+        let (tx, _rx) = UnixStream::pair().unwrap();
+        let mut buffered_fds = VecDeque::with_capacity(READ_FDS_SHRINK_THRESHOLD * 2);
+        buffered_fds.push_back(OwnedFd::from(tx));
+
+        let mut conn = DbusConnection::<TestState>::from_handshake(
+            DbusConnectionId::new(1),
+            HandshakeResult {
+                stream: client_stream,
+                unique_name: ":1.50".to_string(),
+                unix_fds_supported: true,
+                buffered_bytes,
+                buffered_fds,
+            },
+            callbacks(),
+        )
+        .unwrap();
+
+        conn.cancel_active_io(&mut Dispatcher::default());
+        assert!(conn.read_buf.is_empty());
+        assert_eq!(conn.read_buf.capacity(), 0);
+        assert!(conn.read_fds.is_empty());
+        assert_eq!(conn.read_fds.capacity(), 0);
+    }
+
+    #[test]
+    fn disarm_timer_noop_when_already_disarmed() {
+        let (client_stream, _server_stream) = UnixStream::pair().unwrap();
+        let mut conn = DbusConnection::<TestState>::from_handshake(
+            DbusConnectionId::new(1),
+            HandshakeResult {
+                stream: client_stream,
+                unique_name: ":1.50".to_string(),
+                unix_fds_supported: true,
+                buffered_bytes: Vec::new(),
+                buffered_fds: VecDeque::new(),
+            },
+            callbacks(),
+        )
+        .unwrap();
+        assert!(conn.armed_deadline.is_none());
+
+        let armed = rustix::time::Itimerspec {
+            it_interval: rustix::time::Timespec::default(),
+            it_value: rustix::time::Timespec { tv_sec: 5, tv_nsec: 0 },
+        };
+        rustix::time::timerfd_settime(
+            &conn.timer_fd,
+            rustix::time::TimerfdTimerFlags::empty(),
+            &armed,
+        )
+        .unwrap();
+
+        // armed_deadline is None, so disarm_timer() must skip timerfd_settime.
+        conn.disarm_timer();
+        let current = rustix::time::timerfd_gettime(&conn.timer_fd).unwrap();
+        assert!(current.it_value.tv_sec > 0 || current.it_value.tv_nsec > 0);
+
+        // Once armed_deadline is Some(_), disarm_timer() disarms the timerfd and clears it.
+        conn.armed_deadline = Some(Instant::now());
+        conn.disarm_timer();
+        let after = rustix::time::timerfd_gettime(&conn.timer_fd).unwrap();
+        assert_eq!(after.it_value.tv_sec, 0);
+        assert_eq!(after.it_value.tv_nsec, 0);
+        assert!(conn.armed_deadline.is_none());
     }
 }
