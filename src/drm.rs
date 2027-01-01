@@ -788,6 +788,11 @@ pub struct DrmOutput {
     committed_primary_geometry: Option<PrimaryPlaneGeometry>,
     /// Whether the currently committed primary plane uses a non-bypass `COLOR_PIPELINE`.
     committed_primary_color_pipeline: bool,
+    /// Last `pixel blend mode` enum value committed to KMS on the primary plane (`None` when
+    /// unknown/reset or unsupported by the plane).
+    pub(super) committed_primary_blend_mode: Option<u64>,
+    /// Last `pixel blend mode` enum value committed to KMS per overlay plane.
+    pub(super) committed_overlay_blend_modes: BTreeMap<PlaneId, u64>,
     /// `None` until a commit records it. `Some(Hidden)` is a committed cursor plane.
     committed_cursor: Option<RecordedCursor>,
     committed_vrr_enabled: Option<bool>,
@@ -1751,6 +1756,8 @@ impl Plane {
             color_encoding: self.yuv.color_encoding,
             color_range: self.yuv.color_range,
             color_pipeline: self.color_pipelines.prop,
+            pixel_blend_mode: self.pixel_blend_mode.prop,
+            pixel_blend_mode_premultiplied: self.pixel_blend_mode.premultiplied_value(),
             geometry_props: [
                 self.crtc.x.handle,
                 self.crtc.y.handle,
@@ -2713,6 +2720,11 @@ fn output_disable_request(in_use: &ConnectorInUse) -> AtomicReq {
     for plane in &in_use.planes {
         changes.set(plane.handle, plane.fb_id, None::<FbId>);
         changes.set(plane.handle, plane.crtc_id, None::<CrtcId>);
+        if let (Some(prop), Some(val)) =
+            (plane.pixel_blend_mode.prop, plane.pixel_blend_mode.premultiplied_value())
+        {
+            changes.set(plane.handle, prop, val);
+        }
     }
     changes
 }
@@ -2737,6 +2749,14 @@ fn output_pause_reset_plan(in_use: &ConnectorInUse, blocking: bool) -> Option<Pa
     }
     if append_crtc_color_clear_properties(&mut nonmodeset, in_use.crtc.handle, &in_use.crtc.color) {
         has_nonmodeset = true;
+    }
+    for plane in &in_use.planes {
+        if let (Some(prop), Some(val)) =
+            (plane.pixel_blend_mode.prop, plane.pixel_blend_mode.premultiplied_value())
+        {
+            nonmodeset.set(plane.handle, prop, val);
+            has_nonmodeset = true;
+        }
     }
 
     let mut full = nonmodeset.clone();
@@ -2872,6 +2892,18 @@ impl YuvPlaneProps {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PixelBlendModeProps {
+    pub(super) prop: Option<PropId>,
+    pub(super) premultiplied: Option<u64>,
+}
+
+impl PixelBlendModeProps {
+    pub(super) fn premultiplied_value(self) -> Option<u64> {
+        self.prop.and(self.premultiplied)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Plane {
     pub handle: PlaneId,
@@ -2892,6 +2924,7 @@ pub struct Plane {
     pub(super) yuv: YuvPlaneProps,
     pub(super) zpos: Option<u64>,
     color_pipelines: color_pipeline::PlaneColorPipelines,
+    pub(super) pixel_blend_mode: PixelBlendModeProps,
 }
 
 impl Plane {
@@ -3366,6 +3399,13 @@ fn append_modeset_request(
     }
     if let Some(property) = plane.color_pipelines.prop {
         changes.set(plane.handle, property, 0u64);
+    }
+    for plane in &in_use.planes {
+        if let (Some(prop), Some(val)) =
+            (plane.pixel_blend_mode.prop, plane.pixel_blend_mode.premultiplied_value())
+        {
+            changes.set(plane.handle, prop, val);
+        }
     }
     for extra in &in_use.planes {
         if extra.handle == plane.handle {
@@ -4850,6 +4890,8 @@ impl Drm {
         for output in self.outputs.values_mut() {
             output.committed_vrr_enabled = None;
             output.programmed_hdr = None;
+            output.committed_primary_blend_mode = None;
+            output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
             output.committed_overlay_states.clear();
             output
@@ -4912,6 +4954,8 @@ impl Drm {
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
             output.committed_primary_color_pipeline = false;
+            output.committed_primary_blend_mode = None;
+            output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
@@ -4965,6 +5009,8 @@ impl Drm {
                 .color_state
                 .arm_for_crtc_properties(&output.in_use.crtc.color);
             output.committed_primary_color_pipeline = false;
+            output.committed_primary_blend_mode = None;
+            output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
@@ -5549,6 +5595,8 @@ impl Drm {
             output.drm_mode = retired.drm_mode;
             output.configured_mode = retired.configured_mode;
             output.committed_primary_geometry = retired.geometry;
+            output.committed_primary_blend_mode = None;
+            output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
             output.committed_overlay_states.clear();
             output.scanout_max_bpc = retired.scanout_max_bpc;
@@ -5675,6 +5723,8 @@ impl Drm {
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
             output.committed_primary_color_pipeline = false;
+            output.committed_primary_blend_mode = None;
+            output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
@@ -6970,6 +7020,8 @@ impl Drm {
             }),
             committed_primary_geometry: None,
             committed_primary_color_pipeline: false,
+            committed_primary_blend_mode: None,
+            committed_overlay_blend_modes: BTreeMap::new(),
             committed_cursor: None,
             committed_vrr_enabled: None,
             committed_fb_kind: None,
@@ -7046,6 +7098,12 @@ impl Drm {
             changes.set(primary_plane.handle, primary_plane.fb_id, Some(buffers[0].drm_fb.id()));
             changes.set(primary_plane.handle, primary_plane.crtc_id, Some(in_use.crtc.handle));
             append_primary_plane_geometry(&mut changes, primary_plane.commit_props(), geometry);
+            if let (Some(prop), Some(val)) = (
+                primary_plane.pixel_blend_mode.prop,
+                primary_plane.pixel_blend_mode.premultiplied_value(),
+            ) {
+                changes.set(primary_plane.handle, prop, val);
+            }
             if let Some(mode_blob_id) = mode_blob_id {
                 // The same CRTC, connector and plane writes the first frame commits.
                 append_pending_crtc_properties(
@@ -7680,6 +7738,12 @@ impl Drm {
         };
         let zpos = props.get("zpos").map(|(value, _)| *value);
         let color_pipelines = color_pipeline::probe_plane_color_pipelines(drm, &props);
+        let pixel_blend_mode_prop = props.get("pixel blend mode");
+        let pixel_blend_mode = PixelBlendModeProps {
+            prop: pixel_blend_mode_prop.map(|(_, info)| info.id),
+            premultiplied: pixel_blend_mode_prop
+                .and_then(|(_, info)| colorspace_enum(info, b"Pre-multiplied")),
+        };
         let size_hints = match props
             .get("SIZE_HINTS")
             .and_then(|&(blob_id, _)| u32::try_from(blob_id).ok().and_then(BlobId::new))
@@ -7717,6 +7781,7 @@ impl Drm {
             yuv,
             zpos,
             color_pipelines,
+            pixel_blend_mode,
         };
 
         Some((handle, plane))
@@ -11139,12 +11204,21 @@ impl DrmOutputModel {
                                     candidate.bounds.width as u64,
                                     candidate.bounds.height as u64,
                                 );
+                                let scanout_blend_mode = drm
+                                    .output(drm_crtc_id)
+                                    .unwrap()
+                                    .in_use
+                                    .primary_plane()
+                                    .0
+                                    .pixel_blend_mode
+                                    .premultiplied_value();
                                 let scanout_block = drm.async_flip_block(
                                     drm_crtc_id,
                                     scanout_geometry,
                                     cursor_plane.as_ref(),
                                     false,
                                     candidate.color_pipeline.is_some(),
+                                    scanout_blend_mode,
                                     Instant::now(),
                                 );
                                 match kms_submit::submit_direct_scanout(
@@ -11598,12 +11672,21 @@ impl DrmOutputModel {
                     log::debug!("Submitting DRM frame with cursor plane enabled");
                 }
                 let render_geometry = drm.requested_render_geometry(drm_crtc_id);
+                let render_blend_mode = drm
+                    .output(drm_crtc_id)
+                    .unwrap()
+                    .in_use
+                    .primary_plane()
+                    .0
+                    .pixel_blend_mode
+                    .premultiplied_value();
                 let render_block = drm.async_flip_block(
                     drm_crtc_id,
                     render_geometry,
                     cursor_plane.as_ref(),
                     !overlays.is_empty(),
                     false,
+                    render_blend_mode,
                     Instant::now(),
                 );
                 let release_tokens = items
@@ -11736,12 +11819,21 @@ impl DrmOutputModel {
                                 }
                             };
                             let fallback_geometry = drm.requested_render_geometry(drm_crtc_id);
+                            let fallback_blend_mode = drm
+                                .output(drm_crtc_id)
+                                .unwrap()
+                                .in_use
+                                .primary_plane()
+                                .0
+                                .pixel_blend_mode
+                                .premultiplied_value();
                             let fallback_block = drm.async_flip_block(
                                 drm_crtc_id,
                                 fallback_geometry,
                                 None,
                                 false,
                                 false,
+                                fallback_blend_mode,
                                 Instant::now(),
                             );
                             let fallback_release_tokens = fallback_plan
@@ -22021,6 +22113,8 @@ mod presentation_timing_tests {
             hdr_dirty: false,
             content_type_dirty: false,
             plane_color_pipeline_active_or_changing: false,
+            committed_primary_blend_mode: None,
+            primary_blend_mode: None,
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
             overlays_active_or_detaching: false,
@@ -24371,6 +24465,7 @@ mod crtc_assignment_tests {
             yuv: super::YuvPlaneProps::default(),
             zpos: None,
             color_pipelines: Default::default(),
+            pixel_blend_mode: Default::default(),
         };
         (handle, plane)
     }
@@ -24901,16 +24996,18 @@ mod crtc_assignment_tests {
 
     #[test]
     fn output_disable_request_resets_vrr_max_bpc_hdr_and_crtc_color_props() {
-        let (_, plane) = test_primary_plane(140);
+        let (_, mut plane) = test_primary_plane(140);
+        let (_, mut overlay) = test_primary_plane(141);
+        overlay.kind = PlaneType::Overlay;
         let (_, mut crtc) = test_crtc(40, 0, true, 140);
         let (_, mut connector) = test_connector(7, ConnectorState::Connected, &[40], Some(40));
         let base_in_use = ConnectorInUse {
             crtc: crtc.clone(),
             connector: connector.clone(),
-            planes: vec![plane.clone()],
+            planes: vec![plane.clone(), overlay.clone()],
             primary_plane_index: 0,
             cursor_plane_index: None,
-            overlay_plane_indices: Vec::new(),
+            overlay_plane_indices: vec![1],
         };
         let without_optional = output_disable_request(&base_in_use);
         assert_eq!(req_prop_value(&without_optional, 40, 961), None);
@@ -24920,7 +25017,13 @@ mod crtc_assignment_tests {
         assert_eq!(req_prop_value(&without_optional, 7, 962), None);
         assert_eq!(req_prop_value(&without_optional, 7, 967), None);
         assert_eq!(req_prop_value(&without_optional, 7, 968), None);
+        assert_eq!(req_prop_value(&without_optional, 140, 969), None);
+        assert_eq!(req_prop_value(&without_optional, 141, 970), None);
 
+        plane.pixel_blend_mode =
+            super::PixelBlendModeProps { prop: Some(prop(969)), premultiplied: Some(1) };
+        overlay.pixel_blend_mode =
+            super::PixelBlendModeProps { prop: Some(prop(970)), premultiplied: Some(2) };
         crtc.vrr_enabled_prop = Some(prop(961));
         crtc.vrr_enabled = true;
         crtc.color = CrtcColorProperties {
@@ -24939,10 +25042,10 @@ mod crtc_assignment_tests {
         let mut in_use = ConnectorInUse {
             crtc,
             connector,
-            planes: vec![plane],
+            planes: vec![plane, overlay],
             primary_plane_index: 0,
             cursor_plane_index: None,
-            overlay_plane_indices: Vec::new(),
+            overlay_plane_indices: vec![1],
         };
 
         let req = output_disable_request(&in_use);
@@ -24953,6 +25056,8 @@ mod crtc_assignment_tests {
         assert_eq!(req_prop_value(&req, 7, 962), Some(8));
         assert_eq!(req_prop_value(&req, 7, 967), Some(3));
         assert_eq!(req_prop_value(&req, 7, 968), Some(0));
+        assert_eq!(req_prop_value(&req, 140, 969), Some(1));
+        assert_eq!(req_prop_value(&req, 141, 970), Some(2));
 
         in_use.connector.max_bpc = Some(ConnectorMaxBpc { handle: prop(962), min: 10, max: 12 });
         let clamped = output_disable_request(&in_use);
@@ -24979,8 +25084,23 @@ mod crtc_assignment_tests {
         assert!(output_pause_reset_plan(&make_in_use(), false).is_none());
         assert!(output_pause_reset_plan(&make_in_use(), true).is_none());
 
-        // 2. NONBLOCK only and no fallback when only non-modeset properties exist.
+        // 2. NONBLOCK only and no fallback when only non-modeset properties exist (including pixel blend mode).
         let mut nonmodeset_only = make_in_use();
+        let (_, mut overlay) = test_primary_plane(141);
+        overlay.kind = PlaneType::Overlay;
+        overlay.pixel_blend_mode =
+            super::PixelBlendModeProps { prop: Some(prop(970)), premultiplied: Some(2) };
+        nonmodeset_only.planes[0].pixel_blend_mode =
+            super::PixelBlendModeProps { prop: Some(prop(969)), premultiplied: Some(1) };
+        nonmodeset_only.planes.push(overlay);
+        nonmodeset_only.overlay_plane_indices.push(1);
+        let blend_only_plan =
+            output_pause_reset_plan(&nonmodeset_only, false).expect("blend-only plan expected");
+        assert_eq!(blend_only_plan.full_flags, AtomicCommitFlags::NONBLOCK);
+        assert!(blend_only_plan.nonmodeset_fallback.is_none());
+        assert_eq!(req_prop_value(&blend_only_plan.full, 140, 969), Some(1));
+        assert_eq!(req_prop_value(&blend_only_plan.full, 141, 970), Some(2));
+
         nonmodeset_only.crtc.vrr_enabled_prop = Some(prop(963));
         nonmodeset_only.crtc.color = CrtcColorProperties {
             gamma_lut: Some(prop(964)),
@@ -24997,6 +25117,8 @@ mod crtc_assignment_tests {
         assert_eq!(req_prop_value(&plan.full, 40, 964), Some(0));
         assert_eq!(req_prop_value(&plan.full, 40, 965), Some(0));
         assert_eq!(req_prop_value(&plan.full, 40, 966), Some(0));
+        assert_eq!(req_prop_value(&plan.full, 140, 969), Some(1));
+        assert_eq!(req_prop_value(&plan.full, 141, 970), Some(2));
 
         let blocking_plan = output_pause_reset_plan(&nonmodeset_only, true)
             .expect("blocking non-modeset plan expected");
@@ -25020,6 +25142,8 @@ mod crtc_assignment_tests {
         assert_eq!(req_prop_value(&plan.full, 40, 964), Some(0));
         assert_eq!(req_prop_value(&plan.full, 40, 965), Some(0));
         assert_eq!(req_prop_value(&plan.full, 40, 966), Some(0));
+        assert_eq!(req_prop_value(&plan.full, 140, 969), Some(1));
+        assert_eq!(req_prop_value(&plan.full, 141, 970), Some(2));
         assert_eq!(req_prop_value(&plan.full, 7, 962), Some(8));
         assert_eq!(req_prop_value(&plan.full, 7, 967), Some(4));
         assert_eq!(req_prop_value(&plan.full, 7, 968), Some(0));
@@ -25031,6 +25155,8 @@ mod crtc_assignment_tests {
         assert_eq!(req_prop_value(fallback, 40, 964), Some(0));
         assert_eq!(req_prop_value(fallback, 40, 965), Some(0));
         assert_eq!(req_prop_value(fallback, 40, 966), Some(0));
+        assert_eq!(req_prop_value(fallback, 140, 969), Some(1));
+        assert_eq!(req_prop_value(fallback, 141, 970), Some(2));
         assert_eq!(req_prop_value(fallback, 7, 962), None);
         assert_eq!(req_prop_value(fallback, 7, 967), None);
         assert_eq!(req_prop_value(fallback, 7, 968), None);
@@ -25072,6 +25198,8 @@ mod crtc_assignment_tests {
         plane.in_fence_fd = Some(prop(922));
         plane.fb_damage_clips = Some(prop(923));
         plane.color_pipelines.prop = Some(prop(924));
+        plane.pixel_blend_mode =
+            super::PixelBlendModeProps { prop: Some(prop(925)), premultiplied: Some(1) };
 
         let props = plane.commit_props();
         assert_eq!(props.handle, plane.handle);
@@ -25080,16 +25208,23 @@ mod crtc_assignment_tests {
         assert_eq!(props.in_fence_fd, Some(prop(922)));
         assert_eq!(props.fb_damage_clips, Some(prop(923)));
         assert_eq!(props.color_pipeline, Some(prop(924)));
+        assert_eq!(props.pixel_blend_mode, Some(prop(925)));
+        assert_eq!(props.pixel_blend_mode_premultiplied, Some(1));
+
+        let (_, mut overlay) = test_primary_plane(141);
+        overlay.kind = PlaneType::Overlay;
+        overlay.pixel_blend_mode =
+            super::PixelBlendModeProps { prop: Some(prop(926)), premultiplied: Some(2) };
 
         let (_, crtc) = test_crtc(40, 0, true, 140);
         let (_, connector) = test_connector(7, ConnectorState::Connected, &[40], Some(40));
         let in_use = ConnectorInUse {
             crtc,
             connector,
-            planes: vec![plane],
+            planes: vec![plane, overlay],
             primary_plane_index: 0,
             cursor_plane_index: None,
-            overlay_plane_indices: Vec::new(),
+            overlay_plane_indices: vec![1],
         };
         let mut req = AtomicReq::new();
         super::append_modeset_request(
@@ -25102,6 +25237,8 @@ mod crtc_assignment_tests {
             None,
         );
         assert_eq!(req_prop_value(&req, 140, 924), Some(0));
+        assert_eq!(req_prop_value(&req, 140, 925), Some(1));
+        assert_eq!(req_prop_value(&req, 141, 926), Some(2));
         assert_eq!(
             props.geometry_props,
             [

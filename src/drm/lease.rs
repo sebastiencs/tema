@@ -434,6 +434,7 @@ mod tests {
                 yuv: Default::default(),
                 zpos: None,
                 color_pipelines: Default::default(),
+                pixel_blend_mode: Default::default(),
             },
         )
     }

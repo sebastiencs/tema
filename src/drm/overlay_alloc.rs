@@ -239,6 +239,7 @@ pub(super) fn allocate_overlay_planes(
                 hotspot: None,
                 color_encoding: None,
                 color_range: None,
+                pixel_blend_mode: primary_props.pixel_blend_mode_premultiplied,
             },
         );
         match stage_color_pipeline(
@@ -265,6 +266,7 @@ pub(super) fn allocate_overlay_planes(
                     hotspot: None,
                     color_encoding: overlay.color_encoding,
                     color_range: overlay.color_range,
+                    pixel_blend_mode: overlay.plane_props.pixel_blend_mode_premultiplied,
                 },
             );
             match stage_color_pipeline(
@@ -296,6 +298,7 @@ pub(super) fn allocate_overlay_planes(
                 hotspot: None,
                 color_encoding,
                 color_range,
+                pixel_blend_mode: candidate_props.pixel_blend_mode_premultiplied,
             },
         );
         match stage_color_pipeline(
@@ -490,6 +493,7 @@ mod tests {
             yuv,
             zpos: Some(2),
             color_pipelines: Default::default(),
+            pixel_blend_mode: Default::default(),
         }
     }
 

@@ -87,6 +87,8 @@ pub(super) struct PrimaryPlaneProps {
     pub(super) color_encoding: Option<PropId>,
     pub(super) color_range: Option<PropId>,
     pub(super) color_pipeline: Option<PropId>,
+    pub(super) pixel_blend_mode: Option<PropId>,
+    pub(super) pixel_blend_mode_premultiplied: Option<u64>,
     pub(super) geometry_props: [PropId; 8],
 }
 
@@ -172,6 +174,8 @@ pub(super) struct AsyncFlipGate {
     pub(super) hdr_dirty: bool,
     pub(super) content_type_dirty: bool,
     pub(super) plane_color_pipeline_active_or_changing: bool,
+    pub(super) committed_primary_blend_mode: Option<u64>,
+    pub(super) primary_blend_mode: Option<u64>,
     pub(super) committed_vrr_enabled: Option<bool>,
     pub(super) vrr_enabled: bool,
     pub(super) overlays_active_or_detaching: bool,
@@ -208,6 +212,8 @@ pub(super) fn async_flip_block_reason(gate: &AsyncFlipGate) -> Option<AsyncFlipB
         || gate.hdr_dirty
         || gate.content_type_dirty
         || gate.plane_color_pipeline_active_or_changing
+        || (gate.primary_blend_mode.is_some()
+            && gate.committed_primary_blend_mode != gate.primary_blend_mode)
     {
         return Some(AsyncFlipBlock::Color);
     }
@@ -423,6 +429,7 @@ pub(super) enum PlaneCommit {
         hotspot: Option<(i32, i32)>,
         color_encoding: Option<u64>,
         color_range: Option<u64>,
+        pixel_blend_mode: Option<u64>,
     },
     /// Minimal plane detach (`FB_ID = 0, CRTC_ID = 0`), used for `stale_non_primary_planes`.
     Detach { handle: PlaneId, fb_id: PropId, crtc_id: PropId },
@@ -440,6 +447,7 @@ pub(super) fn stage_plane_commit(req: &mut AtomicReq, commit: &PlaneCommit) {
             hotspot,
             color_encoding,
             color_range,
+            pixel_blend_mode,
         } => {
             req.set(props.handle, props.fb_id, fb);
             req.set(props.handle, props.crtc_id, crtc);
@@ -464,6 +472,9 @@ pub(super) fn stage_plane_commit(req: &mut AtomicReq, commit: &PlaneCommit) {
                 req.set(props.handle, prop, val);
             }
             if let (Some(prop), Some(val)) = (props.color_range, color_range) {
+                req.set(props.handle, prop, val);
+            }
+            if let (Some(prop), Some(val)) = (props.pixel_blend_mode, pixel_blend_mode) {
                 req.set(props.handle, prop, val);
             }
         }
@@ -679,6 +690,7 @@ impl Drm {
                 hotspot,
                 color_encoding: None,
                 color_range: None,
+                pixel_blend_mode: None,
             },
         );
     }
@@ -690,6 +702,7 @@ impl Drm {
         cursor: Option<&CursorPlaneCandidate>,
         has_overlays: bool,
         has_primary_color_pipeline: bool,
+        primary_blend_mode: Option<u64>,
         now: Instant,
     ) -> Option<AsyncFlipGate> {
         let output = self.output(drm_crtc_id)?;
@@ -709,6 +722,8 @@ impl Drm {
             content_type_dirty: output.content_type_update(now).is_some(),
             plane_color_pipeline_active_or_changing: has_primary_color_pipeline
                 || output.committed_primary_color_pipeline,
+            committed_primary_blend_mode: output.committed_primary_blend_mode,
+            primary_blend_mode,
             committed_vrr_enabled: output.committed_vrr_enabled,
             vrr_enabled: output.in_use.crtc.vrr_enabled,
             overlays_active_or_detaching: has_overlays
@@ -724,6 +739,7 @@ impl Drm {
         cursor: Option<&CursorPlaneCandidate>,
         has_overlays: bool,
         has_primary_color_pipeline: bool,
+        primary_blend_mode: Option<u64>,
         now: Instant,
     ) -> Option<AsyncFlipBlock> {
         let Some(gate) = self.async_flip_gate(
@@ -732,6 +748,7 @@ impl Drm {
             cursor,
             has_overlays,
             has_primary_color_pipeline,
+            primary_blend_mode,
             now,
         ) else {
             return Some(AsyncFlipBlock::Capability);
@@ -746,6 +763,7 @@ impl Drm {
         cursor: Option<&CursorPlaneCandidate>,
         has_overlays: bool,
         has_primary_color_pipeline: bool,
+        primary_blend_mode: Option<u64>,
         now: Instant,
     ) -> bool {
         self.async_flip_block(
@@ -754,6 +772,7 @@ impl Drm {
             cursor,
             has_overlays,
             has_primary_color_pipeline,
+            primary_blend_mode,
             now,
         )
         .is_none()
@@ -1005,6 +1024,8 @@ impl Drm {
             crtc_commit,
             detached_planes,
             detached_overlay_planes,
+            committed_primary_blend_mode,
+            committed_overlay_blend_modes,
         ) = {
             let output = self.output(drm_crtc_id).unwrap();
             let pending_modeset = output.pending_modeset;
@@ -1059,8 +1080,11 @@ impl Drm {
                 crtc_commit,
                 detached_planes,
                 detached_overlay_planes,
+                output.committed_primary_blend_mode,
+                output.committed_overlay_blend_modes.clone(),
             )
         };
+        let desired_blend = primary_plane.pixel_blend_mode_premultiplied;
         if async_flip {
             let geometry = self.requested_render_geometry(drm_crtc_id);
             if self.async_flip_allowed(
@@ -1069,6 +1093,7 @@ impl Drm {
                 cursor_plane.as_ref(),
                 !overlays.is_empty(),
                 false,
+                desired_blend,
                 now,
             ) {
                 let use_damage_rects = ENABLE_DAMAGE
@@ -1104,6 +1129,7 @@ impl Drm {
                         if let Some(output) = self.output_mut(drm_crtc_id) {
                             output.committed_direct_scanout_surface = None;
                             output.committed_overlay_states.clear();
+                            output.committed_primary_blend_mode = desired_blend;
                         }
                         let submitted_at = Instant::now();
                         let render_submit_duration =
@@ -1252,6 +1278,13 @@ impl Drm {
                     hotspot: None,
                     color_encoding: None,
                     color_range: None,
+                    pixel_blend_mode: if pending_modeset.is_some()
+                        || committed_primary_blend_mode != desired_blend
+                    {
+                        desired_blend
+                    } else {
+                        None
+                    },
                 },
             );
             let mut plane_color_blobs = match stage_color_pipeline(
@@ -1318,6 +1351,7 @@ impl Drm {
                 } else {
                     Some(0)
                 };
+                let desired_overlay_blend = overlay.plane_props.pixel_blend_mode_premultiplied;
                 stage_plane_commit(
                     &mut changes,
                     &PlaneCommit::Attach {
@@ -1330,6 +1364,16 @@ impl Drm {
                         hotspot: None,
                         color_encoding: overlay.color_encoding,
                         color_range: overlay.color_range,
+                        pixel_blend_mode: if pending_modeset.is_some()
+                            || committed_overlay_blend_modes
+                                .get(&overlay.plane_props.handle)
+                                .copied()
+                                != desired_overlay_blend
+                        {
+                            desired_overlay_blend
+                        } else {
+                            None
+                        },
                     },
                 );
                 match stage_color_pipeline(
@@ -1498,6 +1542,15 @@ impl Drm {
                                 (overlay.plane_props.handle, overlay.surface_key, overlay.geometry)
                             })
                             .collect();
+                    let committed_overlay_blend_updates: Vec<(PlaneId, u64)> = overlays
+                        .iter()
+                        .filter_map(|overlay| {
+                            overlay
+                                .plane_props
+                                .pixel_blend_mode_premultiplied
+                                .map(|blend| (overlay.plane_props.handle, blend))
+                        })
+                        .collect();
                     let overlay_fbs: Vec<ExternalScanoutFb> = overlays
                         .into_iter()
                         .map(|overlay| ExternalScanoutFb {
@@ -1510,8 +1563,12 @@ impl Drm {
                         output.committed_overlay_planes = committed_overlay_planes;
                         output.last_overlay_surface_keys = last_overlay_surface_keys;
                         output.committed_overlay_states = committed_overlay_states;
+                        for (handle, blend) in committed_overlay_blend_updates {
+                            output.committed_overlay_blend_modes.insert(handle, blend);
+                        }
                         output.committed_direct_scanout_surface = None;
                         output.committed_primary_color_pipeline = false;
+                        output.committed_primary_blend_mode = desired_blend;
                     }
                     let buffer_index = self.output(drm_crtc_id).unwrap().render_buffer_index();
                     let submission = self.output(drm_crtc_id).unwrap().build_submission(
@@ -1629,6 +1686,7 @@ impl Drm {
             resolve_scanout_acquire_fence(&candidate.sync.acquire, primary_allows_in_fence_fd)
                 .map_err(DirectScanoutSubmitError::ExportFence)?;
         let mut cursor_plane = cursor_plane.take();
+        let desired_blend = primary_plane.pixel_blend_mode_premultiplied;
         if async_flip
             && self.async_flip_allowed(
                 drm_crtc_id,
@@ -1636,6 +1694,7 @@ impl Drm {
                 cursor_plane.as_ref(),
                 false,
                 candidate.color_pipeline.is_some(),
+                desired_blend,
                 now,
             )
         {
@@ -1667,6 +1726,7 @@ impl Drm {
                     if let Some(output) = self.output_mut(drm_crtc_id) {
                         output.committed_direct_scanout_surface = Some(candidate.surface_key);
                         output.committed_overlay_states.clear();
+                        output.committed_primary_blend_mode = desired_blend;
                     }
                     let submitted_at = Instant::now();
                     let render_submit_duration = Duration::ZERO;
@@ -1762,6 +1822,9 @@ impl Drm {
         };
 
         let mut changes = AtomicReq::new();
+        let committed_primary_blend_mode = self
+            .output(drm_crtc_id)
+            .and_then(|output| output.committed_primary_blend_mode);
         let in_fence_fd = acquire_fence
             .as_fd()
             .map(|fd| fd.as_raw_fd() as i64)
@@ -1778,6 +1841,11 @@ impl Drm {
                 hotspot: None,
                 color_encoding: None,
                 color_range: None,
+                pixel_blend_mode: if committed_primary_blend_mode != desired_blend {
+                    desired_blend
+                } else {
+                    None
+                },
             },
         );
         let plane_color_blobs = match stage_color_pipeline(
@@ -1887,6 +1955,7 @@ impl Drm {
             output.committed_overlay_states.clear();
             output.committed_direct_scanout_surface = Some(candidate.surface_key);
             output.committed_primary_color_pipeline = has_primary_color_pipeline;
+            output.committed_primary_blend_mode = desired_blend;
         }
         let submitted_at = Instant::now();
         let render_submit_duration = Duration::ZERO;
@@ -2321,6 +2390,8 @@ mod tests {
             color_encoding: with_optional_props.then(|| test_prop(16)),
             color_range: with_optional_props.then(|| test_prop(17)),
             color_pipeline: None,
+            pixel_blend_mode: with_optional_props.then(|| test_prop(18)),
+            pixel_blend_mode_premultiplied: with_optional_props.then_some(1),
             geometry_props: [
                 test_prop(20),
                 test_prop(21),
@@ -2362,6 +2433,7 @@ mod tests {
                 hotspot: None,
                 color_encoding: None,
                 color_range: None,
+                pixel_blend_mode: None,
             },
         );
         let mut expected_primary = AtomicReq::new();
@@ -2388,6 +2460,7 @@ mod tests {
                 hotspot: Some((-3, 7)),
                 color_encoding: Some(2),
                 color_range: Some(1),
+                pixel_blend_mode: None,
             },
         );
         let mut expected_bare = AtomicReq::new();
@@ -2408,6 +2481,7 @@ mod tests {
                 hotspot: None,
                 color_encoding: None,
                 color_range: None,
+                pixel_blend_mode: None,
             },
         );
         let mut expected_omitted = AtomicReq::new();
@@ -2430,6 +2504,7 @@ mod tests {
                 hotspot: Some((-3, 7)),
                 color_encoding: None,
                 color_range: None,
+                pixel_blend_mode: None,
             },
         );
         let mut expected_cursor = AtomicReq::new();
@@ -2456,6 +2531,7 @@ mod tests {
                 hotspot: Some((0, 0)),
                 color_encoding: None,
                 color_range: None,
+                pixel_blend_mode: None,
             },
         );
         let mut expected_hidden = AtomicReq::new();
@@ -2499,6 +2575,7 @@ mod tests {
                 hotspot: None,
                 color_encoding: Some(2),
                 color_range: Some(1),
+                pixel_blend_mode: None,
             },
         );
         let mut expected_yuv = AtomicReq::new();
@@ -2510,6 +2587,131 @@ mod tests {
         expected_yuv.set(primary_props.handle, primary_props.color_encoding.unwrap(), 2u64);
         expected_yuv.set(primary_props.handle, primary_props.color_range.unwrap(), 1u64);
         assert_reqs_equal(&staged_yuv, &expected_yuv);
+    }
+
+    #[test]
+    fn stage_plane_commit_stages_pixel_blend_mode_when_supported() {
+        let crtc = CrtcId::new(40).unwrap();
+        let fb = FbId::new(50).unwrap();
+        let geom = primary_plane_geometry(1920, 1080);
+
+        let supported_props = test_plane_props(100, true, false);
+        let mut staged = AtomicReq::new();
+        stage_plane_commit(
+            &mut staged,
+            &PlaneCommit::Attach {
+                props: supported_props,
+                crtc: Some(crtc),
+                fb: Some(fb),
+                geometry: Some(geom),
+                in_fence_fd: None,
+                damage_clips: None,
+                hotspot: None,
+                color_encoding: None,
+                color_range: None,
+                pixel_blend_mode: supported_props.pixel_blend_mode_premultiplied,
+            },
+        );
+        let mut expected = AtomicReq::new();
+        expected.set(supported_props.handle, supported_props.fb_id, Some(fb));
+        expected.set(supported_props.handle, supported_props.crtc_id, Some(crtc));
+        append_primary_plane_geometry(&mut expected, supported_props, geom);
+        expected.set(supported_props.handle, supported_props.pixel_blend_mode.unwrap(), 1u64);
+        assert_reqs_equal(&staged, &expected);
+
+        let mut omitted = AtomicReq::new();
+        stage_plane_commit(
+            &mut omitted,
+            &PlaneCommit::Attach {
+                props: supported_props,
+                crtc: Some(crtc),
+                fb: Some(fb),
+                geometry: Some(geom),
+                in_fence_fd: None,
+                damage_clips: None,
+                hotspot: None,
+                color_encoding: None,
+                color_range: None,
+                pixel_blend_mode: None,
+            },
+        );
+        let mut expected_omitted = AtomicReq::new();
+        expected_omitted.set(supported_props.handle, supported_props.fb_id, Some(fb));
+        expected_omitted.set(supported_props.handle, supported_props.crtc_id, Some(crtc));
+        append_primary_plane_geometry(&mut expected_omitted, supported_props, geom);
+        assert_reqs_equal(&omitted, &expected_omitted);
+
+        let bare_props = test_plane_props(101, false, false);
+        let mut unsupported = AtomicReq::new();
+        stage_plane_commit(
+            &mut unsupported,
+            &PlaneCommit::Attach {
+                props: bare_props,
+                crtc: Some(crtc),
+                fb: Some(fb),
+                geometry: Some(geom),
+                in_fence_fd: None,
+                damage_clips: None,
+                hotspot: None,
+                color_encoding: None,
+                color_range: None,
+                pixel_blend_mode: Some(1),
+            },
+        );
+        let mut expected_unsupported = AtomicReq::new();
+        expected_unsupported.set(bare_props.handle, bare_props.fb_id, Some(fb));
+        expected_unsupported.set(bare_props.handle, bare_props.crtc_id, Some(crtc));
+        append_primary_plane_geometry(&mut expected_unsupported, bare_props, geom);
+        assert_reqs_equal(&unsupported, &expected_unsupported);
+    }
+
+    #[test]
+    fn async_flip_gate_blocks_on_pixel_blend_mode_transition() {
+        let geometry = primary_plane_geometry(1920, 1080);
+        let cursor = RecordedCursor::Shown(CommittedCursor {
+            slot: 0,
+            x: 10,
+            y: 20,
+            hotspot_x: 0,
+            hotspot_y: 0,
+        });
+        let mut gate = AsyncFlipGate {
+            supports_async_flip: true,
+            pending_modeset: false,
+            committed_geometry: Some(geometry),
+            geometry,
+            committed_cursor: Some(cursor),
+            cursor,
+            cursor_newly_uploaded: false,
+            gamma_dirty: false,
+            degamma_dirty: false,
+            ctm_dirty: false,
+            hdr_dirty: false,
+            content_type_dirty: false,
+            plane_color_pipeline_active_or_changing: false,
+            committed_primary_blend_mode: Some(1),
+            primary_blend_mode: Some(1),
+            committed_vrr_enabled: Some(false),
+            vrr_enabled: false,
+            overlays_active_or_detaching: false,
+            drr_switch_pending: false,
+        };
+        assert_eq!(async_flip_block_reason(&gate), None);
+        assert!(async_flip_is_allowed(&gate));
+
+        gate.primary_blend_mode = Some(0);
+        assert_eq!(async_flip_block_reason(&gate), Some(AsyncFlipBlock::Color));
+        assert!(!async_flip_is_allowed(&gate));
+
+        gate.committed_primary_blend_mode = None;
+        gate.primary_blend_mode = Some(1);
+        assert_eq!(async_flip_block_reason(&gate), Some(AsyncFlipBlock::Color));
+        assert!(!async_flip_is_allowed(&gate));
+
+        gate.committed_primary_blend_mode = Some(1);
+        gate.primary_blend_mode = None;
+        assert_eq!(async_flip_block_reason(&gate), None);
+        assert!(async_flip_is_allowed(&gate));
     }
 
     #[test]
@@ -2536,6 +2738,8 @@ mod tests {
             hdr_dirty: false,
             content_type_dirty: false,
             plane_color_pipeline_active_or_changing: false,
+            committed_primary_blend_mode: Some(1),
+            primary_blend_mode: Some(1),
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
             overlays_active_or_detaching: false,
@@ -2654,6 +2858,8 @@ mod tests {
             hdr_dirty: false,
             content_type_dirty: false,
             plane_color_pipeline_active_or_changing: false,
+            committed_primary_blend_mode: None,
+            primary_blend_mode: None,
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
             overlays_active_or_detaching: false,
