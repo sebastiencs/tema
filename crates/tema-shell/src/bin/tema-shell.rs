@@ -325,19 +325,150 @@ fn find_min_stats_interval(modules: &[BarModule]) -> Option<u64> {
     min_ms
 }
 
-fn stats_interval_ms(config: &ShellConfig) -> u64 {
+fn explicit_stats_interval_ms(config: &ShellConfig) -> Option<u64> {
     [&config.bar.left, &config.bar.center, &config.bar.right]
         .into_iter()
         .filter_map(|section| find_min_stats_interval(section))
         .min()
-        .unwrap_or(1000)
-        .clamp(250, 60_000)
+        .map(|ms| ms.clamp(250, 60_000))
 }
 
 fn has_bar_stats_module(config: &ShellConfig) -> bool {
     [&config.bar.left, &config.bar.center, &config.bar.right]
         .into_iter()
         .any(|mods| modules_contain_stats(mods))
+}
+
+fn accumulate_bar_stats_mask(
+    modules: &[BarModule],
+    mask: &mut tema_shell::telemetry::BasicSampleMask,
+) {
+    for module in modules {
+        match module {
+            BarModule::Stats { show_cpu, show_memory, show_temp, show_net, .. } => {
+                mask.cpu |= *show_cpu;
+                mask.memory |= *show_memory;
+                mask.temp |= *show_temp;
+                mask.net |= *show_net;
+            }
+            BarModule::Pill { children, .. } => accumulate_bar_stats_mask(children, mask),
+            _ => {}
+        }
+    }
+}
+
+fn bar_basic_sample_mask(
+    config: &ShellConfig,
+    prev_temp_c: Option<f32>,
+) -> tema_shell::telemetry::BasicSampleMask {
+    let mut mask = tema_shell::telemetry::BasicSampleMask {
+        cpu: false,
+        memory: false,
+        temp: false,
+        net: false,
+        psi: false,
+        hw_throttle: false,
+    };
+    for section in [&config.bar.left, &config.bar.center, &config.bar.right] {
+        accumulate_bar_stats_mask(section, &mut mask);
+    }
+    if config.resource_alerts.enabled {
+        mask.cpu = true;
+        mask.memory = true;
+        mask.temp = true;
+        mask.psi = true;
+        mask.hw_throttle =
+            prev_temp_c.is_none_or(|t| t >= (config.resource_alerts.temp_warn_c as f32 - 10.0));
+    }
+    mask
+}
+
+/// Returns `true` when every powered output currently has a fullscreen window on its active workspace
+/// (meaning no bar is visible on any powered output).
+fn are_all_bars_fullscreen_occluded(
+    outputs: &[tema_ipc::Output],
+    windows: &[tema_ipc::Window],
+) -> bool {
+    let mut saw_powered = false;
+    for output in outputs {
+        if !output.powered {
+            continue;
+        }
+        saw_powered = true;
+        let Some(active_ws) = output.active_workspace.as_deref() else {
+            return false;
+        };
+        let covered = windows.iter().any(|w| {
+            w.fullscreen
+                && w.workspace.as_deref() == Some(active_ws)
+                && (w.output.is_none() || w.output.as_deref() == Some(output.name.as_str()))
+        });
+        if !covered {
+            return false;
+        }
+    }
+    saw_powered
+}
+
+const STATS_INTERVAL_POPUP_MS: u64 = 1_000;
+const STATS_INTERVAL_AC_MS: u64 = 3_000;
+const STATS_INTERVAL_BATTERY_MS: u64 = 5_000;
+const STATS_INTERVAL_STEADY_MS: u64 = 15_000;
+const STATS_STEADY_UNCHANGED_THRESHOLD: u32 = 3;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct StatsScheduler {
+    consecutive_unchanged: u32,
+}
+
+impl StatsScheduler {
+    fn note_activity(&mut self) {
+        self.consecutive_unchanged = 0;
+    }
+
+    fn note_sample_result(&mut self, display_changed: bool) {
+        if display_changed {
+            self.consecutive_unchanged = 0;
+        } else {
+            self.consecutive_unchanged = self.consecutive_unchanged.saturating_add(1);
+        }
+    }
+
+    fn base_interval_ms(
+        &self,
+        explicit_ms: Option<u64>,
+        on_battery: bool,
+        popup_open: bool,
+    ) -> u64 {
+        if popup_open {
+            return STATS_INTERVAL_POPUP_MS;
+        }
+        if let Some(ms) = explicit_ms {
+            return ms.clamp(250, 60_000);
+        }
+        if on_battery {
+            STATS_INTERVAL_BATTERY_MS
+        } else {
+            STATS_INTERVAL_AC_MS
+        }
+    }
+
+    fn next_interval_ms(
+        &self,
+        explicit_ms: Option<u64>,
+        on_battery: bool,
+        popup_open: bool,
+    ) -> u64 {
+        let base = self.base_interval_ms(explicit_ms, on_battery, popup_open);
+        if !popup_open
+            && explicit_ms.is_none()
+            && self.consecutive_unchanged >= STATS_STEADY_UNCHANGED_THRESHOLD
+        {
+            STATS_INTERVAL_STEADY_MS.max(base)
+        } else {
+            base
+        }
+    }
 }
 
 fn is_shell_display_paused(session_locked: bool, outputs: &[tema_ipc::Output]) -> bool {
@@ -11204,6 +11335,7 @@ fn handle_bar_monitor_hover(
     collector: &mut TelemetryCollector,
     health: &ResourceHealthSnapshot,
     dbus: &DbusRuntime,
+    last_sample_at: &mut Instant,
     next_sample_at: &mut Instant,
     bars: &mut [BarSurface],
     bars_dirty: &mut bool,
@@ -11248,6 +11380,7 @@ fn handle_bar_monitor_hover(
                 config,
                 dbus,
                 target_output,
+                last_sample_at,
                 next_sample_at,
                 bars,
                 bars_dirty,
@@ -11472,6 +11605,7 @@ fn open_monitor_popup(
     config: &ShellConfig,
     dbus: &DbusRuntime,
     target_output: Option<(u32, Option<String>)>,
+    last_sample_at: &mut Instant,
     next_sample_at: &mut Instant,
     bars: &mut [BarSurface],
     bars_dirty: &mut bool,
@@ -11670,12 +11804,22 @@ fn open_monitor_popup(
 
     collector.set_full_mode(true);
     collector.sample(now);
-    *next_sample_at = now + Duration::from_millis(stats_interval_ms(config));
+    *last_sample_at = now;
+    *next_sample_at = now + Duration::from_millis(STATS_INTERVAL_POPUP_MS);
     let snap = collector.snapshot();
+    let mut any_bar_stats_changed = false;
     for bar in bars.iter_mut() {
-        bar.view.set_telemetry(snap.clone());
+        let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
+        if bar
+            .view
+            .set_telemetry_and_health(snap.clone(), health.clone(), &bar_cfg)
+        {
+            any_bar_stats_changed = true;
+        }
     }
-    *bars_dirty = true;
+    if any_bar_stats_changed {
+        *bars_dirty = true;
+    }
 
     let initial_scale_120 = output_id
         .and_then(|id| bars.iter().find(|b| b.output_id == id))
@@ -11736,6 +11880,7 @@ fn toggle_monitor_popup(
     config: &ShellConfig,
     dbus: &DbusRuntime,
     target_output: Option<(u32, Option<String>)>,
+    last_sample_at: &mut Instant,
     next_sample_at: &mut Instant,
     bars: &mut [BarSurface],
     bars_dirty: &mut bool,
@@ -11800,6 +11945,7 @@ fn toggle_monitor_popup(
         config,
         dbus,
         target_output,
+        last_sample_at,
         next_sample_at,
         bars,
         bars_dirty,
@@ -15791,6 +15937,7 @@ fn apply_reload_config(
     resource_health: &mut ResourceHealthEngine,
     next_clock_tick: &mut Instant,
     next_sample_at: &mut Instant,
+    stats_scheduler: &mut StatsScheduler,
     bars_dirty: &mut bool,
     device_rule_engine: &mut DeviceRuleEngine,
     tema_ipc: &TemaIpcClient,
@@ -15858,13 +16005,27 @@ fn apply_reload_config(
         let prev_health = resource_health.snapshot().clone();
         resource_health.set_config(config.resource_alerts);
         let health_snap = resource_health.snapshot().clone();
+        let snap = collector.snapshot();
+        let mut any_bar_stats_changed = false;
         for bar in bars.iter_mut() {
-            bar.view.set_resource_health(health_snap.clone());
+            let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
+            if bar
+                .view
+                .set_telemetry_and_health(snap.clone(), health_snap.clone(), &bar_cfg)
+            {
+                any_bar_stats_changed = true;
+            }
         }
         let now = Instant::now();
         *next_clock_tick =
             now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(config)));
-        *next_sample_at = now + Duration::from_millis(stats_interval_ms(config));
+        stats_scheduler.note_activity();
+        *next_sample_at = now
+            + Duration::from_millis(stats_scheduler.next_interval_ms(
+                explicit_stats_interval_ms(config),
+                dbus_snap.upower_root.on_battery,
+                monitor_popup.is_some(),
+            ));
         if let Some(monitor) = monitor_popup.as_mut() {
             monitor.view.set_resource_health(health_snap.clone());
             resize_monitor_popup(monitor, health_snap.active_alert.is_some(), client);
@@ -15938,7 +16099,7 @@ fn apply_reload_config(
                 )?;
             }
         }
-        *bars_dirty = health_snap != prev_health;
+        *bars_dirty |= health_snap != prev_health || any_bar_stats_changed;
     }
     Ok(())
 }
@@ -16000,7 +16161,9 @@ fn execute_launcher_activation(
     frecency: &mut FrecencyStore,
     launcher_icons: &mut LauncherIconCache,
     next_clock_tick: &mut Instant,
+    last_sample_at: &mut Instant,
     next_sample_at: &mut Instant,
+    stats_scheduler: &mut StatsScheduler,
     bars_dirty: &mut bool,
     device_rule_engine: &mut DeviceRuleEngine,
     power_policy: &mut PowerPolicyEngine,
@@ -16247,6 +16410,7 @@ fn execute_launcher_activation(
                     config,
                     dbus,
                     target_output,
+                    last_sample_at,
                     next_sample_at,
                     bars,
                     bars_dirty,
@@ -16304,6 +16468,7 @@ fn execute_launcher_activation(
                     resource_health,
                     next_clock_tick,
                     next_sample_at,
+                    stats_scheduler,
                     bars_dirty,
                     device_rule_engine,
                     tema_ipc,
@@ -16377,7 +16542,9 @@ fn handle_launcher_key_dispatch(
     frecency: &mut FrecencyStore,
     launcher_icons: &mut LauncherIconCache,
     next_clock_tick: &mut Instant,
+    last_sample_at: &mut Instant,
     next_sample_at: &mut Instant,
+    stats_scheduler: &mut StatsScheduler,
     bars_dirty: &mut bool,
     device_rule_engine: &mut DeviceRuleEngine,
     power_policy: &mut PowerPolicyEngine,
@@ -16499,7 +16666,9 @@ fn handle_launcher_key_dispatch(
             frecency,
             launcher_icons,
             next_clock_tick,
+            last_sample_at,
             next_sample_at,
+            stats_scheduler,
             bars_dirty,
             device_rule_engine,
             power_policy,
@@ -18283,7 +18452,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         collector.sample(boot_now);
     }
     let mut resource_health = ResourceHealthEngine::new(config.resource_alerts);
-    let mut next_sample_at = boot_now + Duration::from_millis(stats_interval_ms(&config));
+    let mut stats_scheduler = StatsScheduler::default();
+    let mut last_sample_at = boot_now;
+    let mut next_sample_at = boot_now
+        + Duration::from_millis(stats_scheduler.next_interval_ms(
+            explicit_stats_interval_ms(&config),
+            dbus_snap.upower_root.on_battery,
+            false,
+        ));
     let mut next_media_progress_at: Option<Instant> = None;
     let mut next_media_refresh_at: Option<Instant> = None;
     let mut cc_spinner_frame: u8 = 0;
@@ -18400,6 +18576,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut prev_session_locked = tema_ipc.state().session_locked;
     let mut prev_display_paused =
         is_shell_display_paused(tema_ipc.state().session_locked, &tema_ipc.state().outputs);
+    let mut was_telemetry_paused = false;
     let mut prev_any_popup_open = false;
     let mut idle_cache_trim_at: Option<Instant> = None;
     let mut battery_alert_toast_id: Option<u32> = None;
@@ -18439,9 +18616,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             &dbus,
             &weather_snap,
         )?;
-        bar.view.set_telemetry(collector.snapshot().clone());
-        bar.view
-            .set_resource_health(resource_health.snapshot().clone());
+        let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
+        let _ = bar.view.set_telemetry_and_health(
+            collector.snapshot().clone(),
+            resource_health.snapshot().clone(),
+            &bar_cfg,
+        );
         bar.view.set_has_media_art(media_art_tex.texture.is_some());
         bars.push(bar);
     }
@@ -18591,6 +18771,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         let now = Instant::now();
         let display_paused_pre_poll =
             is_shell_display_paused(tema_ipc.state().session_locked, &tema_ipc.state().outputs);
+        let telemetry_paused_pre_poll = display_paused_pre_poll
+            || (monitor_popup.is_none()
+                && are_all_bars_fullscreen_occluded(
+                    &tema_ipc.state().outputs,
+                    &tema_ipc.state().windows,
+                ));
         let any_popup_open = pinentry_modal.is_some()
             || monitor_popup.is_some()
             || media_popup.is_some()
@@ -18630,9 +18816,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         let mut timeout_ms: Option<u64> = None;
         if !display_paused_pre_poll {
             min_timeout(&mut timeout_ms, ms_until_deadline(next_clock_tick, now));
-            if telemetry_needed {
-                min_timeout(&mut timeout_ms, ms_until_deadline(next_sample_at, now));
-            }
+        }
+        if !telemetry_paused_pre_poll && telemetry_needed {
+            min_timeout(&mut timeout_ms, ms_until_deadline(next_sample_at, now));
         }
         if let Some(deadline) = idle_cache_trim_at {
             min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
@@ -18999,6 +19185,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
         prev_display_paused = display_paused;
         if ipc_changed {
+            stats_scheduler.note_activity();
             let fs = tema_ipc
                 .state()
                 .focused_window
@@ -19440,7 +19627,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     &mut frecency,
                     &mut launcher_icons,
                     &mut next_clock_tick,
+                    &mut last_sample_at,
                     &mut next_sample_at,
+                    &mut stats_scheduler,
                     &mut bars_dirty,
                     &mut device_rule_engine,
                     &mut power_policy,
@@ -19617,7 +19806,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
             }
         }
+        let mut clock_ticked = false;
         if !display_paused && now >= next_clock_tick {
+            clock_ticked = true;
             next_clock_tick =
                 now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
             bars_dirty = true;
@@ -19647,9 +19838,33 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             }
         }
         let telemetry_needed = has_bar_stats_module(&config) || monitor_popup.is_some();
-        if !display_paused && telemetry_needed && now >= next_sample_at {
-            collector.sample(now);
-            next_sample_at = now + Duration::from_millis(stats_interval_ms(&config));
+        let telemetry_paused = display_paused
+            || (monitor_popup.is_none()
+                && are_all_bars_fullscreen_occluded(
+                    &tema_ipc.state().outputs,
+                    &tema_ipc.state().windows,
+                ));
+        if was_telemetry_paused && !telemetry_paused && telemetry_needed {
+            next_sample_at = now;
+        }
+        was_telemetry_paused = telemetry_paused;
+        let base_ms = stats_scheduler.base_interval_ms(
+            explicit_stats_interval_ms(&config),
+            dbus_snap.upower_root.on_battery,
+            monitor_popup.is_some(),
+        );
+        let free_wakeup =
+            clock_ticked || ipc_changed || bars.iter().any(|b| b.pointer_enter_serial.is_some());
+        if !telemetry_paused
+            && telemetry_needed
+            && free_wakeup
+            && now.saturating_duration_since(last_sample_at) >= Duration::from_millis(base_ms)
+        {
+            next_sample_at = now;
+        }
+        if !telemetry_paused && telemetry_needed && now >= next_sample_at {
+            collector
+                .sample_with_mask(now, bar_basic_sample_mask(&config, collector.snapshot().temp_c));
             let events =
                 resource_health.update(collector.snapshot(), &dbus_snap.power_profile, now);
             if monitor_popup.is_none() && resource_health.is_accumulating_cpu_or_thermal_critical()
@@ -19659,13 +19874,27 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             let health_snap = resource_health.snapshot().clone();
             let has_alert = health_snap.active_alert.is_some();
             let snap = collector.snapshot();
+            let mut any_bar_stats_changed = false;
             for bar in &mut bars {
-                bar.view.set_telemetry(snap.clone());
-                bar.view.set_resource_health(health_snap.clone());
+                let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
+                if bar
+                    .view
+                    .set_telemetry_and_health(snap.clone(), health_snap.clone(), &bar_cfg)
+                {
+                    any_bar_stats_changed = true;
+                }
             }
-            if has_bar_stats_module(&config) {
+            if any_bar_stats_changed {
                 bars_dirty = true;
             }
+            stats_scheduler.note_sample_result(any_bar_stats_changed);
+            last_sample_at = now;
+            next_sample_at = now
+                + Duration::from_millis(stats_scheduler.next_interval_ms(
+                    explicit_stats_interval_ms(&config),
+                    dbus_snap.upower_root.on_battery,
+                    monitor_popup.is_some(),
+                ));
             if let Some(monitor) = monitor_popup.as_mut() {
                 monitor.view.set_resource_health(health_snap);
                 resize_monitor_popup(monitor, has_alert, &mut client);
@@ -19837,9 +20066,12 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &dbus,
                             &weather_snap,
                         )?;
-                        bar.view.set_telemetry(collector.snapshot().clone());
-                        bar.view
-                            .set_resource_health(resource_health.snapshot().clone());
+                        let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
+                        let _ = bar.view.set_telemetry_and_health(
+                            collector.snapshot().clone(),
+                            resource_health.snapshot().clone(),
+                            &bar_cfg,
+                        );
                         bar.view.set_has_media_art(media_art_tex.texture.is_some());
                         bar.view.set_recording_elapsed(
                             active_recorder.as_ref().and_then(|r| r.elapsed(now)),
@@ -23206,10 +23438,32 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut collector,
                             resource_health.snapshot(),
                             &dbus,
+                            &mut last_sample_at,
                             &mut next_sample_at,
                             &mut bars,
                             &mut bars_dirty,
                         )?;
+                        stats_scheduler.note_activity();
+                        let enter_telemetry_needed =
+                            has_bar_stats_module(&config) || monitor_popup.is_some();
+                        let enter_telemetry_paused = display_paused
+                            || (monitor_popup.is_none()
+                                && are_all_bars_fullscreen_occluded(
+                                    &tema_ipc.state().outputs,
+                                    &tema_ipc.state().windows,
+                                ));
+                        let enter_base_ms = stats_scheduler.base_interval_ms(
+                            explicit_stats_interval_ms(&config),
+                            dbus_snap.upower_root.on_battery,
+                            monitor_popup.is_some(),
+                        );
+                        if !enter_telemetry_paused
+                            && enter_telemetry_needed
+                            && enter_now.saturating_duration_since(last_sample_at)
+                                >= Duration::from_millis(enter_base_ms)
+                        {
+                            next_sample_at = enter_now;
+                        }
                         handle_bar_media_hover(
                             bar_idx,
                             hit,
@@ -24332,6 +24586,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 ShellEvent::PointerMotion { surface_id, x, y } => {
                     if let Some(bar_idx) = bars.iter().position(|b| b.ids.surface_id == surface_id)
                     {
+                        stats_scheduler.note_activity();
                         let motion_now = Instant::now();
                         let bar = &mut bars[bar_idx];
                         let scale = effective_scale(&bar.ids, bar.scale_120);
@@ -24409,6 +24664,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut collector,
                             resource_health.snapshot(),
                             &dbus,
+                            &mut last_sample_at,
                             &mut next_sample_at,
                             &mut bars,
                             &mut bars_dirty,
@@ -26384,7 +26640,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 &mut frecency,
                                                 &mut launcher_icons,
                                                 &mut next_clock_tick,
+                                                &mut last_sample_at,
                                                 &mut next_sample_at,
+                                                &mut stats_scheduler,
                                                 &mut bars_dirty,
                                                 &mut device_rule_engine,
                                                 &mut power_policy,
@@ -26606,15 +26864,29 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                 let now = Instant::now();
                                                 collector.set_process_sort(sort);
                                                 collector.sample(now);
+                                                last_sample_at = now;
                                                 next_sample_at = now
-                                                    + Duration::from_millis(stats_interval_ms(
-                                                        &config,
-                                                    ));
+                                                    + Duration::from_millis(
+                                                        STATS_INTERVAL_POPUP_MS,
+                                                    );
                                                 let snap = collector.snapshot();
+                                                let health_snap =
+                                                    resource_health.snapshot().clone();
+                                                let mut any_bar_stats_changed = false;
                                                 for bar in &mut bars {
-                                                    bar.view.set_telemetry(snap.clone());
+                                                    let bar_cfg = config
+                                                        .bar_for_output(bar.output_name.as_deref());
+                                                    if bar.view.set_telemetry_and_health(
+                                                        snap.clone(),
+                                                        health_snap.clone(),
+                                                        &bar_cfg,
+                                                    ) {
+                                                        any_bar_stats_changed = true;
+                                                    }
                                                 }
-                                                bars_dirty = true;
+                                                if any_bar_stats_changed {
+                                                    bars_dirty = true;
+                                                }
                                                 if let Some((w, h)) = monitor.host.configured {
                                                     present_monitor(
                                                         &mut client,
@@ -28389,6 +28661,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     &config,
                                                     &dbus,
                                                     Some((output_id, output_name)),
+                                                    &mut last_sample_at,
                                                     &mut next_sample_at,
                                                     &mut bars,
                                                     &mut bars_dirty,
@@ -29171,7 +29444,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &mut frecency,
                             &mut launcher_icons,
                             &mut next_clock_tick,
+                            &mut last_sample_at,
                             &mut next_sample_at,
+                            &mut stats_scheduler,
                             &mut bars_dirty,
                             &mut device_rule_engine,
                             &mut power_policy,
@@ -32093,6 +32368,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 &mut resource_health,
                 &mut next_clock_tick,
                 &mut next_sample_at,
+                &mut stats_scheduler,
                 &mut bars_dirty,
                 &mut device_rule_engine,
                 &tema_ipc,
@@ -32244,6 +32520,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &mut resource_health,
                         &mut next_clock_tick,
                         &mut next_sample_at,
+                        &mut stats_scheduler,
                         &mut bars_dirty,
                         &mut device_rule_engine,
                         &tema_ipc,
@@ -32398,6 +32675,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &config,
                         &dbus,
                         target_output,
+                        &mut last_sample_at,
                         &mut next_sample_at,
                         &mut bars,
                         &mut bars_dirty,
@@ -33841,9 +34119,9 @@ mod tests {
     }
 
     #[test]
-    fn stats_interval_ms_uses_minimum_across_pills_and_clamps() {
+    fn explicit_stats_interval_ms_uses_minimum_across_pills_and_clamps() {
         let mut cfg = ShellConfig::default();
-        assert_eq!(stats_interval_ms(&cfg), 1000);
+        assert_eq!(explicit_stats_interval_ms(&cfg), None);
 
         cfg.bar.left = vec![BarModule::Pill {
             spacing: 8,
@@ -33856,7 +34134,7 @@ mod tests {
                 show_net: true,
             }],
         }];
-        assert_eq!(stats_interval_ms(&cfg), 500);
+        assert_eq!(explicit_stats_interval_ms(&cfg), Some(500));
 
         cfg.bar.center = vec![BarModule::Stats {
             interval_ms: Some(50),
@@ -33866,7 +34144,7 @@ mod tests {
             show_temp: false,
             show_net: false,
         }];
-        assert_eq!(stats_interval_ms(&cfg), 250);
+        assert_eq!(explicit_stats_interval_ms(&cfg), Some(250));
 
         cfg.bar.left.clear();
         cfg.bar.center.clear();
@@ -33878,10 +34156,10 @@ mod tests {
             show_temp: false,
             show_net: false,
         }];
-        assert_eq!(stats_interval_ms(&cfg), 60_000);
+        assert_eq!(explicit_stats_interval_ms(&cfg), Some(60_000));
 
         cfg.bar.right = vec![BarModule::Title];
-        assert_eq!(stats_interval_ms(&cfg), 1000);
+        assert_eq!(explicit_stats_interval_ms(&cfg), None);
     }
 
     #[test]
@@ -36435,5 +36713,193 @@ mod tests {
             update_idle_popup_trim_deadline(false, false, false, None, t_after),
             (None, false)
         );
+    }
+
+    #[test]
+    fn all_bars_fullscreen_occluded_requires_every_powered_output_covered() {
+        let make_output =
+            |name: &str, powered: bool, active_workspace: Option<&str>| tema_ipc::Output {
+                name: name.to_string(),
+                make: "Test".to_string(),
+                model: "Panel".to_string(),
+                description: "Test Panel".to_string(),
+                enabled: true,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale: 1.0,
+                active_workspace: active_workspace.map(str::to_string),
+                powered,
+                modes: Vec::new(),
+                mirror_of: None,
+                supersample: None,
+            };
+        let make_window = |id: u64,
+                           output: Option<&str>,
+                           workspace: Option<&str>,
+                           fullscreen: bool| tema_ipc::Window {
+            id,
+            title: "App".to_string(),
+            app_id: "app".to_string(),
+            workspace: workspace.map(str::to_string),
+            output: output.map(str::to_string),
+            floating: false,
+            fullscreen,
+            maximized: false,
+            tag: None,
+            description: None,
+            icon: None,
+            modal: false,
+            sandbox: None,
+            content_type: "none".to_string(),
+            workspace_index: None,
+            foreign_toplevel_id: None,
+            rect: None,
+            xwayland: false,
+        };
+
+        // No powered outputs -> false (handled by display_paused, not fullscreen occlusion).
+        assert!(!are_all_bars_fullscreen_occluded(&[], &[]));
+        assert!(!are_all_bars_fullscreen_occluded(
+            &[make_output("eDP-1", false, Some("1"))],
+            &[make_window(1, Some("eDP-1"), Some("1"), true)],
+        ));
+
+        // Powered output without active workspace -> false.
+        assert!(!are_all_bars_fullscreen_occluded(
+            &[make_output("eDP-1", true, None)],
+            &[make_window(1, Some("eDP-1"), Some("1"), true)],
+        ));
+
+        // Powered output with non-fullscreen or other-workspace window -> false.
+        let outputs = [
+            make_output("eDP-1", true, Some("1")),
+            make_output("DP-1", true, Some("2")),
+            make_output("HDMI-A-1", false, Some("3")),
+        ];
+        assert!(!are_all_bars_fullscreen_occluded(
+            &outputs,
+            &[
+                make_window(1, Some("eDP-1"), Some("1"), false),
+                make_window(2, Some("DP-1"), Some("2"), true),
+            ],
+        ));
+        assert!(!are_all_bars_fullscreen_occluded(
+            &outputs,
+            &[
+                make_window(1, Some("eDP-1"), Some("1"), true),
+                make_window(2, Some("DP-1"), Some("9"), true),
+            ],
+        ));
+
+        // Every powered output covered (unpowered HDMI-A-1 ignored) -> true.
+        assert!(are_all_bars_fullscreen_occluded(
+            &outputs,
+            &[
+                make_window(1, Some("eDP-1"), Some("1"), true),
+                make_window(2, Some("DP-1"), Some("2"), true),
+            ],
+        ));
+
+        // Window with output == None on matching active workspace also covers.
+        assert!(are_all_bars_fullscreen_occluded(
+            &[make_output("eDP-1", true, Some("1"))],
+            &[make_window(1, None, Some("1"), true)],
+        ));
+    }
+
+    #[test]
+    fn stats_scheduler_adapts_ac_battery_steady_backoff_popup_and_explicit_override() {
+        let mut sched = StatsScheduler::default();
+
+        // Base intervals: 3s AC, 5s battery, 1s popup, clamped explicit override.
+        assert_eq!(sched.next_interval_ms(None, false, false), 3_000);
+        assert_eq!(sched.next_interval_ms(None, true, false), 5_000);
+        assert_eq!(sched.next_interval_ms(None, true, true), 1_000);
+        assert_eq!(sched.next_interval_ms(Some(50), false, false), 250);
+        assert_eq!(sched.next_interval_ms(Some(90_000), true, false), 60_000);
+        assert_eq!(sched.next_interval_ms(Some(2_000), false, true), 1_000);
+
+        // 3 consecutive unchanged samples trigger 15s steady backoff on both AC and battery.
+        sched.note_sample_result(false);
+        assert_eq!(sched.next_interval_ms(None, false, false), 3_000);
+        sched.note_sample_result(false);
+        assert_eq!(sched.next_interval_ms(None, false, false), 3_000);
+        sched.note_sample_result(false);
+        assert_eq!(sched.next_interval_ms(None, false, false), 15_000);
+        assert_eq!(sched.next_interval_ms(None, true, false), 15_000);
+
+        // Explicit override or open popup bypasses steady backoff.
+        assert_eq!(sched.next_interval_ms(Some(2_000), false, false), 2_000);
+        assert_eq!(sched.next_interval_ms(None, false, true), 1_000);
+
+        // Display change resets steady backoff immediately.
+        sched.note_sample_result(true);
+        assert_eq!(sched.next_interval_ms(None, false, false), 3_000);
+
+        // Activity resets steady backoff too.
+        for _ in 0..3 {
+            sched.note_sample_result(false);
+        }
+        assert_eq!(sched.next_interval_ms(None, true, false), 15_000);
+        sched.note_activity();
+        assert_eq!(sched.next_interval_ms(None, true, false), 5_000);
+    }
+
+    #[test]
+    fn bar_basic_sample_mask_gates_metrics_and_skips_hw_throttle_when_cool() {
+        let mut cfg = ShellConfig::default();
+        cfg.resource_alerts.enabled = false;
+        cfg.bar.left.clear();
+        cfg.bar.center.clear();
+        cfg.bar.right = vec![BarModule::Pill {
+            spacing: 8,
+            children: vec![BarModule::Stats {
+                interval_ms: None,
+                quantize: true,
+                show_cpu: true,
+                show_memory: false,
+                show_temp: false,
+                show_net: true,
+            }],
+        }];
+
+        let mask_no_alerts = bar_basic_sample_mask(&cfg, Some(40.0));
+        assert_eq!(
+            mask_no_alerts,
+            tema_shell::telemetry::BasicSampleMask {
+                cpu: true,
+                memory: false,
+                temp: false,
+                net: true,
+                psi: false,
+                hw_throttle: false,
+            }
+        );
+
+        // With resource alerts enabled: cpu/memory/temp/psi are required, and hw_throttle is
+        // skipped while cool (< temp_warn_c - 10) and enabled when warm or unknown (None).
+        cfg.resource_alerts.enabled = true;
+        cfg.resource_alerts.temp_warn_c = 80;
+        let cool = bar_basic_sample_mask(&cfg, Some(69.9));
+        assert_eq!(
+            cool,
+            tema_shell::telemetry::BasicSampleMask {
+                cpu: true,
+                memory: true,
+                temp: true,
+                net: true,
+                psi: true,
+                hw_throttle: false,
+            }
+        );
+
+        let warm = bar_basic_sample_mask(&cfg, Some(70.0));
+        assert!(warm.hw_throttle);
+
+        let unknown = bar_basic_sample_mask(&cfg, None);
+        assert!(unknown.hw_throttle);
     }
 }
