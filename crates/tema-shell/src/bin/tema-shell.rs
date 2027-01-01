@@ -25978,7 +25978,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                                     )?;
                                                 }
                                             }
-                                            MonitorAction::OpenSystemMonitor => {
+                                            MonitorAction::OpenSystemMonitor
+                                            | MonitorAction::OpenSystemMonitorSorted(_) => {
                                                 let need_spawn = match find_monitor_window_id(
                                                     &tema_ipc.state().windows,
                                                 ) {

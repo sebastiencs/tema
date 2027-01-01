@@ -80,9 +80,13 @@ pub use {
         MediaPopupAction, MediaPopupView, MEDIA_BASE_LOGICAL_H, MEDIA_LOGICAL_W,
         MEDIA_SWITCHER_EXTRA_H,
     },
-    monitor::{BentoMonitorView, MonitorAction, BENTO_LOGICAL_H, BENTO_LOGICAL_W},
+    monitor::{
+        bento_logical_height, BentoMonitorView, MonitorAction, BENTO_ALERT_EXTRA_H,
+        BENTO_LOGICAL_H, BENTO_LOGICAL_W,
+    },
     monitor_app::{
-        MonitorAppAction, MonitorAppView, MonitorKeyOutcome, MonitorModal, MonitorTab, RefreshRate,
+        MonitorAppAction, MonitorAppView, MonitorKeyOutcome, MonitorModal, MonitorTab,
+        ProcessColumn, RefreshRate,
     },
     notifications::{NotificationStackView, ToastAction, TOAST_LOGICAL_W},
     osd::{OsdController, OsdPayload, OsdTickOutcome, OSD_LOGICAL_H, OSD_LOGICAL_W},

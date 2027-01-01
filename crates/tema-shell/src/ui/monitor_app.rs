@@ -372,6 +372,12 @@ impl MonitorAppView {
         self.sort_ascending
     }
 
+    pub fn set_sort_column(&mut self, col: ProcessColumn) {
+        self.sort_column = col;
+        self.sort_ascending = false;
+        self.scroll_y = 0.0;
+    }
+
     pub fn search_focused(&self) -> bool {
         self.search_focused
     }

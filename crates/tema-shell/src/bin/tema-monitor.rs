@@ -26,7 +26,8 @@ use tema_shell::{
     },
     telemetry::{read_process_details, MonitorSnapshot, TelemetryCollector},
     ui::{
-        MonitorAppAction, MonitorAppView, MonitorKeyOutcome, MonitorModal, MonitorTab, RefreshRate,
+        MonitorAppAction, MonitorAppView, MonitorKeyOutcome, MonitorModal, MonitorTab,
+        ProcessColumn, RefreshRate,
     },
     wayland::{
         client::{ShellEvent, WaylandClient, XdgToplevelIds},
@@ -96,6 +97,7 @@ fn init_logger() {
 struct CliOptions {
     config_path: PathBuf,
     initial_tab: MonitorTab,
+    initial_sort: Option<ProcessColumn>,
     show_help: bool,
 }
 
@@ -105,6 +107,7 @@ where
 {
     let mut config_path = None;
     let mut initial_tab = MonitorTab::Processes;
+    let mut initial_sort = None;
     let mut show_help = false;
 
     let mut iter = args.into_iter();
@@ -121,6 +124,17 @@ where
             let name = raw.to_string_lossy();
             initial_tab = MonitorTab::from_cli_name(&name)
                 .ok_or_else(|| format!("unknown monitor tab: {name}"))?;
+        } else if arg == "--sort" {
+            let raw = iter
+                .next()
+                .ok_or_else(|| "missing sort column after --sort".to_string())?;
+            let name = raw.to_string_lossy();
+            let col = match name.trim().to_ascii_lowercase().as_str() {
+                "cpu" => ProcessColumn::Cpu,
+                "memory" => ProcessColumn::Memory,
+                _ => return Err(format!("unknown sort column: {name}")),
+            };
+            initial_sort = Some(col);
         } else if arg == "--help" || arg == "-h" {
             show_help = true;
         } else {
@@ -131,18 +145,20 @@ where
     Ok(CliOptions {
         config_path: config_path.unwrap_or_else(config::default_config_path),
         initial_tab,
+        initial_sort,
         show_help,
     })
 }
 
 fn print_usage() {
     println!(
-        "Usage: tema-monitor [--config <path>] [--tab <processes|resources|filesystems|services>] [-h|--help]\n\
+        "Usage: tema-monitor [--config <path>] [--tab <processes|resources|filesystems|services>] [--sort <cpu|memory>] [-h|--help]\n\
          \n\
          Options:\n\
-               --config <path>  Path to tema-shell KDL config file\n\
-               --tab <TAB>      Initial tab (processes, resources, filesystems, services)\n\
-           -h, --help           Show this help message"
+               --config <path>      Path to tema-shell KDL config file\n\
+               --tab <TAB>          Initial tab (processes, resources, filesystems, services)\n\
+               --sort <cpu|memory>  Initial process sort column (cpu, memory)\n\
+           -h, --help               Show this help message"
     );
 }
 
@@ -809,6 +825,9 @@ fn run_monitor(opts: CliOptions) -> Result<(), String> {
     let mut gpu = init_gpu(&client);
     let mut window = WindowState::new();
     window.view.set_tab(opts.initial_tab);
+    if let Some(col) = opts.initial_sort {
+        window.view.set_sort_column(col);
+    }
     let mut dbus_worker: Option<MonitorDbusWorker> = None;
     if opts.initial_tab == MonitorTab::Services {
         window.view.set_services_loading(true);
@@ -1157,6 +1176,7 @@ mod tests {
         let defaults = parse_cli_args_from(Vec::<OsString>::new()).expect("default args");
         assert_eq!(defaults.config_path, config::default_config_path());
         assert_eq!(defaults.initial_tab, MonitorTab::Processes);
+        assert_eq!(defaults.initial_sort, None);
         assert!(!defaults.show_help);
 
         let custom = parse_cli_args_from([
@@ -1199,6 +1219,25 @@ mod tests {
         let unknown_flag =
             parse_cli_args_from([OsString::from("--bogus")]).expect_err("unknown flag must fail");
         assert!(unknown_flag.contains("unknown argument"));
+    }
+
+    #[test]
+    fn parse_cli_args_accepts_sort_cpu_and_memory() {
+        let cpu = parse_cli_args_from([OsString::from("--sort"), OsString::from("cpu")])
+            .expect("--sort cpu");
+        assert_eq!(cpu.initial_sort, Some(ProcessColumn::Cpu));
+
+        let mem = parse_cli_args_from([OsString::from("--sort"), OsString::from("Memory")])
+            .expect("--sort Memory");
+        assert_eq!(mem.initial_sort, Some(ProcessColumn::Memory));
+
+        let unknown = parse_cli_args_from([OsString::from("--sort"), OsString::from("disk")])
+            .expect_err("unknown --sort value must fail");
+        assert!(unknown.contains("unknown sort column"));
+
+        let missing = parse_cli_args_from([OsString::from("--sort")])
+            .expect_err("missing --sort value must fail");
+        assert!(missing.contains("missing sort column"));
     }
 
     #[test]

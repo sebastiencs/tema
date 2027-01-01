@@ -17,6 +17,7 @@ use crate::{
     ipc::TemaState,
     mpris::{format_media_label, player_icon_glyph, PlaybackStatus},
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
+    resource_health::{ResourceHealthSnapshot, ResourceSeverity},
     systemd_health::SystemdSeverity,
     telemetry::{format_rate_bps_fixed, TelemetrySnapshot},
     tray::TrayItem,
@@ -36,6 +37,7 @@ const MAX_MEDIA_CHARS: usize = 36;
 const MAX_WORKSPACE_BADGES: u32 = 32;
 const TRAY_ICON_SENTINEL_BASE: u64 = u64::MAX - 1_000_000;
 const MEDIA_ART_SENTINEL: HitId = HitId(u64::MAX - 2_000_000);
+const WARN_AMBER: Rgba = Rgba::rgb(0xF0, 0xB4, 0x4C);
 
 /// Semantic action associated with an interactive [`BarView`] hit target.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,6 +67,7 @@ pub struct BarView {
     hit_actions: HashMap<HitId, BarAction>,
     last_focused_window: Option<CachedFocusedWindow>,
     stats: TelemetrySnapshot,
+    resource_health: ResourceHealthSnapshot,
     last_layout: LayoutOutput,
     audio: AudioState,
     audio_hit_steps: HashMap<HitId, u8>,
@@ -94,6 +97,7 @@ impl BarView {
             hit_actions: HashMap::new(),
             last_focused_window: None,
             stats: TelemetrySnapshot::default(),
+            resource_health: ResourceHealthSnapshot::default(),
             last_layout: LayoutOutput::default(),
             audio: AudioState::default(),
             audio_hit_steps: HashMap::new(),
@@ -126,6 +130,11 @@ impl BarView {
     /// Update the live [`TelemetrySnapshot`] rendered by [`BarModule::Stats`].
     pub fn set_telemetry(&mut self, snapshot: TelemetrySnapshot) {
         self.stats = snapshot;
+    }
+
+    /// Update the live [`ResourceHealthSnapshot`] rendered by [`BarModule::Stats`].
+    pub fn set_resource_health(&mut self, health: ResourceHealthSnapshot) {
+        self.resource_health = health;
     }
 
     /// Update the live [`WeatherSnapshot`] rendered alongside [`BarModule::Clock`].
@@ -1467,6 +1476,81 @@ impl BarView {
                     content: UiContent::Container(vec![left_node, label_node]),
                 })
             }
+            BarModule::Stats { show_cpu, show_memory, show_temp, show_net, .. } => {
+                let severity_style = |sev: ResourceSeverity| match sev {
+                    ResourceSeverity::Normal => (config.theme.text, false),
+                    ResourceSeverity::Warning => (WARN_AMBER, false),
+                    ResourceSeverity::Critical => (config.theme.danger, true),
+                };
+                let make_text_node = |label: String, color: Rgba, bold: bool| UiNode {
+                    style: Style::default(),
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Text(TextSpec {
+                        text: label,
+                        font_family: config.theme.font.clone(),
+                        font_size_px: 12.0 * scale,
+                        bold,
+                        color,
+                    }),
+                };
+                let mut segments = Vec::with_capacity(4);
+                if *show_cpu {
+                    let (color, bold) = severity_style(self.resource_health.cpu);
+                    segments.push(make_text_node(
+                        format!("\u{f4bc}  {:>2.0}%", self.stats.cpu_pct),
+                        color,
+                        bold,
+                    ));
+                }
+                if *show_memory {
+                    let (color, bold) = severity_style(self.resource_health.memory);
+                    segments.push(make_text_node(
+                        format!("\u{efc5}  {:>2.0}%", self.stats.ram_pct),
+                        color,
+                        bold,
+                    ));
+                }
+                if *show_temp {
+                    if let Some(t) = self.stats.temp_c {
+                        let (color, bold) = severity_style(self.resource_health.thermal);
+                        segments.push(make_text_node(
+                            format!("\u{f2c9}  {:>2.0}°C", t),
+                            color,
+                            bold,
+                        ));
+                    }
+                }
+                if *show_net {
+                    segments.push(make_text_node(
+                        format!(
+                            "↓{} ↑{}",
+                            format_rate_bps_fixed(self.stats.net_rx_bps),
+                            format_rate_bps_fixed(self.stats.net_tx_bps),
+                        ),
+                        config.theme.text,
+                        false,
+                    ));
+                }
+                if segments.is_empty() {
+                    segments.push(make_text_node("Stats".to_string(), config.theme.text, false));
+                }
+                Some(UiNode {
+                    style: Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::CENTER,
+                        gap: Size {
+                            width: LengthPercentage::length(10.0 * scale),
+                            height: LengthPercentage::ZERO,
+                        },
+                        ..Default::default()
+                    },
+                    background: UiBackground::None,
+                    hit_id: None,
+                    content: UiContent::Container(segments),
+                })
+            }
             other => {
                 let (label, color, bold) = module_text_spec(
                     other,
@@ -2359,16 +2443,75 @@ mod tests {
         let stats_rect = out.hit_rects[0].rect;
         assert_eq!(bar.stats_pill_center_x(), Some(stats_rect.x + stats_rect.width * 0.5));
 
-        let expected = text.shape_line(
-            "\u{f4bc}  14%  \u{efc5}  32%  \u{f2c9}  47°C",
-            &config.theme.font,
-            12.0,
-            false,
-            None,
-        );
-        match &out.draw_ops[1] {
-            DrawOp::Text { shaped, .. } => assert_eq!(shaped.width, expected.width),
-            other => panic!("expected Text op, got {other:?}"),
+        assert_eq!(out.draw_ops.len(), 4);
+        for (idx, seg) in ["\u{f4bc}  14%", "\u{efc5}  32%", "\u{f2c9}  47°C"]
+            .iter()
+            .enumerate()
+        {
+            let expected = text.shape_line(seg, &config.theme.font, 12.0, false, None);
+            match &out.draw_ops[idx + 1] {
+                DrawOp::Text { shaped, color, .. } => {
+                    assert_eq!(shaped.width, expected.width);
+                    assert_eq!(*color, config.theme.text);
+                }
+                other => panic!("expected Text op at {}, got {other:?}", idx + 1),
+            }
+        }
+    }
+
+    #[test]
+    fn stats_module_tints_only_offending_metric_in_style_a() {
+        let config = ShellConfig::default();
+        let mut bar_cfg = config.bar_for_output(Some("eDP-1"));
+        bar_cfg.left.clear();
+        bar_cfg.center.clear();
+        bar_cfg.right = vec![BarModule::Stats {
+            interval_ms: 1000,
+            show_cpu: true,
+            show_memory: true,
+            show_temp: true,
+            show_net: true,
+        }];
+
+        let snap = TelemetrySnapshot {
+            cpu_pct: 88.0,
+            ram_pct: 42.0,
+            temp_c: Some(95.0),
+            net_rx_bps: 1024,
+            net_tx_bps: 512,
+            ..Default::default()
+        };
+        let health = ResourceHealthSnapshot {
+            cpu: ResourceSeverity::Warning,
+            memory: ResourceSeverity::Normal,
+            thermal: ResourceSeverity::Critical,
+            thermal_throttling: true,
+            active_alert: None,
+        };
+
+        let tema = TemaState::default();
+        let mut text = TextEngine::new();
+        let mut bar = BarView::new();
+        bar.set_telemetry(snap);
+        bar.set_resource_health(health);
+        bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
+
+        let out = bar.last_layout();
+        assert_eq!(out.draw_ops.len(), 5);
+        match &out.draw_ops[0] {
+            DrawOp::RoundedRect { style, .. } => {
+                assert_eq!(style.fill, config.theme.surface);
+                assert_eq!(style.border_color, config.theme.accent);
+            }
+            other => panic!("expected pill RoundedRect, got {other:?}"),
+        }
+        let expected_colors =
+            [WARN_AMBER, config.theme.text, config.theme.danger, config.theme.text];
+        for (idx, expected_color) in expected_colors.iter().enumerate() {
+            match &out.draw_ops[idx + 1] {
+                DrawOp::Text { color, .. } => assert_eq!(*color, *expected_color),
+                other => panic!("expected Text op at {}, got {other:?}", idx + 1),
+            }
         }
     }
 

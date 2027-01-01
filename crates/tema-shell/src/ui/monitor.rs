@@ -12,6 +12,7 @@ use taffy::{
 use crate::{
     config::{AnimationStyle, BarPosition, Rgba, ShellConfig, ThemeConfig},
     render::{GlesRenderer, RectF, RoundedRectStyle, TextEngine},
+    resource_health::{ResourceAlertSummary, ResourceHealthSnapshot, ResourceSeverity},
     telemetry::{
         format_bytes_mb_gb, format_rate_bps, format_uptime, ProcessEntry, ProcessSort,
         TelemetrySnapshot,
@@ -31,6 +32,7 @@ pub enum MonitorAction {
     SortRam,
     TogglePin,
     OpenSystemMonitor,
+    OpenSystemMonitorSorted(ProcessSort),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,11 +44,23 @@ pub enum SparklineKind {
 
 pub const BENTO_LOGICAL_W: u32 = 580;
 pub const BENTO_LOGICAL_H: u32 = 450;
+pub const BENTO_ALERT_EXTRA_H: u32 = 82;
+
+const WARN_AMBER: Rgba = Rgba::rgb(0xF0, 0xB4, 0x4C);
+
+pub fn bento_logical_height(has_alert: bool) -> u32 {
+    if has_alert {
+        BENTO_LOGICAL_H + BENTO_ALERT_EXTRA_H
+    } else {
+        BENTO_LOGICAL_H
+    }
+}
 
 const HIT_SORT_CPU: HitId = HitId(1);
 const HIT_SORT_RAM: HitId = HitId(2);
 const HIT_PIN: HitId = HitId(3);
 const HIT_OPEN_MONITOR: HitId = HitId(4);
+const HIT_ALERT_OPEN_SORTED: HitId = HitId(5);
 const HIT_SPARKLINE_CPU: HitId = HitId(u64::MAX - 1);
 const HIT_SPARKLINE_GPU: HitId = HitId(u64::MAX - 2);
 const HIT_SPARKLINE_NET: HitId = HitId(u64::MAX - 3);
@@ -64,6 +78,7 @@ impl MonitorLayoutCacheKey {
     fn compute(
         config: &ShellConfig,
         snap: &TelemetrySnapshot,
+        resource_health: &ResourceHealthSnapshot,
         sort: ProcessSort,
         pinned: bool,
         w: f32,
@@ -77,6 +92,7 @@ impl MonitorLayoutCacheKey {
         h.to_bits().hash(&mut hasher);
         s.to_bits().hash(&mut hasher);
         pinned.hash(&mut hasher);
+        resource_health.hash(&mut hasher);
         match sort {
             ProcessSort::Cpu => 0u8.hash(&mut hasher),
             ProcessSort::Memory => 1u8.hash(&mut hasher),
@@ -161,6 +177,8 @@ pub struct BentoMonitorView {
     opened: bool,
     open_anim: MotionFloat,
     pinned: bool,
+    resource_health: ResourceHealthSnapshot,
+    last_alert_sort_target: Option<ProcessSort>,
     last_layout: LayoutOutput,
     sparkline_rects: Vec<(RectF, SparklineKind)>,
     cache_key: Option<MonitorLayoutCacheKey>,
@@ -182,6 +200,8 @@ impl BentoMonitorView {
             opened: false,
             open_anim: MotionFloat::new(1.0, AnimationStyle::Smooth, OPEN_DURATION, CLOSE_DURATION),
             pinned: false,
+            resource_health: ResourceHealthSnapshot::default(),
+            last_alert_sort_target: None,
             last_layout: LayoutOutput::default(),
             sparkline_rects: Vec::new(),
             cache_key: None,
@@ -199,6 +219,11 @@ impl BentoMonitorView {
     /// Whether the System Monitor is currently pinned open.
     pub fn is_pinned(&self) -> bool {
         self.pinned
+    }
+
+    /// Update the live [`ResourceHealthSnapshot`] rendered by the Popup 2 alert card and hero readouts.
+    pub fn set_resource_health(&mut self, health: ResourceHealthSnapshot) {
+        self.resource_health = health;
     }
 
     /// Begin or reverse the open/close transition using `style` at `now`.
@@ -257,6 +282,7 @@ impl BentoMonitorView {
         let key = MonitorLayoutCacheKey::compute(
             config,
             snap,
+            &self.resource_health,
             sort,
             self.pinned,
             w,
@@ -271,9 +297,28 @@ impl BentoMonitorView {
             let border_w = (1.0 * s).max(1.0);
 
             let header = build_header(theme, snap, self.pinned, s, border_w);
-            let hero_row = build_hero_row(theme, snap, s, border_w);
-            let middle_row = build_middle_row(theme, snap, s, border_w);
+            let alert_card = self
+                .resource_health
+                .active_alert
+                .as_ref()
+                .map(|alert| build_alert_card(theme, snap, alert, s, border_w));
+            self.last_alert_sort_target = self
+                .resource_health
+                .active_alert
+                .as_ref()
+                .map(|a| a.sort_target);
+            let hero_row = build_hero_row(theme, snap, &self.resource_health, s, border_w);
+            let middle_row = build_middle_row(theme, snap, &self.resource_health, s, border_w);
             let processes_panel = build_processes_panel(theme, snap, sort, s, border_w);
+
+            let mut root_children = Vec::with_capacity(5);
+            root_children.push(header);
+            if let Some(card) = alert_card {
+                root_children.push(card);
+            }
+            root_children.push(hero_row);
+            root_children.push(middle_row);
+            root_children.push(processes_panel);
 
             let root = UiNode {
                 style: Style {
@@ -296,7 +341,7 @@ impl BentoMonitorView {
                     theme.accent,
                 )),
                 hit_id: None,
-                content: UiContent::Container(vec![header, hero_row, middle_row, processes_panel]),
+                content: UiContent::Container(root_children),
             };
 
             self.base_layout = compute_layout(&root, w, h, text);
@@ -416,6 +461,18 @@ impl BentoMonitorView {
             Some(HIT_SORT_RAM) => Some(MonitorAction::SortRam),
             Some(HIT_PIN) => Some(MonitorAction::TogglePin),
             Some(HIT_OPEN_MONITOR) => Some(MonitorAction::OpenSystemMonitor),
+            Some(HIT_ALERT_OPEN_SORTED) => {
+                let sort = self
+                    .last_alert_sort_target
+                    .or_else(|| {
+                        self.resource_health
+                            .active_alert
+                            .as_ref()
+                            .map(|a| a.sort_target)
+                    })
+                    .unwrap_or(ProcessSort::Cpu);
+                Some(MonitorAction::OpenSystemMonitorSorted(sort))
+            }
             _ => None,
         }
     }
@@ -663,7 +720,163 @@ fn build_header(
     }
 }
 
-fn build_hero_row(theme: &ThemeConfig, snap: &TelemetrySnapshot, s: f32, border_w: f32) -> UiNode {
+fn severity_text_color(severity: ResourceSeverity, normal: Rgba, danger: Rgba) -> Rgba {
+    match severity {
+        ResourceSeverity::Normal => normal,
+        ResourceSeverity::Warning => WARN_AMBER,
+        ResourceSeverity::Critical => danger,
+    }
+}
+
+fn build_alert_card(
+    theme: &ThemeConfig,
+    snap: &TelemetrySnapshot,
+    alert: &ResourceAlertSummary,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
+    let severity_color = match alert.severity {
+        ResourceSeverity::Critical => theme.danger,
+        ResourceSeverity::Warning | ResourceSeverity::Normal => WARN_AMBER,
+    };
+    let badge_label = match alert.severity {
+        ResourceSeverity::Critical => "CRITICAL",
+        ResourceSeverity::Warning | ResourceSeverity::Normal => "WARNING",
+    };
+
+    let badge_node = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            flex_shrink: 0.0,
+            padding: taffy::Rect {
+                left: LengthPercentage::length(7.0 * s),
+                right: LengthPercentage::length(7.0 * s),
+                top: LengthPercentage::length(2.0 * s),
+                bottom: LengthPercentage::length(2.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            with_alpha(severity_color, 38),
+            999.0 * s,
+            0.0,
+            Rgba::new(0, 0, 0, 0),
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![text_node(
+            badge_label,
+            theme,
+            9.5 * s,
+            true,
+            severity_color,
+        )]),
+    };
+
+    let row1 = space_between_row(vec![
+        text_node(format!("\u{f0026}  {}", alert.title), theme, 11.5 * s, true, severity_color),
+        badge_node,
+    ]);
+
+    let row2 = text_node(&alert.detail, theme, 10.0 * s, false, theme.secondary_text);
+
+    let top_label = match alert.sort_target {
+        ProcessSort::Cpu => snap
+            .top_processes
+            .iter()
+            .max_by(|a, b| a.cpu_pct.total_cmp(&b.cpu_pct))
+            .map(|p| format!("Top: {} ({:.0}% CPU)", truncate_name(&p.name, 20), p.cpu_pct)),
+        ProcessSort::Memory => snap
+            .top_processes
+            .iter()
+            .max_by_key(|p| p.rss_bytes)
+            .map(|p| {
+                format!("Top: {} ({})", truncate_name(&p.name, 20), format_bytes_mb_gb(p.rss_bytes))
+            }),
+    }
+    .unwrap_or_else(|| "—".to_string());
+
+    let btn_label = match alert.sort_target {
+        ProcessSort::Cpu => "Sort by CPU →",
+        ProcessSort::Memory => "Sort by Memory →",
+    };
+
+    let sort_btn = UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::CENTER,
+            justify_content: JustifyContent::CENTER,
+            box_sizing: BoxSizing::BorderBox,
+            flex_shrink: 0.0,
+            padding: taffy::Rect {
+                left: LengthPercentage::length(8.0 * s),
+                right: LengthPercentage::length(8.0 * s),
+                top: LengthPercentage::length(2.5 * s),
+                bottom: LengthPercentage::length(2.5 * s),
+            },
+            border: uniform_padding(border_w),
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            with_alpha(severity_color, 32),
+            999.0 * s,
+            border_w,
+            severity_color,
+        )),
+        hit_id: Some(HIT_ALERT_OPEN_SORTED),
+        content: UiContent::Container(vec![text_node(btn_label, theme, 9.5 * s, true, theme.text)]),
+    };
+
+    let row3 = space_between_row(vec![
+        text_node(top_label, theme, 10.0 * s, false, theme.muted),
+        sort_btn,
+    ]);
+
+    UiNode {
+        style: Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::SPACE_BETWEEN,
+            flex_shrink: 0.0,
+            box_sizing: BoxSizing::BorderBox,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(74.0 * s),
+            },
+            padding: taffy::Rect {
+                left: LengthPercentage::length(10.0 * s),
+                right: LengthPercentage::length(10.0 * s),
+                top: LengthPercentage::length(6.0 * s),
+                bottom: LengthPercentage::length(6.0 * s),
+            },
+            border: uniform_padding(border_w),
+            gap: Size {
+                width: LengthPercentage::ZERO,
+                height: LengthPercentage::length(3.0 * s),
+            },
+            ..Default::default()
+        },
+        background: UiBackground::RoundedRect(rounded_style(
+            with_alpha(severity_color, 26),
+            10.0 * s,
+            border_w,
+            with_alpha(severity_color, 170),
+        )),
+        hit_id: None,
+        content: UiContent::Container(vec![row1, row2, row3]),
+    }
+}
+
+fn build_hero_row(
+    theme: &ThemeConfig,
+    snap: &TelemetrySnapshot,
+    health: &ResourceHealthSnapshot,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
     UiNode {
         style: Style {
             display: Display::Flex,
@@ -682,13 +895,19 @@ fn build_hero_row(theme: &ThemeConfig, snap: &TelemetrySnapshot, s: f32, border_
         background: UiBackground::None,
         hit_id: None,
         content: UiContent::Container(vec![
-            build_cpu_card(theme, snap, s, border_w),
+            build_cpu_card(theme, snap, health, s, border_w),
             build_gpu_card(theme, snap, s, border_w),
         ]),
     }
 }
 
-fn build_cpu_card(theme: &ThemeConfig, snap: &TelemetrySnapshot, s: f32, border_w: f32) -> UiNode {
+fn build_cpu_card(
+    theme: &ThemeConfig,
+    snap: &TelemetrySnapshot,
+    health: &ResourceHealthSnapshot,
+    s: f32,
+    border_w: f32,
+) -> UiNode {
     let cpu_model = snap.cpu_model.trim();
     let title = if cpu_model.is_empty() || cpu_model == "CPU" {
         "CPU".to_string()
@@ -701,8 +920,9 @@ fn build_cpu_card(theme: &ThemeConfig, snap: &TelemetrySnapshot, s: f32, border_
         text_node(threads_label, theme, 10.0 * s, false, theme.muted),
     ]);
 
+    let cpu_color = severity_text_color(health.cpu, theme.text, theme.danger);
     let mut hero_items =
-        vec![text_node(format!("{:.0}%", snap.cpu_pct), theme, 20.0 * s, true, theme.text)];
+        vec![text_node(format!("{:.0}%", snap.cpu_pct), theme, 20.0 * s, true, cpu_color)];
     if let Some(freq) = snap.cpu_freq_ghz {
         hero_items.push(text_node(
             format!("{freq:.2} GHz"),
@@ -713,7 +933,8 @@ fn build_cpu_card(theme: &ThemeConfig, snap: &TelemetrySnapshot, s: f32, border_
         ));
     }
     if let Some(temp) = snap.temp_c {
-        hero_items.push(text_node(format!("{temp:.0}°C"), theme, 11.0 * s, false, theme.success));
+        let temp_color = severity_text_color(health.thermal, theme.success, theme.danger);
+        hero_items.push(text_node(format!("{temp:.0}°C"), theme, 11.0 * s, false, temp_color));
     }
 
     let hero_row = UiNode {
@@ -976,6 +1197,7 @@ fn hero_card_shell(theme: &ThemeConfig, s: f32, border_w: f32, children: Vec<UiN
 fn build_middle_row(
     theme: &ThemeConfig,
     snap: &TelemetrySnapshot,
+    health: &ResourceHealthSnapshot,
     s: f32,
     border_w: f32,
 ) -> UiNode {
@@ -997,7 +1219,7 @@ fn build_middle_row(
         background: UiBackground::None,
         hit_id: None,
         content: UiContent::Container(vec![
-            build_memory_card(theme, snap, s, border_w),
+            build_memory_card(theme, snap, health, s, border_w),
             build_nvme_card(theme, snap, s, border_w),
             build_network_card(theme, snap, s, border_w),
         ]),
@@ -1047,12 +1269,14 @@ fn middle_card_shell(
 fn build_memory_card(
     theme: &ThemeConfig,
     snap: &TelemetrySnapshot,
+    health: &ResourceHealthSnapshot,
     s: f32,
     border_w: f32,
 ) -> UiNode {
+    let ram_color = severity_text_color(health.memory, theme.text, theme.danger);
     let top_row = space_between_row(vec![
         text_node("MEMORY", theme, 9.5 * s, false, theme.muted),
-        text_node(format!("{:.0}%", snap.ram_pct), theme, 12.0 * s, true, theme.text),
+        text_node(format!("{:.0}%", snap.ram_pct), theme, 12.0 * s, true, ram_color),
     ]);
 
     let main_stat = text_node(
@@ -2015,5 +2239,62 @@ mod tests {
             ),
             Some(MonitorAction::OpenSystemMonitor)
         );
+    }
+
+    #[test]
+    fn bento_monitor_renders_popup2_alert_card_and_hit_tests_sort_button() {
+        use crate::resource_health::{ResourceAlertKind, ResourceAlertSummary};
+
+        assert_eq!(bento_logical_height(false), BENTO_LOGICAL_H);
+        assert_eq!(bento_logical_height(true), BENTO_LOGICAL_H + BENTO_ALERT_EXTRA_H);
+
+        let config = ShellConfig::default();
+        let snap = sample_snapshot();
+        let mut text = TextEngine::new();
+        let mut view = BentoMonitorView::new();
+
+        view.set_resource_health(ResourceHealthSnapshot {
+            cpu: ResourceSeverity::Normal,
+            memory: ResourceSeverity::Critical,
+            thermal: ResourceSeverity::Warning,
+            thermal_throttling: false,
+            active_alert: Some(ResourceAlertSummary {
+                kind: ResourceAlertKind::Memory,
+                severity: ResourceSeverity::Critical,
+                title: "Critical Memory Pressure (95%)".to_string(),
+                detail: "RAM 15.2/16 GiB · Swap 42%".to_string(),
+                trigger_summary: "RAM 95% · PSI 28%".to_string(),
+                sort_target: ProcessSort::Memory,
+            }),
+        });
+
+        let phys_w = BENTO_LOGICAL_W as f32;
+        let phys_h = bento_logical_height(true) as f32;
+        view.layout(&config, &snap, ProcessSort::Cpu, phys_w, phys_h, 1.0, &mut text);
+
+        assert_eq!(view.sparkline_rects().len(), 3);
+        let sort_btn = view
+            .last_layout()
+            .hit_rects
+            .iter()
+            .find(|hr| hr.id == HIT_ALERT_OPEN_SORTED)
+            .expect("Popup 2 sort button hit rect");
+        assert!(sort_btn.rect.width > 0.0 && sort_btn.rect.height > 0.0);
+        assert_eq!(
+            view.hit_test(
+                sort_btn.rect.x + sort_btn.rect.width * 0.5,
+                sort_btn.rect.y + sort_btn.rect.height * 0.5,
+            ),
+            Some(MonitorAction::OpenSystemMonitorSorted(ProcessSort::Memory))
+        );
+
+        // No RoundedRect overflows the expanded Popup 2 bounds.
+        for op in &view.last_layout().draw_ops {
+            if let DrawOp::RoundedRect { rect, .. } = op {
+                assert!(rect.x >= 0.0 && rect.y >= 0.0, "negative rect: {rect:?}");
+                assert!(rect.x + rect.width <= phys_w + 0.5, "width overflow: {rect:?}");
+                assert!(rect.y + rect.height <= phys_h + 0.5, "height overflow: {rect:?}");
+            }
+        }
     }
 }
