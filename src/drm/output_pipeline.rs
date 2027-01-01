@@ -4,9 +4,9 @@ use std::{
 };
 
 use super::{
-    CompletedSubmission, DamageRegion, ExternalScanoutFb, OutputSubmission, RecordedEffectState,
-    RectI, RenderBuffer, SceneItemState, SubmissionPresentationFeedback, SubmittedFrame,
-    SurfaceKey,
+    CompletedSubmission, DamageRegion, ExternalScanoutFb, OutputSubmission, PlaneId,
+    RecordedEffectState, RectI, RenderBuffer, SceneItemState, SubmissionPresentationFeedback,
+    SubmittedFrame, SurfaceKey, UnderlayOverlaySwapchain,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,6 +25,7 @@ impl Default for PipelinePhase {
 #[derive(Debug)]
 pub(super) struct OutputPipeline {
     buffers: [RenderBuffer; 2],
+    underlay_overlay: Option<UnderlayOverlaySwapchain>,
     core: OutputPipelineCore,
 }
 
@@ -109,7 +110,11 @@ impl OutputPipeline {
     }
 
     pub(super) fn new(buffers: [RenderBuffer; 2]) -> Self {
-        Self { buffers, core: OutputPipelineCore::new() }
+        Self {
+            buffers,
+            underlay_overlay: None,
+            core: OutputPipelineCore::new(),
+        }
     }
 
     pub(super) fn phase(&self) -> PipelinePhase {
@@ -338,6 +343,11 @@ impl OutputPipeline {
         for buf in &mut self.buffers {
             buf.target_mut().trim_caches();
         }
+        if let Some(swapchain) = self.underlay_overlay.as_mut() {
+            for buf in &mut swapchain.buffers {
+                buf.target_mut().trim_caches();
+            }
+        }
     }
 
     pub(super) fn is_underlay_active(&self) -> bool {
@@ -370,6 +380,51 @@ impl OutputPipeline {
 
     pub(super) fn reset_underlay_overlay_state(&mut self) {
         self.core.reset_underlay_overlay_state();
+    }
+
+    pub(super) fn underlay_overlay_plane_id(&self) -> Option<PlaneId> {
+        self.underlay_overlay
+            .as_ref()
+            .map(|swapchain| swapchain.plane_id)
+    }
+
+    pub(super) fn underlay_overlay_size(&self) -> Option<(u32, u32)> {
+        self.underlay_overlay.as_ref().map(|swapchain| {
+            let buf = &swapchain.buffers[0];
+            (buf.width.max(0) as u32, buf.height.max(0) as u32)
+        })
+    }
+
+    pub(super) fn underlay_overlay_render_buffer(&self) -> Option<&RenderBuffer> {
+        self.underlay_overlay
+            .as_ref()
+            .map(|swapchain| &swapchain.buffers[self.core.overlay_render_buffer_index()])
+    }
+
+    pub(super) fn underlay_overlay_render_buffer_mut(&mut self) -> Option<&mut RenderBuffer> {
+        let idx = self.core.overlay_render_buffer_index();
+        self.underlay_overlay
+            .as_mut()
+            .map(|swapchain| &mut swapchain.buffers[idx])
+    }
+
+    pub(super) fn underlay_overlay_displayed_buffer(&self) -> Option<&RenderBuffer> {
+        self.underlay_overlay
+            .as_ref()
+            .map(|swapchain| &swapchain.buffers[self.core.overlay_displayed_buffer_index()])
+    }
+
+    pub(super) fn install_underlay_overlay_swapchain(
+        &mut self,
+        swapchain: UnderlayOverlaySwapchain,
+    ) -> Option<UnderlayOverlaySwapchain> {
+        self.core.reset_underlay_overlay_state();
+        self.underlay_overlay.replace(swapchain)
+    }
+
+    pub(super) fn take_underlay_overlay_swapchain(&mut self) -> Option<UnderlayOverlaySwapchain> {
+        self.core.reset_underlay_overlay_state();
+        self.underlay_overlay.take()
     }
 }
 

@@ -3296,6 +3296,17 @@ impl ConnectorInUse {
             .map(|&index| &self.planes[index])
     }
 
+    pub(super) fn underlay_overlay_plane(&self, renderer_argb_modifiers: &[u64]) -> Option<&Plane> {
+        let primary_z = self.planes[self.primary_plane_index].zpos?;
+        self.overlay_planes().find(|plane| {
+            plane.kind == PlaneType::Overlay
+                && plane.zpos.is_some_and(|overlay_z| overlay_z > primary_z)
+                && plane.formats.get(&DrmFourcc::Argb8888).is_some_and(|fmt| {
+                    !intersect_scanout_modifiers(renderer_argb_modifiers, &fmt.modifiers).is_empty()
+                })
+        })
+    }
+
     /// The connector was already lit on this CRTC with its preferred mode when it was probed,
     /// so the first frame only has to replace the primary plane. Anything else needs a full modeset.
     fn inherits_live_crtc(&self) -> bool {
@@ -5166,7 +5177,7 @@ impl Drm {
             .kms()
             .atomic_commit(&changes, AtomicCommitFlags::ALLOW_MODESET, 0)
             .map_err(|error| format!("{error:?}"))?;
-        if let Some(output) = self.output_mut(drm_crtc_id) {
+        let stale_underlay = if let Some(output) = self.output_mut(drm_crtc_id) {
             output.crtc_powered = false;
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
@@ -5180,6 +5191,13 @@ impl Drm {
             output.committed_overlay_states.clear();
             output.pipeline.clear_external_scanout_fbs();
             output.drr = DrrOutputState::default();
+            output.pipeline.take_underlay_overlay_swapchain()
+        } else {
+            None
+        };
+        if stale_underlay.is_some() {
+            self.renderer.make_current();
+            drop(stale_underlay);
         }
         Ok(())
     }
@@ -5191,6 +5209,9 @@ impl Drm {
     pub(crate) fn trim_caches(&mut self) {
         self.renderer.make_current();
         for output in self.outputs.values_mut() {
+            if !output.pipeline.is_underlay_active_or_in_flight() {
+                drop(output.pipeline.take_underlay_overlay_swapchain());
+            }
             output.pipeline.trim_render_targets();
             if let Some(retiring) = output.retiring_mode_buffers.as_mut() {
                 for buf in retiring {
@@ -5214,7 +5235,7 @@ impl Drm {
         self.disable_output(drm_crtc_id)?;
         // `staged_mode` stays: `drm_mode` already names it, and the re-enable's
         // `test_crtc_restore` installs its buffers first.
-        let (crtc_handle, blobs, tested, retired, retiring) = {
+        let (crtc_handle, blobs, tested, retired, retiring, stale_underlay) = {
             let output = self
                 .output_mut(drm_crtc_id)
                 .ok_or_else(|| "missing DRM output".to_string())?;
@@ -5245,7 +5266,8 @@ impl Drm {
             let tested = output.tested_mode.take();
             let retired = output.retired_mode.take();
             let retiring = output.retiring_mode_buffers.take();
-            (output.in_use.crtc.handle, [pending, owned], tested, retired, retiring)
+            let stale_underlay = output.pipeline.take_underlay_overlay_swapchain();
+            (output.in_use.crtc.handle, [pending, owned], tested, retired, retiring, stale_underlay)
         };
         mark_crtcs_disabled_in_resources(
             &mut self.resources.crtcs,
@@ -5262,6 +5284,7 @@ impl Drm {
         self.renderer.make_current();
         drop(retired);
         drop(retiring);
+        drop(stale_underlay);
         Ok(())
     }
 
@@ -5729,7 +5752,7 @@ impl Drm {
     /// Swap in staged buffers and arm the modeset. Only while the pipeline is idle: right
     /// after `begin_render`, or from a restore (pipeline quiesced).
     fn install_staged_mode(&mut self, drm_crtc_id: u32) -> bool {
-        let (to_drop, previous_blob) = {
+        let (to_drop, stale_underlay, previous_blob) = {
             let Some(output) = self.outputs.get_mut(&drm_crtc_id) else {
                 return false;
             };
@@ -5769,11 +5792,13 @@ impl Drm {
             output.scanout_max_bpc = staged_scanout_max_bpc;
             output.gpu_supersample_size = None;
             output.drr = DrrOutputState::default();
-            (to_drop, previous_blob)
+            let stale_underlay = output.pipeline.take_underlay_overlay_swapchain();
+            (to_drop, stale_underlay, previous_blob)
         };
-        if to_drop.is_some() {
+        if to_drop.is_some() || stale_underlay.is_some() {
             self.renderer.make_current();
             drop(to_drop);
+            drop(stale_underlay);
         }
         if let Some(blob) = previous_blob {
             self.fd.destroy_blob_u64(blob);
@@ -5782,7 +5807,7 @@ impl Drm {
     }
 
     fn rollback_failed_modeset(&mut self, drm_crtc_id: u32) -> bool {
-        let (failed_buffers, pending_blob, rolled_back_to_eight_bit_with_hdr) = {
+        let (failed_buffers, stale_underlay, pending_blob, rolled_back_to_eight_bit_with_hdr) = {
             let Some(output) = self.output_mut(drm_crtc_id) else {
                 return false;
             };
@@ -5803,6 +5828,7 @@ impl Drm {
             let failed_buffers = output
                 .pipeline
                 .restore_buffers(retired.buffers, retired.displayed_buffer_index);
+            let stale_underlay = output.pipeline.take_underlay_overlay_swapchain();
             let failed_fb_size =
                 (failed_buffers[0].width.max(0) as u32, failed_buffers[0].height.max(0) as u32);
             if failed_fb_size != (u32::from(crtc_w), u32::from(crtc_h)) {
@@ -5834,10 +5860,11 @@ impl Drm {
                     .bo
                     .dmabuf()
                     .is_some_and(|d| is_ten_bit_scanout_fourcc(d.format.drm));
-            (failed_buffers, pending_blob, rolled_back_to_eight_bit_with_hdr)
+            (failed_buffers, stale_underlay, pending_blob, rolled_back_to_eight_bit_with_hdr)
         };
         self.renderer.make_current();
         drop(failed_buffers);
+        drop(stale_underlay);
         if let Some(blob) = pending_blob {
             self.fd.destroy_blob_u64(blob);
         }
@@ -5906,7 +5933,7 @@ impl Drm {
             self.fd.destroy_blob_u64(mode_blob_id);
             return Err(OutputRestoreError::Refresh("retained mode is not usable".into()));
         };
-        let (replaced_blob, reset, stale_retired) = {
+        let (replaced_blob, reset, stale_retired, stale_underlay) = {
             let Some(output) = self.output_mut(drm_crtc_id) else {
                 self.fd.destroy_blob_u64(mode_blob_id);
                 return Err(OutputRestoreError::Modeset("missing DRM output".into()));
@@ -5956,11 +5983,13 @@ impl Drm {
             output.pipeline.resume_commits();
             output.pipeline.queue_pending_damage(bounds);
             let stale_retired = output.retired_mode.take();
-            (mode_blob_replaced(previous_blob, mode_blob_id), reset, stale_retired)
+            let stale_underlay = output.pipeline.take_underlay_overlay_swapchain();
+            (mode_blob_replaced(previous_blob, mode_blob_id), reset, stale_retired, stale_underlay)
         };
-        if stale_retired.is_some() {
+        if stale_retired.is_some() || stale_underlay.is_some() {
             self.renderer.make_current();
             drop(stale_retired);
+            drop(stale_underlay);
         }
         if let Some(blob) = replaced_blob {
             self.fd.destroy_blob_u64(blob);
@@ -7402,6 +7431,65 @@ impl Drm {
         }
     }
 
+    pub(super) fn ensure_underlay_overlay_swapchain(
+        &mut self,
+        drm_crtc_id: u32,
+    ) -> Result<Option<PlaneId>, String> {
+        let Some(output) = self.output(drm_crtc_id) else {
+            return Ok(None);
+        };
+        let (mode_w, mode_h) = output.drm_mode.size();
+        let fb_size = (u32::from(mode_w), u32::from(mode_h));
+        if let Some(id) = output.pipeline.underlay_overlay_plane_id() {
+            if output.pipeline.underlay_overlay_size() == Some(fb_size) {
+                return Ok(Some(id));
+            }
+        }
+        let Some(argb_mods) =
+            renderer_render_modifiers(self.renderer.as_ref(), DrmFourcc::Argb8888)
+        else {
+            return Ok(None);
+        };
+        let Some(plane) = output.in_use.underlay_overlay_plane(argb_mods) else {
+            return Ok(None);
+        };
+        let plane_modifiers = plane.formats[&DrmFourcc::Argb8888].modifiers.clone();
+        let plane_id = plane.handle;
+        self.renderer.make_current();
+        let b0 = Self::make_plane_render_buffer(
+            &self.fd,
+            self.renderer.as_mut(),
+            &self.gbm,
+            &plane_modifiers,
+            fb_size,
+            DrmFourcc::Argb8888,
+            false,
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+        let b1 = Self::make_plane_render_buffer(
+            &self.fd,
+            self.renderer.as_mut(),
+            &self.gbm,
+            &plane_modifiers,
+            fb_size,
+            DrmFourcc::Argb8888,
+            false,
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+        let replaced = self.output_mut(drm_crtc_id).and_then(|output| {
+            output
+                .pipeline
+                .install_underlay_overlay_swapchain(UnderlayOverlaySwapchain {
+                    plane_id,
+                    buffers: [b0, b1],
+                })
+        });
+        drop(replaced);
+        Ok(Some(plane_id))
+    }
+
     fn make_render_buffer(
         drm: &DrmFd,
         renderer: &mut dyn Renderer,
@@ -7414,6 +7502,29 @@ impl Drm {
         let Some(plane_modifiers) = in_use.primary_plane_modifiers(fourcc) else {
             return Err(std::io::Error::other(format!("primary plane has no {fourcc:?} format")));
         };
+        Self::make_plane_render_buffer(
+            drm,
+            renderer,
+            gbm,
+            plane_modifiers,
+            fb_size,
+            fourcc,
+            is_cursor,
+            !is_cursor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_plane_render_buffer(
+        drm: &DrmFd,
+        renderer: &mut dyn Renderer,
+        gbm: &GbmDevice,
+        plane_modifiers: &BTreeSet<Modifier>,
+        fb_size: (u32, u32),
+        fourcc: DrmFourcc,
+        is_cursor: bool,
+        probe_capture: bool,
+    ) -> std::io::Result<RenderBuffer> {
         let Some(renderer_modifiers) = renderer_render_modifiers(renderer, fourcc) else {
             return Err(std::io::Error::other(format!("renderer has no {fourcc:?} render format")));
         };
@@ -7465,7 +7576,7 @@ impl Drm {
             std::io::Error::other(format!("renderer output import failed: {error}"))
         })?;
         let capture_sampleable =
-            !is_cursor && crate::capture_dmabuf::probe_capture_sampleable(renderer, dmabuf);
+            probe_capture && crate::capture_dmabuf::probe_capture_sampleable(renderer, dmabuf);
 
         Ok(RenderBuffer {
             capture_source: None,
@@ -8470,6 +8581,12 @@ impl Drop for RenderBuffer {
             ManuallyDrop::drop(&mut self.bo);
         }
     }
+}
+
+#[derive(Debug)]
+struct UnderlayOverlaySwapchain {
+    plane_id: PlaneId,
+    buffers: [RenderBuffer; 2],
 }
 
 /// Store and reassemble DRM event bytes from `read(2)` / io_uring reads.
@@ -26137,6 +26254,130 @@ mod crtc_assignment_tests {
         assert_eq!(selected.len(), 1);
         let overlays: Vec<PlaneId> = selected[0].overlay_planes().map(|p| p.handle).collect();
         assert_eq!(overlays, vec![o_above, o_no_z]);
+    }
+
+    #[test]
+    fn underlay_overlay_plane_requires_overlay_zpos_above_primary_and_argb8888_modifiers() {
+        use ConnectorState::Connected;
+
+        let linear = Modifier::LINEAR.0;
+        let tile_a = 0x0100_0000_0000_0001u64;
+        let tile_b = 0x0100_0000_0000_0002u64;
+
+        let argb_format = |mods: &[u64]| PlaneFormat {
+            format: known_format(DrmFourcc::Argb8888).unwrap().clone(),
+            modifiers: mods.iter().copied().map(Modifier).collect(),
+        };
+
+        // 1. Primary missing zpos -> None even with a valid ARGB8888 overlay.
+        let (_, primary_no_z) = test_primary_plane(100);
+        let (_, mut ov_good) = test_typed_plane(300, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        ov_good.zpos = Some(2);
+        ov_good
+            .formats
+            .insert(DrmFourcc::Argb8888, argb_format(&[linear]));
+        let (_, crtc) = test_crtc(40, 0, false, 100);
+        let (_, connector) = test_connector(7, Connected, &[40], None);
+        let in_use_no_primary_z = ConnectorInUse {
+            crtc: crtc.clone(),
+            connector: connector.clone(),
+            planes: vec![primary_no_z, ov_good.clone()],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+            overlay_plane_indices: vec![1],
+        };
+        assert!(in_use_no_primary_z
+            .underlay_overlay_plane(&[linear])
+            .is_none());
+
+        // 2. Filter rejects: missing overlay zpos, zpos <= primary_z, non-Overlay kind,
+        //    missing ARGB8888 (XRGB8888 only), and disjoint ARGB8888 modifiers;
+        //    picks the first plane strictly above primary with overlapping ARGB8888 modifiers.
+        let (_, mut primary) = test_primary_plane(100);
+        primary.zpos = Some(1);
+
+        let (_, ov_missing_z) =
+            test_typed_plane(301, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        let (_, mut ov_below_z) =
+            test_typed_plane(302, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        ov_below_z.zpos = Some(0);
+        let (_, mut ov_equal_z) =
+            test_typed_plane(303, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        ov_equal_z.zpos = Some(1);
+        let (_, mut non_overlay_cursor) =
+            test_typed_plane(304, PlaneType::Cursor, DrmFourcc::Argb8888, None);
+        non_overlay_cursor.zpos = Some(2);
+        let (_, mut ov_xrgb_only) =
+            test_typed_plane(305, PlaneType::Overlay, DrmFourcc::Xrgb8888, None);
+        ov_xrgb_only.zpos = Some(2);
+        let (_, mut ov_disjoint_mods) =
+            test_typed_plane(306, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        ov_disjoint_mods.zpos = Some(2);
+        ov_disjoint_mods
+            .formats
+            .insert(DrmFourcc::Argb8888, argb_format(&[tile_a]));
+
+        let mut ov_match = ov_good;
+        ov_match.zpos = Some(2);
+        ov_match
+            .formats
+            .insert(DrmFourcc::Argb8888, argb_format(&[tile_b, linear]));
+
+        let in_use = ConnectorInUse {
+            crtc: crtc.clone(),
+            connector: connector.clone(),
+            planes: vec![
+                primary.clone(),
+                ov_missing_z.clone(),
+                ov_below_z.clone(),
+                ov_equal_z.clone(),
+                non_overlay_cursor,
+                ov_xrgb_only.clone(),
+                ov_disjoint_mods.clone(),
+                ov_match.clone(),
+            ],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+            overlay_plane_indices: vec![1, 2, 3, 4, 5, 6, 7],
+        };
+        assert!(in_use.underlay_overlay_plane(&[]).is_none());
+        assert!(in_use
+            .underlay_overlay_plane(&[tile_b])
+            .is_some_and(|p| p.handle == ov_match.handle));
+        assert!(in_use
+            .underlay_overlay_plane(&[linear])
+            .is_some_and(|p| p.handle == ov_match.handle));
+
+        // 3. End-to-end via Drm::find_valid_connectors.
+        let planes: BTreeMap<_, _> = [
+            (primary.handle, primary),
+            (ov_below_z.handle, ov_below_z),
+            (ov_equal_z.handle, ov_equal_z),
+            (ov_xrgb_only.handle, ov_xrgb_only),
+            (ov_disjoint_mods.handle, ov_disjoint_mods),
+            (ov_match.handle, ov_match.clone()),
+        ]
+        .into_iter()
+        .collect();
+        let mut crtc0 = crtc;
+        crtc0.possible_planes = planes.keys().copied().collect();
+        let crtcs: BTreeMap<_, _> = [(crtc0.handle, crtc0)].into_iter().collect();
+        let connectors: BTreeMap<_, _> = [(connector.handler, connector)].into_iter().collect();
+        let selected = Drm::find_valid_connectors(&connectors, &crtcs, &planes, &HashSet::new());
+        assert_eq!(selected.len(), 1);
+        assert_eq!(
+            selected[0]
+                .underlay_overlay_plane(&[linear])
+                .map(|p| p.handle),
+            Some(ov_match.handle)
+        );
+        assert_eq!(
+            selected[0]
+                .underlay_overlay_plane(&[tile_a])
+                .map(|p| p.handle),
+            Some(PlaneId::new(306).unwrap())
+        );
+        assert!(selected[0].underlay_overlay_plane(&[0xdead_beef]).is_none());
     }
 }
 
