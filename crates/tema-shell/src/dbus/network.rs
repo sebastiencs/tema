@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     os::fd::OwnedFd,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -24,7 +24,7 @@ use {
         session_worker::{
             SessionCommand, SessionState, DBUS_CALL_TIMEOUT, DBUS_INTERACTIVE_TIMEOUT,
         },
-        update_snapshot, DbusSnapshot,
+        update_snapshot, DbusSnapshot, SharedDbusSnapshot,
     },
     crate::network::{
         classify_ap_security, dedup_and_sort_aps, format_nm_vpn_reason,
@@ -500,7 +500,7 @@ fn apply_nm_vpn_state_changed_fields(
     state_val: u32,
     reason: u32,
     sig_path: Option<&str>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
 ) {
     if state_val == 6 {
@@ -552,7 +552,7 @@ fn apply_nm_active_conn_state_changed_fields(
     state_val: u32,
     reason: u32,
     sig_path: Option<&str>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
 ) {
     if state_val != 4 {
@@ -584,7 +584,7 @@ fn apply_nm_active_conn_state_changed_fields(
 fn apply_wifi_state_changed_fields(
     new_state: u32,
     reason: u32,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     last_failure_reason: &mut Option<u32>,
 ) -> bool {
@@ -623,7 +623,7 @@ fn apply_wifi_state_changed_fields(
 
 #[allow(clippy::too_many_arguments)]
 fn apply_wifi_fetch_result(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     mut tracker: Option<&mut NetworkTracker>,
     mut next: WifiState,
@@ -3144,9 +3144,9 @@ mod tests {
 
     #[test]
     fn apply_wifi_fetch_result_preserves_busy_vpn_scanning_and_last_error() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test};
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.wifi.available = true;
             snap.wifi.enabled = true;
             snap.wifi.scanning = true;
@@ -3154,7 +3154,7 @@ mod tests {
             snap.wifi.connecting_stage = Some(WifiConnectionStage::Authenticating);
             snap.wifi.last_error = Some("Previous error".to_string());
             snap.wifi.busy_vpn = Some(("/vpn/1".to_string(), VpnBusyOp::Connecting));
-        }
+        });
 
         let next = WifiState {
             nm_available: true,
@@ -3226,14 +3226,14 @@ mod tests {
 
     #[test]
     fn apply_wifi_fetch_result_returns_broken_profile_on_auth_failure() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test};
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.wifi.available = true;
             snap.wifi.enabled = true;
             snap.wifi.connecting_ssid = Some("CorpNet".to_string());
             snap.wifi.connecting_stage = Some(WifiConnectionStage::Authenticating);
-        }
+        });
 
         let profile_path = "/org/freedesktop/NetworkManager/Settings/42".to_string();
         let mut tracker = NetworkTracker {
@@ -3290,12 +3290,12 @@ mod tests {
 
     #[test]
     fn handle_wifi_state_changed_signal_updates_stage_and_records_failure_reason() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test};
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.wifi.connecting_ssid = Some("CorpNet".to_string());
             snap.wifi.connecting_stage = Some(WifiConnectionStage::Connecting);
-        }
+        });
         let mut tracker = NetworkTracker::default();
 
         let ip_cfg_msg = Message::signal(
@@ -3365,9 +3365,9 @@ mod tests {
 
     #[test]
     fn vpn_error_clears_busy_vpn_without_aborting_wifi_connect() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test};
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.wifi.available = true;
             snap.wifi.enabled = true;
             snap.wifi.connecting_ssid = Some("HomeNet".to_string());
@@ -3380,7 +3380,7 @@ mod tests {
                 state: VpnConnectionState::Disconnected,
                 ..Default::default()
             }];
-        }
+        });
 
         let mut tracker = NetworkTracker {
             connecting_started: Some(Instant::now()),
@@ -3464,11 +3464,11 @@ mod tests {
 
     #[test]
     fn nm_vpn_state_changed_failed_sets_vpn_last_error_and_clears_busy() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test};
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.wifi.busy_vpn = Some(("/vpn/1".to_string(), VpnBusyOp::Connecting));
-        }
+        });
 
         let connect_msg = Message::signal(
             "/org/freedesktop/NetworkManager/ActiveConnection/5",
@@ -3506,9 +3506,9 @@ mod tests {
 
     #[test]
     fn active_conn_deactivated_clears_wireguard_busy_vpn_and_ignores_other_vpns() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test};
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.wifi.vpns = vec![
                 VpnConnection {
                     name: "WorkWG".to_string(),
@@ -3528,7 +3528,7 @@ mod tests {
                 },
             ];
             snap.wifi.busy_vpn = Some(("/vpn/wg".to_string(), VpnBusyOp::Connecting));
-        }
+        });
 
         let activating_msg = Message::signal(
             "/org/freedesktop/NetworkManager/ActiveConnection/10",
@@ -3584,11 +3584,10 @@ mod tests {
             );
         }
 
-        {
-            let mut snap = snapshot.lock().unwrap();
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.wifi.busy_vpn = Some(("/vpn/wg".to_string(), VpnBusyOp::Connecting));
             snap.wifi.vpn_last_error = None;
-        }
+        });
         let wg_cancelled_msg = Message::signal(
             "/org/freedesktop/NetworkManager/ActiveConnection/10",
             NM_ACTIVE_CONN_IFACE,
@@ -3616,9 +3615,9 @@ mod tests {
 
     #[test]
     fn nm_vpn_state_changed_ignores_unrelated_path_and_handles_disconnect_while_connecting() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test};
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.wifi.vpns = vec![
                 VpnConnection {
                     name: "WorkVPN".to_string(),
@@ -3638,7 +3637,7 @@ mod tests {
                 },
             ];
             snap.wifi.busy_vpn = Some(("/vpn/1".to_string(), VpnBusyOp::Connecting));
-        }
+        });
 
         let other_failed = Message::signal(
             "/org/freedesktop/NetworkManager/ActiveConnection/6",
@@ -3685,10 +3684,9 @@ mod tests {
             assert_eq!(snap.wifi.vpn_last_error, None);
         }
 
-        {
-            let mut snap = snapshot.lock().unwrap();
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.wifi.busy_vpn = Some(("/vpn/1".to_string(), VpnBusyOp::Connecting));
-        }
+        });
         let disconnect_err_msg = Message::signal(
             "/org/freedesktop/NetworkManager/ActiveConnection/5",
             NM_VPN_CONN_IFACE,
@@ -3704,10 +3702,9 @@ mod tests {
             assert_eq!(snap.wifi.vpn_last_error.as_deref(), Some("VPN dependency failed"));
         }
 
-        {
-            let mut snap = snapshot.lock().unwrap();
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.wifi.vpn_last_error = None;
-        }
+        });
         let idle_failed = Message::signal(
             "/org/freedesktop/NetworkManager/ActiveConnection/5",
             NM_VPN_CONN_IFACE,
@@ -3724,7 +3721,7 @@ mod tests {
     }
 
     fn nm_test_state() -> SessionState {
-        SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None)
+        SessionState::new_for_test(crate::dbus::new_shared_snapshot(DbusSnapshot::default()), None)
     }
 
     fn take_nm_calls(dispatcher: &mut Dispatcher<SessionState>) -> Vec<(Message, Duration)> {
@@ -4622,12 +4619,11 @@ mod tests {
         };
 
         let state = nm_test_state();
-        {
-            let mut snap = state.snapshot.lock().unwrap();
+        crate::dbus::with_snapshot_mut_for_test(&state.snapshot, |snap| {
             snap.wifi.connecting_ssid = Some("CorpNet".to_string());
             snap.wifi.connecting_stage = Some(WifiConnectionStage::Connecting);
             snap.wifi.busy_vpn = Some(("/vpn/1".to_string(), VpnBusyOp::Connecting));
-        }
+        });
 
         let mut mgr = NetworkModel::default();
         mgr.subscribed_wifi_device = Some("/dev/wifi0".to_string());
@@ -4691,8 +4687,7 @@ mod tests {
         mgr.active_refresh = None;
 
         // ActiveConnection StateChanged(4, 13) clears busy_vpn and sets vpn_last_error.
-        {
-            let mut snap = state.snapshot.lock().unwrap();
+        crate::dbus::with_snapshot_mut_for_test(&state.snapshot, |snap| {
             snap.wifi.busy_vpn = Some(("/vpn/wg".to_string(), VpnBusyOp::Connecting));
             snap.wifi.vpn_last_error = None;
             snap.wifi.vpns = vec![VpnConnection {
@@ -4703,7 +4698,7 @@ mod tests {
                 ),
                 ..Default::default()
             }];
-        }
+        });
         let ac_fail_sig = Message::signal(
             "/org/freedesktop/NetworkManager/ActiveConnection/10",
             NM_ACTIVE_CONN_IFACE,
@@ -4726,8 +4721,7 @@ mod tests {
         let state = nm_test_state();
         let wifi_dev = "/org/freedesktop/NetworkManager/Devices/2";
         let ap_path = "/org/freedesktop/NetworkManager/AccessPoint/7";
-        {
-            let mut snap = state.snapshot.lock().unwrap();
+        crate::dbus::with_snapshot_mut_for_test(&state.snapshot, |snap| {
             snap.wifi.available = true;
             snap.wifi.enabled = true;
             snap.wifi.device_path = Some(wifi_dev.to_string());
@@ -4740,7 +4734,7 @@ mod tests {
                 ap_path: ap_path.to_string(),
                 security: WifiSecurity::Wpa3Sae,
             }];
-        }
+        });
 
         let mut mgr = NetworkModel::default();
         let mut dispatcher = Dispatcher::default();
@@ -4863,14 +4857,13 @@ mod tests {
 
         let state = nm_test_state();
         let vpn_conn = "/org/freedesktop/NetworkManager/Settings/5";
-        {
-            let mut snap = state.snapshot.lock().unwrap();
+        crate::dbus::with_snapshot_mut_for_test(&state.snapshot, |snap| {
             snap.wifi.vpns = vec![VpnConnection {
                 name: "WorkVPN".to_string(),
                 connection_path: vpn_conn.to_string(),
                 ..Default::default()
             }];
-        }
+        });
 
         let mut mgr = NetworkModel::default();
         let mut dispatcher = Dispatcher::default();

@@ -1087,14 +1087,15 @@ fn menu_item_needs_children(items: &[MenuItem], target_id: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
     use tema_dbus::{
         wire::{Message, MessageType},
         ReceivedMessage,
     };
 
-    use {super::*, crate::dbus::DbusSnapshot};
+    use {
+        super::*,
+        crate::dbus::{new_shared_snapshot, DbusSnapshot},
+    };
 
     fn pixmap_value(entries: Vec<(i32, i32, Vec<u8>)>) -> Value {
         Value::Array {
@@ -1325,7 +1326,7 @@ mod tests {
         let conn_id = DbusConnectionId::<SessionState>::new(1);
         let mut server = ObjectServer::new(conn_id);
         let mut state =
-            SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None);
+            SessionState::new_for_test(new_shared_snapshot(DbusSnapshot::default()), None);
         let mut dispatcher = Dispatcher::<SessionState>::default();
         let mut mgr = TrayModel::default();
         mgr.setup(&mut server, conn_id, &mut dispatcher);
@@ -1460,7 +1461,7 @@ mod tests {
         let conn_id = DbusConnectionId::<SessionState>::new(1);
         let server = ObjectServer::new(conn_id);
         let emitter = server.signal_emitter();
-        let state = SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None);
+        let state = SessionState::new_for_test(new_shared_snapshot(DbusSnapshot::default()), None);
         let mut dispatcher = Dispatcher::<SessionState>::default();
         let mut mgr = TrayModel::default();
 

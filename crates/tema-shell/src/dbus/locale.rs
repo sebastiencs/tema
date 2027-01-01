@@ -15,7 +15,7 @@ use tema_dbus::{
     wire::{Message, Value},
 };
 
-use super::{update_snapshot, DbusSnapshot};
+use super::{update_snapshot, SharedDbusSnapshot};
 
 pub const LOCALE1_DEST: &str = "org.freedesktop.locale1";
 pub const LOCALE1_PATH: &str = "/org/freedesktop/locale1";
@@ -332,7 +332,7 @@ fn fetch_locale_entries(client: &mut BlockingClient) -> Result<Vec<String>, Stri
 }
 
 fn apply_locale_refresh(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     available_locales: Vec<String>,
     ime: ImeStatus,
@@ -362,7 +362,7 @@ fn apply_locale_refresh(
 
 #[allow(clippy::too_many_arguments)]
 fn apply_set_locale_success(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     requested_lang: String,
     requested_lc_time: Option<String>,
@@ -397,7 +397,7 @@ fn apply_set_locale_success(
 }
 
 fn apply_set_locale_error(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     err_msg: String,
 ) {
@@ -410,7 +410,7 @@ fn apply_set_locale_error(
 /// Spawns a detached worker thread (`"tema-locale-op"`) to execute a locale/IME command
 /// without blocking the D-Bus runtime loop or `DbusRuntime::drop()`.
 pub(super) fn spawn_locale_command(
-    snapshot: Arc<Mutex<DbusSnapshot>>,
+    snapshot: SharedDbusSnapshot,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
     cmd: LocaleCommand,
 ) {
@@ -442,7 +442,7 @@ pub(super) fn spawn_locale_command(
 
 fn execute_locale_command(
     system_client: Option<&mut BlockingClient>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     cmd: LocaleCommand,
 ) {
@@ -512,7 +512,13 @@ fn execute_locale_command(
 
 #[cfg(test)]
 mod tests {
-    use {super::*, crate::dbus::create_wakeup_pipe, std::os::fd::AsRawFd};
+    use {
+        super::*,
+        crate::dbus::{
+            create_wakeup_pipe, new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot,
+        },
+        std::os::fd::AsRawFd,
+    };
 
     fn drain_fd(read_fd: &OwnedFd) -> usize {
         let mut buf = [0u8; 64];
@@ -598,12 +604,11 @@ fr_FR@euro ISO-8859-15
 
     #[test]
     fn refresh_without_system_conn_marks_unavailable_and_preserves_pending_relogin() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.locale.pending_relogin = true;
             snap.locale.last_error = Some("stale error".to_string());
-        }
+        });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         apply_locale_refresh(
@@ -626,7 +631,7 @@ fr_FR@euro ISO-8859-15
 
     #[test]
     fn set_locale_without_system_conn_sets_error_and_wakes_ui() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         execute_locale_command(
@@ -650,9 +655,8 @@ fr_FR@euro ISO-8859-15
 
     #[test]
     fn set_locale_success_keeps_requested_values_when_refetch_fails() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.locale.initialized = true;
             snap.locale.available = true;
             snap.locale.lang = "en_US.UTF-8".to_string();
@@ -660,7 +664,7 @@ fr_FR@euro ISO-8859-15
                 vec!["de_DE.UTF-8".to_string(), "en_US.UTF-8".to_string()];
             snap.locale.ime = ImeStatus { active: ImeFramework::IBus, config_tool: None };
             snap.locale.last_error = Some("previous error".to_string());
-        }
+        });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         apply_set_locale_success(
@@ -694,12 +698,11 @@ fr_FR@euro ISO-8859-15
 
     #[test]
     fn set_locale_success_uses_refetched_values_when_refetch_succeeds() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.locale.initialized = true;
             snap.locale.available = true;
-        }
+        });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         apply_set_locale_success(
@@ -818,7 +821,7 @@ fr_FR@euro ISO-8859-15
         };
 
         let (mut client, mut server) = mock_client();
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         let server_thread = thread::spawn(move || {

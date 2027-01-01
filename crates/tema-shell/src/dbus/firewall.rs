@@ -1,10 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    os::fd::OwnedFd,
-    sync::{Arc, Mutex},
-    thread,
-    time::Duration,
-};
+use std::{collections::BTreeMap, os::fd::OwnedFd, sync::Arc, thread, time::Duration};
 
 use tema_dbus::{
     blocking::BlockingClient,
@@ -13,7 +7,7 @@ use tema_dbus::{
     DbusError,
 };
 
-use super::{update_snapshot, DbusSnapshot};
+use super::{update_snapshot, SharedDbusSnapshot};
 
 const FIREWALL_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -157,7 +151,7 @@ fn format_dbus_error(err: &DbusError) -> String {
     err.to_string()
 }
 
-fn apply_unavailable(snapshot: &Arc<Mutex<DbusSnapshot>>, wakeup_write_fd: Option<&OwnedFd>) {
+fn apply_unavailable(snapshot: &SharedDbusSnapshot, wakeup_write_fd: Option<&OwnedFd>) {
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
         let prev = snap.firewall.clone();
         snap.firewall.initialized = true;
@@ -171,11 +165,7 @@ fn apply_unavailable(snapshot: &Arc<Mutex<DbusSnapshot>>, wakeup_write_fd: Optio
     });
 }
 
-fn apply_error(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
-    wakeup_write_fd: Option<&OwnedFd>,
-    err_msg: String,
-) {
+fn apply_error(snapshot: &SharedDbusSnapshot, wakeup_write_fd: Option<&OwnedFd>, err_msg: String) {
     update_snapshot(snapshot, wakeup_write_fd, |snap| {
         snap.firewall.busy = false;
         snap.firewall.last_error = Some(err_msg);
@@ -184,7 +174,7 @@ fn apply_error(
 }
 
 fn apply_refresh_error(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     err_msg: String,
 ) {
@@ -331,7 +321,7 @@ fn call_ignorable_method(
 
 fn refresh_firewall(
     client: Option<&mut BlockingClient>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     preserved_error: Option<String>,
 ) {
@@ -584,7 +574,7 @@ fn run_mutation(client: &mut BlockingClient, cmd: FirewallCommand) -> Result<(),
 /// Spawns a detached worker thread (`"tema-firewall-op"`) to execute a `firewalld` command
 /// without blocking the D-Bus runtime loop or `DbusRuntime::drop()`.
 pub(super) fn spawn_firewall_command(
-    snapshot: Arc<Mutex<DbusSnapshot>>,
+    snapshot: SharedDbusSnapshot,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
     cmd: FirewallCommand,
 ) {
@@ -624,7 +614,7 @@ pub(super) fn spawn_firewall_command(
 
 fn execute_firewall_command(
     client: Option<&mut BlockingClient>,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     cmd: FirewallCommand,
 ) {
@@ -652,7 +642,9 @@ fn execute_firewall_command(
 mod tests {
     use {
         super::*,
-        crate::dbus::create_wakeup_pipe,
+        crate::dbus::{
+            create_wakeup_pipe, new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot,
+        },
         std::{
             collections::VecDeque,
             io::{Read, Write},
@@ -716,15 +708,14 @@ mod tests {
 
     #[test]
     fn refresh_without_system_conn_marks_unavailable() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.firewall.busy = true;
             snap.firewall.available = true;
             snap.firewall.panic_mode = true;
             snap.firewall.default_zone = "public".to_string();
             snap.firewall.last_error = Some("stale error".to_string());
-        }
+        });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         execute_firewall_command(None, &snapshot, Some(&write_fd), FirewallCommand::Refresh);
@@ -742,14 +733,13 @@ mod tests {
 
     #[test]
     fn mutation_without_system_conn_records_error_and_skips_refresh() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.firewall.initialized = true;
             snap.firewall.available = true;
             snap.firewall.busy = true;
             snap.firewall.default_zone = "public".to_string();
-        }
+        });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         execute_firewall_command(
@@ -897,11 +887,10 @@ mod tests {
 
     #[test]
     fn apply_refresh_error_keeps_firewall_available_and_visible() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.firewall.busy = true;
-        }
+        });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         apply_refresh_error(&snapshot, Some(&write_fd), "queryPanicMode failed".to_string());

@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -36,7 +36,7 @@ use {
         },
         session_worker::{SessionState, DBUS_CALL_TIMEOUT, DBUS_INTERACTIVE_TIMEOUT},
         system::SystemAction,
-        update_snapshot, DbusMode, DbusSnapshot,
+        update_snapshot, DbusMode, SharedDbusSnapshot,
     },
     crate::bluetooth::{
         BluetoothBusyOp, BluetoothCommand, BluetoothPairingKind, BluetoothPairingPrompt,
@@ -1966,7 +1966,7 @@ impl BluetoothModel {
     }
 }
 
-fn resolve_device_name(snapshot: &Arc<Mutex<DbusSnapshot>>, device_path: &str) -> String {
+fn resolve_device_name(snapshot: &SharedDbusSnapshot, device_path: &str) -> String {
     let from_snapshot = snapshot
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2004,7 +2004,7 @@ fn resolve_device_adapter_path<'a>(
     fallback_adapter
 }
 
-fn snapshot_adapter_path(snapshot: &Arc<Mutex<DbusSnapshot>>) -> Option<String> {
+fn snapshot_adapter_path(snapshot: &SharedDbusSnapshot) -> Option<String> {
     snapshot
         .lock()
         .map(|s| s.bluetooth.adapter_path.clone())
@@ -2012,7 +2012,7 @@ fn snapshot_adapter_path(snapshot: &Arc<Mutex<DbusSnapshot>>) -> Option<String> 
 }
 
 fn set_bt_busy(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     path: &str,
     op: BluetoothBusyOp,
@@ -2044,7 +2044,9 @@ mod tests {
                     is_critical_bt_props_msg, is_gaming_battery_bt_props_msg,
                     should_refresh_bluetooth_for_props_msg, DBUS_OM_IFACE, DBUS_PROPS_IFACE,
                 },
+                new_shared_snapshot,
                 session_worker::SYSTEM_CONN_ID,
+                with_snapshot_mut_for_test, DbusSnapshot,
             },
             *,
         },
@@ -2052,7 +2054,7 @@ mod tests {
     };
 
     fn test_state() -> SessionState {
-        SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None)
+        SessionState::new_for_test(new_shared_snapshot(DbusSnapshot::default()), None)
     }
 
     fn received_agent_call(serial: u32, member: &str, body: Vec<Value>) -> ReceivedMessage {
@@ -3058,11 +3060,13 @@ mod tests {
 
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let state = SessionState::new_for_test(
-            Arc::new(Mutex::new(DbusSnapshot::default())),
+            new_shared_snapshot(DbusSnapshot::default()),
             Some(Arc::new(write_fd)),
         );
-        state.snapshot.lock().unwrap().bluetooth.last_error = Some("Old error".to_string());
-        state.snapshot.lock().unwrap().bluetooth.discovering = true;
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.bluetooth.last_error = Some("Old error".to_string());
+            snap.bluetooth.discovering = true;
+        });
         let mut mgr = BluetoothModel::default();
         let mut dispatcher = Dispatcher::<SessionState>::default();
 
@@ -3109,8 +3113,9 @@ mod tests {
         let dev_path = "/org/bluez/hci0/dev_11_22".to_string();
 
         mgr.op_seq = 5;
-        state.snapshot.lock().unwrap().bluetooth.busy_device =
-            Some((dev_path.clone(), BluetoothBusyOp::Pairing));
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.bluetooth.busy_device = Some((dev_path.clone(), BluetoothBusyOp::Pairing));
+        });
 
         server.dispatch_method_call(
             &mut state,
@@ -3189,8 +3194,9 @@ mod tests {
         assert_eq!(calls[0].member.as_deref(), Some("CancelPairing"));
 
         // Connecting op dispatches Disconnect on CancelOp; Disconnecting/Removing skip D-Bus call.
-        state.snapshot.lock().unwrap().bluetooth.busy_device =
-            Some((dev_path.clone(), BluetoothBusyOp::Connecting));
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.bluetooth.busy_device = Some((dev_path.clone(), BluetoothBusyOp::Connecting));
+        });
         mgr.handle_command(
             &state,
             Some(SYSTEM_CONN_ID),
@@ -3201,8 +3207,9 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].member.as_deref(), Some("Disconnect"));
 
-        state.snapshot.lock().unwrap().bluetooth.busy_device =
-            Some((dev_path.clone(), BluetoothBusyOp::Removing));
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.bluetooth.busy_device = Some((dev_path.clone(), BluetoothBusyOp::Removing));
+        });
         mgr.handle_command(
             &state,
             Some(SYSTEM_CONN_ID),
@@ -3367,8 +3374,10 @@ mod tests {
         let adapter = "/org/bluez/hci0".to_string();
         let dev = "/org/bluez/hci0/dev_AA_BB".to_string();
 
-        state.snapshot.lock().unwrap().bluetooth.adapter_path = Some(adapter.clone());
-        state.snapshot.lock().unwrap().bluetooth.powered = false;
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.bluetooth.adapter_path = Some(adapter.clone());
+            snap.bluetooth.powered = false;
+        });
 
         // ToggleDiscovery while powered=false sets error without D-Bus calls.
         mgr.handle_command(
@@ -3421,8 +3430,10 @@ mod tests {
         let _ = take_system_calls(&mut dispatcher);
 
         // ToggleDiscovery when powered=true and discovering=true (owned by another client) is a no-op.
-        state.snapshot.lock().unwrap().bluetooth.powered = true;
-        state.snapshot.lock().unwrap().bluetooth.discovering = true;
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.bluetooth.powered = true;
+            snap.bluetooth.discovering = true;
+        });
         mgr.handle_command(
             &state,
             Some(SYSTEM_CONN_ID),
@@ -3432,7 +3443,9 @@ mod tests {
         assert!(take_system_calls(&mut dispatcher).is_empty());
 
         // ToggleDiscovery when powered=true and discovering=false starts discovery.
-        state.snapshot.lock().unwrap().bluetooth.discovering = false;
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.bluetooth.discovering = false;
+        });
         mgr.handle_command(
             &state,
             Some(SYSTEM_CONN_ID),

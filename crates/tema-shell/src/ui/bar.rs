@@ -73,7 +73,7 @@ pub struct BarView {
     last_layout: LayoutOutput,
     audio: AudioState,
     audio_hit_steps: HashMap<HitId, u8>,
-    dbus: DbusSnapshot,
+    dbus: Arc<DbusSnapshot>,
     media_hit_ids: HashSet<HitId>,
     has_media_art: bool,
     media_art_rect: Option<RectF>,
@@ -104,7 +104,7 @@ impl BarView {
             last_layout: LayoutOutput::default(),
             audio: AudioState::default(),
             audio_hit_steps: HashMap::new(),
-            dbus: DbusSnapshot::default(),
+            dbus: Arc::new(DbusSnapshot::default()),
             media_hit_ids: HashSet::new(),
             has_media_art: false,
             media_art_rect: None,
@@ -126,7 +126,7 @@ impl BarView {
     }
 
     /// Update the live D-Bus [`DbusSnapshot`] rendered by [`BarModule::Battery`] and [`BarModule::Media`].
-    pub fn set_dbus_snapshot(&mut self, snapshot: DbusSnapshot) {
+    pub fn set_dbus_snapshot(&mut self, snapshot: Arc<DbusSnapshot>) {
         self.dbus = snapshot;
     }
 
@@ -2555,7 +2555,7 @@ mod tests {
         assert_eq!(bar.stats_pill_center_x(), None);
 
         // Present and charging -> " <pct>%" in primary text color, even below warn_below.
-        bar.set_dbus_snapshot(DbusSnapshot {
+        bar.set_dbus_snapshot(Arc::new(DbusSnapshot {
             battery: BatteryState {
                 is_present: true,
                 percentage: 15.0,
@@ -2563,7 +2563,7 @@ mod tests {
                 ..Default::default()
             },
             ..Default::default()
-        });
+        }));
         battery_only_cfg.right = vec![BarModule::Battery { warn_below: 20 }];
         bar.layout(&config, &battery_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         assert_eq!(bar.last_layout().hit_rects.len(), 1);
@@ -2578,7 +2578,7 @@ mod tests {
         }
 
         // Discharging above warn_below -> " <pct>%" in primary text color.
-        bar.set_dbus_snapshot(DbusSnapshot {
+        bar.set_dbus_snapshot(Arc::new(DbusSnapshot {
             battery: BatteryState {
                 is_present: true,
                 percentage: 21.0,
@@ -2586,7 +2586,7 @@ mod tests {
                 ..Default::default()
             },
             ..Default::default()
-        });
+        }));
         bar.layout(&config, &battery_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         match &bar.last_layout().draw_ops[1] {
             DrawOp::Text { color, shaped, .. } => {
@@ -2599,7 +2599,7 @@ mod tests {
         }
 
         // Discharging at or below warn_below -> " <pct>%" in theme.danger.
-        bar.set_dbus_snapshot(DbusSnapshot {
+        bar.set_dbus_snapshot(Arc::new(DbusSnapshot {
             battery: BatteryState {
                 is_present: true,
                 percentage: 20.0,
@@ -2607,7 +2607,7 @@ mod tests {
                 ..Default::default()
             },
             ..Default::default()
-        });
+        }));
         bar.layout(&config, &battery_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         match &bar.last_layout().draw_ops[1] {
             DrawOp::Text { color, shaped, .. } => {
@@ -2671,7 +2671,7 @@ mod tests {
         assert!(bar.last_layout().draw_ops.is_empty());
 
         // Playing track renders fallback glyph + "artist — title" in theme.text and registers media hit id.
-        bar.set_dbus_snapshot(DbusSnapshot {
+        bar.set_dbus_snapshot(Arc::new(DbusSnapshot {
             media: MediaState {
                 player_name: Some("org.mpris.MediaPlayer2.mpv".into()),
                 title: "Nightcall".into(),
@@ -2681,7 +2681,7 @@ mod tests {
                 ..MediaState::default()
             },
             ..Default::default()
-        });
+        }));
         bar.layout(&config, &default_bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         assert_eq!(bar.last_layout().hit_rects.len(), 6);
         let default_media_id = bar.last_layout().hit_rects[1].id;
@@ -2748,7 +2748,7 @@ mod tests {
         };
         let expected_label = format_media_label(&long_media, 36);
         assert_eq!(expected_label.chars().count(), 36);
-        bar.set_dbus_snapshot(DbusSnapshot { media: long_media, ..Default::default() });
+        bar.set_dbus_snapshot(Arc::new(DbusSnapshot { media: long_media, ..Default::default() }));
         bar.layout(&config, &media_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         match &bar.last_layout().draw_ops[1] {
             DrawOp::Text { color, .. } => assert_eq!(*color, config.theme.muted),
@@ -2766,7 +2766,7 @@ mod tests {
 
         // Stopped track auto-hides completely even if has_media_art is true.
         bar.set_has_media_art(true);
-        bar.set_dbus_snapshot(DbusSnapshot {
+        bar.set_dbus_snapshot(Arc::new(DbusSnapshot {
             media: MediaState {
                 player_name: Some("org.mpris.MediaPlayer2.mpv".into()),
                 title: "Nightcall".into(),
@@ -2776,7 +2776,7 @@ mod tests {
                 ..MediaState::default()
             },
             ..Default::default()
-        });
+        }));
         bar.layout(&config, &media_only_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         assert!(bar.last_layout().hit_rects.is_empty());
         assert!(bar.last_layout().draw_ops.is_empty());
@@ -2813,7 +2813,7 @@ mod tests {
         assert!(bar.tray_icon_rects().is_empty());
 
         // Passive-only tray items -> still omitted completely.
-        bar.set_dbus_snapshot(DbusSnapshot {
+        bar.set_dbus_snapshot(Arc::new(DbusSnapshot {
             tray: TrayState {
                 items: vec![TrayItem {
                     service: ":1.10/StatusNotifierItem".into(),
@@ -2830,7 +2830,7 @@ mod tests {
                 open_menu: None,
             },
             ..Default::default()
-        });
+        }));
         bar.layout(&config, &tray_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         assert!(bar.last_layout().hit_rects.is_empty());
         assert!(bar.last_layout().draw_ops.is_empty());
@@ -2838,7 +2838,7 @@ mod tests {
 
         // Mix of icon-backed, monogram-fallback, and passive items on standalone Tray bar.
         tray_cfg.left = vec![BarModule::Tray];
-        bar.set_dbus_snapshot(DbusSnapshot {
+        bar.set_dbus_snapshot(Arc::new(DbusSnapshot {
             tray: TrayState {
                 items: vec![
                     TrayItem {
@@ -2881,7 +2881,7 @@ mod tests {
                 open_menu: None,
             },
             ..Default::default()
-        });
+        }));
         bar.layout(&config, &tray_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         let out = bar.last_layout();
 
@@ -2907,7 +2907,7 @@ mod tests {
         );
 
         // Clearing tray items removes hits and icon rects.
-        bar.set_dbus_snapshot(DbusSnapshot::default());
+        bar.set_dbus_snapshot(Arc::new(DbusSnapshot::default()));
         bar.layout(&config, &tray_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         assert!(bar.last_layout().hit_rects.is_empty());
         assert!(bar.tray_icon_rects().is_empty());
@@ -3049,10 +3049,10 @@ mod tests {
         assert!(bar.last_layout().draw_ops.is_empty());
 
         // One removable drive renders the USB icon pill with BarAction::ToggleDrives.
-        bar.set_dbus_snapshot(DbusSnapshot {
+        bar.set_dbus_snapshot(Arc::new(DbusSnapshot {
             storage: StorageState { drives: vec![make_drive(0)], ..Default::default() },
             ..Default::default()
-        });
+        }));
         bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         assert_eq!(bar.last_layout().hit_rects.len(), 1);
         assert_eq!(
@@ -3069,13 +3069,13 @@ mod tests {
         }
 
         // Two removable drives render the icon + count label.
-        bar.set_dbus_snapshot(DbusSnapshot {
+        bar.set_dbus_snapshot(Arc::new(DbusSnapshot {
             storage: StorageState {
                 drives: vec![make_drive(0), make_drive(1)],
                 ..Default::default()
             },
             ..Default::default()
-        });
+        }));
         bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         assert_eq!(bar.last_layout().hit_rects.len(), 1);
         assert_eq!(
@@ -3534,7 +3534,7 @@ mod tests {
         // Starting: blue highlight pill with "starting" label.
         let mut snap = DbusSnapshot::default();
         snap.systemd_health.system_state = SystemdManagerState::Starting;
-        bar.set_dbus_snapshot(snap.clone());
+        bar.set_dbus_snapshot(Arc::new(snap.clone()));
         bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         assert_eq!(bar.last_layout().hit_rects.len(), 2);
         let sys_hr = &bar.last_layout().hit_rects[0];
@@ -3563,7 +3563,7 @@ mod tests {
                 sub_state: "failed".into(),
             },
         ];
-        bar.set_dbus_snapshot(snap.clone());
+        bar.set_dbus_snapshot(Arc::new(snap.clone()));
         bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         assert_eq!(bar.last_layout().hit_rects.len(), 2);
         assert_eq!(
@@ -3579,7 +3579,7 @@ mod tests {
 
         // Critical (Maintenance): danger pill.
         snap.systemd_health.system_state = SystemdManagerState::Maintenance;
-        bar.set_dbus_snapshot(snap);
+        bar.set_dbus_snapshot(Arc::new(snap));
         bar.layout(&config, &bar_cfg, "eDP-1", &tema, 1280.0, 38.0, 1.0, &mut text);
         assert_eq!(
             bar.action_for_hit(bar.last_layout().hit_rects[0].id),

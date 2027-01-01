@@ -175,10 +175,25 @@ impl DbusMode {
     }
 }
 
+pub(crate) type SharedDbusSnapshot = Arc<Mutex<Arc<DbusSnapshot>>>;
+
+pub(crate) fn new_shared_snapshot(snapshot: DbusSnapshot) -> SharedDbusSnapshot {
+    Arc::new(Mutex::new(Arc::new(snapshot)))
+}
+
+#[cfg(test)]
+pub(crate) fn with_snapshot_mut_for_test<R>(
+    snapshot: &SharedDbusSnapshot,
+    f: impl FnOnce(&mut DbusSnapshot) -> R,
+) -> R {
+    let mut guard = snapshot.lock().unwrap();
+    f(Arc::make_mut(&mut *guard))
+}
+
 /// Shared single-thread D-Bus runtime with a non-blocking `poll()` wakeup pipe.
 pub struct DbusRuntime {
     mode: DbusMode,
-    snapshot: Arc<Mutex<DbusSnapshot>>,
+    snapshot: SharedDbusSnapshot,
     wakeup_read_fd: Option<OwnedFd>,
     wakeup_write_fd: Option<std::sync::Weak<OwnedFd>>,
     wakeup_closed: AtomicBool,
@@ -207,7 +222,7 @@ impl DbusRuntime {
         if let Some(policy) = initial_policy {
             initial_snapshot.notifications.policy = policy;
         }
-        let snapshot = Arc::new(Mutex::new(initial_snapshot));
+        let snapshot = new_shared_snapshot(initial_snapshot);
         let (wakeup_read_fd, wakeup_write_fd) = match create_wakeup_pipe() {
             Ok((r, w)) => (Some(r), Some(Arc::new(w))),
             Err(err) => {
@@ -281,12 +296,12 @@ impl DbusRuntime {
         drained
     }
 
-    /// Return a cloned snapshot of the latest battery and media state.
-    pub fn snapshot(&self) -> DbusSnapshot {
+    /// Return a shared `Arc<DbusSnapshot>` of the latest D-Bus-backed shell state.
+    pub fn snapshot(&self) -> Arc<DbusSnapshot> {
         self.snapshot
             .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+            .map(|guard| Arc::clone(&*guard))
+            .unwrap_or_else(|poisoned| Arc::clone(&*poisoned.into_inner()))
     }
 
     /// Queue an MPRIS transport command for the active media player.
@@ -311,13 +326,16 @@ impl DbusRuntime {
     pub fn send_notification(&self, cmd: NotificationCommand) {
         if let NotificationCommand::Dismiss { id, reason } = cmd {
             let (removed, was_internal) = {
-                let mut snap = self
+                let mut guard = self
                     .snapshot
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let was_internal = snap.notifications.is_internal(id);
-                let removed = snap.notifications.dismiss(id);
-                (removed, was_internal)
+                if !guard.notifications.active.iter().any(|n| n.id == id) {
+                    (false, false)
+                } else {
+                    let was_internal = guard.notifications.is_internal(id);
+                    (Arc::make_mut(&mut *guard).notifications.dismiss(id), was_internal)
+                }
             };
             if removed {
                 self.wakeup_handle().wake();
@@ -343,12 +361,15 @@ impl DbusRuntime {
         session_locked: bool,
     ) -> Option<u32> {
         let id = {
-            let mut snap = self
+            let mut guard = self
                 .snapshot
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            snap.notifications
-                .push_internal(spec, session_locked, Instant::now())
+            Arc::make_mut(&mut *guard).notifications.push_internal(
+                spec,
+                session_locked,
+                Instant::now(),
+            )
         };
         if id.is_some() {
             self.wakeup_handle().wake();
@@ -359,14 +380,19 @@ impl DbusRuntime {
     /// Synchronously dismiss an internal shell notification toast by `id`, waking the UI loop.
     pub fn dismiss_internal_notification(&self, id: u32) -> bool {
         let removed = {
-            let mut snap = self
+            let mut guard = self
                 .snapshot
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !snap.notifications.is_internal(id) {
+            if !guard
+                .notifications
+                .active
+                .iter()
+                .any(|n| n.id == id && n.internal)
+            {
                 return false;
             }
-            snap.notifications.dismiss(id)
+            Arc::make_mut(&mut *guard).notifications.dismiss(id)
         };
         if removed {
             self.wakeup_handle().wake();
@@ -399,17 +425,17 @@ impl DbusRuntime {
     pub fn send_bluetooth(&self, cmd: BluetoothCommand) {
         if let BluetoothCommand::RespondPairing { request_id, .. } = &cmd {
             let cleared = {
-                let mut snap = self
+                let mut guard = self
                     .snapshot
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if snap
+                if guard
                     .bluetooth
                     .pending_pairing
                     .as_ref()
                     .is_some_and(|p| p.request_id == *request_id)
                 {
-                    snap.bluetooth.pending_pairing = None;
+                    Arc::make_mut(&mut *guard).bluetooth.pending_pairing = None;
                     true
                 } else {
                     false
@@ -518,7 +544,7 @@ impl DbusRuntime {
 
     #[cfg(test)]
     pub(super) fn new_wakeup_stub_for_test(
-        snapshot: Arc<Mutex<DbusSnapshot>>,
+        snapshot: SharedDbusSnapshot,
         wakeup_read_fd: OwnedFd,
         wakeup_write_fd: std::sync::Weak<OwnedFd>,
     ) -> Self {
@@ -571,13 +597,13 @@ fn notify_wakeup(write_fd: Option<&OwnedFd>) {
 }
 
 fn update_snapshot(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     write_fd: Option<&OwnedFd>,
     update: impl FnOnce(&mut DbusSnapshot) -> bool,
 ) {
     let changed = match snapshot.lock() {
-        Ok(mut guard) => update(&mut guard),
-        Err(poisoned) => update(&mut poisoned.into_inner()),
+        Ok(mut guard) => update(Arc::make_mut(&mut *guard)),
+        Err(poisoned) => update(Arc::make_mut(&mut *poisoned.into_inner())),
     };
     if changed {
         notify_wakeup(write_fd);
@@ -672,7 +698,7 @@ mod tests {
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let runtime_stub = DbusRuntime {
             mode: DbusMode::Daemon,
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
+            snapshot: new_shared_snapshot(DbusSnapshot::default()),
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: None,
             wakeup_closed: AtomicBool::new(false),
@@ -690,7 +716,7 @@ mod tests {
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let runtime_stub = DbusRuntime {
             mode: DbusMode::Daemon,
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
+            snapshot: new_shared_snapshot(DbusSnapshot::default()),
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: None,
             wakeup_closed: AtomicBool::new(false),
@@ -710,7 +736,7 @@ mod tests {
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let runtime_stub = DbusRuntime {
             mode: DbusMode::Daemon,
-            snapshot: Arc::new(Mutex::new(DbusSnapshot::default())),
+            snapshot: new_shared_snapshot(DbusSnapshot::default()),
             wakeup_read_fd: Some(read_fd),
             wakeup_write_fd: None,
             wakeup_closed: AtomicBool::new(false),
@@ -870,7 +896,7 @@ mod tests {
 
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let write_arc = Arc::new(write_fd);
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
         let (session_tx, mut bridge) =
             command_bridge::<session_worker::SessionState, session_worker::SessionCommand>(
                 Redispatcher::to::<session_worker::SessionWorkerModel>(
@@ -890,11 +916,13 @@ mod tests {
         };
 
         // Matching request_id clears pending_pairing synchronously, wakes UI, and forwards RespondPairing.
-        snapshot.lock().unwrap().bluetooth.pending_pairing = Some(BluetoothPairingPrompt {
-            request_id: 1,
-            device_path: "/org/bluez/hci0/dev_11_22".to_string(),
-            device_name: "Keychron K2".to_string(),
-            kind: BluetoothPairingKind::RequestPasskey,
+        with_snapshot_mut_for_test(&snapshot, |snap| {
+            snap.bluetooth.pending_pairing = Some(BluetoothPairingPrompt {
+                request_id: 1,
+                device_path: "/org/bluez/hci0/dev_11_22".to_string(),
+                device_name: "Keychron K2".to_string(),
+                kind: BluetoothPairingKind::RequestPasskey,
+            });
         });
         runtime_stub.send_bluetooth(BluetoothCommand::RespondPairing {
             request_id: 1,
@@ -921,11 +949,13 @@ mod tests {
         ));
 
         // Mismatched request_id leaves pending_pairing intact, does not wake UI, and still forwards.
-        snapshot.lock().unwrap().bluetooth.pending_pairing = Some(BluetoothPairingPrompt {
-            request_id: 2,
-            device_path: "/org/bluez/hci0/dev_AA_BB".to_string(),
-            device_name: "WH-1000XM5".to_string(),
-            kind: BluetoothPairingKind::ConfirmPasskey(42),
+        with_snapshot_mut_for_test(&snapshot, |snap| {
+            snap.bluetooth.pending_pairing = Some(BluetoothPairingPrompt {
+                request_id: 2,
+                device_path: "/org/bluez/hci0/dev_AA_BB".to_string(),
+                device_name: "WH-1000XM5".to_string(),
+                kind: BluetoothPairingKind::ConfirmPasskey(42),
+            });
         });
         runtime_stub.send_bluetooth(BluetoothCommand::RespondPairing {
             request_id: 99,
@@ -958,7 +988,7 @@ mod tests {
 
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let write_arc = Arc::new(write_fd);
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
         let runtime_stub = DbusRuntime {
             mode: DbusMode::Daemon,
             snapshot: Arc::clone(&snapshot),
@@ -997,18 +1027,20 @@ mod tests {
         assert_eq!(runtime_stub.snapshot().notifications.active.len(), 1);
 
         // External notification cannot be dismissed via dismiss_internal_notification.
-        let ext_id = snapshot.lock().unwrap().notifications.push_or_replace(
-            0,
-            "ext".to_string(),
-            "External".to_string(),
-            String::new(),
-            Urgency::Normal,
-            false,
-            vec![],
-            None,
-            -1,
-            Instant::now(),
-        );
+        let ext_id = with_snapshot_mut_for_test(&snapshot, |snap| {
+            snap.notifications.push_or_replace(
+                0,
+                "ext".to_string(),
+                "External".to_string(),
+                String::new(),
+                Urgency::Normal,
+                false,
+                vec![],
+                None,
+                -1,
+                Instant::now(),
+            )
+        });
         assert!(!runtime_stub.dismiss_internal_notification(ext_id));
         assert!(!runtime_stub.drain_wakeup());
 
@@ -1035,7 +1067,7 @@ mod tests {
 
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let write_arc = Arc::new(write_fd);
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
         let (session_tx, mut bridge) =
             command_bridge::<session_worker::SessionState, session_worker::SessionCommand>(
                 Redispatcher::to::<session_worker::SessionWorkerModel>(
@@ -1055,18 +1087,20 @@ mod tests {
         };
 
         // External notification: Dismiss removes it synchronously, wakes UI, and queues EmitClosed.
-        let ext_id = snapshot.lock().unwrap().notifications.push_or_replace(
-            0,
-            "ext".to_string(),
-            "External".to_string(),
-            String::new(),
-            Urgency::Normal,
-            false,
-            vec![],
-            None,
-            -1,
-            Instant::now(),
-        );
+        let ext_id = with_snapshot_mut_for_test(&snapshot, |snap| {
+            snap.notifications.push_or_replace(
+                0,
+                "ext".to_string(),
+                "External".to_string(),
+                String::new(),
+                Urgency::Normal,
+                false,
+                vec![],
+                None,
+                -1,
+                Instant::now(),
+            )
+        });
         runtime_stub.send_notification(NotificationCommand::Dismiss {
             id: ext_id,
             reason: CLOSE_REASON_EXPIRED,
@@ -1133,5 +1167,34 @@ mod tests {
         assert!(dispatcher
             .test_take_queued_actions::<session_worker::SessionWorkerAction>()
             .is_empty());
+    }
+
+    #[test]
+    fn snapshot_returns_shared_arc_until_mutated() {
+        let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
+        let write_arc = Arc::new(write_fd);
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        let runtime = DbusRuntime::new_wakeup_stub_for_test(
+            Arc::clone(&snapshot),
+            read_fd,
+            Arc::downgrade(&write_arc),
+        );
+
+        let a = runtime.snapshot();
+        let b = runtime.snapshot();
+        assert!(Arc::ptr_eq(&a, &b));
+
+        assert!(!runtime.dismiss_internal_notification(999_999));
+        let c = runtime.snapshot();
+        assert!(Arc::ptr_eq(&a, &c));
+
+        update_snapshot(&snapshot, Some(&write_arc), |snap| {
+            snap.network_online = true;
+            true
+        });
+        let d = runtime.snapshot();
+        assert!(!Arc::ptr_eq(&a, &d));
+        assert!(!a.network_online);
+        assert!(d.network_online);
     }
 }

@@ -1440,12 +1440,14 @@ mod tests {
         super::{super::session_worker::SYSTEM_CONN_ID, *},
         crate::{
             battery::BatteryStatus,
-            dbus::{create_wakeup_pipe, DbusSnapshot},
+            dbus::{
+                create_wakeup_pipe, new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot,
+            },
         },
         std::{
             io::Read,
             os::{fd::AsRawFd, unix::net::UnixStream},
-            sync::{Arc, Mutex},
+            sync::Arc,
             time::Duration,
         },
     };
@@ -1465,7 +1467,7 @@ mod tests {
     }
 
     fn test_state(write_fd: Option<Arc<OwnedFd>>) -> SessionState {
-        SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), write_fd)
+        SessionState::new_for_test(new_shared_snapshot(DbusSnapshot::default()), write_fd)
     }
 
     fn take_calls(dispatcher: &mut Dispatcher<SessionState>) -> Vec<(Message, Duration)> {
@@ -1483,12 +1485,11 @@ mod tests {
     fn execute_datetime_op_reports_unavailable_without_connection() {
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let state = test_state(Some(Arc::new(write_fd)));
-        {
-            let mut snap = state.snapshot.lock().unwrap();
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
             snap.datetime.available = true;
             snap.datetime.ntp = true;
             snap.datetime.timezone = "Europe/Paris".to_string();
-        }
+        });
         let mut manager = SystemModel::default();
         let mut dispatcher = Dispatcher::default();
 
@@ -1506,15 +1507,14 @@ mod tests {
         }
         assert!(drain_fd(&read_fd) > 0);
 
-        {
-            let mut snap = state.snapshot.lock().unwrap();
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
             snap.datetime = DateTimeState {
                 available: true,
                 ntp: false,
                 timezone: "America/New_York".to_string(),
                 last_error: None,
             };
-        }
+        });
 
         manager.handle_command(
             &state,
@@ -1783,8 +1783,10 @@ mod tests {
     #[test]
     fn gaming_batteries_accumulator_handles_empty_and_out_of_order_replies() {
         let state = test_state(None);
-        state.snapshot.lock().unwrap().gaming_batteries =
-            vec![PeripheralBattery { model: "Stale".to_string(), percentage: 50 }];
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
+            snap.gaming_batteries =
+                vec![PeripheralBattery { model: "Stale".to_string(), percentage: 50 }];
+        });
         let mut manager = SystemModel::default();
         let mut dispatcher = Dispatcher::default();
 

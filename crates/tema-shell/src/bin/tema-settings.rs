@@ -2414,15 +2414,20 @@ fn handle_bluetooth_action(action: SettingsAction, dbus: &DbusRuntime, window: &
             window.view.close_modal();
         }
         SettingsAction::CancelBluetoothPairing(request_id) => {
-            let cancel_device = dbus.snapshot().bluetooth.pending_pairing.and_then(|p| {
-                (p.request_id == request_id
-                    && matches!(
-                        p.kind,
-                        BluetoothPairingKind::DisplayPasskey { .. }
-                            | BluetoothPairingKind::DisplayPinCode(_)
-                    ))
-                .then_some(p.device_path)
-            });
+            let cancel_device = dbus
+                .snapshot()
+                .bluetooth
+                .pending_pairing
+                .as_ref()
+                .and_then(|p| {
+                    (p.request_id == request_id
+                        && matches!(
+                            p.kind,
+                            BluetoothPairingKind::DisplayPasskey { .. }
+                                | BluetoothPairingKind::DisplayPinCode(_)
+                        ))
+                    .then(|| p.device_path.clone())
+                });
             dbus.send_bluetooth(BluetoothCommand::RespondPairing {
                 request_id,
                 accepted: false,
@@ -3302,7 +3307,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
     } else if opts.initial_page == Some(SettingsPage::Printers) {
         dbus.send_printer(PrinterCommand::Refresh);
     }
-    let mut dbus_snap: DbusSnapshot = dbus.snapshot();
+    let mut dbus_snap = dbus.snapshot();
 
     let audio = AudioBackend::start();
     let mut audio_snap: AudioState = audio.state();
@@ -3504,7 +3509,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
 
         if dbus.drain_wakeup() {
             let next_snap = dbus.snapshot();
-            if next_snap != dbus_snap {
+            if !std::sync::Arc::ptr_eq(&next_snap, &dbus_snap) && next_snap != dbus_snap {
                 dbus_snap = next_snap;
                 if !dbus_snap.wifi.scanning {
                     wifi_scan_deadline = None;

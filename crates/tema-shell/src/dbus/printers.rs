@@ -7,7 +7,7 @@ use std::{
 };
 
 use {
-    super::{notify_wakeup, update_snapshot, DbusSnapshot},
+    super::{notify_wakeup, update_snapshot, SharedDbusSnapshot},
     crate::printers::{
         helper, ipp, PpdCatalog, PrinterCommand, PrinterOptions, PrintersError,
         PrintersServiceStatus, CUPS_SOCKET_PATH,
@@ -72,7 +72,7 @@ fn is_printer_mutation(cmd: &PrinterCommand) -> bool {
 /// Spawns a detached worker thread (`"tema-printers-op"`) to run a printer command
 /// without blocking the D-Bus runtime loop or `DbusRuntime::drop()`.
 pub(super) fn spawn_printer_command(
-    snapshot: Arc<Mutex<DbusSnapshot>>,
+    snapshot: SharedDbusSnapshot,
     wakeup_write_fd: Option<Arc<OwnedFd>>,
     cmd: PrinterCommand,
 ) {
@@ -104,12 +104,13 @@ pub(super) fn spawn_printer_command(
     let set_discovering = matches!(cmd, PrinterCommand::DiscoverDevices);
     if set_discovering {
         let already_discovering = {
-            let mut snap = snapshot
+            let mut guard = snapshot
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if snap.printers.discovering {
+            if guard.printers.discovering {
                 true
             } else {
+                let snap = Arc::make_mut(&mut *guard);
                 snap.printers.discovering = true;
                 snap.printers.discovery_error = None;
                 false
@@ -124,12 +125,13 @@ pub(super) fn spawn_printer_command(
     let set_busy = is_printer_mutation(&cmd);
     if set_busy {
         let already_busy = {
-            let mut snap = snapshot
+            let mut guard = snapshot
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if snap.printers.busy {
+            if guard.printers.busy {
                 true
             } else {
+                let snap = Arc::make_mut(&mut *guard);
                 snap.printers.busy = true;
                 snap.printers.last_error = None;
                 snap.printers.last_notice = None;
@@ -179,7 +181,7 @@ pub(super) fn spawn_printer_command(
 }
 
 fn apply_refreshed_printers_and_jobs(
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     socket_path: &Path,
     helper_available: Option<bool>,
@@ -231,7 +233,7 @@ fn apply_refreshed_printers_and_jobs(
 pub(super) fn execute_printer_command(
     system_client: Option<&mut BlockingClient>,
     socket_path: &Path,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     cmd: PrinterCommand,
 ) {
@@ -337,8 +339,9 @@ pub(super) fn execute_printer_command(
                 if !guard.printers.ppds.entries.is_empty() || guard.printers.ppds_loading {
                     false
                 } else {
-                    guard.printers.ppds_loading = true;
-                    guard.printers.ppds_error = None;
+                    let snap = Arc::make_mut(&mut *guard);
+                    snap.printers.ppds_loading = true;
+                    snap.printers.ppds_error = None;
                     true
                 }
             };
@@ -446,7 +449,7 @@ pub(super) fn execute_printer_command(
 fn execute_helper_mutation(
     system_client: Option<&mut BlockingClient>,
     socket_path: &Path,
-    snapshot: &Arc<Mutex<DbusSnapshot>>,
+    snapshot: &SharedDbusSnapshot,
     wakeup_write_fd: Option<&OwnedFd>,
     cmd: PrinterCommand,
 ) {
@@ -683,12 +686,12 @@ mod tests {
 
     #[test]
     fn clear_feedback_clears_error_and_notice() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot};
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.printers.last_error = Some("Something failed".to_string());
             snap.printers.last_notice = Some("Something succeeded".to_string());
-        }
+        });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         execute_printer_command(
@@ -707,7 +710,8 @@ mod tests {
 
     #[test]
     fn refresh_against_missing_socket_marks_cups_unavailable() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        use crate::dbus::{new_shared_snapshot, DbusSnapshot};
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         let missing =
@@ -732,7 +736,8 @@ mod tests {
 
     #[test]
     fn discover_devices_and_mutations_without_system_conn_report_error() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        use crate::dbus::{new_shared_snapshot, DbusSnapshot};
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
         let missing = Path::new("/nonexistent/cups.sock");
 
         execute_printer_command(None, missing, &snapshot, None, PrinterCommand::DiscoverDevices);
@@ -758,11 +763,11 @@ mod tests {
 
     #[test]
     fn load_ppds_returns_early_when_already_loaded_or_loading() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot};
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.printers.ppds_loading = true;
-        }
+        });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         execute_printer_command(
@@ -842,13 +847,13 @@ mod tests {
 
     #[test]
     fn spawn_clear_feedback_is_sync_and_busy_guards_duplicate_mutations() {
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot};
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.printers.busy = true;
             snap.printers.last_error = Some("Previous error".to_string());
             snap.printers.last_notice = Some("Previous notice".to_string());
-        }
+        });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let write_fd = Arc::new(write_fd);
 
@@ -867,11 +872,10 @@ mod tests {
         assert!(drain_fd(&read_fd) > 0);
 
         // While busy == true, duplicate mutations and RefreshJobs return early without spawning.
-        {
-            let mut snap = snapshot.lock().unwrap();
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.printers.last_error = Some("Keep error".to_string());
             snap.printers.last_notice = Some("Keep notice".to_string());
-        }
+        });
         spawn_printer_command(
             Arc::clone(&snapshot),
             Some(Arc::clone(&write_fd)),
@@ -891,12 +895,11 @@ mod tests {
         assert_eq!(drain_fd(&read_fd), 0);
 
         // While discovering == true, duplicate DiscoverDevices and RefreshJobs return early.
-        {
-            let mut snap = snapshot.lock().unwrap();
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.printers.busy = false;
             snap.printers.discovering = true;
             snap.printers.discovery_error = Some("Keep discovery error".to_string());
-        }
+        });
         spawn_printer_command(
             Arc::clone(&snapshot),
             Some(Arc::clone(&write_fd)),
@@ -999,9 +1002,9 @@ mod tests {
             }
         });
 
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        use crate::dbus::{new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot};
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.printers.printers = vec![crate::printers::PrinterInfo {
                 name: "Office".to_string(),
                 state: crate::printers::PrinterState::Processing,
@@ -1014,7 +1017,7 @@ mod tests {
                 state: crate::printers::JobState::Processing,
                 ..Default::default()
             }];
-        }
+        });
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
 
         // First RefreshJobs: count stays at 1 -> does NOT call get_printers.

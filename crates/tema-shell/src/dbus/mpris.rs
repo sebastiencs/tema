@@ -707,17 +707,15 @@ impl MprisModel {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io::Read,
-        sync::{Arc, Mutex},
-        time::Duration,
-    };
+    use std::{io::Read, sync::Arc, time::Duration};
 
     use tema_dbus::{bus::DBUS_INTERFACE, ReceivedMessage};
 
     use {
         super::*,
-        crate::dbus::{create_wakeup_pipe, DbusSnapshot},
+        crate::dbus::{
+            create_wakeup_pipe, new_shared_snapshot, with_snapshot_mut_for_test, DbusSnapshot,
+        },
     };
 
     struct DispatchedCall {
@@ -761,7 +759,7 @@ mod tests {
         let conn_id = DbusConnectionId::<SessionState>::new(1);
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let state = SessionState::new_for_test(
-            Arc::new(Mutex::new(DbusSnapshot::default())),
+            new_shared_snapshot(DbusSnapshot::default()),
             Some(Arc::new(write_fd)),
         );
         let mut dispatcher = Dispatcher::default();
@@ -925,9 +923,8 @@ mod tests {
     fn mpris_properties_changed_updates_state_and_requests_position_refresh() {
         let conn_id = DbusConnectionId::<SessionState>::new(1);
         let (_read_fd, write_fd) = create_wakeup_pipe().unwrap();
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
-        {
-            let mut snap = snapshot.lock().unwrap();
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
+        with_snapshot_mut_for_test(&snapshot, |snap| {
             snap.media = MediaState {
                 player_name: Some("org.mpris.MediaPlayer2.spotify".to_string()),
                 title: "Song A".to_string(),
@@ -942,7 +939,7 @@ mod tests {
                 }],
                 ..MediaState::default()
             };
-        }
+        });
         let state = SessionState::new_for_test(snapshot, Some(Arc::new(write_fd)));
         let mut dispatcher = Dispatcher::default();
         let mut mgr = MprisModel::default();

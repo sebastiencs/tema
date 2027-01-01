@@ -551,8 +551,6 @@ pub(super) fn build_reset_all_failed_call(scope: SystemdScope) -> (Message, Dura
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use tema_dbus::{
         wire::{FLAG_ALLOW_INTERACTIVE_AUTHORIZATION, FLAG_NO_REPLY_EXPECTED},
         ReceivedMessage,
@@ -560,7 +558,7 @@ mod tests {
 
     use {
         super::*,
-        crate::dbus::{create_wakeup_pipe, DbusRuntime, DbusSnapshot},
+        crate::dbus::{create_wakeup_pipe, new_shared_snapshot, DbusRuntime, DbusSnapshot},
     };
 
     fn unit_struct(name: &str, desc: &str, sub_state: &str) -> Value {
@@ -731,7 +729,7 @@ mod tests {
     fn failed_units_reply_wakes_on_initial_empty_and_system_state_does_not_seed_early() {
         let (read_fd, write_fd) = create_wakeup_pipe().unwrap();
         let write_arc = Arc::new(write_fd);
-        let snapshot = Arc::new(Mutex::new(DbusSnapshot::default()));
+        let snapshot = new_shared_snapshot(DbusSnapshot::default());
         let mut state =
             SessionState::new_for_test(Arc::clone(&snapshot), Some(Arc::clone(&write_arc)));
         state.system_connected = true;

@@ -1181,23 +1181,23 @@ impl StorageModel {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::{Arc, Mutex},
-        time::Duration,
-    };
+    use std::time::Duration;
 
     use tema_dbus::ReceivedMessage;
 
     use {
         super::{
-            super::{session_worker::SYSTEM_CONN_ID, DbusSnapshot},
+            super::{
+                new_shared_snapshot, session_worker::SYSTEM_CONN_ID, with_snapshot_mut_for_test,
+                DbusSnapshot,
+            },
             *,
         },
         crate::storage::ZeroizePassphrase,
     };
 
     fn test_state() -> SessionState {
-        SessionState::new_for_test(Arc::new(Mutex::new(DbusSnapshot::default())), None)
+        SessionState::new_for_test(new_shared_snapshot(DbusSnapshot::default()), None)
     }
 
     fn take_calls(dispatcher: &mut Dispatcher<SessionState>) -> Vec<(Message, Duration)> {
@@ -1470,8 +1470,7 @@ mod tests {
     #[test]
     fn unlock_and_poweroff_chains_execute_and_preserve_error_nuances() {
         let state = test_state();
-        {
-            let mut snap = state.snapshot.lock().unwrap();
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
             snap.storage.drives.push(RemovableDrive {
                 object_path: "/org/freedesktop/UDisks2/drives/USB".to_string(),
                 vendor: "Acme".to_string(),
@@ -1498,7 +1497,7 @@ mod tests {
                 mount_points: vec!["/run/media/u/Secret".to_string()],
                 locked: false,
             });
-        }
+        });
         let mut mgr = StorageModel::default();
         let mut dispatcher = Dispatcher::default();
 
@@ -1632,8 +1631,7 @@ mod tests {
         );
 
         // PowerOffDrive chains Unmount -> Lock -> PowerOff -> GetManagedObjects.
-        {
-            let mut snap = state.snapshot.lock().unwrap();
+        with_snapshot_mut_for_test(&state.snapshot, |snap| {
             snap.storage.drives.push(RemovableDrive {
                 object_path: "/org/freedesktop/UDisks2/drives/USB".to_string(),
                 vendor: "Acme".to_string(),
@@ -1660,7 +1658,7 @@ mod tests {
                 mount_points: vec!["/run/media/u/Secret".to_string()],
                 locked: false,
             });
-        }
+        });
         mgr.handle_command(
             &state,
             Some(SYSTEM_CONN_ID),
