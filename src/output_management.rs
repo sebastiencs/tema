@@ -1216,6 +1216,7 @@ mod tests {
     #[test]
     fn disabling_adaptive_sync_wins_over_on() {
         let mut state = state_for_tests();
+        state.config.general.vrr = crate::config::VrrMode::On;
         let backend = BackendOutputRef::new(DrmId::from(0usize));
         let first = state.insert_output(test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
         let second = state.insert_output(test_output(backend, 2, 1920, 0, 2560, 1440, "HDMI-A-1"));

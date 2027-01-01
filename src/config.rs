@@ -2679,7 +2679,7 @@ impl GeneralConfig {
     }
 
     pub fn default_vrr() -> VrrMode {
-        VrrMode::On
+        VrrMode::Auto
     }
 
     pub fn default_supersample_2x() -> SupersampleMode {
@@ -2821,7 +2821,7 @@ impl Default for GeneralConfigFile {
             allow_tearing: GeneralConfig::default_allow_tearing(),
             send_content_type: GeneralConfig::default_send_content_type(),
             fullscreen_hides_top_layer: GeneralConfig::default_fullscreen_hides_top_layer(),
-            vrr: "on".to_string(),
+            vrr: "auto".to_string(),
             supersample_2x: GeneralConfig::default_supersample_2x().to_string(),
             supersample_filter: GeneralConfig::default_supersample_filter().to_string(),
             workspaces: GeneralConfig::default_workspaces(),
@@ -6859,21 +6859,21 @@ mod tests {
     }
 
     #[test]
-    fn vrr_defaults_on_and_a_per_output_value_wins() {
+    fn vrr_defaults_auto_and_a_per_output_value_wins() {
         let xkb = Xkb::new();
         let defaults = RuntimeConfig::parse_for_test("", &xkb).unwrap();
-        assert_eq!(defaults.general.vrr, VrrMode::On);
-        assert_eq!(defaults.output_vrr("DP-1"), VrrMode::On);
+        assert_eq!(defaults.general.vrr, VrrMode::Auto);
+        assert_eq!(defaults.output_vrr("DP-1"), VrrMode::Auto);
 
         let config = RuntimeConfig::parse_for_test(
-            "general {\n    vrr \"auto\"\n}\n\noutput \"DP-1\" {\n    vrr \"OFF\"\n}\n",
+            "general {\n    vrr \"on\"\n}\n\noutput \"DP-1\" {\n    vrr \"OFF\"\n}\n",
             &xkb,
         )
         .unwrap();
-        assert_eq!(config.general.vrr, VrrMode::Auto);
+        assert_eq!(config.general.vrr, VrrMode::On);
         assert_eq!(config.output_vrr("DP-1"), VrrMode::Off);
-        assert_eq!(config.output_vrr("eDP-1"), VrrMode::Auto);
-        assert_eq!(config.output_vrr("dp-1"), VrrMode::Auto);
+        assert_eq!(config.output_vrr("eDP-1"), VrrMode::On);
+        assert_eq!(config.output_vrr("dp-1"), VrrMode::On);
     }
 
     #[test]
