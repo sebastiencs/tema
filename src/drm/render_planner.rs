@@ -283,24 +283,28 @@ pub(super) fn build_frame_plan_with_core(
     // here would send feedback again on every frame.
     let scanout_candidate =
         if !scanout_blocked && sole_fullscreen { items[0].state.surface_key } else { None };
-    let direct_scanout = if scanout_candidate.is_some() && !core.is_waiting_for_flip() {
-        let bounds = direct_scanout_bounds;
-        let sync = items[0].sync.clone();
-        let release_token = items[0].release_token.clone();
-        let color = items[0].color.as_deref().copied();
-        items[0]
-            .scanout_buffer
-            .take()
-            .map(|buffer| super::PendingDirectScanout {
-                bounds,
-                sync,
-                buffer,
-                release_token,
-                color,
-            })
-    } else {
-        None
-    };
+    let direct_scanout =
+        if let Some(surface_key) = scanout_candidate.filter(|_| !core.is_waiting_for_flip()) {
+            let bounds = direct_scanout_bounds;
+            let sync = items[0].sync.clone();
+            let release_token = items[0].release_token.clone();
+            let color = items[0].color.as_deref().copied();
+            let buffer_damage = items[0].buffer_damage.clone();
+            items[0]
+                .scanout_buffer
+                .take()
+                .map(|buffer| super::PendingDirectScanout {
+                    surface_key,
+                    bounds,
+                    sync,
+                    buffer,
+                    release_token,
+                    color,
+                    buffer_damage,
+                })
+        } else {
+            None
+        };
 
     super::FramePlan {
         items,
@@ -914,6 +918,7 @@ mod tests {
             mask,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(damage),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: false,
             alpha,

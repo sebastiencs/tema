@@ -3,14 +3,17 @@ use std::{os::fd::OwnedFd, rc::Rc};
 use crate::{
     color::{ColorRepresentation, ColorTransform},
     dmabuf::DmaBuf,
-    kms::{AtomicCommitFlags, AtomicReq, FbId},
+    kms::{AtomicCommitFlags, AtomicReq, FbId, ModeRect},
     region::RectI,
     sync::{AcquireSync, BufferReleaseToken},
 };
 
 use super::{
     color_pipeline::{stage_color_pipeline, PlannedColorPipeline},
-    kms_submit::{stage_plane_commit, PlaneCommit, PrimaryPlaneGeometry, PrimaryPlaneProps},
+    kms_submit::{
+        buffer_damage_to_mode_rects, stage_plane_commit, PlaneCommit, PrimaryPlaneGeometry,
+        PrimaryPlaneProps,
+    },
     primary_plane_supports_dmabuf,
     render_planner::effect_damage_bounds,
     scene_item_requires_non_color_compositing, CursorPlaneCandidate, Drm, DrmFrameBuffer,
@@ -34,6 +37,7 @@ pub(super) struct PlannedOverlay {
     pub(super) color_encoding: Option<u64>,
     pub(super) color_range: Option<u64>,
     pub(super) color_pipeline: Option<PlannedColorPipeline>,
+    pub(super) damage_rects: Vec<ModeRect>,
 }
 
 fn rect_contains_rect(outer: RectI, inner: RectI) -> bool {
@@ -326,6 +330,11 @@ pub(super) fn allocate_overlay_planes(
         drop(color_blob_guards);
         if test_ok {
             used_planes[plane_idx] = true;
+            let damage_rects = buffer_damage_to_mode_rects(
+                item.buffer_damage.as_ref(),
+                dmabuf.width as u32,
+                dmabuf.height as u32,
+            );
             accepted.push(PlannedOverlay {
                 item_index,
                 surface_key,
@@ -337,6 +346,7 @@ pub(super) fn allocate_overlay_planes(
                 color_encoding,
                 color_range,
                 color_pipeline,
+                damage_rects,
             });
         }
     }
@@ -430,6 +440,7 @@ mod tests {
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: false,
             alpha: u8::MAX,

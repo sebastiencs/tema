@@ -515,6 +515,76 @@ pub(super) fn fb_damage_clips_rects(
         .collect()
 }
 
+/// Convert optional buffer-space `DamageRegion` into clamped KMS `ModeRect`s `(0..buf_w, 0..buf_h)`.
+/// Returns empty `Vec` when `damage` is `None` (full-buffer invalidation) or has no non-empty rects.
+pub(super) fn buffer_damage_to_mode_rects(
+    damage: Option<&DamageRegion>,
+    buf_w: u32,
+    buf_h: u32,
+) -> Vec<ModeRect> {
+    let Some(damage) = damage else {
+        return Vec::new();
+    };
+    let (Ok(w), Ok(h)) = (i32::try_from(buf_w), i32::try_from(buf_h)) else {
+        return Vec::new();
+    };
+    let Some(bounds) = RectI::new(0, 0, w, h).filter(|r| !r.is_empty()) else {
+        return Vec::new();
+    };
+    damage
+        .rects()
+        .iter()
+        .filter_map(|rect| rect.intersection(bounds))
+        .map(|rect| ModeRect { x1: rect.x, y1: rect.y, x2: rect.x2(), y2: rect.y2() })
+        .collect()
+}
+
+/// Whether a steady-state direct-scanout commit may send partial `FB_DAMAGE_CLIPS`
+/// instead of forcing `FB_DAMAGE_CLIPS = 0`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn direct_scanout_can_send_damage_clips(
+    allow_fb_damage_clips: bool,
+    plane_has_prop: bool,
+    async_flip: bool,
+    color_pipeline_or_hdr_changing: bool,
+    committed_fb_kind: Option<CommittedFramebufferKind>,
+    committed_surface: Option<SurfaceKey>,
+    committed_geometry: Option<PrimaryPlaneGeometry>,
+    surface_key: SurfaceKey,
+    geometry: PrimaryPlaneGeometry,
+    rects_non_empty: bool,
+) -> bool {
+    ENABLE_DAMAGE
+        && allow_fb_damage_clips
+        && plane_has_prop
+        && !async_flip
+        && !color_pipeline_or_hdr_changing
+        && committed_fb_kind == Some(CommittedFramebufferKind::DirectScanout)
+        && committed_surface == Some(surface_key)
+        && committed_geometry == Some(geometry)
+        && rects_non_empty
+}
+
+/// Whether a steady-state hardware overlay commit may send partial `FB_DAMAGE_CLIPS`
+/// instead of forcing `FB_DAMAGE_CLIPS = 0`.
+pub(super) fn overlay_can_send_damage_clips(
+    allow_fb_damage_clips: bool,
+    plane_has_prop: bool,
+    committed_overlay_states: &[(PlaneId, SurfaceKey, PrimaryPlaneGeometry)],
+    plane_id: PlaneId,
+    surface_key: SurfaceKey,
+    geometry: PrimaryPlaneGeometry,
+    rects_non_empty: bool,
+) -> bool {
+    ENABLE_DAMAGE
+        && allow_fb_damage_clips
+        && plane_has_prop
+        && rects_non_empty
+        && committed_overlay_states
+            .iter()
+            .any(|&(p, s, g)| p == plane_id && s == surface_key && g == geometry)
+}
+
 impl Drm {
     fn append_cursor_plane_changes(
         &self,
@@ -927,6 +997,8 @@ impl Drm {
             fb_damage_clips_rects(damage, output_bounds, buf_size)
         };
         let (
+            primary_wants_damage_clips,
+            overlay_wants,
             want_damage_clips,
             want_in_fence,
             pending_modeset,
@@ -953,11 +1025,30 @@ impl Drm {
                 Vec::new()
             };
             let detached_overlay_planes = overlay_planes_to_detach(output, &overlays);
+            let primary_wants_damage_clips = ENABLE_DAMAGE
+                && output.allow_fb_damage_clips
+                && primary_plane.fb_damage_clips.is_some()
+                && !rects.is_empty();
+            let overlay_wants: Vec<bool> = overlays
+                .iter()
+                .map(|overlay| {
+                    overlay_can_send_damage_clips(
+                        output.allow_fb_damage_clips,
+                        overlay.plane_props.fb_damage_clips.is_some(),
+                        &output.committed_overlay_states,
+                        overlay.plane_props.handle,
+                        overlay.surface_key,
+                        overlay.geometry,
+                        !overlay.damage_rects.is_empty(),
+                    )
+                })
+                .collect();
+            let want_damage_clips =
+                primary_wants_damage_clips || overlay_wants.iter().any(|&wants| wants);
             (
-                ENABLE_DAMAGE
-                    && output.allow_fb_damage_clips
-                    && primary_plane.fb_damage_clips.is_some()
-                    && !rects.is_empty(),
+                primary_wants_damage_clips,
+                overlay_wants,
+                want_damage_clips,
                 output.allow_in_fence_fd
                     && ((primary_plane.in_fence_fd.is_some()
                         && render_completion.in_fence_fd.is_some())
@@ -1010,6 +1101,10 @@ impl Drm {
                             cursor_plane.as_ref(),
                             CommittedFramebufferKind::RenderBuffer,
                         );
+                        if let Some(output) = self.output_mut(drm_crtc_id) {
+                            output.committed_direct_scanout_surface = None;
+                            output.committed_overlay_states.clear();
+                        }
                         let submitted_at = Instant::now();
                         let render_submit_duration =
                             commit_started_at.saturating_duration_since(render_started_at);
@@ -1126,15 +1221,15 @@ impl Drm {
             } else {
                 -1
             });
-            let mut damage_blob_guard = None;
-            let damage_clips = if primary_plane.fb_damage_clips.is_some() && attempt.damage_clips {
+            let mut damage_blob_guards: Vec<PropertyBlobGuard> = Vec::new();
+            let damage_clips = if primary_wants_damage_clips && attempt.damage_clips {
                 if let Ok(blob_id) = self
                     .fd
                     .kms()
                     .create_blob_slice(&rects)
                     .map(|id| u64::from(id.raw()))
                 {
-                    damage_blob_guard = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
+                    damage_blob_guards.push(PropertyBlobGuard::new(self.fd.clone(), blob_id));
                     Some(blob_id)
                 } else {
                     log::warn!(
@@ -1195,7 +1290,7 @@ impl Drm {
                     }
                 }
             }
-            for overlay in &overlays {
+            for (idx, overlay) in overlays.iter().enumerate() {
                 let overlay_in_fence_fd = if attempt.in_fence {
                     overlay
                         .acquire_fence
@@ -1205,6 +1300,24 @@ impl Drm {
                 } else {
                     Some(-1)
                 };
+                let overlay_damage_clips = if overlay_wants[idx] && attempt.damage_clips {
+                    if let Ok(blob_id) = self
+                        .fd
+                        .kms()
+                        .create_blob_slice(&overlay.damage_rects)
+                        .map(|id| u64::from(id.raw()))
+                    {
+                        damage_blob_guards.push(PropertyBlobGuard::new(self.fd.clone(), blob_id));
+                        Some(blob_id)
+                    } else {
+                        log::warn!(
+                            "drm submit_render_buffer: failed to create overlay FB_DAMAGE_CLIPS blob, falling back to Blob(0)"
+                        );
+                        Some(0)
+                    }
+                } else {
+                    Some(0)
+                };
                 stage_plane_commit(
                     &mut changes,
                     &PlaneCommit::Attach {
@@ -1213,7 +1326,7 @@ impl Drm {
                         fb: Some(overlay.framebuffer.id()),
                         geometry: Some(overlay.geometry),
                         in_fence_fd: overlay_in_fence_fd,
-                        damage_clips: Some(0),
+                        damage_clips: overlay_damage_clips,
                         hotspot: None,
                         color_encoding: overlay.color_encoding,
                         color_range: overlay.color_range,
@@ -1276,9 +1389,10 @@ impl Drm {
             match commit_result {
                 Ok(()) => {
                     self.finish_drr_step_up_blob(drm_crtc_id, drr_blob_guard);
-                    let damage_blob = damage_blob_guard
-                        .as_mut()
-                        .and_then(PropertyBlobGuard::disarm);
+                    let damage_blobs: Vec<u64> = damage_blob_guards
+                        .iter_mut()
+                        .filter_map(PropertyBlobGuard::disarm)
+                        .collect();
                     let submitted_at = Instant::now();
                     let render_submit_duration =
                         commit_started_at.saturating_duration_since(render_started_at);
@@ -1377,6 +1491,13 @@ impl Drm {
                         .collect();
                     let last_overlay_surface_keys: Vec<SurfaceKey> =
                         overlays.iter().map(|overlay| overlay.surface_key).collect();
+                    let committed_overlay_states: Vec<(PlaneId, SurfaceKey, PrimaryPlaneGeometry)> =
+                        overlays
+                            .iter()
+                            .map(|overlay| {
+                                (overlay.plane_props.handle, overlay.surface_key, overlay.geometry)
+                            })
+                            .collect();
                     let overlay_fbs: Vec<ExternalScanoutFb> = overlays
                         .into_iter()
                         .map(|overlay| ExternalScanoutFb {
@@ -1388,6 +1509,8 @@ impl Drm {
                         let output = self.output_mut(drm_crtc_id).unwrap();
                         output.committed_overlay_planes = committed_overlay_planes;
                         output.last_overlay_surface_keys = last_overlay_surface_keys;
+                        output.committed_overlay_states = committed_overlay_states;
+                        output.committed_direct_scanout_surface = None;
                         output.committed_primary_color_pipeline = false;
                     }
                     let buffer_index = self.output(drm_crtc_id).unwrap().render_buffer_index();
@@ -1413,7 +1536,7 @@ impl Drm {
                             buffer_index,
                             damage: history_damage.clone(),
                             submission,
-                            damage_blobs: damage_blob.into_iter().collect(),
+                            damage_blobs,
                             cursor_slot: cursor_plane.map(|cursor| cursor.slot),
                             release_tokens,
                             overlay_fbs,
@@ -1435,7 +1558,7 @@ impl Drm {
                     let hdr_written = color_blobs.hdr_applied.is_some();
                     drop(plane_color_blobs);
                     drop(color_blobs);
-                    drop(damage_blob_guard);
+                    drop(damage_blob_guards);
                     let einval = error.raw_os_error() == Some(libc::EINVAL);
                     if einval {
                         color_einval.record(attempt, content_type_written, hdr_written);
@@ -1541,6 +1664,10 @@ impl Drm {
                         cursor_plane.as_ref(),
                         CommittedFramebufferKind::DirectScanout,
                     );
+                    if let Some(output) = self.output_mut(drm_crtc_id) {
+                        output.committed_direct_scanout_surface = Some(candidate.surface_key);
+                        output.committed_overlay_states.clear();
+                    }
                     let submitted_at = Instant::now();
                     let render_submit_duration = Duration::ZERO;
                     let commit_duration = submitted_at.saturating_duration_since(commit_started_at);
@@ -1588,6 +1715,52 @@ impl Drm {
             }
         }
 
+        let rects = buffer_damage_to_mode_rects(
+            candidate.buffer_damage.as_ref(),
+            candidate.buffer_size.0,
+            candidate.buffer_size.1,
+        );
+        let has_primary_color_pipeline = candidate.color_pipeline.is_some();
+        let want_damage_clips = self.output(drm_crtc_id).is_some_and(|output| {
+            let color_pipeline_or_hdr_changing = has_primary_color_pipeline
+                != output.committed_primary_color_pipeline
+                || output.hdr_update().is_some()
+                || output.color_state.gamma_dirty
+                || output.color_state.degamma_dirty
+                || output.color_state.ctm_dirty;
+            direct_scanout_can_send_damage_clips(
+                output.allow_fb_damage_clips,
+                primary_plane.fb_damage_clips.is_some(),
+                false,
+                color_pipeline_or_hdr_changing,
+                output.committed_fb_kind,
+                output.committed_direct_scanout_surface,
+                output.committed_primary_geometry,
+                candidate.surface_key,
+                scanout_geometry,
+                !rects.is_empty(),
+            )
+        });
+        let mut damage_blob_guard: Option<PropertyBlobGuard> = None;
+        let damage_clips = if want_damage_clips {
+            if let Ok(blob_id) = self
+                .fd
+                .kms()
+                .create_blob_slice(&rects)
+                .map(|id| u64::from(id.raw()))
+            {
+                damage_blob_guard = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
+                Some(blob_id)
+            } else {
+                log::warn!(
+                    "drm submit_direct_scanout: failed to create FB_DAMAGE_CLIPS blob, falling back to Blob(0)"
+                );
+                Some(0)
+            }
+        } else {
+            Some(0)
+        };
+
         let mut changes = AtomicReq::new();
         let in_fence_fd = acquire_fence
             .as_fd()
@@ -1601,13 +1774,12 @@ impl Drm {
                 fb: Some(candidate.framebuffer.id()),
                 geometry: Some(scanout_geometry),
                 in_fence_fd,
-                damage_clips: Some(0),
+                damage_clips,
                 hotspot: None,
                 color_encoding: None,
                 color_range: None,
             },
         );
-        let has_primary_color_pipeline = candidate.color_pipeline.is_some();
         let plane_color_blobs = match stage_color_pipeline(
             &self.fd,
             &mut changes,
@@ -1651,22 +1823,55 @@ impl Drm {
             .output_mut(drm_crtc_id)
             .unwrap()
             .allocate_submission_id();
+        let retry_changes = damage_blob_guard.is_some().then(|| changes.clone());
         let commit_started_at = Instant::now();
-        let (commit_result, drr_blob_guard) = self.commit_with_optional_drr_step_up(
+        let (mut commit_result, mut drr_blob_guard) = self.commit_with_optional_drr_step_up(
             drm_crtc_id,
             changes,
             scanout_flags,
             submission_id,
             pending_modeset,
         );
+        if let Err(ref error) = commit_result {
+            if error.raw_os_error() == Some(libc::EINVAL) {
+                if let (Some(guard), Some(mut retry_changes), Some(prop)) =
+                    (damage_blob_guard.take(), retry_changes, primary_plane.fb_damage_clips)
+                {
+                    drop(guard);
+                    retry_changes.set(primary_plane.handle, prop, 0u64);
+                    let (retry_result, retry_drr_guard) = self.commit_with_optional_drr_step_up(
+                        drm_crtc_id,
+                        retry_changes,
+                        scanout_flags,
+                        submission_id,
+                        pending_modeset,
+                    );
+                    commit_result = retry_result;
+                    drr_blob_guard = retry_drr_guard;
+                    if commit_result.is_ok() {
+                        log::warn!(
+                            "drm submit_direct_scanout: driver rejected FB_DAMAGE_CLIPS on {}, disabling output damage clips",
+                            self.driver.name
+                        );
+                        self.output_mut(drm_crtc_id).unwrap().allow_fb_damage_clips = false;
+                    }
+                }
+            }
+        }
         drop(acquire_fence);
         if let Err(error) = commit_result {
+            drop(damage_blob_guard);
             drop(plane_color_blobs);
             drop(color_blobs);
             self.wait_cursor_render_from(cursor_plane.take());
             return Err(DirectScanoutSubmitError::Commit(error));
         }
         self.finish_drr_step_up_blob(drm_crtc_id, drr_blob_guard);
+        let damage_blobs: Vec<u64> = damage_blob_guard
+            .as_mut()
+            .and_then(PropertyBlobGuard::disarm)
+            .into_iter()
+            .collect();
         drop(plane_color_blobs);
         self.finish_output_color_commit(drm_crtc_id, color_blobs);
         self.note_successful_commit(
@@ -1679,6 +1884,8 @@ impl Drm {
             let output = self.output_mut(drm_crtc_id).unwrap();
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
+            output.committed_overlay_states.clear();
+            output.committed_direct_scanout_surface = Some(candidate.surface_key);
             output.committed_primary_color_pipeline = has_primary_color_pipeline;
         }
         let submitted_at = Instant::now();
@@ -1709,7 +1916,7 @@ impl Drm {
                     framebuffer: candidate.framebuffer,
                     release_token: candidate.release_token,
                 },
-                damage_blobs: Vec::new(),
+                damage_blobs,
                 cursor_slot: cursor_plane.map(|cursor| cursor.slot),
                 cursor_release_tokens,
             });
@@ -2528,5 +2735,234 @@ mod tests {
         for gate in blocking_cases {
             assert_eq!(gate.decide(), CursorOnlyDecision::FullPath);
         }
+    }
+
+    #[test]
+    fn buffer_damage_to_mode_rects_clamps_to_buffer_bounds_and_handles_none() {
+        assert!(buffer_damage_to_mode_rects(None, 1920, 1080).is_empty());
+
+        let empty = DamageRegion::new();
+        assert!(buffer_damage_to_mode_rects(Some(&empty), 1920, 1080).is_empty());
+
+        let mut damage = DamageRegion::new();
+        damage.add_rect(RectI::new(-10, -5, 30, 25).unwrap());
+        damage.add_rect(RectI::new(1900, 1070, 50, 30).unwrap());
+        damage.add_rect(RectI::new(2000, 0, 10, 10).unwrap());
+
+        assert_eq!(
+            buffer_damage_to_mode_rects(Some(&damage), 1920, 1080),
+            vec![
+                ModeRect { x1: 0, y1: 0, x2: 20, y2: 20 },
+                ModeRect { x1: 1900, y1: 1070, x2: 1920, y2: 1080 },
+            ]
+        );
+        assert!(buffer_damage_to_mode_rects(Some(&damage), 0, 1080).is_empty());
+    }
+
+    #[test]
+    fn direct_scanout_and_overlay_damage_clips_require_steady_state_surface_and_geometry_and_block_async(
+    ) {
+        use crate::{
+            clients::{ClientId, Resolved},
+            protocol_generated::WlSurfaceId,
+            state::ObjectId,
+        };
+
+        let surf_a =
+            Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(1), ObjectId::from(1usize));
+        let surf_b =
+            Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(2), ObjectId::from(2usize));
+        let geom_a = primary_plane_geometry(1920, 1080);
+        let geom_b = primary_plane_geometry(1280, 720);
+
+        // Steady-state direct scanout succeeds.
+        assert!(direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            false,
+            false,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        // Any transition / mismatch / async / color change / empty damage / disabled flag forces false.
+        assert!(!direct_scanout_can_send_damage_clips(
+            false,
+            true,
+            false,
+            false,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!direct_scanout_can_send_damage_clips(
+            true,
+            false,
+            false,
+            false,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            true,
+            false,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            false,
+            true,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            false,
+            false,
+            Some(CommittedFramebufferKind::RenderBuffer),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            false,
+            false,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf_b),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            false,
+            false,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf_a),
+            Some(geom_b),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            false,
+            false,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            false,
+        ));
+
+        // Hardware overlays require matching (plane_id, surface_key, geometry).
+        let plane_1 = PlaneId::new(100).unwrap();
+        let plane_2 = PlaneId::new(101).unwrap();
+        let overlay_geom = PrimaryPlaneGeometry {
+            crtc_x: 100,
+            crtc_y: 50,
+            crtc_width: 640,
+            crtc_height: 360,
+            src_x: 0,
+            src_y: 0,
+            src_width: 640 << 16,
+            src_height: 360 << 16,
+        };
+        let committed_overlays = vec![(plane_1, surf_a, overlay_geom)];
+        assert!(overlay_can_send_damage_clips(
+            true,
+            true,
+            &committed_overlays,
+            plane_1,
+            surf_a,
+            overlay_geom,
+            true,
+        ));
+        // Wrong plane, wrong surface, moved/resized geometry, empty rects, or missing prop -> false.
+        assert!(!overlay_can_send_damage_clips(
+            true,
+            true,
+            &committed_overlays,
+            plane_2,
+            surf_a,
+            overlay_geom,
+            true,
+        ));
+        assert!(!overlay_can_send_damage_clips(
+            true,
+            true,
+            &committed_overlays,
+            plane_1,
+            surf_b,
+            overlay_geom,
+            true,
+        ));
+        assert!(!overlay_can_send_damage_clips(
+            true,
+            true,
+            &committed_overlays,
+            plane_1,
+            surf_a,
+            PrimaryPlaneGeometry { crtc_x: 101, ..overlay_geom },
+            true,
+        ));
+        assert!(!overlay_can_send_damage_clips(
+            true,
+            true,
+            &committed_overlays,
+            plane_1,
+            surf_a,
+            overlay_geom,
+            false,
+        ));
+        assert!(!overlay_can_send_damage_clips(
+            false,
+            true,
+            &committed_overlays,
+            plane_1,
+            surf_a,
+            overlay_geom,
+            true,
+        ));
+        assert!(!overlay_can_send_damage_clips(
+            true,
+            false,
+            &committed_overlays,
+            plane_1,
+            surf_a,
+            overlay_geom,
+            true,
+        ));
     }
 }

@@ -793,8 +793,10 @@ pub struct DrmOutput {
     committed_vrr_enabled: Option<bool>,
     /// Render buffer or client buffer. Logged when it changes; not an async gate.
     committed_fb_kind: Option<CommittedFramebufferKind>,
+    committed_direct_scanout_surface: Option<SurfaceKey>,
     committed_overlay_planes: Vec<PlaneId>,
     last_overlay_surface_keys: Vec<SurfaceKey>,
+    committed_overlay_states: Vec<(PlaneId, SurfaceKey, PrimaryPlaneGeometry)>,
     async_flip_rejections: u64,
     scanout_backoff: ScanoutRejectionBackoff,
     /// Programmed with the modeset when the scanout buffer is 10-bit.
@@ -1308,6 +1310,7 @@ struct SceneItem {
     mask: SceneItemMask,
     texture: Rc<dyn Texture>,
     damage: DamageRegion,
+    pub(super) buffer_damage: Option<DamageRegion>,
     sample_damage_padding: i32,
     state_has_alpha: bool,
     alpha: u8,
@@ -1350,20 +1353,25 @@ impl ExternalScanoutFb {
 /// Sole fullscreen candidate selected by the render planner before lazy KMS FB lookup.
 #[derive(Debug)]
 struct PendingDirectScanout {
+    surface_key: SurfaceKey,
     bounds: RectI,
     sync: crate::sync::SurfaceSyncState,
     buffer: Rc<crate::buffer_content::BufferContent>,
     release_token: Option<BufferReleaseToken>,
     color: Option<ColorTransform>,
+    buffer_damage: Option<DamageRegion>,
 }
 
 #[derive(Debug)]
 struct DirectScanoutCandidate {
+    surface_key: SurfaceKey,
     bounds: RectI,
+    buffer_size: (u32, u32),
     sync: crate::sync::SurfaceSyncState,
     framebuffer: Rc<DrmFrameBuffer>,
     release_token: Option<BufferReleaseToken>,
     color_pipeline: Option<color_pipeline::PlannedColorPipeline>,
+    buffer_damage: Option<DamageRegion>,
 }
 
 /// Cursor scanout buffer. Drop deletes the GPU target, then the DRM framebuffer,
@@ -4842,6 +4850,8 @@ impl Drm {
         for output in self.outputs.values_mut() {
             output.committed_vrr_enabled = None;
             output.programmed_hdr = None;
+            output.committed_direct_scanout_surface = None;
+            output.committed_overlay_states.clear();
             output
                 .color_state
                 .arm_for_crtc_properties(&output.in_use.crtc.color);
@@ -4902,8 +4912,10 @@ impl Drm {
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
             output.committed_primary_color_pipeline = false;
+            output.committed_direct_scanout_surface = None;
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
+            output.committed_overlay_states.clear();
             output.pipeline.clear_external_scanout_fbs();
             output.drr = DrrOutputState::default();
         }
@@ -4953,8 +4965,10 @@ impl Drm {
                 .color_state
                 .arm_for_crtc_properties(&output.in_use.crtc.color);
             output.committed_primary_color_pipeline = false;
+            output.committed_direct_scanout_surface = None;
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
+            output.committed_overlay_states.clear();
             output.pipeline.clear_external_scanout_fbs();
             output.drr = DrrOutputState::default();
             let pending = output
@@ -5535,6 +5549,8 @@ impl Drm {
             output.drm_mode = retired.drm_mode;
             output.configured_mode = retired.configured_mode;
             output.committed_primary_geometry = retired.geometry;
+            output.committed_direct_scanout_surface = None;
+            output.committed_overlay_states.clear();
             output.scanout_max_bpc = retired.scanout_max_bpc;
             output.gpu_supersample_size = None;
             output.drr = DrrOutputState::default();
@@ -5659,8 +5675,10 @@ impl Drm {
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
             output.committed_primary_color_pipeline = false;
+            output.committed_direct_scanout_surface = None;
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
+            output.committed_overlay_states.clear();
             output.scanout_backoff.clear();
             output.drr = DrrOutputState::default();
             let bounds = output.output_bounds();
@@ -6955,8 +6973,10 @@ impl Drm {
             committed_cursor: None,
             committed_vrr_enabled: None,
             committed_fb_kind: None,
+            committed_direct_scanout_surface: None,
             committed_overlay_planes: Vec::new(),
             last_overlay_surface_keys: Vec::new(),
+            committed_overlay_states: Vec::new(),
             async_flip_rejections: 0,
             scanout_backoff: ScanoutRejectionBackoff::default(),
             scanout_max_bpc: max_bpc,
@@ -11098,11 +11118,17 @@ impl DrmOutputModel {
                             }
                             Ok(framebuffer) => {
                                 let candidate = DirectScanoutCandidate {
+                                    surface_key: pending.surface_key,
                                     bounds: pending.bounds,
+                                    buffer_size: (
+                                        dmabuf.width.max(0) as u32,
+                                        dmabuf.height.max(0) as u32,
+                                    ),
                                     sync: pending.sync,
                                     framebuffer,
                                     release_token: pending.release_token,
                                     color_pipeline,
+                                    buffer_damage: pending.buffer_damage,
                                 };
                                 let submitted_cursor = cursor_plane.is_some();
                                 let cursor_release_tokens = software_cursor_items
@@ -12998,6 +13024,7 @@ fn lock_blank_item(
         mask: SceneItemMask::None,
         texture,
         damage: DamageRegion::new(),
+        buffer_damage: None,
         sample_damage_padding: 0,
         state_has_alpha: false,
         alpha: u8::MAX,
@@ -13699,6 +13726,7 @@ fn named_cursor_scene_item(
         mask: SceneItemMask::None,
         texture,
         damage: DamageRegion::from_rect(bounds),
+        buffer_damage: None,
         sample_damage_padding: 0,
         state_has_alpha: true,
         alpha: u8::MAX,
@@ -14495,27 +14523,28 @@ fn push_scene_items_from_snapshots_with(
         let surface = surface_state
             .surface
             .expect("rendered surface snapshots carry their object id");
-        let (damage, presentation_feedbacks) = if consume_for_output {
+        let (damage, buffer_damage, presentation_feedbacks) = if consume_for_output {
             let last_rev = last_surface_revision(surface);
-            let mut damage = objects
-                .try_ref_object::<WlSurface>(surface.object_id())
+            let wl_ref = objects.try_ref_object::<WlSurface>(surface.object_id());
+            let mut damage = wl_ref
                 .map(|wl| wl.damage_since_at_origin(last_rev, surface_state.x, surface_state.y))
                 .unwrap_or_else(|| DamageRegion::from_rect(bounds));
             damage.intersect_rect(bounds);
             if content_mapping.is_none() {
                 damage.intersect_rect(output_bounds);
             }
+            let buffer_damage = wl_ref.and_then(|wl| wl.buffer_damage_since(last_rev));
             let presentation_feedbacks = objects
                 .try_ref_object_mut::<WlSurface>(surface.object_id())
                 .map(|wl| wl.take_presentation_feedbacks())
                 .unwrap_or_default();
-            (damage, presentation_feedbacks)
+            (damage, buffer_damage, presentation_feedbacks)
         } else {
             let mut damage = DamageRegion::from_rect(bounds);
             if content_mapping.is_none() {
                 damage.intersect_rect(output_bounds);
             }
-            (damage, Vec::new())
+            (damage, None, Vec::new())
         };
         let mut opaque_region = if buffer.format().has_alpha {
             surface_state.opaque_region.clone()
@@ -14645,6 +14674,7 @@ fn push_scene_items_from_snapshots_with(
             mask,
             texture,
             damage,
+            buffer_damage,
             sample_damage_padding,
             state_has_alpha: buffer.format().has_alpha
                 || alpha < u8::MAX
@@ -15872,6 +15902,7 @@ fn append_closing_snapshots(
             mask: SceneItemMask::None,
             texture: snapshot.texture(),
             damage: DamageRegion::from_rect(bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: true,
             alpha,
@@ -18178,6 +18209,7 @@ mod window_animation_tests {
             mask: super::SceneItemMask::RoundedClip { clip },
             texture: crate::render::inert_texture(),
             damage: crate::region::DamageRegion::from_rect(bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: false,
             alpha: 200,
@@ -19931,6 +19963,7 @@ mod render_recipe_tests {
             mask: SceneItemMask::RoundedClip { clip },
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(item_bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: false,
             alpha: u8::MAX,
@@ -19989,6 +20022,7 @@ mod render_recipe_tests {
             mask: SceneItemMask::RoundedClipUnderBorder { clip },
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(item_bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: false,
             alpha: u8::MAX,
@@ -20098,6 +20132,7 @@ mod render_recipe_tests {
             mask: SceneItemMask::CornerRoundedClip { clip },
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(item_bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: false,
             alpha: u8::MAX,
@@ -20260,6 +20295,7 @@ mod render_recipe_tests {
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: false,
             alpha: u8::MAX,
@@ -20335,6 +20371,7 @@ mod render_recipe_tests {
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: true,
             alpha: u8::MAX,
@@ -21104,6 +21141,7 @@ mod render_recipe_tests {
                 mask: SceneItemMask::None,
                 texture: crate::render::inert_texture(),
                 damage: DamageRegion::from_rect(bounds_a),
+                buffer_damage: None,
                 sample_damage_padding: 0,
                 state_has_alpha: true,
                 alpha: u8::MAX,
@@ -21143,6 +21181,7 @@ mod render_recipe_tests {
                 mask: SceneItemMask::None,
                 texture: crate::render::inert_texture(),
                 damage: DamageRegion::from_rect(bounds_b),
+                buffer_damage: None,
                 sample_damage_padding: 0,
                 state_has_alpha: true,
                 alpha: u8::MAX,
@@ -21333,6 +21372,7 @@ mod render_recipe_tests {
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(item_bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: true,
             alpha: u8::MAX,
@@ -21514,6 +21554,7 @@ mod presentation_timing_tests {
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: true,
             alpha: u8::MAX,
@@ -23304,6 +23345,7 @@ mod presentation_timing_tests {
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: false,
             alpha: u8::MAX,
@@ -26088,6 +26130,7 @@ mod overlay_tests {
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: true,
             alpha: u8::MAX,
@@ -27532,6 +27575,7 @@ mod tests {
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::new(),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: true,
             alpha: u8::MAX,
