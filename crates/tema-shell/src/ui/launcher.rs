@@ -39,7 +39,7 @@ pub const LAUNCHER_MINIMAL_H: u32 = 360;
 
 const OPEN_DURATION: Duration = Duration::from_millis(180);
 const CLOSE_DURATION: Duration = Duration::from_millis(130);
-const DEFAULT_ICON_CACHE_ENTRIES: usize = 256;
+const DEFAULT_ICON_CACHE_ENTRIES: usize = 128;
 const ICON_SIZE_PX: u32 = 64;
 
 /// Return the logical `(width, height)` for the given [`LauncherLayout`].
@@ -73,7 +73,7 @@ impl Default for LauncherIconCache {
 }
 
 impl LauncherIconCache {
-    /// Create an empty [`LauncherIconCache`] capped at 256 entries.
+    /// Create an empty [`LauncherIconCache`] capped at 128 entries.
     pub fn new() -> Self {
         Self {
             textures: HashMap::new(),

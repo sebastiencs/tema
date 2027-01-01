@@ -1778,6 +1778,8 @@ fn close_media_popup(
 ) {
     if let Some(mut media) = media_popup.take() {
         cleanup_media(&mut media, client);
+        drop(media);
+        tema_shell::mem_hygiene::trim_glibc_heap();
     }
     media_hover.reset_popup();
 }
@@ -3818,6 +3820,8 @@ fn close_preview_popup(
 ) {
     if let Some(mut preview) = preview_popup.take() {
         cleanup_preview(&mut preview, preview_texture_cache, client);
+        drop(preview);
+        tema_shell::mem_hygiene::trim_glibc_heap();
     }
 }
 
@@ -3911,6 +3915,8 @@ fn close_monitor_popup(
 ) {
     if let Some(mut monitor) = monitor_popup.take() {
         cleanup_monitor(&mut monitor, client);
+        drop(monitor);
+        tema_shell::mem_hygiene::trim_glibc_heap();
     }
     monitor_hover.reset_popup();
     collector.set_full_mode(false);
@@ -4009,6 +4015,7 @@ fn close_tray_menu_popup(
     let had_pending = pending_anchor.take().is_some();
     let had_menu = if let Some(mut menu) = tray_menu_popup.take() {
         cleanup_tray_menu(&mut menu, client);
+        drop(menu);
         close_backdrop_if_idle(
             backdrop,
             any_backdrop_owner_open(
@@ -4027,6 +4034,7 @@ fn close_tray_menu_popup(
             ),
             client,
         );
+        tema_shell::mem_hygiene::trim_glibc_heap();
         true
     } else {
         false
@@ -4811,6 +4819,7 @@ fn close_control_center(
         }
         finish_control_center_slider_drag(&mut cc, dbus, Instant::now());
         cleanup_control_center(&mut cc, client);
+        drop(cc);
         close_backdrop_if_idle(
             backdrop,
             any_backdrop_owner_open(
@@ -4829,6 +4838,7 @@ fn close_control_center(
             ),
             client,
         );
+        tema_shell::mem_hygiene::trim_glibc_heap();
     }
 }
 
@@ -4962,6 +4972,7 @@ fn close_audio_popup(
     if let Some(mut ap) = audio_popup.take() {
         let _ = ap.view.end_slider_drag(Instant::now());
         cleanup_audio_popup(&mut ap, client);
+        drop(ap);
         close_backdrop_if_idle(
             backdrop,
             any_backdrop_owner_open(
@@ -4980,6 +4991,7 @@ fn close_audio_popup(
             ),
             client,
         );
+        tema_shell::mem_hygiene::trim_glibc_heap();
     }
 }
 
@@ -5077,6 +5089,7 @@ fn close_calendar_popup(
 ) {
     if let Some(mut cal) = calendar_popup.take() {
         cleanup_calendar_popup(&mut cal, client);
+        drop(cal);
         close_backdrop_if_idle(
             backdrop,
             any_backdrop_owner_open(
@@ -5095,6 +5108,7 @@ fn close_calendar_popup(
             ),
             client,
         );
+        tema_shell::mem_hygiene::trim_glibc_heap();
     }
 }
 
@@ -5190,6 +5204,7 @@ fn close_systemd_popup(
 ) {
     if let Some(mut popup) = systemd_popup.take() {
         cleanup_systemd_popup(&mut popup, client);
+        drop(popup);
         close_backdrop_if_idle(
             backdrop,
             any_backdrop_owner_open(
@@ -5208,6 +5223,7 @@ fn close_systemd_popup(
             ),
             client,
         );
+        tema_shell::mem_hygiene::trim_glibc_heap();
     }
 }
 
@@ -5236,6 +5252,7 @@ fn close_launcher(
     key_repeat.clear();
     if let Some(mut launcher) = launcher_popup.take() {
         cleanup_launcher(&mut launcher, client);
+        drop(launcher);
         close_backdrop_if_idle(
             backdrop,
             any_backdrop_owner_open(
@@ -5254,6 +5271,7 @@ fn close_launcher(
             ),
             client,
         );
+        tema_shell::mem_hygiene::trim_glibc_heap();
     }
 }
 
@@ -5393,6 +5411,7 @@ fn close_clipboard_popup(
     key_repeat.clear();
     if let Some(mut popup) = clipboard_popup.take() {
         cleanup_clipboard_popup(&mut popup, client);
+        drop(popup);
         close_backdrop_if_idle(
             backdrop,
             any_backdrop_owner_open(
@@ -5411,6 +5430,7 @@ fn close_clipboard_popup(
             ),
             client,
         );
+        tema_shell::mem_hygiene::trim_glibc_heap();
     }
 }
 
@@ -6035,6 +6055,7 @@ fn close_emoji_popup(
     key_repeat.clear();
     if let Some(mut popup) = emoji_popup.take() {
         cleanup_emoji_popup(&mut popup, client);
+        drop(popup);
         close_backdrop_if_idle(
             backdrop,
             any_backdrop_owner_open(
@@ -6053,6 +6074,7 @@ fn close_emoji_popup(
             ),
             client,
         );
+        tema_shell::mem_hygiene::trim_glibc_heap();
     }
 }
 
@@ -10321,6 +10343,8 @@ fn close_window_switcher(
             client.destroy_buffer(buf.buffer_id);
         }
         client.destroy_layer_surface(&switcher.ids);
+        drop(switcher);
+        tema_shell::mem_hygiene::trim_glibc_heap();
     }
 }
 
@@ -14713,6 +14737,7 @@ fn reload_config(
             if let Some(gpu) = gpu.as_deref_mut() {
                 gpu.wallpaper =
                     WallpaperRenderer::from_config(&config.wallpaper, &mut gpu.renderer);
+                tema_shell::mem_hygiene::trim_glibc_heap();
                 gpu.renderer.set_text_rendering(config.theme.text_rendering);
                 gpu.text.set_text_rendering(config.theme.text_rendering);
             }
@@ -18709,6 +18734,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 next_sample_at = now;
             }
             bars_dirty = true;
+        } else if !prev_display_paused && display_paused {
+            preview_texture_cache.clear();
+            launcher_icons.clear();
+            if let Some(gpu) = gpu.as_mut() {
+                gpu.renderer.trim_caches();
+                gpu.text.trim_caches();
+            }
+            tema_shell::mem_hygiene::trim_glibc_heap();
         }
         prev_display_paused = display_paused;
         if ipc_changed {

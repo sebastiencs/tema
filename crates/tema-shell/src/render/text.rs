@@ -643,8 +643,7 @@ impl TextEngine {
         if !self.text_rendering.uses_stem_darkening() {
             return self
                 .swash_cache
-                .get_image(&mut self.font_system, cache_key)
-                .clone();
+                .get_image_uncached(&mut self.font_system, cache_key);
         }
 
         let font_size = f32::from_bits(cache_key.font_size_bits);
@@ -849,6 +848,14 @@ impl TextEngine {
     /// Mutably borrow the underlying glyph atlas (for draining dirty rects on upload).
     pub fn atlas_mut(&mut self) -> &mut GlyphAtlas {
         &mut self.atlas
+    }
+
+    /// Drop transient shaping and swash caches (keeps glyph atlas intact).
+    pub fn trim_caches(&mut self) {
+        self.swash_cache.image_cache.clear();
+        self.swash_cache.image_cache.shrink_to_fit();
+        self.shape_cache.clear();
+        self.shape_cache.shrink_to_fit();
     }
 }
 
@@ -1200,5 +1207,20 @@ mod tests {
             "expected at least one color emoji quad in Stock mode, got {:?}",
             stock_shaped.quads
         );
+    }
+
+    #[test]
+    fn rasterize_glyph_does_not_grow_swash_image_cache_and_trim_clears_shape_cache() {
+        let mut text = TextEngine::new();
+        text.set_text_rendering(crate::config::TextRenderingMode::Stock);
+
+        let shaped = text.shape_line("Uncached swash check", "sans-serif", 16.0, false, None);
+        assert!(!shaped.quads.is_empty());
+        assert!(text.swash_cache.image_cache.is_empty());
+        assert!(!text.shape_cache.is_empty());
+
+        text.trim_caches();
+        assert!(text.swash_cache.image_cache.is_empty());
+        assert!(text.shape_cache.is_empty());
     }
 }

@@ -13,6 +13,7 @@ use {
 
 const QUAD_ATTR_POS: gl::GLuint = 0;
 const UNIT_QUAD_VERTICES: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+const MAX_SVG_ICON_CACHE_ENTRIES: usize = 128;
 
 const QUAD_VERT_SHADER: &str = r#"#version 300 es
 layout(location = 0) in vec2 a_pos;
@@ -1061,6 +1062,20 @@ impl GlesRenderer {
         self.text_rendering
     }
 
+    /// Release cached rasterized SVG icon textures and shrink oversized scratch buffers.
+    pub fn trim_caches(&mut self) {
+        self.svg_icon_cache.clear();
+        self.svg_icon_cache.shrink_to_fit();
+        if self.upload_scratch.capacity() > 64 * 1024 {
+            self.upload_scratch.clear();
+            self.upload_scratch.shrink_to_fit();
+        }
+        if self.sparkline_scratch.capacity() > 4096 {
+            self.sparkline_scratch.clear();
+            self.sparkline_scratch.shrink_to_fit();
+        }
+    }
+
     pub fn begin_frame(&mut self, target: &EglRenderTarget, clear_color: Rgba) {
         if self.egl.make_current().is_err() {
             return;
@@ -1435,6 +1450,9 @@ impl GlesRenderer {
                 return;
             };
             let tex = Rc::new(uploaded);
+            if self.svg_icon_cache.len() >= MAX_SVG_ICON_CACHE_ENTRIES {
+                self.svg_icon_cache.clear();
+            }
             self.svg_icon_cache.insert(key, Rc::clone(&tex));
             tex
         };
