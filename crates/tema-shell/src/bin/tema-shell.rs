@@ -326,6 +326,20 @@ fn stats_interval_ms(config: &ShellConfig) -> u64 {
     u64::from(raw.clamp(250, 60_000))
 }
 
+fn has_bar_stats_module(config: &ShellConfig) -> bool {
+    [&config.bar.left, &config.bar.center, &config.bar.right]
+        .into_iter()
+        .any(|mods| find_min_stats_interval(mods).is_some())
+}
+
+fn is_shell_display_paused(session_locked: bool, outputs: &[tema_ipc::Output]) -> bool {
+    session_locked || (!outputs.is_empty() && outputs.iter().all(|o| !o.powered))
+}
+
+fn min_timeout(acc: &mut Option<u64>, ms: u64) {
+    *acc = Some(acc.map_or(ms, |cur| cur.min(ms)));
+}
+
 fn find_workspaces_preview_settings(modules: &[BarModule]) -> Option<(bool, bool, u32)> {
     for module in modules {
         match module {
@@ -18051,7 +18065,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut next_clock_tick =
         boot_now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
     let mut collector = TelemetryCollector::new();
-    collector.sample(boot_now);
+    if has_bar_stats_module(&config) {
+        collector.sample(boot_now);
+    }
     let mut resource_health = ResourceHealthEngine::new(config.resource_alerts);
     let mut next_sample_at = boot_now + Duration::from_millis(stats_interval_ms(&config));
     let mut next_media_progress_at: Option<Instant> = None;
@@ -18167,6 +18183,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut current_offer_id: Option<u32> = None;
     let mut pending_hint_offer: Option<(u32, Vec<String>)> = None;
     let mut prev_session_locked = tema_ipc.state().session_locked;
+    let mut prev_display_paused =
+        is_shell_display_paused(tema_ipc.state().session_locked, &tema_ipc.state().outputs);
     let mut battery_alert_toast_id: Option<u32> = None;
     let mut last_power_error_seq: u64 = 0;
     let mut power_policy = PowerPolicyEngine::new(config.power);
@@ -18337,49 +18355,56 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         });
 
         let now = Instant::now();
-        let clock_timeout_ms = ms_until_deadline(next_clock_tick, now);
-        let sample_timeout_ms = ms_until_deadline(next_sample_at, now);
-        let mut timeout_ms = clock_timeout_ms.min(sample_timeout_ms);
+        let display_paused_pre_poll =
+            is_shell_display_paused(tema_ipc.state().session_locked, &tema_ipc.state().outputs);
+        let telemetry_needed = has_bar_stats_module(&config) || monitor_popup.is_some();
+        let mut timeout_ms: Option<u64> = None;
+        if !display_paused_pre_poll {
+            min_timeout(&mut timeout_ms, ms_until_deadline(next_clock_tick, now));
+            if telemetry_needed {
+                min_timeout(&mut timeout_ms, ms_until_deadline(next_sample_at, now));
+            }
+        }
         if let Some(reconnect_ms) = tema_ipc.ms_until_reconnect(now) {
-            timeout_ms = timeout_ms.min(reconnect_ms);
+            min_timeout(&mut timeout_ms, reconnect_ms);
         }
         if let Some(close_at) = preview_popup.as_ref().and_then(|p| p.close_at) {
-            timeout_ms = timeout_ms.min(ms_until_deadline(close_at, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(close_at, now));
         }
         if let Some(capture_at) = preview_popup
             .as_ref()
             .and_then(|p| next_preview_capture_deadline(p.closing, &p.capture_jobs))
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(capture_at, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(capture_at, now));
         }
         if let Some(capture_at) = switcher_popup
             .as_ref()
             .and_then(|s| next_preview_capture_deadline(false, &s.capture_jobs))
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(capture_at, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(capture_at, now));
         }
         if let Some(deadline) = monitor_hover.grace {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(deadline) = media_hover.grace {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some((_, deadline)) = tray_menu_popup
             .as_ref()
             .and_then(|m| m.pending_flyout_close)
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if media_popup.as_ref().is_some_and(|m| !m.closing)
             && dbus_snap.media.status == PlaybackStatus::Playing
         {
             let refresh_deadline =
                 *next_media_refresh_at.get_or_insert(now + MEDIA_POSITION_REFRESH);
-            timeout_ms = timeout_ms.min(ms_until_deadline(refresh_deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(refresh_deadline, now));
             if dbus_snap.media.length_us.is_some_and(|len| len > 0) {
                 let progress_deadline =
                     *next_media_progress_at.get_or_insert(now + MEDIA_PROGRESS_TICK);
-                timeout_ms = timeout_ms.min(ms_until_deadline(progress_deadline, now));
+                min_timeout(&mut timeout_ms, ms_until_deadline(progress_deadline, now));
             } else {
                 next_media_progress_at = None;
             }
@@ -18390,42 +18415,42 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         if let Some(expiry) =
             notif_hover_pause.next_expiry(&dbus_snap.notifications.active, &pending_expired)
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(expiry, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(expiry, now));
         }
         if let Some(pending) = pending_screenshot.as_ref() {
-            timeout_ms = timeout_ms.min(ms_until_deadline(pending.run_at, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(pending.run_at, now));
         }
         if let Some(cd) = screenshot_countdown.as_ref() {
-            timeout_ms = timeout_ms.min(ms_until_deadline(cd.view.next_wakeup(now), now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(cd.view.next_wakeup(now), now));
         }
         if let Some(deadline) = screenshot_feedback
             .as_ref()
             .and_then(|fb| fb.view.next_deadline(now))
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(deadline) = window_inspector
             .as_ref()
             .and_then(|ov| ov.view.feedback_deadline())
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(deadline) = control_center.as_ref().and_then(|cc| {
             next_brightness_flush_deadline(cc.brightness_last_sent, cc.brightness_pending_pct)
         }) {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(deadline) = control_center
             .as_ref()
             .and_then(|cc| cc.view.slider_override_deadline())
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(deadline) = audio_popup
             .as_ref()
             .and_then(|ap| ap.view.slider_override_deadline())
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if launcher_popup
             .as_ref()
@@ -18434,69 +18459,72 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             || emoji_popup.is_some()
         {
             if let Some(deadline) = key_repeat.next_deadline() {
-                timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+                min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
             }
         }
         if let Some(p) = clipboard_popup.as_ref() {
-            timeout_ms = timeout_ms.min(ms_until_deadline(p.caret_blink_next, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(p.caret_blink_next, now));
             if let Some(deadline) = p.view.copied_feedback_deadline() {
-                timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+                min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
             }
         }
         if let Some(p) = emoji_popup.as_ref() {
-            timeout_ms = timeout_ms.min(ms_until_deadline(p.caret_blink_next, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(p.caret_blink_next, now));
             if let Some(deadline) = p.view.copied_feedback_deadline() {
-                timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+                min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
             }
         }
         if let Some(modal) = polkit_modal
             .as_ref()
             .filter(|m| !m.view.is_closing() && !m.password.is_submitting())
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(modal.caret_blink_next, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(modal.caret_blink_next, now));
         }
         if let Some(modal) = pinentry_modal
             .as_ref()
             .filter(|m| !m.view.is_closing() && m.request.kind == PinentryKind::GetPin)
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(modal.caret_blink_next, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(modal.caret_blink_next, now));
         }
         if let Some(modal) = luks_modal
             .as_ref()
             .filter(|m| !m.view.is_closing() && !m.password.is_submitting())
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(modal.caret_blink_next, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(modal.caret_blink_next, now));
         }
         if let Some(deadline) = osd.next_deadline() {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(deadline) = power_policy.next_deadline() {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(deadline) = pending_display_off_at {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(recorder) = active_recorder.as_ref() {
             if let Some(elapsed) = recorder.elapsed(now) {
                 let next_half_ms = 500 - (elapsed.as_millis() % 500) as u64;
-                timeout_ms = timeout_ms.min(next_half_ms.clamp(1, 500));
+                min_timeout(&mut timeout_ms, next_half_ms.clamp(1, 500));
             } else {
-                timeout_ms = timeout_ms.min(500);
+                min_timeout(&mut timeout_ms, 500);
             }
         }
         if control_center
             .as_ref()
             .is_some_and(|cc| !cc.closing && cc.view.has_active_progress(&dbus_snap))
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(cc_spinner_next, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(cc_spinner_next, now));
         }
         if let Some(deadline) = cc_wifi_scan_deadline {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if !pending_startup_events.is_empty() || client.has_buffered_events() {
-            timeout_ms = 0;
+            timeout_ms = Some(0);
         }
-        let poll_timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::MAX);
+        let poll_timeout = match timeout_ms {
+            None => PollTimeout::NONE,
+            Some(ms) => PollTimeout::try_from(ms).unwrap_or(PollTimeout::MAX),
+        };
 
         match poll(&mut pollfds, poll_timeout) {
             Ok(_) => {}
@@ -18671,6 +18699,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 sync_ddc_outputs(&ddc, &tema_ipc.state().outputs, &mut last_ddc_hints);
             }
         }
+        let display_paused =
+            is_shell_display_paused(tema_ipc.state().session_locked, &tema_ipc.state().outputs);
+        if prev_display_paused && !display_paused {
+            next_clock_tick = now;
+            if has_bar_stats_module(&config) || monitor_popup.is_some() {
+                next_sample_at = now;
+            }
+            bars_dirty = true;
+        }
+        prev_display_paused = display_paused;
         if ipc_changed {
             let fs = tema_ipc
                 .state()
@@ -19290,7 +19328,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
             }
         }
-        if now >= next_clock_tick {
+        if !display_paused && now >= next_clock_tick {
             next_clock_tick =
                 now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
             bars_dirty = true;
@@ -19319,7 +19357,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
             }
         }
-        if now >= next_sample_at {
+        let telemetry_needed = has_bar_stats_module(&config) || monitor_popup.is_some();
+        if !display_paused && telemetry_needed && now >= next_sample_at {
             collector.sample(now);
             next_sample_at = now + Duration::from_millis(stats_interval_ms(&config));
             let events =
@@ -19335,7 +19374,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 bar.view.set_telemetry(snap.clone());
                 bar.view.set_resource_health(health_snap.clone());
             }
-            bars_dirty = true;
+            if has_bar_stats_module(&config) {
+                bars_dirty = true;
+            }
             if let Some(monitor) = monitor_popup.as_mut() {
                 monitor.view.set_resource_health(health_snap);
                 resize_monitor_popup(monitor, has_alert, &mut client);
@@ -33045,7 +33086,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
             }
         }
-        if bars_dirty {
+        if bars_dirty && !display_paused {
             for bar in &mut bars {
                 if let Some((w, h)) = bar.configured {
                     present_bar(
@@ -35794,5 +35835,67 @@ mod tests {
             Some((64, 64)),
         );
         assert_ne!(base_overlays, diff_tray_dims);
+    }
+
+    #[test]
+    fn shell_display_paused_respects_lock_and_output_power() {
+        let make_output = |name: &str, powered: bool| tema_ipc::Output {
+            name: name.to_string(),
+            make: "Test".to_string(),
+            model: "Panel".to_string(),
+            description: "Test Panel".to_string(),
+            enabled: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale: 1.0,
+            active_workspace: None,
+            powered,
+            modes: Vec::new(),
+            mirror_of: None,
+            supersample: None,
+        };
+
+        assert!(!is_shell_display_paused(false, &[]));
+        assert!(is_shell_display_paused(true, &[]));
+
+        let mixed = [make_output("eDP-1", false), make_output("DP-1", true)];
+        assert!(!is_shell_display_paused(false, &mixed));
+        assert!(is_shell_display_paused(true, &mixed));
+
+        let all_off = [make_output("eDP-1", false), make_output("DP-1", false)];
+        assert!(is_shell_display_paused(false, &all_off));
+        assert!(is_shell_display_paused(true, &all_off));
+    }
+
+    #[test]
+    fn has_bar_stats_module_detects_direct_and_nested_pill_stats() {
+        let mut cfg = ShellConfig::default();
+        cfg.bar.left.clear();
+        cfg.bar.center.clear();
+        cfg.bar.right = vec![BarModule::Title];
+        assert!(!has_bar_stats_module(&cfg));
+
+        let stats = BarModule::Stats {
+            interval_ms: 1000,
+            show_cpu: true,
+            show_memory: true,
+            show_temp: false,
+            show_net: false,
+        };
+        cfg.bar.right.push(stats.clone());
+        assert!(has_bar_stats_module(&cfg));
+
+        cfg.bar.right = vec![BarModule::Title];
+        cfg.bar.left = vec![BarModule::Pill {
+            spacing: 8,
+            children: vec![BarModule::Clock { format: "%H:%M".to_string() }],
+        }];
+        assert!(!has_bar_stats_module(&cfg));
+
+        cfg.bar.left = vec![BarModule::Pill { spacing: 8, children: vec![stats] }];
+        assert!(has_bar_stats_module(&cfg));
     }
 }
