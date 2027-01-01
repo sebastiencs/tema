@@ -52,6 +52,17 @@ pub enum VrrMode {
     Auto,
 }
 
+/// `general.drr` and per-output `drr`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrrMode {
+    /// Never step down refresh rate on idle.
+    Off,
+    /// Step down on idle only while running on battery power.
+    Battery,
+    /// Step down on idle regardless of power source.
+    Auto,
+}
+
 /// `general.supersample-2x` and per-output `supersample-2x`.
 ///
 /// Controls Retina-style 2× supersampling for fractional scales strictly between
@@ -256,6 +267,7 @@ pub struct RuntimeConfig {
     output_scales: BTreeMap<String, OutputScaleSetting>,
     output_tearing: BTreeMap<String, bool>,
     output_vrr: BTreeMap<String, VrrMode>,
+    output_drr: BTreeMap<String, DrrMode>,
     output_supersample_2x: BTreeMap<String, SupersampleMode>,
     output_workspaces: BTreeMap<String, usize>,
     output_color: BTreeMap<String, OutputColorConfig>,
@@ -601,6 +613,8 @@ pub struct GeneralConfig {
     pub send_content_type: bool,
     pub fullscreen_hides_top_layer: bool,
     pub vrr: VrrMode,
+    pub drr: DrrMode,
+    pub drr_idle_ms: u32,
     pub supersample_2x: SupersampleMode,
     pub supersample_filter: SupersampleFilter,
     pub workspaces: usize,
@@ -1159,6 +1173,7 @@ pub(crate) struct OutputConfigFile {
     pub(crate) scales: BTreeMap<String, OutputScaleSettingFile>,
     pub(crate) tearing: BTreeMap<String, bool>,
     pub(crate) vrr: BTreeMap<String, String>,
+    pub(crate) drr: BTreeMap<String, String>,
     pub(crate) supersample_2x: BTreeMap<String, String>,
     pub(crate) workspaces: BTreeMap<String, usize>,
     pub(crate) color: BTreeMap<String, OutputColorFile>,
@@ -1441,6 +1456,8 @@ pub(crate) struct GeneralConfigFile {
     pub(crate) send_content_type: bool,
     pub(crate) fullscreen_hides_top_layer: bool,
     pub(crate) vrr: String,
+    pub(crate) drr: String,
+    pub(crate) drr_idle_ms: u32,
     pub(crate) supersample_2x: String,
     pub(crate) supersample_filter: String,
     pub(crate) workspaces: usize,
@@ -1642,6 +1659,12 @@ impl RuntimeConfig {
             output_vrr.insert(name, mode);
         }
 
+        let mut output_drr = BTreeMap::new();
+        for (name, value) in parsed.output.drr {
+            let mode = parse_drr_mode(&value, &format!("output.drr value for `{name}`"))?;
+            output_drr.insert(name, mode);
+        }
+
         let mut output_supersample_2x = BTreeMap::new();
         for (name, value) in parsed.output.supersample_2x {
             let mode = parse_supersample_mode(
@@ -1787,6 +1810,8 @@ impl RuntimeConfig {
                 send_content_type: parsed.general.send_content_type,
                 fullscreen_hides_top_layer: parsed.general.fullscreen_hides_top_layer,
                 vrr: parse_vrr_mode(&parsed.general.vrr, "general.vrr")?,
+                drr: parse_drr_mode(&parsed.general.drr, "general.drr")?,
+                drr_idle_ms: parse_drr_idle_ms(parsed.general.drr_idle_ms, "general.drr_idle_ms")?,
                 supersample_2x: parse_supersample_mode(
                     &parsed.general.supersample_2x,
                     "general.supersample_2x",
@@ -1834,6 +1859,7 @@ impl RuntimeConfig {
             output_scales,
             output_tearing: parsed.output.tearing,
             output_vrr,
+            output_drr,
             output_supersample_2x,
             output_workspaces,
             output_color: output_colors_from_file(parsed.output.color)?,
@@ -1997,6 +2023,16 @@ impl RuntimeConfig {
             match parse_vrr_mode(&value, &format!("output.vrr value for `{name}`")) {
                 Ok(mode) => {
                     output_vrr.insert(name, mode);
+                }
+                Err(err) => errors.push(format!("{err:#}")),
+            }
+        }
+
+        let mut output_drr = BTreeMap::new();
+        for (name, value) in parsed.output.drr {
+            match parse_drr_mode(&value, &format!("output.drr value for `{name}`")) {
+                Ok(mode) => {
+                    output_drr.insert(name, mode);
                 }
                 Err(err) => errors.push(format!("{err:#}")),
             }
@@ -2307,6 +2343,16 @@ impl RuntimeConfig {
             defaults.general.vrr,
             &mut errors,
         );
+        let drr = ok_or_push(
+            parse_drr_mode(&parsed.general.drr, "general.drr"),
+            defaults.general.drr,
+            &mut errors,
+        );
+        let drr_idle_ms = ok_or_push(
+            parse_drr_idle_ms(parsed.general.drr_idle_ms, "general.drr_idle_ms"),
+            defaults.general.drr_idle_ms,
+            &mut errors,
+        );
         let supersample_2x = ok_or_push(
             parse_supersample_mode(&parsed.general.supersample_2x, "general.supersample_2x"),
             defaults.general.supersample_2x,
@@ -2341,6 +2387,8 @@ impl RuntimeConfig {
                 send_content_type: parsed.general.send_content_type,
                 fullscreen_hides_top_layer: parsed.general.fullscreen_hides_top_layer,
                 vrr,
+                drr,
+                drr_idle_ms,
                 supersample_2x,
                 supersample_filter,
                 workspaces: general_workspaces,
@@ -2379,6 +2427,7 @@ impl RuntimeConfig {
             output_scales,
             output_tearing: parsed.output.tearing,
             output_vrr,
+            output_drr,
             output_supersample_2x,
             output_workspaces,
             output_color,
@@ -2410,6 +2459,8 @@ impl RuntimeConfig {
                 send_content_type: GeneralConfig::default_send_content_type(),
                 fullscreen_hides_top_layer: GeneralConfig::default_fullscreen_hides_top_layer(),
                 vrr: GeneralConfig::default_vrr(),
+                drr: GeneralConfig::default_drr(),
+                drr_idle_ms: GeneralConfig::default_drr_idle_ms(),
                 supersample_2x: GeneralConfig::default_supersample_2x(),
                 supersample_filter: GeneralConfig::default_supersample_filter(),
                 workspaces: GeneralConfig::default_workspaces(),
@@ -2431,6 +2482,7 @@ impl RuntimeConfig {
             output_scales: BTreeMap::new(),
             output_tearing: BTreeMap::new(),
             output_vrr: BTreeMap::new(),
+            output_drr: BTreeMap::new(),
             output_supersample_2x: BTreeMap::new(),
             output_workspaces: BTreeMap::new(),
             output_color: BTreeMap::new(),
@@ -2504,6 +2556,19 @@ impl RuntimeConfig {
     /// The `[output.vrr]` entry for this connector, without the `general.vrr` fallback.
     pub fn output_vrr_entry(&self, output_name: &str) -> Option<VrrMode> {
         self.output_vrr.get(output_name).copied()
+    }
+
+    /// Per-output override when present, otherwise `general.drr`.
+    pub fn output_drr(&self, output_name: &str) -> DrrMode {
+        self.output_drr
+            .get(output_name)
+            .copied()
+            .unwrap_or(self.general.drr)
+    }
+
+    /// The per-output `drr` entry for this connector, without the `general.drr` fallback.
+    pub fn output_drr_entry(&self, output_name: &str) -> Option<DrrMode> {
+        self.output_drr.get(output_name).copied()
     }
 
     /// Per-output override when present, otherwise `general.supersample_2x`.
@@ -2682,6 +2747,14 @@ impl GeneralConfig {
         VrrMode::Auto
     }
 
+    pub fn default_drr() -> DrrMode {
+        DrrMode::Battery
+    }
+
+    pub fn default_drr_idle_ms() -> u32 {
+        3000
+    }
+
     pub fn default_supersample_2x() -> SupersampleMode {
         SupersampleMode::Auto
     }
@@ -2822,6 +2895,8 @@ impl Default for GeneralConfigFile {
             send_content_type: GeneralConfig::default_send_content_type(),
             fullscreen_hides_top_layer: GeneralConfig::default_fullscreen_hides_top_layer(),
             vrr: "auto".to_string(),
+            drr: "battery".to_string(),
+            drr_idle_ms: GeneralConfig::default_drr_idle_ms(),
             supersample_2x: GeneralConfig::default_supersample_2x().to_string(),
             supersample_filter: GeneralConfig::default_supersample_filter().to_string(),
             workspaces: GeneralConfig::default_workspaces(),
@@ -2856,6 +2931,22 @@ fn parse_vrr_mode(raw: &str, key: &str) -> anyhow::Result<VrrMode> {
         "auto" => Ok(VrrMode::Auto),
         _ => bail!("invalid {key} `{raw}`; expected \"on\", \"off\", or \"auto\""),
     }
+}
+
+fn parse_drr_mode(raw: &str, key: &str) -> anyhow::Result<DrrMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(DrrMode::Off),
+        "battery" => Ok(DrrMode::Battery),
+        "auto" => Ok(DrrMode::Auto),
+        _ => bail!("invalid {key} `{raw}`; expected \"off\", \"battery\", or \"auto\""),
+    }
+}
+
+fn parse_drr_idle_ms(raw: u32, key: &str) -> anyhow::Result<u32> {
+    if raw < 250 {
+        bail!("invalid {key} `{raw}`; expected at least 250");
+    }
+    Ok(raw)
 }
 
 fn parse_supersample_mode(raw: &str, key: &str) -> anyhow::Result<SupersampleMode> {
@@ -3363,6 +3454,9 @@ pub fn reload_from_disk(
         != state.config.general.send_content_type
         || next.general.vrr != state.config.general.vrr
         || next.output_vrr != state.config.output_vrr
+        || next.general.drr != state.config.general.drr
+        || next.general.drr_idle_ms != state.config.general.drr_idle_ms
+        || next.output_drr != state.config.output_drr
         || next.general.supersample_2x != state.config.general.supersample_2x
         || next.general.supersample_filter != state.config.general.supersample_filter
         || next.output_supersample_2x != state.config.output_supersample_2x
@@ -6962,6 +7056,91 @@ mod tests {
 
         assert!(!changed);
         assert!(!output_frame_requested(&dispatcher, output_id));
+    }
+
+    #[test]
+    fn drr_defaults_battery_and_per_output_override_wins() {
+        let xkb = Xkb::new();
+        let defaults = RuntimeConfig::parse_for_test("", &xkb).unwrap();
+        assert_eq!(defaults.general.drr, DrrMode::Battery);
+        assert_eq!(defaults.general.drr_idle_ms, 3000);
+        assert_eq!(defaults.output_drr("eDP-1"), DrrMode::Battery);
+        assert_eq!(defaults.output_drr_entry("eDP-1"), None);
+
+        let config = RuntimeConfig::parse_for_test(
+            "general {\n    drr \"auto\"\n    drr-idle-ms 1500\n}\n\noutput \"eDP-1\" {\n    drr \"OFF\"\n}\n",
+            &xkb,
+        )
+        .unwrap();
+        assert_eq!(config.general.drr, DrrMode::Auto);
+        assert_eq!(config.general.drr_idle_ms, 1500);
+        assert_eq!(config.output_drr("eDP-1"), DrrMode::Off);
+        assert_eq!(config.output_drr_entry("eDP-1"), Some(DrrMode::Off));
+        assert_eq!(config.output_drr("DP-1"), DrrMode::Auto);
+        assert_eq!(config.output_drr_entry("DP-1"), None);
+    }
+
+    #[test]
+    fn drr_rejects_invalid_mode_and_idle_ms_below_250() {
+        let xkb = Xkb::new();
+        let error = RuntimeConfig::parse_for_test("general {\n    drr \"fast\"\n}\n", &xkb)
+            .err()
+            .expect("unknown general.drr");
+        assert!(format!("{error:#}").contains("invalid general.drr `fast`"));
+
+        let error = RuntimeConfig::parse_for_test("output \"eDP-1\" {\n    drr \"on\"\n}\n", &xkb)
+            .err()
+            .expect("unknown output.drr");
+        assert!(format!("{error:#}").contains("`eDP-1`"));
+
+        let error = RuntimeConfig::parse_for_test("general {\n    drr-idle-ms 249\n}\n", &xkb)
+            .err()
+            .expect("drr_idle_ms below 250");
+        assert!(format!("{error:#}").contains("general.drr_idle_ms"));
+
+        let min_ok = RuntimeConfig::parse_for_test("general {\n    drr-idle-ms 250\n}\n", &xkb)
+            .expect("drr_idle_ms 250 should be valid");
+        assert_eq!(min_ok.general.drr_idle_ms, 250);
+
+        let parsed = crate::kdl_config::parse_config_file(
+            "general {\n    drr \"bogus\"\n    drr-idle-ms 100\n}\noutput \"eDP-1\" {\n    drr \"invalid\"\n}\n",
+        )
+        .unwrap();
+        let (permissive, errors) =
+            RuntimeConfig::compile_permissive(PathBuf::from("test.kdl"), parsed, &xkb);
+        assert_eq!(errors.len(), 3);
+        assert_eq!(permissive.general.drr, DrrMode::Battery);
+        assert_eq!(permissive.general.drr_idle_ms, 3000);
+        assert_eq!(permissive.output_drr_entry("eDP-1"), None);
+    }
+
+    #[test]
+    fn drr_reload_requests_frame_on_policy_change() {
+        let temp_dir = crate::test_support::Temp::new_dir().unwrap();
+        let path = temp_dir.to_path_buf().join("config.kdl");
+        fs::write(&path, "general {\n    drr \"battery\"\n}\n").unwrap();
+
+        let xkb = Xkb::new();
+        let config = RuntimeConfig::load_from_path(&path, &xkb).unwrap();
+        let mut state = state_for_tests_with_config(config);
+        state.config.path = path.clone();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let output_id = state.insert_output(test_output(backend, 1, 0, 0, 100, 100, "eDP-1"));
+        let mut dispatcher = Dispatcher::default();
+
+        fs::write(
+            &path,
+            "general {\n    drr \"battery\"\n    drr-idle-ms 2000\n}\n\noutput \"eDP-1\" {\n    drr \"auto\"\n}\n",
+        )
+        .unwrap();
+
+        let changed =
+            reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
+
+        assert!(changed);
+        assert_eq!(state.config.general.drr_idle_ms, 2000);
+        assert_eq!(state.config.output_drr("eDP-1"), DrrMode::Auto);
+        assert!(output_frame_requested(&dispatcher, output_id));
     }
 
     #[test]

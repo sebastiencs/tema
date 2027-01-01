@@ -384,6 +384,8 @@ pub struct Output {
     pub powered: bool,
     pub current_mode: OutputMode,
     pub preferred_mode: Option<OutputMode>,
+    /// Active DRR stepped refresh rate in mHz (`None` when running at `current_mode.refresh_millihz`).
+    pub drr_refresh_millihz: Option<i32>,
     /// SDR image description for this connector. Untagged surfaces stay passthrough.
     pub color_description: Rc<ImageDescription>,
     /// Output-management data (`zwlr_output_manager_v1`).
@@ -497,6 +499,7 @@ impl Output {
             powered: true,
             current_mode: OutputMode { width: 0, height: 0, refresh_millihz: 0 },
             preferred_mode: None,
+            drr_refresh_millihz: None,
             color_description: color_manager.srgb_gamma22(),
             management: OutputManagementState::default(),
             mirror_of: None,
@@ -545,6 +548,7 @@ impl Output {
             powered: true,
             current_mode: mode.clone(),
             preferred_mode: Some(mode.clone()),
+            drr_refresh_millihz: None,
             color_description: color_manager.srgb_gamma22(),
             management: OutputManagementState {
                 modes: vec![mode],
@@ -720,6 +724,11 @@ impl Output {
 
     pub fn legacy_scale(&self) -> i32 {
         self.scale.ceil()
+    }
+
+    pub fn effective_refresh_millihz(&self) -> i32 {
+        self.drr_refresh_millihz
+            .unwrap_or(self.current_mode.refresh_millihz)
     }
 
     pub fn render_scale(&self) -> FractionalScale {
@@ -1441,6 +1450,7 @@ pub struct State {
     pub drm_lease_devices: Vec<Resolved<WpDrmLeaseDeviceV1Id>>,
     pub drm_leases: Vec<Resolved<WpDrmLeaseV1Id>>,
     pub session_active: bool,
+    pub(crate) on_battery: bool,
     /// After a failed power-on TEST_ONLY, input before this instant does not retry.
     pub output_power_retry_after: Option<Instant>,
     /// `true` while at least one live DRM device has no connected monitor and is
@@ -1717,6 +1727,7 @@ impl State {
             drm_lease_devices: Vec::new(),
             drm_leases: Vec::new(),
             session_active: true,
+            on_battery: false,
             output_power_retry_after: None,
             has_awaiting_drm_monitor: false,
             idle_notifications: Vec::new(),
@@ -5230,6 +5241,35 @@ impl State {
         }
     }
 
+    /// Whether Dynamic Refresh Rate (DRR) idle step-down is currently eligible
+    /// for `output_id` under the active DRR policy, power source, VRR state,
+    /// and fullscreen content type.
+    pub(crate) fn output_drr_eligible(&self, output_id: OutputId) -> bool {
+        use crate::{config::DrrMode, wayland_objects::wp_content_type_v1::ContentType};
+
+        let Some(output) = self.outputs.try_get(output_id) else {
+            return false;
+        };
+        if !matches!(output.backend, OutputBackend::Drm { .. }) || !output.powered {
+            return false;
+        }
+        let policy_active = match self.config.output_drr(&output.name) {
+            DrrMode::Off => false,
+            DrrMode::Battery => self.on_battery,
+            DrrMode::Auto => true,
+        };
+        if !policy_active {
+            return false;
+        }
+        if output.vrr_capable && self.output_vrr_allowed(output_id) {
+            return false;
+        }
+        !matches!(
+            self.output_fullscreen_content_type(output_id),
+            ContentType::Video | ContentType::Game
+        )
+    }
+
     pub fn is_tiled_root_surface(&self, surface: Resolved<WlSurfaceId>) -> bool {
         self.window_for_root(surface)
             .is_some_and(|window| self.window_is_tiled(window))
@@ -8678,6 +8718,7 @@ mod tests {
             powered: true,
             current_mode: OutputMode { width: 100, height: 50, refresh_millihz: 60_000 },
             preferred_mode: None,
+            drr_refresh_millihz: None,
             color_description: stock_output_color(),
             management: Default::default(),
             mirror_of: None,
@@ -8709,6 +8750,7 @@ mod tests {
             powered: true,
             current_mode: OutputMode { width: 120, height: 80, refresh_millihz: 60_000 },
             preferred_mode: None,
+            drr_refresh_millihz: None,
             color_description: stock_output_color(),
             management: Default::default(),
             mirror_of: None,
@@ -8750,6 +8792,7 @@ mod tests {
             powered: true,
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
+            drr_refresh_millihz: None,
             color_description: stock_output_color(),
             management: Default::default(),
             mirror_of: None,
@@ -8781,6 +8824,7 @@ mod tests {
             powered: true,
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
+            drr_refresh_millihz: None,
             color_description: stock_output_color(),
             management: Default::default(),
             mirror_of: None,
@@ -8822,6 +8866,7 @@ mod tests {
             powered: true,
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
+            drr_refresh_millihz: None,
             color_description: stock_output_color(),
             management: Default::default(),
             mirror_of: None,
@@ -8853,6 +8898,7 @@ mod tests {
             powered: true,
             current_mode: OutputMode { width: 100, height: 100, refresh_millihz: 60_000 },
             preferred_mode: None,
+            drr_refresh_millihz: None,
             color_description: stock_output_color(),
             management: Default::default(),
             mirror_of: None,
@@ -8908,6 +8954,7 @@ mod tests {
             powered: true,
             current_mode: OutputMode { width: 0, height: 0, refresh_millihz: 0 },
             preferred_mode: None,
+            drr_refresh_millihz: None,
             color_description: stock_output_color(),
             management: Default::default(),
             mirror_of: None,
@@ -8939,6 +8986,7 @@ mod tests {
             powered: true,
             current_mode: OutputMode { width: 100, height: 80, refresh_millihz: 60_000 },
             preferred_mode: None,
+            drr_refresh_millihz: None,
             color_description: stock_output_color(),
             management: Default::default(),
             mirror_of: None,
@@ -11518,5 +11566,102 @@ mod tests {
         assert!(state.workspaces.try_get(ws1).unwrap().layout.monocle);
         state.drop_managed_window(window, surface);
         assert!(!state.workspaces.try_get(ws1).unwrap().layout.monocle);
+    }
+
+    #[test]
+    fn output_drr_eligible_respects_mode_battery_vrr_and_content_type() {
+        use crate::{config::RuntimeConfig, wayland_objects::wp_content_type_v1::ContentType};
+
+        let xkb = crate::xkb::Xkb::new();
+        let config =
+            RuntimeConfig::parse_for_test("general {\n    drr \"battery\"\n}\n", &xkb).unwrap();
+        let mut state = crate::test_support::state_for_tests_with_config(config);
+
+        let mut drm_out = crate::test_support::test_output(
+            BackendOutputRef::new(DrmId::from(1usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "eDP-1",
+        );
+        drm_out.current_mode.refresh_millihz = 120_000;
+        assert_eq!(drm_out.effective_refresh_millihz(), 120_000);
+        drm_out.drr_refresh_millihz = Some(60_000);
+        assert_eq!(drm_out.effective_refresh_millihz(), 60_000);
+        drm_out.drr_refresh_millihz = None;
+
+        let output_id = state.insert_output(drm_out);
+        let virtual_id = state.insert_output(Output::new_virtual(
+            1,
+            "HEADLESS-1".to_string(),
+            OutputMode { width: 1920, height: 1080, refresh_millihz: 120_000 },
+            None,
+            None,
+            &state.color_manager,
+        ));
+
+        // Unknown output is ineligible.
+        assert!(!state.output_drr_eligible(OutputId::invalid()));
+
+        // Battery mode: ineligible on AC, eligible on battery.
+        state.on_battery = false;
+        assert!(!state.output_drr_eligible(output_id));
+        state.on_battery = true;
+        assert!(state.output_drr_eligible(output_id));
+
+        // Virtual output is never eligible even under Auto.
+        state.config =
+            RuntimeConfig::parse_for_test("general {\n    drr \"auto\"\n}\n", &xkb).unwrap();
+        assert!(!state.output_drr_eligible(virtual_id));
+
+        // Auto mode allows DRR on AC.
+        state.on_battery = false;
+        assert!(state.output_drr_eligible(output_id));
+
+        // Off mode disables DRR even on battery.
+        state.config =
+            RuntimeConfig::parse_for_test("general {\n    drr \"off\"\n}\n", &xkb).unwrap();
+        state.on_battery = true;
+        assert!(!state.output_drr_eligible(output_id));
+
+        // Unpowered output is ineligible even under Auto.
+        state.config =
+            RuntimeConfig::parse_for_test("general {\n    drr \"auto\"\n}\n", &xkb).unwrap();
+        state.outputs.try_get_mut(output_id).unwrap().powered = false;
+        assert!(!state.output_drr_eligible(output_id));
+        state.outputs.try_get_mut(output_id).unwrap().powered = true;
+
+        // VRR active (vrr_capable && output_vrr_allowed) disables DRR.
+        state.outputs.try_get_mut(output_id).unwrap().vrr_capable = true;
+        state.config =
+            RuntimeConfig::parse_for_test("general {\n    drr \"auto\"\n    vrr \"on\"\n}\n", &xkb)
+                .unwrap();
+        assert!(!state.output_drr_eligible(output_id));
+        state.config = RuntimeConfig::parse_for_test(
+            "general {\n    drr \"auto\"\n    vrr \"off\"\n}\n",
+            &xkb,
+        )
+        .unwrap();
+        assert!(state.output_drr_eligible(output_id));
+        state.outputs.try_get_mut(output_id).unwrap().vrr_capable = false;
+
+        // Fullscreen Video or Game disables DRR; Photo does not.
+        let root_oid = crate::test_support::insert_root_surface(&mut state, 777);
+        let root_surface = crate::test_support::resolved_wl_surface(&state, root_oid);
+        crate::test_support::make_fullscreen_root(&mut state, root_surface);
+        root_surface
+            .ref_mut(&mut state)
+            .test_set_committed_content_type(ContentType::Video);
+        assert!(!state.output_drr_eligible(output_id));
+        root_surface
+            .ref_mut(&mut state)
+            .test_set_committed_content_type(ContentType::Game);
+        assert!(!state.output_drr_eligible(output_id));
+        root_surface
+            .ref_mut(&mut state)
+            .test_set_committed_content_type(ContentType::Photo);
+        assert!(state.output_drr_eligible(output_id));
     }
 }
