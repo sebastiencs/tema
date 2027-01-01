@@ -1980,7 +1980,25 @@ impl SeatState {
     }
 }
 
-pub fn handle_pointer_motion(
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct PointerMotionStep {
+    pub(crate) old_pos: (f64, f64),
+    pub(crate) new_pos: (f64, f64),
+    pub(crate) input_time: InputTime,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum PointerMotionStepOutcome {
+    /// EIS capture or active pointer lock consumed the motion; no cursor position change.
+    Consumed,
+    /// An EIS input barrier was crossed (capture activated, focus/cursor already cleared).
+    BarrierCrossed,
+    /// Pointer position updated from `old_pos` to `new_pos`.
+    Moved(PointerMotionStep),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_pointer_motion_step(
     state: &mut State,
     dispatcher: &mut Dispatcher,
     seat: crate::seats::SeatId,
@@ -1990,13 +2008,13 @@ pub fn handle_pointer_motion(
     dy_unaccel: f64,
     time: u32,
     time_usec: u64,
-) {
+) -> PointerMotionStepOutcome {
     if !state.seats.contains(seat) {
-        return;
+        return PointerMotionStepOutcome::Consumed;
     }
     if crate::eis::barriers::is_capturing(state, seat) {
         crate::eis::barriers::forward_pointer_motion(state, seat, dx, dy, dispatcher);
-        return;
+        return PointerMotionStepOutcome::Consumed;
     }
     let input_time = InputTime::from_msec_and_usec(time, time_usec);
     // The focused client receives the device delta before the pointer is clipped to an output.
@@ -2004,7 +2022,7 @@ pub fn handle_pointer_motion(
         state, dispatcher, seat, dx, dy, dx_unaccel, dy_unaccel, time_usec,
     );
     if state.seats[seat].active_pointer_lock.is_some() {
-        return;
+        return PointerMotionStepOutcome::Consumed;
     }
     let old_pointer_pos = state.seats[seat].pointer_position();
     let raw_new_pos = (old_pointer_pos.0 + dx, old_pointer_pos.1 + dy);
@@ -2017,7 +2035,7 @@ pub fn handle_pointer_motion(
     )
     .is_some()
     {
-        return;
+        return PointerMotionStepOutcome::BarrierCrossed;
     }
     let seat_state = &mut state.seats[seat];
     seat_state.pointer_pos = raw_new_pos;
@@ -2031,30 +2049,72 @@ pub fn handle_pointer_motion(
         state.seats[seat].pointer_pos.1,
         time
     );
+    PointerMotionStepOutcome::Moved(PointerMotionStep {
+        old_pos: old_pointer_pos,
+        new_pos: new_pointer_pos,
+        input_time,
+    })
+}
+
+pub(crate) fn finish_pointer_motion_batch(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    input_time: InputTime,
+    traversed_points: &[(f64, f64)],
+) {
+    if !state.seats.contains(seat) {
+        return;
+    }
     if !state.session_lock.input_gated() {
         crate::input::toplevel_drag::motion(state, dispatcher, seat);
-    }
-    if !state.session_lock.input_gated() && refresh_drag_focus(state, dispatcher, seat, time, true)
-    {
-        refresh_visible_cursor_surface_outputs(state, dispatcher, seat);
-        refresh_visible_dnd_icon_surface_outputs(state, dispatcher, seat);
-        if state.seats[seat].cursor_is_visible()
-            || visible_dnd_icon_owner_client(state, seat).is_some()
-        {
-            request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
+        if refresh_drag_focus(state, dispatcher, seat, input_time.msec(), true) {
+            refresh_visible_cursor_surface_outputs(state, dispatcher, seat);
+            refresh_visible_dnd_icon_surface_outputs(state, dispatcher, seat);
+            if state.seats[seat].cursor_is_visible()
+                || visible_dnd_icon_owner_client(state, seat).is_some()
+            {
+                request_outputs_for_points(state, traversed_points.iter().copied(), dispatcher);
+            }
+            return;
         }
-        return;
-    }
-    if !state.session_lock.input_gated() && apply_pointer_interactive_grab(state, dispatcher, seat)
-    {
-        return;
+        if apply_pointer_interactive_grab(state, dispatcher, seat) {
+            return;
+        }
     }
     refresh_pointer_focus_at(state, dispatcher, seat, input_time, true);
     refresh_visible_cursor_surface_outputs(state, dispatcher, seat);
     refresh_visible_dnd_icon_surface_outputs(state, dispatcher, seat);
     if state.seats[seat].cursor_is_visible() || visible_dnd_icon_owner_client(state, seat).is_some()
     {
-        request_outputs_for_points(state, [old_pointer_pos, new_pointer_pos], dispatcher);
+        request_outputs_for_points(state, traversed_points.iter().copied(), dispatcher);
+    }
+}
+
+pub fn handle_pointer_motion(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    dx: f64,
+    dy: f64,
+    dx_unaccel: f64,
+    dy_unaccel: f64,
+    time: u32,
+    time_usec: u64,
+) {
+    match apply_pointer_motion_step(
+        state, dispatcher, seat, dx, dy, dx_unaccel, dy_unaccel, time, time_usec,
+    ) {
+        PointerMotionStepOutcome::Moved(step) => {
+            finish_pointer_motion_batch(
+                state,
+                dispatcher,
+                seat,
+                step.input_time,
+                &[step.old_pos, step.new_pos],
+            );
+        }
+        PointerMotionStepOutcome::Consumed | PointerMotionStepOutcome::BarrierCrossed => {}
     }
 }
 
@@ -11722,5 +11782,284 @@ mod tests {
         assert!(!seat.validate_client_serial(evict_client, 100));
         assert!(seat.validate_client_serial(evict_client, 102));
         assert!(seat.validate_client_serial(evict_client, newest));
+    }
+
+    #[test]
+    fn pointer_motion_batch_emits_each_relative_motion_and_coalesces_focus_and_outputs() {
+        use {
+            super::{
+                apply_pointer_motion_step, finish_pointer_motion_batch, InputTime,
+                PointerMotionStepOutcome, SeatClientEvent,
+            },
+            crate::{
+                clients::{ClientAction, ClientId},
+                input::{SurfaceFocus, SurfaceFocusPick, SurfaceRect},
+                protocol_generated::{
+                    WlPointerId, WlSurfaceId, ZwpInputTimestampsV1Id, ZwpRelativePointerV1Id,
+                },
+                runner::Model,
+                scheduler::{output_scheduler_id, OutputSchedulerAction, RequestFrameReason},
+                seats::SeatId,
+                state::ObjectId,
+                test_support::{
+                    mark_test_xwayland_shown, state_for_tests, test_client_and_dispatcher,
+                    test_output_drm0_wh,
+                },
+                wayland_objects::{
+                    wl_pointer::WlPointer,
+                    wl_surface::WlSurface,
+                    zwp_input_timestamps_v1::{TimestampsTarget, ZwpInputTimestampsV1},
+                    zwp_relative_pointer_v1::ZwpRelativePointerV1,
+                },
+            },
+        };
+
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output_drm0_wh(400, 300));
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(7);
+        let (surface, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(40), ClientId::from_raw(7), 6),
+        );
+        surface
+            .try_ref_mut(&mut state)
+            .unwrap()
+            .test_map(ObjectId::from(40usize), 0, 0, 400, 300);
+        state.register_root_surface(surface);
+        mark_test_xwayland_shown(&mut state, surface);
+
+        let (pointer, _) =
+            client.insert_object(&mut state, WlPointer::new(WlPointerId::from(5), 9));
+        state.seats.seat0.register_pointer(pointer);
+        let (relative, _) = client.insert_object(
+            &mut state,
+            ZwpRelativePointerV1::new(ZwpRelativePointerV1Id::from(7), pointer),
+        );
+        state
+            .seats
+            .seat0
+            .register_relative_pointer(pointer, relative);
+        let (stamps, _) = client.insert_object(
+            &mut state,
+            ZwpInputTimestampsV1::new(
+                ZwpInputTimestampsV1Id::from(20),
+                TimestampsTarget::Pointer(pointer),
+            ),
+        );
+        state
+            .seats
+            .seat0
+            .input_timestamps
+            .add_pointer(pointer, stamps);
+
+        state.seats.seat0.pointer_pos = (10.0, 10.0);
+        state.seats.seat0.pointer_focus = Some(SurfaceFocusPick {
+            target: SurfaceFocus::new(surface),
+            rect: SurfaceRect { x: 0, y: 0, width: 400, height: 300 },
+        });
+
+        let steps = [
+            (5.0, 2.0, 4.5, 1.5, 5_000_100, 5_000_100_111),
+            (7.0, -1.0, 6.5, -0.5, 5_000_110, 5_000_110_222),
+            (3.0, 4.0, 2.5, 3.5, 5_000_123, 5_000_123_456),
+        ];
+        let mut points = Vec::new();
+        let mut last_time = InputTime::default();
+        for (idx, (dx, dy, dx_u, dy_u, msec, usec)) in steps.into_iter().enumerate() {
+            let outcome = apply_pointer_motion_step(
+                &mut state,
+                &mut dispatcher,
+                SeatId::SEAT0,
+                dx,
+                dy,
+                dx_u,
+                dy_u,
+                msec,
+                usec,
+            );
+            let PointerMotionStepOutcome::Moved(step) = outcome else {
+                panic!("expected Moved outcome for step {idx}");
+            };
+            if idx == 0 {
+                points.push(step.old_pos);
+            }
+            points.push(step.new_pos);
+            last_time = step.input_time;
+        }
+
+        assert_eq!(points, vec![(10.0, 10.0), (15.0, 12.0), (22.0, 11.0), (25.0, 15.0)]);
+
+        let mut relative_events = Vec::new();
+        dispatcher.test_for_each_queued_action::<ClientAction>(|action| {
+            if let ClientAction::SeatEvent {
+                seat: _,
+                event:
+                    SeatClientEvent::RelativePointerMotion {
+                        utime_hi,
+                        utime_lo,
+                        dx,
+                        dy,
+                        dx_unaccel,
+                        dy_unaccel,
+                    },
+            } = action
+            {
+                let utime = (u64::from(*utime_hi) << 32) | u64::from(*utime_lo);
+                relative_events.push((utime, *dx, *dy, *dx_unaccel, *dy_unaccel));
+            }
+        });
+        assert_eq!(
+            relative_events,
+            vec![
+                (5_000_100_111, 5.0, 2.0, 4.5, 1.5),
+                (5_000_110_222, 7.0, -1.0, 6.5, -0.5),
+                (5_000_123_456, 3.0, 4.0, 2.5, 3.5),
+            ]
+        );
+        assert_eq!(
+            dispatcher.test_count_queued_action::<ClientAction>(|action| matches!(
+                action,
+                ClientAction::SeatEvent { seat: _, event: SeatClientEvent::PointerMotion { .. } }
+            )),
+            0
+        );
+        assert_eq!(
+            dispatcher.test_count_queued_action::<OutputSchedulerAction>(|action| matches!(
+                action,
+                OutputSchedulerAction::RequestFrame { .. }
+            )),
+            0
+        );
+
+        finish_pointer_motion_batch(&mut state, &mut dispatcher, SeatId::SEAT0, last_time, &points);
+
+        let mut pointer_motions = Vec::new();
+        dispatcher.test_for_each_queued_action::<ClientAction>(|action| {
+            if let ClientAction::SeatEvent {
+                seat: _,
+                event: SeatClientEvent::PointerMotion { time, x, y },
+            } = action
+            {
+                pointer_motions.push((*time, *x, *y));
+            }
+        });
+        assert_eq!(pointer_motions, vec![(InputTime::from_usec(5_000_123_456), 25.0, 15.0)]);
+        let mut request_count = 0usize;
+        dispatcher.test_matching_actions_for::<OutputSchedulerAction, _>(
+            output_scheduler_id(output_id),
+            |action| {
+                if matches!(
+                    action,
+                    OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage }
+                ) {
+                    request_count += 1;
+                }
+            },
+        );
+        assert_eq!(request_count, 1);
+
+        // Verify the coalesced PointerMotion preserves microsecond InputTime precision on
+        // zwp_input_timestamps_v1.timestamp right before wl_pointer.motion.
+        for action in
+            dispatcher.test_take_actions_for::<ClientAction, ClientId>(ClientId::from_raw(7))
+        {
+            if matches!(
+                action,
+                ClientAction::SeatEvent { event: SeatClientEvent::PointerMotion { .. }, .. }
+            ) {
+                client.process(&mut state, action, &mut dispatcher).unwrap();
+            }
+        }
+        let mut wire_messages: Vec<Vec<u32>> = Vec::new();
+        dispatcher.test_for_each_sent_event(|event| {
+            wire_messages.push(
+                event
+                    .buffer
+                    .chunks_exact(4)
+                    .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()))
+                    .collect(),
+            );
+        });
+        assert_eq!(wire_messages.len(), 2);
+        assert_eq!(wire_messages[0], vec![20, 20 << 16, 0, 5000, 123_456_000]);
+        assert_eq!(wire_messages[1][0], 5);
+        assert_eq!(wire_messages[1][1] & 0xffff, 2); // wl_pointer.motion
+        assert_eq!(wire_messages[1][2], 5_000_123);
+    }
+
+    #[test]
+    fn pointer_motion_batch_schedules_all_traversed_outputs_across_three_monitors() {
+        use {
+            super::{
+                apply_pointer_motion_step, finish_pointer_motion_batch, PointerMotionStepOutcome,
+            },
+            crate::{
+                runner::Dispatcher,
+                scheduler::{output_scheduler_id, OutputSchedulerAction, RequestFrameReason},
+                seats::SeatId,
+                test_support::{state_for_tests, test_output_drm1_crtc},
+            },
+        };
+
+        let mut state = state_for_tests();
+        let out1 = state.insert_output(test_output_drm1_crtc(1, 0, 0, 1000, 1000));
+        let out2 = state.insert_output(test_output_drm1_crtc(2, 1000, 0, 1000, 1000));
+        let out3 = state.insert_output(test_output_drm1_crtc(3, 2000, 0, 1000, 1000));
+        let mut dispatcher = Dispatcher::default();
+
+        state.seats.seat0.pointer_pos = (500.0, 500.0);
+        let PointerMotionStepOutcome::Moved(step1) = apply_pointer_motion_step(
+            &mut state,
+            &mut dispatcher,
+            SeatId::SEAT0,
+            1000.0,
+            0.0,
+            1000.0,
+            0.0,
+            10,
+            10_000,
+        ) else {
+            panic!("expected step1 Moved");
+        };
+        let PointerMotionStepOutcome::Moved(step2) = apply_pointer_motion_step(
+            &mut state,
+            &mut dispatcher,
+            SeatId::SEAT0,
+            1000.0,
+            0.0,
+            1000.0,
+            0.0,
+            11,
+            11_000,
+        ) else {
+            panic!("expected step2 Moved");
+        };
+
+        let points = [step1.old_pos, step1.new_pos, step2.new_pos];
+        assert_eq!(points, [(500.0, 500.0), (1500.0, 500.0), (2500.0, 500.0)]);
+
+        finish_pointer_motion_batch(
+            &mut state,
+            &mut dispatcher,
+            SeatId::SEAT0,
+            step2.input_time,
+            &points,
+        );
+
+        for output in [out1, out2, out3] {
+            let mut request_count = 0usize;
+            dispatcher.test_matching_actions_for::<OutputSchedulerAction, _>(
+                output_scheduler_id(output),
+                |action| {
+                    if matches!(
+                        action,
+                        OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage }
+                    ) {
+                        request_count += 1;
+                    }
+                },
+            );
+            assert_eq!(request_count, 1, "expected RequestFrame on traversed output {output:?}");
+        }
     }
 }
