@@ -136,6 +136,7 @@ fn run_assuan_loop<R: BufRead, B: PinentryBackend, W: Write>(
 }
 
 fn main() {
+    tema_shell::mem_hygiene::tune_glibc_arenas();
     let socket_path = default_pinentry_socket_path();
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let ssh_conn = std::env::var_os("SSH_CONNECTION");

@@ -544,7 +544,7 @@ impl fmt::Display for RendererSelection {
 
 impl Default for RendererSelection {
     fn default() -> Self {
-        Self::OpenGl
+        Self::Auto
     }
 }
 
@@ -2453,7 +2453,7 @@ impl RuntimeConfig {
                 shell_theme_preset: ShellThemePreset::default(),
                 outer_gap: 0,
                 inner_gap: 0,
-                renderer: RendererSelection::OpenGl,
+                renderer: RendererSelection::default(),
                 import_environment: GeneralConfig::default_import_environment(),
                 allow_tearing: true,
                 send_content_type: GeneralConfig::default_send_content_type(),
@@ -5734,11 +5734,16 @@ mod tests {
     }
 
     #[test]
-    fn renderer_defaults_to_opengl_and_accepts_auto_and_vulkan() {
+    fn renderer_defaults_to_auto_and_accepts_all_selections() {
+        assert_eq!(RuntimeConfig::default().general.renderer, RendererSelection::Auto);
         let xkb = Xkb::new();
         let omitted =
             RuntimeConfig::parse_for_test("general {\n    cursor-size 24\n}\n", &xkb).unwrap();
-        assert_eq!(omitted.general.renderer, RendererSelection::OpenGl);
+        assert_eq!(omitted.general.renderer, RendererSelection::Auto);
+
+        let opengl =
+            RuntimeConfig::parse_for_test("general {\n    renderer \"opengl\"\n}\n", &xkb).unwrap();
+        assert_eq!(opengl.general.renderer, RendererSelection::OpenGl);
 
         let auto =
             RuntimeConfig::parse_for_test("general {\n    renderer \"AuTo\"\n}\n", &xkb).unwrap();

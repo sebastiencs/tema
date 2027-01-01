@@ -6,11 +6,11 @@
 cursor_theme = "default"
 cursor_size = 24
 
-# Renderer used for each DRM device. Omitted means "opengl".
-# "auto" tries OpenGL, then Vulkan, on that device.
+# Renderer used for each DRM device. Omitted means "auto".
+# "auto" tries Vulkan, then OpenGL, on that device.
 # "vulkan" uses Vulkan and fails that device when the node lacks a required extension.
 # Changing this requires a restart; a running compositor keeps its current renderer.
-renderer = "opengl"
+renderer = "auto"
 
 # Publish WAYLAND_DISPLAY, DISPLAY, XDG_CURRENT_DESKTOP, XDG_SESSION_TYPE and
 # TEMA_SOCK to D-Bus activation and systemd --user, so portals and user

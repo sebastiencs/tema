@@ -1,6 +1,3 @@
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 use std::{
     collections::{hash_map::DefaultHasher, HashMap, HashSet},
     env,
@@ -17993,10 +17990,7 @@ fn sync_udev_hotplug_toasts(
 }
 
 fn run_daemon(config_path: PathBuf) -> Result<(), String> {
-    tema_shell::mem_hygiene::tune_glibc_arenas();
-    if std::env::var_os("mesa_glthread").is_none() {
-        std::env::set_var("mesa_glthread", "false");
-    }
+    tema_shell::mem_hygiene::init_gui_process();
     init_logger();
     install_signal_handlers()?;
 

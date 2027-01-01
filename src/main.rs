@@ -1,14 +1,6 @@
 #![feature(iter_array_chunks, arbitrary_self_types)]
 #![allow(dead_code)]
 
-// Production `tema` enforces `count_threads() == Ok(1)` before `become_reaped`/`spawn_forker`,
-// so `mimalloc` is safe at runtime. Under `#[cfg(test)]`, `libtest` runs multi-threaded while
-// `process::forker` tests call `fork()` without `exec`, which can deadlock on `mimalloc` locks
-// (no `pthread_atfork` handlers).
-#[cfg(not(test))]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 macro_rules! wayland_id {
     ($($name:ident,)+) => ($(
         #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::From, derive_more::Into)]
@@ -214,6 +206,7 @@ mod output_management;
 mod output_power;
 mod output_scale;
 mod process;
+#[cfg(test)]
 mod protocol;
 mod protocol_generated;
 mod queue;
@@ -275,6 +268,9 @@ fn main() -> std::process::ExitCode {
     if std::env::var_os("RUST_BACKTRACE").is_none() {
         std::env::set_var("RUST_BACKTRACE", "1");
     }
+    // Limit glibc arenas before spawning `reaper` and `forker` so all three
+    // processes stay bounded; `mallopt` resets automatically across `exec`.
+    tune_glibc_arenas();
     let reaper = process::become_reaped();
     match process::count_threads() {
         Ok(1) => {}
@@ -284,7 +280,11 @@ fn main() -> std::process::ExitCode {
         Err(error) => abort_startup(&format!("tema: could not count threads: {error}")),
     }
     let forker = process::spawn_forker(Some(reaper));
-    tune_glibc_arenas();
+    // Set after `spawn_forker` (still single-threaded) so user apps launched
+    // by the forker never inherit `mesa_glthread=false`.
+    if std::env::var_os("mesa_glthread").is_none() {
+        std::env::set_var("mesa_glthread", "false");
+    }
     if let Err(error) = logger::install() {
         eprintln!("failed to install logger: {error}");
         if let Err(error) = &forker {
@@ -322,6 +322,13 @@ fn tune_glibc_arenas() {
     }
 }
 
+pub(crate) fn trim_glibc_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        let _ = libc::malloc_trim(0);
+    }
+}
+
 fn abort_startup(message: &str) -> ! {
     eprintln!("{message}");
     let _ = std::io::Write::flush(&mut std::io::stderr());
@@ -355,8 +362,6 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
 
     // egl.bind_api(khronos_egl::OPENGL_ES_API)
     //    .expect("unable to select OpenGL API");
-
-    render::gles::init().map_err(StartupError::Egl)?;
 
     // egl.get_platform_display(EGL_PLATFORM_GBM_KHR, native_display, &[]);
 
@@ -544,7 +549,6 @@ fn start_compositor(forker: Option<process::ForkerHandle>) -> Result<ExitOutcome
 }
 
 enum StartupError {
-    Egl(String),
     Xkb(String),
     Dbus(dbus::DbusError),
     Udev(std::io::Error),
@@ -560,7 +564,6 @@ enum StartupError {
 impl std::fmt::Display for StartupError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Egl(error) => write!(formatter, "egl: {error}"),
             Self::Xkb(error) => write!(formatter, "xkb: {error}"),
             Self::Dbus(error) => write!(formatter, "dbus: {error}"),
             Self::Udev(error) => write!(formatter, "udev: {error}"),
@@ -572,5 +575,16 @@ impl std::fmt::Display for StartupError {
             Self::SessionStore(error) => write!(formatter, "session store: {error}"),
             Self::CpuWorker(error) => write!(formatter, "cpu worker: {error}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{trim_glibc_heap, tune_glibc_arenas};
+
+    #[test]
+    fn main_glibc_hygiene_smoke() {
+        tune_glibc_arenas();
+        trim_glibc_heap();
     }
 }

@@ -61,7 +61,7 @@ impl GlesRenderer {
     }
 
     pub fn from_gbm(gbm: &GbmDevice) -> Result<Self, String> {
-        let egl = super::loader::initialized_egl()?;
+        let egl = super::loader::ensure_initialized_egl()?;
         Ok(Self::new(EglContext::make(&egl, gbm)?))
     }
 

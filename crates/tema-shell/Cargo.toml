@@ -13,10 +13,9 @@ kdl = "6.7.1"
 khronos-types = { git = "https://github.com/sebastiencs/khronos-types.git" }
 libc = "0.2"
 log = { version = "0.4", features = ["std"] }
-mimalloc = "3.7.3"
 nix = { version = "0.31", features = ["fs", "poll", "signal", "socket", "uio"] }
 pipewire = "0.10.1"
-resvg = "0.51.0"
+resvg = { version = "0.51.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 skrifa = "0.50.0"

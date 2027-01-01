@@ -1,5 +1,5 @@
 CARGO ?= cargo
-PROFILE ?= release
+PROFILE ?= dist
 TARGET_SUBDIR := $(if $(filter dev,$(PROFILE)),debug,$(PROFILE))
 TARGET_DIR ?= $(CURDIR)/target/$(TARGET_SUBDIR)
 
@@ -60,7 +60,7 @@ help:
 	@printf "  make uninstall-user   Remove user-local binaries/symlinks & portal configs\n"
 	@printf "  make install          Install system-wide (PREFIX=%s DESTDIR=%s)\n" "$(PREFIX)" "$(DESTDIR)"
 	@printf "  make uninstall        Remove system-wide installation\n"
-	@printf "  Profiles: release (default), dist (thin-LTO production), dev\n"
+	@printf "  Profiles: dist (default, thin-LTO production), release (fast dev), dev\n"
 
 build:
 	$(CARGO) build --workspace $(CARGO_PROFILE_FLAG)

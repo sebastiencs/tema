@@ -4374,6 +4374,7 @@ impl Drm {
         for drm_output_id in drm_output_ids {
             drm_backend.initialize_cursor_plane_slots(drm_output_id);
         }
+        crate::trim_glibc_heap();
         Ok(drm_backend)
     }
 
@@ -4891,6 +4892,7 @@ impl Drm {
         }
         self.capture_targets.trim_targets();
         self.renderer.trim_caches();
+        crate::trim_glibc_heap();
     }
 
     /// A client disabled the output: full KMS disable (CRTC, connector, planes).
