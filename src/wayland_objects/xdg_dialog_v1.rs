@@ -1013,6 +1013,13 @@ mod tests {
         zero_axis.set_max_size(0, 0);
         assert_ne!(zero_axis.initial_configure_size(), Some((0, 0)));
         assert!(zero_axis.is_tiled());
+
+        let mut single_zero_axis = MapFixture::new();
+        single_zero_axis.setup();
+        single_zero_axis.set_min_size(300, 0);
+        single_zero_axis.set_max_size(300, 0);
+        assert_ne!(single_zero_axis.initial_configure_size(), Some((0, 0)));
+        assert!(single_zero_axis.is_tiled());
     }
 
     #[test]

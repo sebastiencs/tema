@@ -902,7 +902,7 @@ impl Resolved<XdgSurfaceId> {
                             );
                             session_restored.then_some(session).flatten()
                         });
-                    if let Some(mut toplevel) = id.try_ref_mut(state) {
+                    if let Some(toplevel) = id.try_ref_mut(state) {
                         toplevel.set_session_restored_on_initial_commit(session_restored);
                     }
                     // xdg-dialog & window-rule: apply initial workspace, floating, center, and size
@@ -1073,7 +1073,14 @@ impl Resolved<XdgSurfaceId> {
                 let floated = matches!(
                     role_object,
                     RoleObject::Toplevel(id)
-                        if id.maybe_float_late_fixed_size(state, surface_id, window, dispatcher)
+                        if id.maybe_float_late_fixed_size(
+                            state,
+                            self,
+                            surface_id,
+                            window,
+                            configure_bounds,
+                            dispatcher,
+                        )
                 );
                 if !floated {
                     xdg_toplevel::XdgToplevel::relayout_after_constraint_change(
@@ -2438,8 +2445,10 @@ pub mod xdg_toplevel {
         pub(super) fn maybe_float_late_fixed_size(
             self,
             state: &mut State,
+            xdg_surface: Resolved<super::XdgSurfaceId>,
             surface_id: Resolved<crate::protocol_generated::WlSurfaceId>,
             window: WindowId,
+            configure_bounds: Option<(i32, i32)>,
             dispatcher: &mut ClientDispatcher,
         ) -> bool {
             if crate::input::toplevel_drag::tracks_root(state, surface_id) {
@@ -2468,7 +2477,9 @@ pub mod xdg_toplevel {
             let Some(workspace_id) = state
                 .managed_window_state(window)
                 .filter(|managed| {
-                    managed.mode == crate::state::ManagedWindowMode::Tiled && !managed.fullscreen
+                    managed.mode == crate::state::ManagedWindowMode::Tiled
+                        && !managed.fullscreen
+                        && !managed.maximized
                 })
                 .map(|managed| managed.workspace_id)
             else {
@@ -2476,10 +2487,19 @@ pub mod xdg_toplevel {
             };
             state.set_window_floating(window, true);
             if rule.center.unwrap_or(true) {
-                if let Some(mut toplevel) = self.try_ref_mut(state) {
+                if let Some(toplevel) = self.try_ref_mut(state) {
                     toplevel.set_center_on_map(true);
                 }
             }
+            self.send_interactive_resize_configure(
+                state,
+                configure_bounds,
+                xdg_surface,
+                0,
+                0,
+                false,
+                dispatcher,
+            );
             let affected_outputs = state.workspace_output_ids(workspace_id);
             state.schedule_workspace_publish(dispatcher, affected_outputs);
             true
@@ -6490,6 +6510,12 @@ mod tests {
             crate::state::ManagedWindowMode::Floating
         );
         assert!(toplevel.rref(&state).test_center_on_map());
+        assert_eq!(
+            xdg_surface
+                .rref(&state)
+                .test_latest_toplevel_configure_size(),
+            Some((300, 109))
+        );
         assert!(dispatcher.test_has_queued_action::<ClientManagerAction>(|action| {
             matches!(action, ClientManagerAction::ReconcileLayout)
         }));
@@ -6543,6 +6569,39 @@ mod tests {
             setup_late_fixed_size_toplevel(&mut state, &mut client, &mut dispatcher, "mapped-app");
 
         toplevel.ref_mut(&mut state).note_mapped();
+
+        commit_fixed_size_limits(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            xdg_surface,
+            toplevel,
+            300,
+            109,
+        );
+
+        assert_eq!(
+            state.managed_window_state(window).unwrap().mode,
+            crate::state::ManagedWindowMode::Tiled
+        );
+        assert!(!toplevel.rref(&state).test_center_on_map());
+    }
+
+    #[test]
+    fn session_restored_toplevel_does_not_auto_float_on_late_fixed_size_commit() {
+        let mut state = state_for_tests();
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        let (_output_id, xdg_surface, toplevel, window) = setup_late_fixed_size_toplevel(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            "restored-app",
+        );
+
+        toplevel
+            .ref_mut(&mut state)
+            .set_session_restored_on_initial_commit(true);
 
         commit_fixed_size_limits(
             &mut state,
