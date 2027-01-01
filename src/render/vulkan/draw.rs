@@ -220,6 +220,7 @@ struct DownsampleStep {
     push: super::pipeline::DownsamplePush,
     width: i32,
     height: i32,
+    scissors: Vec<vk::Rect2D>,
 }
 
 struct SupersamplePass {
@@ -615,6 +616,44 @@ fn write_downsample_set(
     unsafe { device.update_descriptor_sets(std::slice::from_ref(&write), &[]) };
 }
 
+fn supersample_pass_damage_and_scissors(
+    frame: &RenderFrame<'_>,
+    render_width: i32,
+    render_height: i32,
+    phys_width: i32,
+    phys_height: i32,
+) -> Option<(DamageRegion, Vec<vk::Rect2D>, Vec<vk::Rect2D>, bool)> {
+    let full_bounds = RectI::new(0, 0, render_width, render_height)?;
+    let _phys_bounds = RectI::new(0, 0, phys_width, phys_height)?;
+    if let Some(ss_damage) = frame.supersample_damage.filter(|_| frame.preserve_contents) {
+        let horiz_scissors = ss_damage
+            .horiz_damage
+            .rects()
+            .iter()
+            .filter_map(|r| framebuffer_rect(render_height, *r, frame.presentation_transform))
+            .filter_map(vulkan_scissor)
+            .collect();
+        let vert_scissors = ss_damage
+            .phys_damage
+            .rects()
+            .iter()
+            .filter_map(|r| framebuffer_rect(phys_height, *r, frame.presentation_transform))
+            .filter_map(vulkan_scissor)
+            .collect();
+        Some((ss_damage.scene_damage.clone(), horiz_scissors, vert_scissors, true))
+    } else {
+        let horiz_scissors = vec![vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: vk::Extent2D { width: phys_width as u32, height: render_height as u32 },
+        }];
+        let vert_scissors = vec![vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: vk::Extent2D { width: phys_width as u32, height: phys_height as u32 },
+        }];
+        Some((DamageRegion::from_rect(full_bounds), horiz_scissors, vert_scissors, false))
+    }
+}
+
 fn prepare_supersample_pass(
     device: &Rc<VulkanDevice>,
     draw: &mut DrawState,
@@ -626,7 +665,15 @@ fn prepare_supersample_pass(
     foreign_images: &mut Vec<vk::Image>,
     foreign_textures: &mut Vec<Rc<dyn Texture>>,
 ) -> Result<SupersamplePass, RendererError> {
-    let Some(full_bounds) = RectI::new(0, 0, ss.render_width, ss.render_height) else {
+    let Some((scene_damage, horiz_scissors, vert_scissors, preserve_contents)) =
+        supersample_pass_damage_and_scissors(
+            frame,
+            ss.render_width,
+            ss.render_height,
+            target.width(),
+            target.height(),
+        )
+    else {
         log::error!("vulkan supersample target has no positive size");
         return Err(RendererError::RenderFailed);
     };
@@ -665,13 +712,12 @@ fn prepare_supersample_pass(
         render_pass: full_render_pass,
         clear_color: linear_clear,
     };
-    let scene_damage = DamageRegion::from_rect(full_bounds);
     let elements = crate::render::blend::retarget_elements(&frame.recipe.elements, ss.output_tf);
     let recipe = OutputFrameRecipe { elements };
     let scene_frame = RenderFrame {
         recipe: &recipe,
         damage: &scene_damage,
-        preserve_contents: false,
+        preserve_contents,
         presentation_transform: frame.presentation_transform,
         sync_mode: frame.sync_mode,
         clear_color: Some(linear_clear),
@@ -694,7 +740,7 @@ fn prepare_supersample_pass(
         true,
     )?;
     let scene_clears =
-        clear_rects(&full_target, &scene_damage, false, frame.presentation_transform);
+        clear_rects(&full_target, &scene_damage, preserve_contents, frame.presentation_transform);
     draw.use_attachment(output_format).map_err(|error| {
         log::error!("{error}");
         device.map_error(RendererError::RenderFailed)
@@ -741,6 +787,7 @@ fn prepare_supersample_pass(
             },
             width: target.width(),
             height: ss.render_height,
+            scissors: horiz_scissors,
         },
         vert: DownsampleStep {
             pipeline: v_pipeline,
@@ -756,6 +803,7 @@ fn prepare_supersample_pass(
             },
             width: target.width(),
             height: target.height(),
+            scissors: vert_scissors,
         },
     })
 }
@@ -768,6 +816,9 @@ fn record_downsample_step(
     framebuffer: vk::Framebuffer,
     step: &DownsampleStep,
 ) {
+    if step.scissors.is_empty() {
+        return;
+    }
     let extent = vk::Extent2D { width: step.width as u32, height: step.height as u32 };
     let area = vk::Rect2D { offset: vk::Offset2D::default(), extent };
     let begin = vk::RenderPassBeginInfo::default()
@@ -791,7 +842,6 @@ fn record_downsample_step(
     unsafe {
         vulkan.cmd_begin_render_pass(command, &begin, vk::SubpassContents::INLINE);
         vulkan.cmd_set_viewport(command, 0, std::slice::from_ref(&viewport));
-        vulkan.cmd_set_scissor(command, 0, std::slice::from_ref(&area));
         vulkan.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, step.pipeline);
         vulkan.cmd_bind_descriptor_sets(
             command,
@@ -808,7 +858,10 @@ fn record_downsample_step(
             0,
             push_bytes,
         );
-        vulkan.cmd_draw(command, 3, 1, 0, 0);
+        for &scissor in &step.scissors {
+            vulkan.cmd_set_scissor(command, 0, std::slice::from_ref(&scissor));
+            vulkan.cmd_draw(command, 3, 1, 0, 0);
+        }
         vulkan.cmd_end_render_pass(command);
     }
 }
@@ -2233,10 +2286,16 @@ fn draw_quad(vulkan: &ash::Device, command: vk::CommandBuffer, quad: &QuadDraw) 
 #[cfg(test)]
 mod tests {
     use {
-        super::{clear_rects, surviving_surface_blur_rects, PaintedTarget},
+        super::{
+            clear_rects, supersample_pass_damage_and_scissors, surviving_surface_blur_rects,
+            PaintedTarget,
+        },
         crate::{
             region::{DamageRegion, RectI},
-            render::{BlurRegion, BlurVisualStyle, OutputFrameRecipe, RenderFrame, RenderSyncMode},
+            render::{
+                backend::supersample_damage_plan, BlurRegion, BlurVisualStyle, OutputFrameRecipe,
+                RenderFrame, RenderSyncMode, SupersampleDamagePlan,
+            },
             transform::OutputPresentationTransform,
         },
         ash::vk,
@@ -2395,5 +2454,75 @@ mod tests {
             supersample_damage: None,
         };
         assert!(surviving_surface_blur_rects(&target, &disjoint_frame, &region, style).is_none());
+    }
+
+    #[test]
+    fn supersample_pass_damage_and_scissors_uses_partial_regions_and_skips_empty_or_unpreserved() {
+        let recipe = OutputFrameRecipe::default();
+        let accumulated = DamageRegion::from_rect(RectI::new(100, 100, 40, 40).unwrap());
+        let ss_plan = supersample_damage_plan(&accumulated, (400, 200), (250, 125));
+        let empty_damage = DamageRegion::new();
+
+        // Preserved partial frame -> scissored horiz and vert steps.
+        let partial_frame = RenderFrame {
+            recipe: &recipe,
+            damage: &empty_damage,
+            preserve_contents: true,
+            presentation_transform: OutputPresentationTransform::Normal,
+            sync_mode: RenderSyncMode::BlockingFinishFallback,
+            clear_color: None,
+            blur_reference: None,
+            linear_blend: None,
+            supersample: None,
+            supersample_damage: Some(&ss_plan),
+        };
+        let (scene_dmg, horiz_scissors, vert_scissors, preserve) =
+            supersample_pass_damage_and_scissors(&partial_frame, 400, 200, 250, 125).unwrap();
+        assert!(preserve);
+        assert_eq!(scene_dmg, ss_plan.scene_damage);
+        assert_eq!(horiz_scissors.len(), ss_plan.horiz_damage.rects().len());
+        assert_eq!(vert_scissors.len(), ss_plan.phys_damage.rects().len());
+        assert!(horiz_scissors[0].extent.width < 250);
+        assert!(vert_scissors[0].extent.width < 250);
+        assert!(vert_scissors[0].extent.height < 125);
+
+        // Empty supersample damage with preserve_contents = true -> empty scissor lists (skip draws).
+        let empty_ss = SupersampleDamagePlan {
+            phys_damage: DamageRegion::new(),
+            horiz_damage: DamageRegion::new(),
+            scene_damage: DamageRegion::new(),
+        };
+        let empty_frame = RenderFrame { supersample_damage: Some(&empty_ss), ..partial_frame };
+        let (scene_dmg, horiz_scissors, vert_scissors, preserve) =
+            supersample_pass_damage_and_scissors(&empty_frame, 400, 200, 250, 125).unwrap();
+        assert!(preserve);
+        assert!(scene_dmg.is_empty());
+        assert!(horiz_scissors.is_empty());
+        assert!(vert_scissors.is_empty());
+
+        // preserve_contents = false -> falls back to full bounds and single fullscreen scissor.
+        let unpreserved_frame = RenderFrame {
+            preserve_contents: false,
+            supersample_damage: Some(&ss_plan),
+            ..partial_frame
+        };
+        let (scene_dmg, horiz_scissors, vert_scissors, preserve) =
+            supersample_pass_damage_and_scissors(&unpreserved_frame, 400, 200, 250, 125).unwrap();
+        assert!(!preserve);
+        assert_eq!(scene_dmg, DamageRegion::from_rect(RectI::new(0, 0, 400, 200).unwrap()));
+        assert_eq!(
+            horiz_scissors,
+            vec![vk::Rect2D {
+                offset: vk::Offset2D::default(),
+                extent: vk::Extent2D { width: 250, height: 200 },
+            }]
+        );
+        assert_eq!(
+            vert_scissors,
+            vec![vk::Rect2D {
+                offset: vk::Offset2D::default(),
+                extent: vk::Extent2D { width: 250, height: 125 },
+            }]
+        );
     }
 }
