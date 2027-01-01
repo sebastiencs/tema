@@ -92,6 +92,8 @@ pub enum Value {
     Struct(Vec<Value>),
     DictEntry(Box<Value>, Box<Value>),
     Variant(Box<Value>),
+    /// Compact representation of a D-Bus `ay` byte array.
+    Bytes(Vec<u8>),
 }
 
 impl Value {
@@ -948,6 +950,14 @@ fn validate_value_against_sig(val: &Value, sig: &SigType, depth: usize) -> Resul
         (Value::String(s), SigType::String) => validate_no_nul(s),
         (Value::ObjectPath(p), SigType::ObjectPath) => validate_object_path(p),
         (Value::Signature(g), SigType::Signature) => parse_signature(g).map(|_| ()),
+        (Value::Bytes(_), SigType::Array(expected_elem))
+            if matches!(expected_elem.as_ref(), SigType::Byte) =>
+        {
+            if depth + 1 > MAX_NESTING_DEPTH {
+                return Err(WireError::NestingTooDeep);
+            }
+            Ok(())
+        }
         (Value::Array { elem_sig, items }, SigType::Array(expected_elem)) => {
             if depth + 1 > MAX_NESTING_DEPTH {
                 return Err(WireError::NestingTooDeep);
@@ -1031,6 +1041,12 @@ fn write_value_sig(
             out.push('g');
         }
         Value::UnixFd(_) => out.push('h'),
+        Value::Bytes(_) => {
+            if depth + 1 > MAX_NESTING_DEPTH {
+                return Err(WireError::NestingTooDeep);
+            }
+            out.push_str("ay");
+        }
         Value::Array { elem_sig, items } => {
             if depth + 1 > MAX_NESTING_DEPTH {
                 return Err(WireError::NestingTooDeep);
@@ -1177,6 +1193,15 @@ fn encode_value(buf: &mut Vec<u8>, val: &Value) -> Result<(), WireError> {
         }
         Value::String(s) | Value::ObjectPath(s) => write_string_with_u32(buf, s)?,
         Value::Signature(g) => write_signature_bytes(buf, g)?,
+        Value::Bytes(bytes) => {
+            align_buf(buf, 4);
+            if bytes.len() > MAX_ARRAY_SIZE {
+                return Err(WireError::MessageTooLarge);
+            }
+            let len_u32 = u32::try_from(bytes.len()).map_err(|_| WireError::MessageTooLarge)?;
+            buf.extend_from_slice(&len_u32.to_le_bytes());
+            buf.extend_from_slice(bytes);
+        }
         Value::Array { elem_sig, items } => {
             let elem_ty = parse_single_type_at(elem_sig, true, 1)?;
             align_buf(buf, 4);
@@ -1420,6 +1445,10 @@ impl<'a> Reader<'a> {
                 let byte_len = self.read_u32(limit)? as usize;
                 if byte_len > MAX_ARRAY_SIZE {
                     return Err(WireError::MessageTooLarge);
+                }
+                if matches!(elem_ty.as_ref(), SigType::Byte) {
+                    let bytes = self.take(byte_len, limit)?.to_vec();
+                    return Ok(Value::Bytes(bytes));
                 }
                 self.align(elem_ty.alignment(), limit)?;
                 let array_end = self
@@ -1963,5 +1992,79 @@ mod tests {
         big_total[4..8].copy_from_slice(&body_len.to_be_bytes());
         big_total[12..16].copy_from_slice(&max_fields.to_be_bytes());
         assert_eq!(Message::peek_frame_len(&big_total), Err(WireError::MessageTooLarge));
+    }
+
+    #[test]
+    fn bytes_round_trips_empty_nonempty_variant_aay_and_struct() {
+        let msg = Message::method_return(7, Some(":1.42".into()))
+            .arg(Value::Bytes(vec![]))
+            .arg(Value::Bytes(vec![1, 2, 3, 255]))
+            .arg(Value::Variant(Box::new(Value::Bytes(vec![10, 20, 30]))))
+            .arg(Value::Array {
+                elem_sig: "ay".to_string(),
+                items: vec![Value::Bytes(vec![0xAA, 0xBB, 0xCC]), Value::Bytes(vec![0xDD, 0xEE])],
+            })
+            .arg(Value::Struct(vec![
+                Value::Int32(-12),
+                Value::Int32(34),
+                Value::Bytes(vec![5, 6, 7, 8, 9]),
+            ]));
+
+        let encoded = msg.encode().expect("encode Value::Bytes variants");
+        let (decoded, consumed) = Message::decode(&encoded).expect("decode Value::Bytes variants");
+        assert_eq!(consumed, encoded.len());
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn legacy_byte_array_encodes_and_decodes_as_bytes() {
+        let legacy = Message::method_return(9, None).arg(Value::Array {
+            elem_sig: "y".to_string(),
+            items: vec![Value::Byte(7), Value::Byte(9)],
+        });
+
+        let encoded = legacy.encode().expect("encode legacy byte array");
+        let (decoded, consumed) = Message::decode(&encoded).expect("decode legacy byte array");
+        assert_eq!(consumed, encoded.len());
+        assert_eq!(decoded.body(), &[Value::Bytes(vec![7, 9])]);
+    }
+
+    #[test]
+    fn bytes_respects_max_nesting_depth() {
+        // 63 outer Variants + Bytes (depth 64 for `ay`) is within MAX_NESTING_DEPTH (64).
+        let mut ok_variant = Value::Bytes(vec![1]);
+        for _ in 0..(MAX_NESTING_DEPTH - 1) {
+            ok_variant = Value::Variant(Box::new(ok_variant));
+        }
+        let ok_encoded = Message::method_return(1, None)
+            .arg(ok_variant.clone())
+            .encode()
+            .expect("64 total levels should succeed");
+        let (ok_decoded, _) = Message::decode(&ok_encoded).expect("decode max-depth Bytes");
+        assert_eq!(ok_decoded.body(), &[ok_variant]);
+
+        // 64 outer Variants + Bytes pushes `ay` past MAX_NESTING_DEPTH.
+        let mut too_deep_variant = Value::Bytes(vec![1]);
+        for _ in 0..MAX_NESTING_DEPTH {
+            too_deep_variant = Value::Variant(Box::new(too_deep_variant));
+        }
+        assert_eq!(
+            Message::method_return(1, None)
+                .arg(too_deep_variant)
+                .encode(),
+            Err(WireError::NestingTooDeep)
+        );
+
+        // Nested arrays (`a...ay`) also enforce MAX_NESTING_DEPTH.
+        let mut too_deep_arr = Value::Bytes(vec![1]);
+        let mut inner_sig = "ay".to_string();
+        for _ in 0..MAX_NESTING_DEPTH {
+            too_deep_arr = Value::Array { elem_sig: inner_sig.clone(), items: vec![too_deep_arr] };
+            inner_sig = format!("a{inner_sig}");
+        }
+        assert_eq!(
+            Message::method_return(1, None).arg(too_deep_arr).encode(),
+            Err(WireError::NestingTooDeep)
+        );
     }
 }

@@ -19,6 +19,18 @@ use crate::{
 };
 
 const MAX_PENDING_SIGNALS: usize = 256;
+pub(crate) const READ_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
+pub(crate) const READ_BUF_SHRINK_TARGET: usize = 16 * 1024;
+pub(crate) const READ_FDS_SHRINK_THRESHOLD: usize = 64;
+
+pub(crate) fn maybe_shrink_read_buffers(read_buf: &mut Vec<u8>, read_fds: &mut VecDeque<OwnedFd>) {
+    if read_buf.is_empty() && read_buf.capacity() > READ_BUF_SHRINK_THRESHOLD {
+        read_buf.shrink_to(READ_BUF_SHRINK_TARGET);
+    }
+    if read_fds.is_empty() && read_fds.capacity() > READ_FDS_SHRINK_THRESHOLD {
+        read_fds.shrink_to(0);
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbusError {
@@ -266,6 +278,7 @@ impl BlockingClient {
                         &mut self.read_fds,
                         msg.unix_fds.unwrap_or(0) as usize,
                     )?;
+                    maybe_shrink_read_buffers(&mut self.read_buf, &mut self.read_fds);
                     return Ok(ReceivedMessage { msg, fds });
                 }
             }
@@ -314,7 +327,7 @@ mod tests {
         },
     };
 
-    use super::{BlockingClient, DbusError};
+    use super::{BlockingClient, DbusError, READ_BUF_SHRINK_THRESHOLD};
 
     fn mock_client(unix_fds_supported: bool) -> (BlockingClient, UnixStream) {
         let (client_stream, server_stream) = UnixStream::pair().unwrap();
@@ -673,6 +686,38 @@ mod tests {
                 Duration::from_secs(2),
             )
             .unwrap();
+
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn recv_message_shrinks_oversized_read_buf_when_drained_empty() {
+        let (mut client, mut server) = mock_client(true);
+        let payload = vec![0x5Au8; 96 * 1024];
+        let expected_payload = payload.clone();
+
+        let server_thread = std::thread::spawn(move || {
+            let req = read_frame(&mut server);
+            let reply = Message::method_return(req.serial(), Some(":1.99".into()))
+                .arg(Value::Bytes(payload));
+            server.write_all(&reply.encode().unwrap()).unwrap();
+        });
+
+        let resp = client
+            .call(
+                Message::method_call(
+                    "org.example.Svc",
+                    "/org/example",
+                    "org.example.Iface",
+                    "BigBytes",
+                ),
+                &[],
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(resp.msg.body(), &[Value::Bytes(expected_payload)]);
+        assert!(client.read_buf.is_empty());
+        assert!(client.read_buf.capacity() <= READ_BUF_SHRINK_THRESHOLD);
 
         server_thread.join().unwrap();
     }
