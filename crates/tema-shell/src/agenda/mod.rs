@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Condvar, Mutex,
+        mpsc, Arc, Condvar, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -137,17 +137,59 @@ enum AgendaCmd {
     Shutdown,
 }
 
-pub struct AgendaRuntime {
+struct AgendaRunningWorker {
     cmd_tx: mpsc::Sender<AgendaCmd>,
     ctrl_write: Option<Arc<OwnedFd>>,
-    snapshot: Arc<Mutex<Arc<AgendaSnapshot>>>,
-    wakeup_read: Option<OwnedFd>,
-    wakeup_closed: AtomicBool,
     thread: Option<JoinHandle<()>>,
+}
+
+enum AgendaRuntimeState {
+    Unstarted { year: i32, month: u8 },
+    Running(AgendaRunningWorker),
+}
+
+pub struct AgendaRuntime {
+    state: Mutex<AgendaRuntimeState>,
+    snapshot: Arc<Mutex<Arc<AgendaSnapshot>>>,
+    wakeup_read: OnceLock<OwnedFd>,
+    wakeup_closed: AtomicBool,
 }
 
 impl AgendaRuntime {
     pub fn start(config: CalendarConfig, initial_year: i32, initial_month: u8) -> Self {
+        let initial_month = initial_month.clamp(1, 12);
+        let enabled = config.has_agenda_sources();
+        let initial_snapshot = AgendaSnapshot {
+            enabled,
+            window_year: initial_year,
+            window_month: initial_month,
+            events_by_date: BTreeMap::new(),
+            last_error: None,
+        };
+        let rt = Self {
+            state: Mutex::new(AgendaRuntimeState::Unstarted {
+                year: initial_year,
+                month: initial_month,
+            }),
+            snapshot: Arc::new(Mutex::new(Arc::new(initial_snapshot))),
+            wakeup_read: OnceLock::new(),
+            wakeup_closed: AtomicBool::new(false),
+        };
+        if enabled {
+            let mut guard = rt.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(worker) = rt.spawn_agenda_worker(config, initial_year, initial_month) {
+                *guard = AgendaRuntimeState::Running(worker);
+            }
+        }
+        rt
+    }
+
+    fn spawn_agenda_worker(
+        &self,
+        config: CalendarConfig,
+        year: i32,
+        month: u8,
+    ) -> Option<AgendaRunningWorker> {
         let (wakeup_read, wakeup_write) = match create_nonblocking_pipe() {
             Some((r, w)) => (Some(r), Some(w)),
             None => (None, None),
@@ -157,27 +199,17 @@ impl AgendaRuntime {
             None => (None, None),
         };
 
-        let initial_month = initial_month.clamp(1, 12);
-        let initial_snapshot = AgendaSnapshot {
-            enabled: config.has_agenda_sources(),
-            window_year: initial_year,
-            window_month: initial_month,
-            events_by_date: BTreeMap::new(),
-            last_error: None,
-        };
-        let snapshot = Arc::new(Mutex::new(Arc::new(initial_snapshot)));
+        let snap_bg = Arc::clone(&self.snapshot);
         let (cmd_tx, cmd_rx) = mpsc::channel();
-
-        let snap_bg = Arc::clone(&snapshot);
         let worker_cmd_tx = cmd_tx.clone();
         let worker_ctrl_write = ctrl_write.clone();
-        let thread = thread::Builder::new()
+        let handle = match thread::Builder::new()
             .name("tema-agenda".into())
             .spawn(move || {
                 run_agenda_worker(
                     config,
-                    initial_year,
-                    initial_month,
+                    year,
+                    month,
                     snap_bg,
                     wakeup_write,
                     ctrl_read,
@@ -185,35 +217,41 @@ impl AgendaRuntime {
                     worker_ctrl_write,
                     cmd_rx,
                 )
-            })
-            .ok();
+            }) {
+            Ok(handle) => handle,
+            Err(_) => {
+                log::warn!("failed to spawn tema-agenda worker thread");
+                return None;
+            }
+        };
 
-        if thread.is_none() {
-            log::warn!("failed to spawn tema-agenda worker thread");
+        if let Some(read_fd) = wakeup_read {
+            let _ = self.wakeup_read.set(read_fd);
         }
 
-        Self {
-            cmd_tx,
-            ctrl_write,
-            snapshot,
-            wakeup_read,
-            wakeup_closed: AtomicBool::new(false),
-            thread,
-        }
+        Some(AgendaRunningWorker { cmd_tx, ctrl_write, thread: Some(handle) })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_started(&self) -> bool {
+        matches!(
+            *self.state.lock().unwrap_or_else(|p| p.into_inner()),
+            AgendaRuntimeState::Running(_)
+        )
     }
 
     pub fn wakeup_fd(&self) -> Option<BorrowedFd<'_>> {
         if self.wakeup_closed.load(Ordering::Acquire) {
             return None;
         }
-        self.wakeup_read.as_ref().map(AsFd::as_fd)
+        self.wakeup_read.get().map(AsFd::as_fd)
     }
 
     pub fn drain_wakeup(&self) -> bool {
         if self.wakeup_closed.load(Ordering::Acquire) {
             return false;
         }
-        let Some(ref fd) = self.wakeup_read else {
+        let Some(fd) = self.wakeup_read.get() else {
             return false;
         };
         drain_pipe(fd, Some(&self.wakeup_closed))
@@ -227,29 +265,62 @@ impl AgendaRuntime {
     }
 
     pub fn set_config(&self, config: CalendarConfig) {
-        let _ = self.cmd_tx.send(AgendaCmd::SetConfig(config));
-        notify_pipe(self.ctrl_write.as_deref());
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        match &*guard {
+            AgendaRuntimeState::Running(worker) => {
+                let _ = worker.cmd_tx.send(AgendaCmd::SetConfig(config));
+                notify_pipe(worker.ctrl_write.as_deref());
+            }
+            AgendaRuntimeState::Unstarted { year, month } => {
+                if config.has_agenda_sources() {
+                    let (year, month) = (*year, *month);
+                    if let Some(worker) = self.spawn_agenda_worker(config, year, month) {
+                        *guard = AgendaRuntimeState::Running(worker);
+                    }
+                }
+            }
+        }
     }
 
     pub fn set_window(&self, year: i32, month: u8) {
-        let _ = self
-            .cmd_tx
-            .send(AgendaCmd::SetWindow(year, month.clamp(1, 12)));
-        notify_pipe(self.ctrl_write.as_deref());
+        let month = month.clamp(1, 12);
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        match &mut *guard {
+            AgendaRuntimeState::Running(worker) => {
+                let _ = worker.cmd_tx.send(AgendaCmd::SetWindow(year, month));
+                notify_pipe(worker.ctrl_write.as_deref());
+            }
+            AgendaRuntimeState::Unstarted { year: stored_year, month: stored_month } => {
+                *stored_year = year;
+                *stored_month = month;
+                if let Ok(mut snap_guard) = self.snapshot.lock() {
+                    let mut next = (**snap_guard).clone();
+                    next.window_year = year;
+                    next.window_month = month;
+                    *snap_guard = Arc::new(next);
+                }
+            }
+        }
     }
 
     pub fn refresh_now(&self) {
-        let _ = self.cmd_tx.send(AgendaCmd::RefreshRemote);
-        notify_pipe(self.ctrl_write.as_deref());
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let AgendaRuntimeState::Running(ref worker) = *guard {
+            let _ = worker.cmd_tx.send(AgendaCmd::RefreshRemote);
+            notify_pipe(worker.ctrl_write.as_deref());
+        }
     }
 }
 
 impl Drop for AgendaRuntime {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(AgendaCmd::Shutdown);
-        notify_pipe(self.ctrl_write.as_deref());
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let AgendaRuntimeState::Running(ref mut worker) = *guard {
+            let _ = worker.cmd_tx.send(AgendaCmd::Shutdown);
+            notify_pipe(worker.ctrl_write.as_deref());
+            if let Some(handle) = worker.thread.take() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -1181,6 +1252,60 @@ mod tests {
             1
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agenda_runtime_stays_unstarted_without_sources_and_tracks_window_until_enabled() {
+        let rt = AgendaRuntime::start(CalendarConfig::default(), 2026, 4);
+        assert!(!rt.is_started());
+        assert!(rt.wakeup_fd().is_none());
+        assert!(!rt.drain_wakeup());
+        rt.refresh_now();
+        assert!(!rt.is_started());
+
+        rt.set_window(2027, 15);
+        assert!(!rt.is_started());
+        let clamped_hi = rt.snapshot();
+        assert!(!clamped_hi.enabled);
+        assert_eq!(clamped_hi.window_year, 2027);
+        assert_eq!(clamped_hi.window_month, 12);
+
+        rt.set_window(2026, 0);
+        let clamped_lo = rt.snapshot();
+        assert_eq!(clamped_lo.window_year, 2026);
+        assert_eq!(clamped_lo.window_month, 1);
+
+        rt.set_window(2026, 4);
+        rt.set_config(CalendarConfig::default());
+        assert!(!rt.is_started());
+
+        let dir = unique_temp_dir("lazy-enable");
+        let ics_path = dir.join("work.ics");
+        fs::write(
+            &ics_path,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:lazy-1\r\nDTSTART;VALUE=DATE:20260410\r\nSUMMARY:Lazy Agenda Event\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
+        .expect("write lazy test ics");
+
+        rt.set_config(CalendarConfig {
+            ics_paths: vec![ics_path.to_string_lossy().into_owned()],
+            ..CalendarConfig::default()
+        });
+        assert!(rt.is_started());
+        assert!(wait_for_wakeup(&rt, 2000));
+        assert!(rt.drain_wakeup());
+
+        let snap = rt.snapshot();
+        assert!(snap.enabled);
+        assert_eq!(snap.window_year, 2026);
+        assert_eq!(snap.window_month, 4);
+        assert_eq!(
+            snap.events_on(CalendarDate { year: 2026, month: 4, day: 10 })[0].summary,
+            "Lazy Agenda Event"
+        );
+
+        drop(rt);
         let _ = fs::remove_dir_all(&dir);
     }
 }
