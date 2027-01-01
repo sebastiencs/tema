@@ -33,7 +33,10 @@ const IFACE_ENCRYPTED: &str = "org.freedesktop.UDisks2.Encrypted";
 
 const MATCH_INTERFACES_ADDED: &str = "type='signal',sender='org.freedesktop.UDisks2',path='/org/freedesktop/UDisks2',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'";
 const MATCH_INTERFACES_REMOVED: &str = "type='signal',sender='org.freedesktop.UDisks2',path='/org/freedesktop/UDisks2',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved'";
-const MATCH_PROPERTIES_CHANGED: &str = "type='signal',sender='org.freedesktop.UDisks2',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'";
+const MATCH_DRIVE_PROPS_CHANGED: &str = "type='signal',sender='org.freedesktop.UDisks2',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.freedesktop.UDisks2.Drive'";
+const MATCH_BLOCK_PROPS_CHANGED: &str = "type='signal',sender='org.freedesktop.UDisks2',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.freedesktop.UDisks2.Block'";
+const MATCH_FILESYSTEM_PROPS_CHANGED: &str = "type='signal',sender='org.freedesktop.UDisks2',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.freedesktop.UDisks2.Filesystem'";
+const MATCH_ENCRYPTED_PROPS_CHANGED: &str = "type='signal',sender='org.freedesktop.UDisks2',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.freedesktop.UDisks2.Encrypted'";
 
 #[derive(Clone, Debug)]
 pub(super) struct PowerOffChain {
@@ -411,11 +414,22 @@ fn is_udisks_signal(msg: &Message) -> bool {
     {
         return false;
     }
-    matches!(
-        (msg.interface(), msg.member()),
-        (Some(bus::OBJECT_MANAGER_INTERFACE), Some("InterfacesAdded" | "InterfacesRemoved"))
-            | (Some(PROPERTIES_IFACE), Some("PropertiesChanged"))
-    )
+    match (msg.interface(), msg.member()) {
+        (Some(bus::OBJECT_MANAGER_INTERFACE), Some("InterfacesAdded" | "InterfacesRemoved")) => {
+            true
+        }
+        (Some(PROPERTIES_IFACE), Some("PropertiesChanged")) => {
+            matches!(
+                msg.body().first(),
+                Some(Value::String(iface))
+                    if matches!(
+                        iface.as_str(),
+                        IFACE_DRIVE | IFACE_BLOCK | IFACE_FILESYSTEM | IFACE_ENCRYPTED
+                    )
+            )
+        }
+        _ => false,
+    }
 }
 
 fn dispatch_add_match(
@@ -497,7 +511,14 @@ impl StorageModel {
 
         dispatch_add_match(cid, dispatcher, MATCH_INTERFACES_ADDED);
         dispatch_add_match(cid, dispatcher, MATCH_INTERFACES_REMOVED);
-        dispatch_add_match(cid, dispatcher, MATCH_PROPERTIES_CHANGED);
+        for rule in [
+            MATCH_DRIVE_PROPS_CHANGED,
+            MATCH_BLOCK_PROPS_CHANGED,
+            MATCH_FILESYSTEM_PROPS_CHANGED,
+            MATCH_ENCRYPTED_PROPS_CHANGED,
+        ] {
+            dispatch_add_match(cid, dispatcher, rule);
+        }
         self.request_refresh(cid, dispatcher, None);
     }
 
@@ -1362,19 +1383,19 @@ mod tests {
         );
         assert!(take_calls(&mut dispatcher_none).is_empty());
 
-        // With connection: installs 3 match rules and dispatches 5s GetManagedObjects.
+        // With connection: installs 6 match rules and dispatches 5s GetManagedObjects.
         let state = test_state();
         let mut mgr = StorageModel::default();
         let mut dispatcher = Dispatcher::default();
         mgr.setup(&state, Some(SYSTEM_CONN_ID), &mut dispatcher);
 
         let calls = take_calls(&mut dispatcher);
-        assert_eq!(calls.len(), 4);
-        assert_eq!(calls[0].0.member(), Some("AddMatch"));
-        assert_eq!(calls[1].0.member(), Some("AddMatch"));
-        assert_eq!(calls[2].0.member(), Some("AddMatch"));
-        assert_eq!(calls[3].0.member(), Some("GetManagedObjects"));
-        assert_eq!(calls[3].1, DBUS_CALL_TIMEOUT);
+        assert_eq!(calls.len(), 7);
+        for call in &calls[..6] {
+            assert_eq!(call.0.member(), Some("AddMatch"));
+        }
+        assert_eq!(calls[6].0.member(), Some("GetManagedObjects"));
+        assert_eq!(calls[6].1, DBUS_CALL_TIMEOUT);
         assert!(!state.snapshot.lock().unwrap().storage.initial_sync_done);
 
         // Multiple UDisks2 signals while refresh is in flight coalesce to one follow-up refresh.
@@ -1387,10 +1408,20 @@ mod tests {
             "/org/freedesktop/UDisks2/block_devices/sdb1",
             PROPERTIES_IFACE,
             "PropertiesChanged",
-        );
+        )
+        .arg(IFACE_BLOCK);
+        let job_sig = Message::signal(
+            "/org/freedesktop/UDisks2/jobs/1",
+            PROPERTIES_IFACE,
+            "PropertiesChanged",
+        )
+        .arg("org.freedesktop.UDisks2.Job");
         let unrelated =
             Message::signal("/org/freedesktop/UPower", PROPERTIES_IFACE, "PropertiesChanged");
+        assert!(is_udisks_signal(&sig2));
+        assert!(!is_udisks_signal(&job_sig));
         mgr.handle_signal(SYSTEM_CONN_ID, &mut dispatcher, &unrelated);
+        mgr.handle_signal(SYSTEM_CONN_ID, &mut dispatcher, &job_sig);
         mgr.handle_signal(SYSTEM_CONN_ID, &mut dispatcher, &sig1);
         mgr.handle_signal(SYSTEM_CONN_ID, &mut dispatcher, &sig2);
         assert!(take_calls(&mut dispatcher).is_empty());

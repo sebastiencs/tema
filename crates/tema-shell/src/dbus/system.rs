@@ -470,7 +470,7 @@ impl SystemModel {
             cid,
             dispatcher,
             &format!(
-                "type='signal',sender='{UPOWER_DEST}',path='{UPOWER_DISPLAY_PATH}',interface='{PROPERTIES_IFACE}',member='PropertiesChanged'"
+                "type='signal',sender='{UPOWER_DEST}',path='{UPOWER_DISPLAY_PATH}',interface='{PROPERTIES_IFACE}',member='PropertiesChanged',arg0='{UPOWER_DEVICE_IFACE}'"
             ),
         );
         dispatcher.dispatch_to(
@@ -496,7 +496,7 @@ impl SystemModel {
             cid,
             dispatcher,
             &format!(
-                "type='signal',sender='{UPOWER_DEST}',path='{UPOWER_ROOT_PATH}',interface='{PROPERTIES_IFACE}',member='PropertiesChanged'"
+                "type='signal',sender='{UPOWER_DEST}',path='{UPOWER_ROOT_PATH}',interface='{PROPERTIES_IFACE}',member='PropertiesChanged',arg0='{UPOWER_IFACE}'"
             ),
         );
         dispatcher.dispatch_to(
@@ -547,7 +547,19 @@ impl SystemModel {
 
         // UPower peripheral gaming batteries (Daemon only)
         if mode.owns_daemon_services() {
-            dispatch_add_match(cid, dispatcher, &format!("type='signal',sender='{UPOWER_DEST}'"));
+            for rule in [
+                format!(
+                    "type='signal',sender='{UPOWER_DEST}',interface='{UPOWER_IFACE}',member='DeviceAdded'"
+                ),
+                format!(
+                    "type='signal',sender='{UPOWER_DEST}',interface='{UPOWER_IFACE}',member='DeviceRemoved'"
+                ),
+                format!(
+                    "type='signal',sender='{UPOWER_DEST}',interface='{PROPERTIES_IFACE}',member='PropertiesChanged',path_namespace='/org/freedesktop/UPower/devices',arg0='{UPOWER_DEVICE_IFACE}'"
+                ),
+            ] {
+                dispatch_add_match(cid, dispatcher, &rule);
+            }
             self.refresh_gaming_batteries(cid, dispatcher);
         }
     }
