@@ -81,9 +81,9 @@ pub(crate) fn sync_config(state: &mut State, dispatcher: &mut Dispatcher, now: I
     sync_cache_trim_deadline(state, dispatcher, now);
 }
 
-/// Called on real user activity: runs `on_resume` for every fired entry (in order),
-/// auto-clears `state.dim_brightness` if still set by idle, and re-arms all entries from `now`
-/// (when `state.session_active` is true).
+/// Called on real user activity: records `last_activity`, runs `on_resume` for every fired
+/// entry (in order), auto-clears `state.dim_brightness` if still set by idle, and lazily arms
+/// only eligible entries whose `deadline` is currently `None` (when `state.session_active` is true).
 pub(crate) fn on_activity(state: &mut State, dispatcher: &mut Dispatcher, now: Instant) {
     state.idle_policy.last_activity = Some(now);
     let session_active = state.session_active;

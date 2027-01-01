@@ -332,7 +332,7 @@ impl OutputScheduler {
         }
         if !self.session_active || !state.output_drr_eligible(self.output_id) {
             self.drr_idle_deadline = None;
-        } else if was_stepped_down || self.drr_idle_deadline.is_none() {
+        } else if was_stepped_down || self.drr_idle_deadline.is_none_or(|d| d <= now) {
             self.drr_idle_deadline =
                 Some(now + Duration::from_millis(u64::from(state.config.general.drr_idle_ms)));
         }
