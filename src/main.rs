@@ -268,6 +268,9 @@ fn main() -> std::process::ExitCode {
     if std::env::var_os("RUST_BACKTRACE").is_none() {
         std::env::set_var("RUST_BACKTRACE", "1");
     }
+    // Limit glibc arenas before spawning `reaper` and `forker` so all three
+    // processes stay bounded; `mallopt` resets automatically across `exec`.
+    tune_glibc_arenas();
     let reaper = process::become_reaped();
     match process::count_threads() {
         Ok(1) => {}
@@ -277,7 +280,11 @@ fn main() -> std::process::ExitCode {
         Err(error) => abort_startup(&format!("tema: could not count threads: {error}")),
     }
     let forker = process::spawn_forker(Some(reaper));
-    tune_glibc_arenas();
+    // Set after `spawn_forker` (still single-threaded) so user apps launched
+    // by the forker never inherit `mesa_glthread=false`.
+    if std::env::var_os("mesa_glthread").is_none() {
+        std::env::set_var("mesa_glthread", "false");
+    }
     if let Err(error) = logger::install() {
         eprintln!("failed to install logger: {error}");
         if let Err(error) = &forker {
@@ -312,6 +319,13 @@ fn tune_glibc_arenas() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+}
+
+pub(crate) fn trim_glibc_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        let _ = libc::malloc_trim(0);
     }
 }
 
@@ -565,5 +579,16 @@ impl std::fmt::Display for StartupError {
             Self::SessionStore(error) => write!(formatter, "session store: {error}"),
             Self::CpuWorker(error) => write!(formatter, "cpu worker: {error}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{trim_glibc_heap, tune_glibc_arenas};
+
+    #[test]
+    fn main_glibc_hygiene_smoke() {
+        tune_glibc_arenas();
+        trim_glibc_heap();
     }
 }
