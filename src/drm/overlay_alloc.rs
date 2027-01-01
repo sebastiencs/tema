@@ -41,7 +41,7 @@ pub(super) struct PlannedOverlay {
     pub(super) pixel_blend_mode: Option<u64>,
 }
 
-fn rect_contains_rect(outer: RectI, inner: RectI) -> bool {
+pub(super) fn rect_contains_rect(outer: RectI, inner: RectI) -> bool {
     !outer.is_empty()
         && !inner.is_empty()
         && inner.x >= outer.x
@@ -474,6 +474,8 @@ mod tests {
             overlay_buffer: Some(content),
             color: None,
             scanout_candidate: false,
+            underlay_candidate: false,
+            underlay_buffer: None,
             fully_opaque_buffer: true,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),

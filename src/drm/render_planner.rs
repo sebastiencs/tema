@@ -934,6 +934,8 @@ mod tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            underlay_candidate: false,
+            underlay_buffer: None,
             fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),

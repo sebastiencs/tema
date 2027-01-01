@@ -1311,7 +1311,7 @@ enum SceneItemMask {
     FrameRing { ring: RoundedRing },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct SceneItem {
     state: SceneItemState,
     mask: SceneItemMask,
@@ -1333,6 +1333,8 @@ struct SceneItem {
     color: Option<Rc<ColorTransform>>,
     /// Geometric direct-scanout match. The buffer format may still be wrong.
     scanout_candidate: bool,
+    pub(super) underlay_candidate: bool,
+    pub(super) underlay_buffer: Option<Rc<crate::buffer_content::BufferContent>>,
     pub(super) fully_opaque_buffer: bool,
     pub(crate) content_revision: u64,
     presentation_feedbacks: Vec<SurfacePresentationFeedback>,
@@ -2289,6 +2291,14 @@ pub(crate) struct SubmissionPresentationFeedback {
 }
 
 #[derive(Debug)]
+struct UnderlayOverlayRedraw {
+    buffer_index: usize,
+    damage: DamageRegion,
+    scene: Vec<SceneItemState>,
+    effects: Vec<RecordedEffectState>,
+}
+
+#[derive(Debug)]
 enum SubmittedFrame {
     Composited {
         buffer_index: usize,
@@ -2308,12 +2318,13 @@ enum SubmittedFrame {
     },
     Underlay {
         submission: OutputSubmission,
+        underlay_identity: (SurfaceKey, RectI),
         /// `Some(fb)` when Primary flips to a new client underlay buffer;
         /// `None` on overlay-only flips reusing the already-displayed underlay FB.
         underlay_scanout: Option<ExternalScanoutFb>,
-        /// `Some((overlay_buffer_index, overlay_damage))` when the upper `ARGB8888`
-        /// overlay swapchain was redrawn and flipped; `None` on 0-GPU underlay-only flips.
-        overlay_redraw: Option<(usize, DamageRegion)>,
+        /// `Some(redraw)` when the upper `ARGB8888` overlay swapchain was redrawn and
+        /// flipped; `None` on 0-GPU underlay-only flips.
+        overlay_redraw: Option<UnderlayOverlayRedraw>,
         damage_blobs: Vec<u64>,
         cursor_slot: Option<usize>,
         release_tokens: Vec<BufferReleaseToken>,
@@ -13474,6 +13485,8 @@ fn lock_blank_item(
         overlay_buffer: None,
         color,
         scanout_candidate: false,
+        underlay_candidate: false,
+        underlay_buffer: None,
         fully_opaque_buffer: true,
         content_revision: 0,
         presentation_feedbacks: Vec::new(),
@@ -14177,6 +14190,8 @@ fn named_cursor_scene_item(
         overlay_buffer: None,
         color,
         scanout_candidate: false,
+        underlay_candidate: false,
+        underlay_buffer: None,
         fully_opaque_buffer: false,
         content_revision: 0,
         presentation_feedbacks: Vec::new(),
@@ -15035,11 +15050,12 @@ fn push_scene_items_from_snapshots_with(
         let color = color_result.transform().map(Rc::new);
         // A singular transform has to stay off scanout; a non-identity transform requires
         // a matching hardware plane color pipeline (otherwise it runs in the GPU shader).
-        let scanout_candidate = (color_result.is_identity()
+        let primary_color_ok = color_result.is_identity()
             || color_result
                 .transform()
                 .as_ref()
-                .is_some_and(&mut supports_primary_color_transform))
+                .is_some_and(&mut supports_primary_color_transform);
+        let scanout_candidate = primary_color_ok
             && surface_state
                 .representation
                 .allows_direct_scanout(!fully_opaque_surface)
@@ -15055,6 +15071,28 @@ fn push_scene_items_from_snapshots_with(
             && scanout_sync_ok;
         let scanout_buffer = if scanout_candidate
             && fully_opaque_surface
+            && buffer
+                .dmabuf()
+                .is_some_and(|dmabuf| supports_direct_scanout(dmabuf, surface_state.representation))
+        {
+            Some(Rc::clone(buffer))
+        } else {
+            None
+        };
+        let underlay_candidate = primary_color_ok
+            && surface_state.representation.allows_direct_scanout(false)
+            && fully_opaque_surface
+            && alpha == u8::MAX
+            && surface_state.alpha_multiplier == u32::MAX
+            && allow_direct_scanout
+            && content_mapping.is_none()
+            && buffer
+                .dmabuf()
+                .is_some_and(|dmabuf| dmabuf.width > 0 && dmabuf.height > 0)
+            && !buffer.y_inverted()
+            && tex_transform == transform::Mat3::identity()
+            && scanout_sync_ok;
+        let underlay_buffer = if underlay_candidate
             && buffer
                 .dmabuf()
                 .is_some_and(|dmabuf| supports_direct_scanout(dmabuf, surface_state.representation))
@@ -15137,6 +15175,8 @@ fn push_scene_items_from_snapshots_with(
             overlay_buffer,
             color,
             scanout_candidate,
+            underlay_candidate,
+            underlay_buffer,
             fully_opaque_buffer: fully_opaque_surface,
             content_revision: surface_state.content_revision,
             presentation_feedbacks,
@@ -16365,6 +16405,8 @@ fn append_closing_snapshots(
             overlay_buffer: None,
             color,
             scanout_candidate: false,
+            underlay_candidate: false,
+            underlay_buffer: None,
             fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
@@ -18676,6 +18718,8 @@ mod window_animation_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            underlay_candidate: false,
+            underlay_buffer: None,
             fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
@@ -20431,6 +20475,8 @@ mod render_recipe_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            underlay_candidate: false,
+            underlay_buffer: None,
             fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
@@ -20491,6 +20537,8 @@ mod render_recipe_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            underlay_candidate: false,
+            underlay_buffer: None,
             fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
@@ -20602,6 +20650,8 @@ mod render_recipe_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            underlay_candidate: false,
+            underlay_buffer: None,
             fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
@@ -20766,6 +20816,8 @@ mod render_recipe_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            underlay_candidate: false,
+            underlay_buffer: None,
             fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
@@ -20843,6 +20895,8 @@ mod render_recipe_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            underlay_candidate: false,
+            underlay_buffer: None,
             fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
@@ -21614,6 +21668,8 @@ mod render_recipe_tests {
                 overlay_buffer: None,
                 color: None,
                 scanout_candidate: false,
+                underlay_candidate: false,
+                underlay_buffer: None,
                 fully_opaque_buffer: false,
                 content_revision: 0,
                 presentation_feedbacks: Vec::new(),
@@ -21655,6 +21711,8 @@ mod render_recipe_tests {
                 overlay_buffer: None,
                 color: None,
                 scanout_candidate: false,
+                underlay_candidate: false,
+                underlay_buffer: None,
                 fully_opaque_buffer: false,
                 content_revision: 0,
                 presentation_feedbacks: Vec::new(),
@@ -21847,6 +21905,8 @@ mod render_recipe_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            underlay_candidate: false,
+            underlay_buffer: None,
             fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
@@ -22030,6 +22090,8 @@ mod presentation_timing_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            underlay_candidate: false,
+            underlay_buffer: None,
             fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: feedbacks,
@@ -23825,6 +23887,8 @@ mod presentation_timing_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            underlay_candidate: false,
+            underlay_buffer: None,
             fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
@@ -26798,6 +26862,8 @@ mod overlay_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            underlay_candidate: false,
+            underlay_buffer: None,
             fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
@@ -28244,6 +28310,8 @@ mod tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            underlay_candidate: false,
+            underlay_buffer: None,
             fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),

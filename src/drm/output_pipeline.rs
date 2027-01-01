@@ -6,7 +6,7 @@ use std::{
 use super::{
     CompletedSubmission, DamageRegion, ExternalScanoutFb, OutputSubmission, PlaneId,
     RecordedEffectState, RectI, RenderBuffer, SceneItemState, SubmissionPresentationFeedback,
-    SubmittedFrame, SurfaceKey, UnderlayOverlaySwapchain,
+    SubmittedFrame, SurfaceKey, UnderlayOverlayRedraw, UnderlayOverlaySwapchain,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,6 +83,9 @@ pub(super) struct OutputPipelineCore {
     rendered_overlay_present_id: [Option<u64>; 2],
     overlay_damage_history: VecDeque<DamageRegion>,
     overlay_force_full_redraw: bool,
+    overlay_last_scene: Vec<SceneItemState>,
+    overlay_last_effects: Vec<RecordedEffectState>,
+    overlay_last_underlay: Option<(SurfaceKey, RectI)>,
 }
 
 #[derive(Clone, Debug)]
@@ -477,6 +480,9 @@ impl OutputPipelineCore {
             rendered_overlay_present_id: [None, None],
             overlay_damage_history: VecDeque::new(),
             overlay_force_full_redraw: true,
+            overlay_last_scene: Vec::new(),
+            overlay_last_effects: Vec::new(),
+            overlay_last_underlay: None,
         }
     }
 
@@ -517,6 +523,45 @@ impl OutputPipelineCore {
         self.overlay_force_full_redraw
     }
 
+    pub(super) fn overlay_last_scene(&self) -> &[SceneItemState] {
+        &self.overlay_last_scene
+    }
+
+    pub(super) fn overlay_last_effects(&self) -> &[RecordedEffectState] {
+        &self.overlay_last_effects
+    }
+
+    pub(super) fn overlay_last_underlay(&self) -> Option<(SurfaceKey, RectI)> {
+        self.overlay_last_underlay
+    }
+
+    pub(super) fn overlay_accumulate_damage_from_age(
+        &self,
+        current_damage: &DamageRegion,
+        output_bounds: RectI,
+    ) -> DamageRegion {
+        if !super::ENABLE_DAMAGE || self.overlay_force_full_redraw() {
+            return DamageRegion::from_rect(output_bounds);
+        }
+        let Some(age) = self.overlay_buffer_age() else {
+            return DamageRegion::from_rect(output_bounds);
+        };
+        if age == 0 || age.saturating_sub(1) > self.overlay_damage_history.len() {
+            return DamageRegion::from_rect(output_bounds);
+        }
+        let mut damage = current_damage.clone();
+        for previous in self
+            .overlay_damage_history
+            .iter()
+            .take(age.saturating_sub(1))
+        {
+            damage.add_region_capped(previous, crate::region::MAX_DAMAGE_RECTS);
+        }
+        damage.intersect_rect(output_bounds);
+        damage.coalesce_extents(crate::region::MAX_DAMAGE_RECTS);
+        damage
+    }
+
     pub(super) fn reset_underlay_overlay_state(&mut self) {
         self.underlay_active = false;
         self.displayed_overlay_index = 0;
@@ -525,6 +570,9 @@ impl OutputPipelineCore {
         self.rendered_overlay_present_id = [None, None];
         self.overlay_damage_history.clear();
         self.overlay_force_full_redraw = true;
+        self.overlay_last_scene.clear();
+        self.overlay_last_effects.clear();
+        self.overlay_last_underlay = None;
     }
 
     pub(super) fn render_buffer_index(&self) -> usize {
@@ -1000,6 +1048,7 @@ impl OutputPipelineCore {
             }
             Some(SubmittedFrame::Underlay {
                 submission,
+                underlay_identity,
                 underlay_scanout,
                 overlay_redraw,
                 damage_blobs,
@@ -1038,15 +1087,21 @@ impl OutputPipelineCore {
                 self.rendered_buffer_present_id = [None, None];
                 self.damage_history.clear();
                 self.underlay_active = true;
-                if let Some((idx, damage)) = overlay_redraw {
+                self.overlay_last_underlay = Some(underlay_identity);
+                if let Some(UnderlayOverlayRedraw { buffer_index, damage, scene, effects }) =
+                    overlay_redraw
+                {
                     self.overlay_present_count = self.overlay_present_count.saturating_add(1);
-                    self.displayed_overlay_index = idx;
-                    self.render_overlay_index = 1 - idx;
-                    self.rendered_overlay_present_id[idx] = Some(self.overlay_present_count);
+                    self.displayed_overlay_index = buffer_index;
+                    self.render_overlay_index = 1 - buffer_index;
+                    self.rendered_overlay_present_id[buffer_index] =
+                        Some(self.overlay_present_count);
                     self.overlay_damage_history.push_front(damage);
                     while self.overlay_damage_history.len() > 4 {
                         self.overlay_damage_history.pop_back();
                     }
+                    self.overlay_last_scene = scene;
+                    self.overlay_last_effects = effects;
                     self.overlay_force_full_redraw = false;
                 }
                 Some(CompletedSubmission { submission, damage_blobs, mode_fastset: false })
@@ -2600,6 +2655,18 @@ mod tests {
         assert_eq!(quiesced_scanout, vec![77, 88]);
     }
 
+    fn test_surface_key(id: u32) -> SurfaceKey {
+        crate::clients::Resolved::new(
+            crate::clients::ClientId::from_raw(1),
+            crate::protocol_generated::WlSurfaceId::from(id),
+            crate::state::ObjectId::from(id as usize),
+        )
+    }
+
+    fn test_overlay_redraw(buffer_index: usize, damage: DamageRegion) -> UnderlayOverlayRedraw {
+        UnderlayOverlayRedraw { buffer_index, damage, scene: Vec::new(), effects: Vec::new() }
+    }
+
     #[test]
     fn underlay_only_and_overlay_only_flips_preserve_untouched_plane_tokens_and_overlay_age() {
         let queue = crate::sync::BufferReleaseQueue::default();
@@ -2635,6 +2702,7 @@ mod tests {
         let (ul_buf1, ul_token1) = make_token(70);
         let (transient_buf1, transient_token1) = make_token(71);
         let dmg1 = DamageRegion::from_rect(rect(0, 0, 10, 10));
+        let identity = (test_surface_key(1), rect(0, 0, 100, 100));
         assert!(core.begin_render());
         core.begin_scene_plan(10);
         core.set_planned_software_cursor(true);
@@ -2642,8 +2710,9 @@ mod tests {
         let id1 = core.allocate_submission_id();
         core.mark_frame_submitted(SubmittedFrame::Underlay {
             submission: test_submission(id1),
+            underlay_identity: identity,
             underlay_scanout: Some(ExternalScanoutFb::test_dummy(Some(ul_token1))),
-            overlay_redraw: Some((1, dmg1.clone())),
+            overlay_redraw: Some(test_overlay_redraw(1, dmg1.clone())),
             damage_blobs: vec![101],
             cursor_slot: Some(0),
             release_tokens: vec![transient_token1],
@@ -2693,6 +2762,7 @@ mod tests {
         let id2 = core.allocate_submission_id();
         core.mark_frame_submitted(SubmittedFrame::Underlay {
             submission: test_submission(id2),
+            underlay_identity: identity,
             underlay_scanout: Some(ExternalScanoutFb::test_dummy(Some(ul_token2))),
             overlay_redraw: None,
             damage_blobs: vec![102],
@@ -2733,8 +2803,9 @@ mod tests {
         let id3 = core.allocate_submission_id();
         core.mark_frame_submitted(SubmittedFrame::Underlay {
             submission: test_submission(id3),
+            underlay_identity: identity,
             underlay_scanout: None,
-            overlay_redraw: Some((0, dmg2)),
+            overlay_redraw: Some(test_overlay_redraw(0, dmg2)),
             damage_blobs: vec![103],
             cursor_slot: None,
             release_tokens: Vec::new(),
@@ -2767,8 +2838,12 @@ mod tests {
             let id = core.allocate_submission_id();
             core.mark_frame_submitted(SubmittedFrame::Underlay {
                 submission: test_submission(id),
+                underlay_identity: identity,
                 underlay_scanout: None,
-                overlay_redraw: Some((idx, DamageRegion::from_rect(rect(x, 0, 10, 10)))),
+                overlay_redraw: Some(test_overlay_redraw(
+                    idx,
+                    DamageRegion::from_rect(rect(x, 0, 10, 10)),
+                )),
                 damage_blobs: Vec::new(),
                 cursor_slot: None,
                 release_tokens: Vec::new(),
@@ -2834,6 +2909,7 @@ mod tests {
 
         // Establish active Underlay with 2 overlay presents so overlay_buffer_age() == Some(2).
         let (ul_buf, ul_token) = make_token(80);
+        let identity = (test_surface_key(1), rect(0, 0, 100, 100));
         assert!(core.begin_render());
         core.begin_scene_plan(42);
         core.set_planned_software_cursor(true);
@@ -2843,8 +2919,12 @@ mod tests {
         sub1.protected = true;
         core.mark_frame_submitted(SubmittedFrame::Underlay {
             submission: sub1,
+            underlay_identity: identity,
             underlay_scanout: Some(ExternalScanoutFb::test_dummy(Some(ul_token))),
-            overlay_redraw: Some((1, DamageRegion::from_rect(rect(0, 0, 10, 10)))),
+            overlay_redraw: Some(test_overlay_redraw(
+                1,
+                DamageRegion::from_rect(rect(0, 0, 10, 10)),
+            )),
             damage_blobs: Vec::new(),
             cursor_slot: Some(0),
             release_tokens: Vec::new(),
@@ -2860,8 +2940,12 @@ mod tests {
         sub2.protected = true;
         core.mark_frame_submitted(SubmittedFrame::Underlay {
             submission: sub2,
+            underlay_identity: identity,
             underlay_scanout: None,
-            overlay_redraw: Some((0, DamageRegion::from_rect(rect(10, 0, 10, 10)))),
+            overlay_redraw: Some(test_overlay_redraw(
+                0,
+                DamageRegion::from_rect(rect(10, 0, 10, 10)),
+            )),
             damage_blobs: Vec::new(),
             cursor_slot: Some(0),
             release_tokens: Vec::new(),
@@ -2977,6 +3061,7 @@ mod tests {
 
         let mut core = OutputPipelineCore::new();
         core.displayed_cursor_slot = Some(0);
+        let identity = (test_surface_key(1), rect(0, 0, 100, 100));
 
         // 1. Discard of in-flight Underlay with new scanout parks FB, returns blobs, resets overlay state.
         let (ul_buf1, ul_token1) = make_token(90);
@@ -2984,8 +3069,12 @@ mod tests {
         let id1 = core.allocate_submission_id();
         core.mark_frame_submitted(SubmittedFrame::Underlay {
             submission: test_submission(id1),
+            underlay_identity: identity,
             underlay_scanout: Some(ExternalScanoutFb::test_dummy(Some(ul_token1))),
-            overlay_redraw: Some((1, DamageRegion::from_rect(rect(0, 0, 10, 10)))),
+            overlay_redraw: Some(test_overlay_redraw(
+                1,
+                DamageRegion::from_rect(rect(0, 0, 10, 10)),
+            )),
             damage_blobs: vec![11, 22],
             cursor_slot: Some(1),
             release_tokens: Vec::new(),
@@ -3005,8 +3094,12 @@ mod tests {
         let id2 = core.allocate_submission_id();
         core.mark_frame_submitted(SubmittedFrame::Underlay {
             submission: test_submission(id2),
+            underlay_identity: identity,
             underlay_scanout: None,
-            overlay_redraw: Some((0, DamageRegion::from_rect(rect(5, 5, 10, 10)))),
+            overlay_redraw: Some(test_overlay_redraw(
+                0,
+                DamageRegion::from_rect(rect(5, 5, 10, 10)),
+            )),
             damage_blobs: vec![33],
             cursor_slot: None,
             release_tokens: Vec::new(),
@@ -3029,6 +3122,7 @@ mod tests {
         let id3 = core.allocate_submission_id();
         core.mark_frame_submitted(SubmittedFrame::Underlay {
             submission: test_submission(id3),
+            underlay_identity: identity,
             underlay_scanout: Some(ExternalScanoutFb::test_dummy(Some(ul_token2))),
             overlay_redraw: None,
             damage_blobs: vec![44, 55],
@@ -3056,5 +3150,161 @@ mod tests {
             a,
             crate::clients::ClientAction::ReleaseBuffer { buffer } if *buffer == ul_buf1
         )));
+    }
+
+    #[test]
+    fn underlay_overlay_damage_accumulation_and_snapshot_preservation() {
+        let output_bounds = rect(0, 0, 200, 100);
+        let current = DamageRegion::from_rect(rect(50, 10, 20, 20));
+        let mut core = OutputPipelineCore::new();
+
+        // Initially overlay_force_full_redraw is true and overlay_buffer_age is None -> full output.
+        assert_eq!(core.overlay_last_underlay(), None);
+        assert!(core.overlay_last_scene().is_empty());
+        assert!(core.overlay_last_effects().is_empty());
+        assert_eq!(
+            core.overlay_accumulate_damage_from_age(&current, output_bounds)
+                .rects(),
+            &[output_bounds]
+        );
+
+        let item_state = SceneItemState {
+            key: super::super::SceneItemKey::Cursor,
+            surface_key: None,
+            content_key: super::super::SceneItemContentKey::NamedCursor(
+                crate::cursor::CursorImageContentKey { width: 16, height: 16, fingerprint: 7 },
+            ),
+            bounds: rect(10, 10, 16, 16),
+            tex_transform: crate::transform::Mat3::identity(),
+            alpha: u8::MAX,
+            alpha_multiplier: u32::MAX,
+            mask: super::super::SceneItemMask::None,
+            color_description_id: 0,
+            render_intent: crate::color::RenderIntent::Perceptual,
+            representation: crate::color::ColorRepresentation::default(),
+            anr_dim: false,
+        };
+        let effect_state = RecordedEffectState {
+            phase: crate::render::FramePhase::Overlay,
+            after_texture_count: 1,
+            element: crate::render::EffectElement::TransparentCutout {
+                clip: crate::state::RootSurfaceClip::new(
+                    rect(0, 0, 120, 100),
+                    0,
+                    crate::config::RoundingPower::DEFAULT,
+                ),
+                grow_under_border: false,
+            },
+        };
+        let identity1 = (test_surface_key(10), rect(0, 0, 120, 100));
+
+        // 1. First overlay redraw (index 1): render buffer 0 still has age None -> full output.
+        assert!(core.begin_render());
+        let id1 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: test_submission(id1),
+            underlay_identity: identity1,
+            underlay_scanout: None,
+            overlay_redraw: Some(UnderlayOverlayRedraw {
+                buffer_index: 1,
+                damage: DamageRegion::from_rect(rect(10, 10, 15, 15)),
+                scene: vec![item_state.clone()],
+                effects: vec![effect_state.clone()],
+            }),
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id1).is_some());
+        assert_eq!(core.overlay_last_underlay(), Some(identity1));
+        assert_eq!(core.overlay_last_scene().len(), 1);
+        assert_eq!(core.overlay_last_effects(), std::slice::from_ref(&effect_state));
+        assert_eq!(core.overlay_buffer_age(), None);
+        assert_eq!(
+            core.overlay_accumulate_damage_from_age(&current, output_bounds)
+                .rects(),
+            &[output_bounds]
+        );
+
+        // 2. Underlay-only 0-GPU flip (overlay_redraw: None) updates underlay identity while
+        // preserving overlay_last_scene and overlay_last_effects.
+        let identity2 = (test_surface_key(10), rect(0, 0, 120, 100));
+        assert!(core.begin_render());
+        let id2 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: test_submission(id2),
+            underlay_identity: identity2,
+            underlay_scanout: None,
+            overlay_redraw: None,
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id2).is_some());
+        assert_eq!(core.overlay_last_underlay(), Some(identity2));
+        assert_eq!(core.overlay_last_scene().len(), 1);
+        assert_eq!(core.overlay_last_scene()[0].bounds, item_state.bounds);
+        assert_eq!(core.overlay_last_effects(), std::slice::from_ref(&effect_state));
+
+        // 3. Second overlay redraw (index 0): now render buffer 1 has age == 2 -> unions current + newest 1 entry.
+        assert!(core.begin_render());
+        let id3 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: test_submission(id3),
+            underlay_identity: identity2,
+            underlay_scanout: None,
+            overlay_redraw: Some(UnderlayOverlayRedraw {
+                buffer_index: 0,
+                damage: DamageRegion::from_rect(rect(100, 20, 20, 20)),
+                scene: Vec::new(),
+                effects: Vec::new(),
+            }),
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id3).is_some());
+        assert!(core.overlay_last_scene().is_empty());
+        assert!(core.overlay_last_effects().is_empty());
+        assert_eq!(core.overlay_buffer_age(), Some(2));
+        let acc_age2 = core.overlay_accumulate_damage_from_age(&current, output_bounds);
+        assert!(acc_age2.intersects_rect(rect(50, 10, 20, 20)));
+        assert!(acc_age2.intersects_rect(rect(100, 20, 20, 20)));
+        assert!(!acc_age2.intersects_rect(rect(10, 10, 15, 15)));
+        assert!(!acc_age2.intersects_rect(rect(180, 80, 10, 10)));
+
+        // 4. Age == 1 returns only current_damage clamped to output_bounds (no history union).
+        core.rendered_overlay_present_id[core.overlay_render_buffer_index()] =
+            Some(core.overlay_present_count);
+        assert_eq!(core.overlay_buffer_age(), Some(1));
+        let out_of_bounds_current = DamageRegion::from_rect(rect(-10, 10, 30, 20));
+        let acc_age1 =
+            core.overlay_accumulate_damage_from_age(&out_of_bounds_current, output_bounds);
+        assert_eq!(acc_age1.rects(), &[rect(0, 10, 20, 20)]);
+
+        // 5. Stale/future present_id (`None` age) or insufficient history -> full output_bounds.
+        core.rendered_overlay_present_id[core.overlay_render_buffer_index()] =
+            Some(core.overlay_present_count + 1);
+        assert_eq!(core.overlay_buffer_age(), None);
+        assert_eq!(
+            core.overlay_accumulate_damage_from_age(&current, output_bounds)
+                .rects(),
+            &[output_bounds]
+        );
+        core.overlay_damage_history.clear();
+        core.rendered_overlay_present_id[core.overlay_render_buffer_index()] =
+            core.overlay_present_count.checked_sub(1);
+        assert_eq!(core.overlay_buffer_age(), Some(2));
+        assert_eq!(
+            core.overlay_accumulate_damage_from_age(&current, output_bounds)
+                .rects(),
+            &[output_bounds]
+        );
+
+        // 6. reset_underlay_overlay_state clears scene, effects, and underlay identity.
+        core.reset_underlay_overlay_state();
+        assert_eq!(core.overlay_last_underlay(), None);
+        assert!(core.overlay_last_scene().is_empty());
+        assert!(core.overlay_last_effects().is_empty());
     }
 }
