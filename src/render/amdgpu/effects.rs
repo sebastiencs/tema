@@ -1188,6 +1188,7 @@ mod tests {
             blur_reference: None,
             linear_blend: None,
             supersample: None,
+            supersample_damage: None,
         };
         assert!(surviving_surface_blur_rects(64, 64, &frame, &region, style).is_none());
 
@@ -1210,6 +1211,7 @@ mod tests {
             blur_reference: Some((55, 50)),
             linear_blend: None,
             supersample: None,
+            supersample_damage: None,
         };
         let (surface_bounds, surviving) =
             surviving_surface_blur_rects(100, 100, &ref_frame, &padded_region, style)

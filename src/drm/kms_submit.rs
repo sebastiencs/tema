@@ -796,6 +796,7 @@ impl Drm {
         drm_crtc_id: u32,
         render_completion: &crate::render::gles::RenderCompletion,
         damage: &DamageRegion,
+        physical_damage: Option<&DamageRegion>,
         history_damage: &DamageRegion,
         output_id: Option<OutputId>,
         scene: Vec<SceneItemState>,
@@ -814,7 +815,7 @@ impl Drm {
         // One clock read for every content-type decision of this submission: the async
         // gate, the attempt loop and the colour changes must agree on whether a write is due.
         let now = Instant::now();
-        let (primary_plane, fb, crtc, output_bounds, buf_size) = {
+        let (primary_plane, fb, crtc, output_bounds, crtc_bounds, buf_size) = {
             let output = self
                 .output(drm_crtc_id)
                 .expect("missing DRM output pipeline for submit");
@@ -825,10 +826,15 @@ impl Drm {
                 buf.drm_fb.id(),
                 output.in_use.crtc.handle,
                 output.output_bounds(),
+                output.crtc_bounds(),
                 (buf.width, buf.height),
             )
         };
-        let rects = fb_damage_clips_rects(damage, output_bounds, buf_size);
+        let rects = if let Some(phys) = physical_damage {
+            fb_damage_clips_rects(phys, crtc_bounds, buf_size)
+        } else {
+            fb_damage_clips_rects(damage, output_bounds, buf_size)
+        };
         let (
             want_damage_clips,
             want_in_fence,
@@ -1677,6 +1683,7 @@ pub(super) fn submit_render_buffer(
     drm_crtc_id: u32,
     render_completion: &crate::render::RenderCompletion,
     damage: &DamageRegion,
+    physical_damage: Option<&DamageRegion>,
     history_damage: &DamageRegion,
     output_id: Option<OutputId>,
     scene: Vec<SceneItemState>,
@@ -1696,6 +1703,7 @@ pub(super) fn submit_render_buffer(
         drm_crtc_id,
         render_completion,
         damage,
+        physical_damage,
         history_damage,
         output_id,
         scene,

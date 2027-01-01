@@ -474,6 +474,7 @@ impl Renderer for VulkanRenderer {
                 clear_color: None,
                 linear_blend: None,
                 supersample: None,
+                supersample_damage: None,
             },
             &mut self.pending_frames,
             &mut self.pending_shm_uploads,
@@ -797,6 +798,7 @@ mod tests {
                     clear_color: None,
                     linear_blend: None,
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("clear the scanout target");
@@ -866,6 +868,7 @@ mod tests {
                     clear_color: None,
                     linear_blend: None,
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("render");
@@ -1229,6 +1232,7 @@ mod tests {
                     blur_reference: None,
                     linear_blend: Some(TransferFunction::St2084Pq),
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("warmup linear-blend pass");
@@ -1263,6 +1267,7 @@ mod tests {
                     blur_reference: None,
                     linear_blend: Some(TransferFunction::St2084Pq),
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("render 16x16 linear-blend frame");
@@ -1282,6 +1287,7 @@ mod tests {
                     blur_reference: None,
                     linear_blend: Some(TransferFunction::St2084Pq),
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("render 24x16 linear-blend frame while frame 1 is in flight");
@@ -1388,6 +1394,7 @@ mod tests {
                     blur_reference: None,
                     linear_blend: None,
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("10-bit scanout blur render");
@@ -1451,6 +1458,7 @@ mod tests {
                     blur_reference: None,
                     linear_blend: None,
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("render non-bpp-aligned SHM");
@@ -1669,6 +1677,7 @@ mod tests {
                     blur_reference: None,
                     linear_blend: None,
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("render initial SHM");
@@ -1736,6 +1745,7 @@ mod tests {
                     blur_reference: None,
                     linear_blend: None,
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("render partial SHM");
@@ -1867,6 +1877,7 @@ mod tests {
                         blur_reference: None,
                         linear_blend: None,
                         supersample: None,
+                        supersample_damage: None,
                     },
                 )
                 .expect("render pooled explicit frame");
@@ -2130,6 +2141,7 @@ mod tests {
                     blur_reference: None,
                     linear_blend: None,
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("render async SHM rev 1");
@@ -2193,6 +2205,7 @@ mod tests {
                     blur_reference: None,
                     linear_blend: None,
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("render async SHM rev 2");
@@ -2305,6 +2318,7 @@ mod tests {
                     blur_reference: None,
                     linear_blend: None,
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("render async SHM rev 5");
@@ -2501,6 +2515,7 @@ mod tests {
                     blur_reference: None,
                     linear_blend: None,
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("render udmabuf rev 1");
@@ -2593,6 +2608,7 @@ mod tests {
                     blur_reference: None,
                     linear_blend: None,
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("render sub-page udmabuf rev 2");
@@ -2640,6 +2656,7 @@ mod tests {
                     blur_reference: None,
                     linear_blend: None,
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
             .expect("render fallback rev 3");

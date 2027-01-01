@@ -108,12 +108,6 @@ pub(super) fn build_frame_plan(
     protected: bool,
     live_workspace_transition: bool,
 ) -> super::FramePlan {
-    // `gpu-2pass` clears and redraws its shared FP16 offscreen target in full every frame,
-    // so every visible element (wallpaper, windows, bars) must carry full `output_bounds`
-    // damage rather than partial swapchain-preserved rects.
-    if output.gpu_supersample_size.is_some() {
-        output.pipeline.set_force_full_redraw(true);
-    }
     build_frame_plan_with_core(
         output.output_bounds(),
         output.crtc_bounds(),
@@ -125,6 +119,7 @@ pub(super) fn build_frame_plan(
         cursor_plane,
         protected,
         live_workspace_transition,
+        output.gpu_supersample_size.is_some(),
     )
 }
 
@@ -139,6 +134,7 @@ pub(super) fn build_frame_plan_with_core(
     cursor_plane: Option<super::CursorPlaneCandidate>,
     protected: bool,
     live_workspace_transition: bool,
+    gpu_supersample_active: bool,
 ) -> super::FramePlan {
     let mut items = items;
     let mut software_cursor_items = software_cursor_items;
@@ -181,7 +177,7 @@ pub(super) fn build_frame_plan_with_core(
     history_damage.intersect_rect(output_bounds);
     expand_damage_for_padding_and_blurs(&mut history_damage, &items, &blurs, output_bounds, false);
 
-    let render_damage = if history_damage.is_empty()
+    let mut render_damage = if history_damage.is_empty()
         && cursor_plane.is_none()
         && !core.has_displayed_cursor_slot()
         && presentation_feedbacks.is_empty()
@@ -208,6 +204,36 @@ pub(super) fn build_frame_plan_with_core(
         );
         render_damage.coalesce_extents(MAX_DAMAGE_RECTS);
         render_damage
+    };
+
+    let supersample_damage = if gpu_supersample_active {
+        if !render_damage.is_empty() {
+            let ss_plan = crate::render::backend::supersample_damage_plan(
+                &render_damage,
+                (output_bounds.width, output_bounds.height),
+                (direct_scanout_bounds.width, direct_scanout_bounds.height),
+            );
+            render_damage = ss_plan.scene_damage.clone();
+            expand_damage_for_padding_and_blurs(
+                &mut render_damage,
+                &items,
+                &blurs,
+                output_bounds,
+                true,
+            );
+            Some(crate::render::SupersampleDamagePlan {
+                scene_damage: render_damage.clone(),
+                ..ss_plan
+            })
+        } else {
+            Some(crate::render::SupersampleDamagePlan {
+                phys_damage: DamageRegion::new(),
+                horiz_damage: DamageRegion::new(),
+                scene_damage: DamageRegion::new(),
+            })
+        }
+    } else {
+        None
     };
 
     let mut occluded = DamageRegion::new();
@@ -279,6 +305,7 @@ pub(super) fn build_frame_plan_with_core(
         presentation_feedbacks,
         culled_presentation_feedbacks,
         damage: render_damage,
+        supersample_damage,
         history_damage,
         effects: current_effects,
         direct_scanout,
@@ -1574,6 +1601,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         assert!(plan1.history_damage.covers_rect(bounds));
         assert!(plan1.damage.covers_rect(bounds));
@@ -1589,6 +1617,7 @@ mod tests {
             Vec::new(),
             elems2,
             None,
+            false,
             false,
             false,
         );
@@ -1608,6 +1637,7 @@ mod tests {
             Vec::new(),
             elems3,
             None,
+            false,
             false,
             false,
         );
@@ -1667,6 +1697,7 @@ mod tests {
             make_plane(10, 10),
             false,
             false,
+            false,
         );
         assert_eq!(plan1.scene.len(), 1);
         assert_eq!(plan1.scene[0].key, super::super::SceneItemKey::Surface(surface_key(1)));
@@ -1681,6 +1712,7 @@ mod tests {
             vec![make_surface_cursor(80, 50)],
             elems(),
             make_plane(80, 50),
+            false,
             false,
             false,
         );
@@ -1698,6 +1730,7 @@ mod tests {
             vec![make_surface_cursor(120, 60)],
             elems(),
             make_plane(120, 60),
+            false,
             false,
             false,
         );
@@ -1750,6 +1783,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         submit_composited_and_flip(&mut core, plan1);
         let plan2 = build_frame_plan_with_core(
@@ -1761,6 +1795,7 @@ mod tests {
             Vec::new(),
             base_elems(),
             None,
+            false,
             false,
             false,
         );
@@ -1778,6 +1813,7 @@ mod tests {
             Vec::new(),
             elems3,
             None,
+            false,
             false,
             false,
         );
@@ -1802,6 +1838,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         assert!(plan4.history_damage.covers_rect(border_rect));
         assert!(!covers_output(&plan4.history_damage));
@@ -1819,6 +1856,7 @@ mod tests {
             Vec::new(),
             base_elems(),
             None,
+            false,
             false,
             false,
         );
@@ -1950,6 +1988,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         submit_composited_and_flip(&mut core, plan1);
         let (items2, elems2) = make_scene(None, None);
@@ -1962,6 +2001,7 @@ mod tests {
             Vec::new(),
             elems2,
             None,
+            false,
             false,
             false,
         );
@@ -1979,6 +2019,7 @@ mod tests {
             Vec::new(),
             elems3,
             None,
+            false,
             false,
             false,
         );
@@ -2013,6 +2054,7 @@ mod tests {
             Vec::new(),
             elems4,
             None,
+            false,
             false,
             false,
         );
@@ -2053,6 +2095,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         submit_composited_and_flip(&mut core, plan1);
 
@@ -2066,6 +2109,7 @@ mod tests {
             Vec::new(),
             elems2,
             None,
+            false,
             false,
             false,
         );
@@ -2082,6 +2126,7 @@ mod tests {
             Vec::new(),
             elems3,
             None,
+            false,
             false,
             false,
         );
@@ -2162,6 +2207,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         submit_composited_and_flip(&mut core, plan1);
         let (items2, elems2) = make_scene(None, None);
@@ -2174,6 +2220,7 @@ mod tests {
             Vec::new(),
             elems2,
             None,
+            false,
             false,
             false,
         );
@@ -2190,6 +2237,7 @@ mod tests {
             Vec::new(),
             elems3,
             None,
+            false,
             false,
             false,
         );
@@ -2213,6 +2261,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         assert!(plan4.history_damage.covers_rect(blur_rect));
         assert!(plan4.damage.covers_rect(padded_rect));
@@ -2232,6 +2281,7 @@ mod tests {
             None,
             false,
             true,
+            false,
         );
         assert!(plan5.history_damage.covers_rect(bounds));
         assert!(plan5.damage.covers_rect(bounds));
@@ -2300,6 +2350,7 @@ mod tests {
             Vec::new(),
             elements,
             None,
+            false,
             false,
             false,
         );
@@ -2434,6 +2485,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
 
         assert_eq!(plan.items.len(), 2);
@@ -2488,5 +2540,84 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn gpu_supersample_preserves_contents_and_emits_partial_damage() {
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        // 1.5x output: 3840x2160 physical -> 5120x2880 2x render bounds.
+        let render_bounds = RectI::new(0, 0, 5120, 2880).unwrap();
+        let crtc_bounds = RectI::new(0, 0, 3840, 2160).unwrap();
+        let make_frame = |damage: RectI| {
+            let win = item(1, render_bounds, u8::MAX, super::super::SceneItemMask::None, damage);
+            let elements = vec![super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 0,
+            }];
+            (vec![win], elements)
+        };
+
+        // Frame 1: initial full frame warms buffer 0.
+        let (items1, elems1) = make_frame(render_bounds);
+        let plan1 = build_frame_plan_with_core(
+            render_bounds,
+            crtc_bounds,
+            false,
+            &mut core,
+            items1,
+            Vec::new(),
+            elems1,
+            None,
+            false,
+            false,
+            true,
+        );
+        assert!(!plan1.preserve_contents);
+        submit_composited_and_flip(&mut core, plan1);
+
+        // Frame 2: small damage rect warms buffer 1 without recording full history_damage.
+        let rect_a = RectI::new(200, 150, 20, 20).unwrap();
+        let (items2, elems2) = make_frame(rect_a);
+        let plan2 = build_frame_plan_with_core(
+            render_bounds,
+            crtc_bounds,
+            false,
+            &mut core,
+            items2,
+            Vec::new(),
+            elems2,
+            None,
+            false,
+            false,
+            true,
+        );
+        assert!(!plan2.preserve_contents);
+        submit_composited_and_flip(&mut core, plan2);
+
+        // Frame 3: small damage rect preserves contents and emits partial halo-expanded damage.
+        let rect_b = RectI::new(400, 300, 40, 40).unwrap();
+        let (items3, elems3) = make_frame(rect_b);
+        let plan3 = build_frame_plan_with_core(
+            render_bounds,
+            crtc_bounds,
+            false,
+            &mut core,
+            items3,
+            Vec::new(),
+            elems3,
+            None,
+            false,
+            false,
+            true,
+        );
+        assert!(plan3.preserve_contents);
+        let ss = plan3
+            .supersample_damage
+            .as_ref()
+            .expect("supersample_damage");
+        assert!(!ss.phys_damage.is_empty());
+        assert!(!ss.phys_damage.covers_rect(crtc_bounds));
+        assert!(!ss.scene_damage.covers_rect(render_bounds));
+        assert_eq!(plan3.damage, ss.scene_damage);
     }
 }

@@ -205,10 +205,13 @@ fn render_supersample_framebuffer(
     frame: &RenderFrame<'_>,
     ss: GpuSupersampleFrame,
 ) -> Result<RenderCompletion, RendererError> {
-    if RectI::new(0, 0, width, height).is_none() {
+    let Some(phys_bounds) = RectI::new(0, 0, width, height) else {
         return Err(RendererError::RenderFailed);
-    }
+    };
     let Some(full_bounds) = RectI::new(0, 0, ss.render_width, ss.render_height) else {
+        return Err(RendererError::RenderFailed);
+    };
+    let Some(horiz_bounds) = RectI::new(0, 0, width, ss.render_height) else {
         return Err(RendererError::RenderFailed);
     };
 
@@ -234,7 +237,18 @@ fn render_supersample_framebuffer(
         return Err(RendererError::RenderFailed);
     };
 
-    let full_damage = DamageRegion::from_rect(full_bounds);
+    let full_scene_damage;
+    let full_horiz_damage;
+    let full_phys_damage;
+    let (scene_damage, horiz_damage, phys_damage, partial) =
+        if let Some(ss_damage) = frame.supersample_damage.filter(|_| frame.preserve_contents) {
+            (&ss_damage.scene_damage, &ss_damage.horiz_damage, &ss_damage.phys_damage, true)
+        } else {
+            full_scene_damage = DamageRegion::from_rect(full_bounds);
+            full_horiz_damage = DamageRegion::from_rect(horiz_bounds);
+            full_phys_damage = DamageRegion::from_rect(phys_bounds);
+            (&full_scene_damage, &full_horiz_damage, &full_phys_damage, false)
+        };
     let projection = crate::transform::output_projection(
         ss.render_width as f32,
         ss.render_height as f32,
@@ -252,8 +266,8 @@ fn render_supersample_framebuffer(
         ss.render_width,
         ss.render_height,
         full_bounds,
-        &full_damage,
-        false,
+        scene_damage,
+        partial,
         frame.presentation_transform,
         linear_clear,
     );
@@ -271,14 +285,14 @@ fn render_supersample_framebuffer(
         blur_format: TextureBufferFormat::Rgba16f,
         skip_effects: false,
     };
-    if !frame.recipe.is_empty() {
+    if !frame.recipe.is_empty() && !scene_damage.is_empty() {
         draw.render_frame_elements_to_target(
             full_fbo,
             ss.render_width,
             ss.render_height,
             &frame.recipe.elements,
             projection,
-            &full_damage,
+            scene_damage,
             frame.presentation_transform,
         );
     }
@@ -297,6 +311,8 @@ fn render_supersample_framebuffer(
         false,
         0.0,
         1.0,
+        partial.then_some(horiz_damage),
+        frame.presentation_transform,
     );
 
     let encode_xform = crate::render::blend::encode_from_linear(ss.output_tf);
@@ -314,6 +330,8 @@ fn render_supersample_framebuffer(
         true,
         color_u.dst_bt1886_lb_over_lw,
         color_u.dst_power_exponent,
+        partial.then_some(phys_damage),
+        frame.presentation_transform,
     );
 
     finish_render(context, frame.sync_mode)
@@ -383,13 +401,14 @@ fn draw_downsample_pass(
     encode_tf: bool,
     dst_bt1886_lb_over_lw: f32,
     dst_power_exponent: f32,
+    damage: Option<&DamageRegion>,
+    presentation_transform: OutputPresentationTransform,
 ) {
     let quad: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
     let stride = (2 * std::mem::size_of::<f32>()) as i32;
     unsafe {
         gl::BindFramebuffer(gl::FRAMEBUFFER as _, target_fbo);
         gl::Disable(gl::BLEND as _);
-        gl::Disable(gl::SCISSOR_TEST as _);
         gl::Viewport(0, 0, dst_width, dst_height);
         gl::UseProgram(program.program);
         gl::ActiveTexture(gl::TEXTURE0 as _);
@@ -413,7 +432,21 @@ fn draw_downsample_pass(
             stride,
             quad.as_ptr().cast(),
         );
-        gl::DrawArrays(gl::TRIANGLE_STRIP as _, 0, 4);
+        if let Some(dmg) = damage {
+            gl::Enable(gl::SCISSOR_TEST as _);
+            for rect in dmg.rects() {
+                if let Some(fb_rect) =
+                    framebuffer_rect_for_target(dst_height, *rect, presentation_transform)
+                {
+                    gl::Scissor(fb_rect.x, fb_rect.y, fb_rect.width, fb_rect.height);
+                    gl::DrawArrays(gl::TRIANGLE_STRIP as _, 0, 4);
+                }
+            }
+            gl::Disable(gl::SCISSOR_TEST as _);
+        } else {
+            gl::Disable(gl::SCISSOR_TEST as _);
+            gl::DrawArrays(gl::TRIANGLE_STRIP as _, 0, 4);
+        }
         gl::BindTexture(gl::TEXTURE_2D as _, 0);
         gl::DisableVertexAttribArray(program.position_location);
         gl::UseProgram(0);

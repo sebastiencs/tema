@@ -2039,6 +2039,7 @@ struct FramePlan {
     presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
     culled_presentation_feedbacks: Vec<SubmissionPresentationFeedback>,
     damage: DamageRegion,
+    supersample_damage: Option<crate::render::SupersampleDamagePlan>,
     history_damage: DamageRegion,
     effects: Vec<RecordedEffectState>,
     direct_scanout: Option<PendingDirectScanout>,
@@ -5854,6 +5855,7 @@ impl Drm {
         clear_color: Option<[f32; 4]>,
         linear_blend: Option<crate::color::TransferFunction>,
         supersample: Option<crate::render::GpuSupersampleFrame>,
+        supersample_damage: Option<&crate::render::SupersampleDamagePlan>,
     ) -> Result<crate::render::RenderCompletion, crate::render::RendererError> {
         let Drm { renderer, outputs, .. } = self;
         let output = outputs
@@ -5874,6 +5876,7 @@ impl Drm {
                 clear_color,
                 linear_blend,
                 supersample,
+                supersample_damage,
             },
         ) {
             Ok(completion) => Ok(completion),
@@ -6207,6 +6210,7 @@ impl Drm {
                     clear_color: Some(CURSOR_CLEAR),
                     linear_blend: None,
                     supersample: None,
+                    supersample_damage: None,
                 },
             )
         };
@@ -9777,6 +9781,7 @@ fn render_prepared_toplevels(
                         clear_color: None,
                         linear_blend: None,
                         supersample: None,
+                        supersample_damage: None,
                     },
                 )
                 .is_err()
@@ -9950,6 +9955,7 @@ fn service_drm_output_capture(
     drm_crtc_id: u32,
     output_id: OutputId,
     damage: &DamageRegion,
+    physical_damage: Option<&DamageRegion>,
     render_fence: Option<&OwnedFd>,
     capture_cursor: Option<&crate::capture::CaptureCursorImage>,
 ) {
@@ -9962,14 +9968,19 @@ fn service_drm_output_capture(
             (output.current_mode.width, output.current_mode.height, output.scale, output.transform)
         })
         .unwrap_or((0, 0, crate::state::FractionalScale::ONE, 0));
-    let src_size = drm
-        .output(drm_crtc_id)
-        .map(|output| {
-            let bounds = output.output_bounds();
-            (bounds.width, bounds.height)
-        })
-        .unwrap_or((mode_width, mode_height));
-    let frame_damage: Vec<_> = damage
+    let (capture_damage, src_size) = if let Some(phys) = physical_damage {
+        (phys, (mode_width, mode_height))
+    } else {
+        let src_size = drm
+            .output(drm_crtc_id)
+            .map(|output| {
+                let bounds = output.output_bounds();
+                (bounds.width, bounds.height)
+            })
+            .unwrap_or((mode_width, mode_height));
+        (damage, src_size)
+    };
+    let frame_damage: Vec<_> = capture_damage
         .rects()
         .iter()
         .filter_map(|rect| {
@@ -10129,6 +10140,7 @@ impl DrmOutputModel {
                         Some([0.0, 0.0, 0.0, 1.0]),
                         linear_blend,
                         None,
+                        None,
                     );
                     (full_damage, render_started_at, res)
                 } else {
@@ -10145,6 +10157,7 @@ impl DrmOutputModel {
                         false,
                         Some([0.0, 0.0, 0.0, 1.0]),
                         linear_blend,
+                        None,
                         None,
                     );
                     (full_damage, render_started_at, res)
@@ -10194,6 +10207,7 @@ impl DrmOutputModel {
                     Some([0.0, 0.0, 0.0, 1.0]),
                     linear_blend,
                     None,
+                    None,
                 );
                 (full_damage, render_started_at, res)
             }
@@ -10237,6 +10251,7 @@ impl DrmOutputModel {
             drm_crtc_id,
             self.output_id,
             &full_damage,
+            None,
             render_completion.in_fence_fd.as_ref(),
             None,
         );
@@ -10246,6 +10261,7 @@ impl DrmOutputModel {
             drm_crtc_id,
             &render_completion,
             &full_damage,
+            None,
             &full_damage,
             Some(self.output_id),
             Vec::new(),
@@ -10499,6 +10515,7 @@ impl DrmOutputModel {
                 mut presentation_feedbacks,
                 culled_presentation_feedbacks,
                 mut damage,
+                mut supersample_damage,
                 mut history_damage,
                 mut effects,
                 mut direct_scanout,
@@ -10810,6 +10827,7 @@ impl DrmOutputModel {
                                             presentation_feedbacks =
                                                 fallback_plan.presentation_feedbacks;
                                             damage = fallback_plan.damage;
+                                            supersample_damage = fallback_plan.supersample_damage;
                                             history_damage = fallback_plan.history_damage;
                                             effects = fallback_plan.effects;
                                             preserve_contents = fallback_plan.preserve_contents;
@@ -10864,6 +10882,7 @@ impl DrmOutputModel {
                 overlays.iter().map(|overlay| overlay.surface_key).collect();
             if new_overlay_keys != drm.output(drm_crtc_id).unwrap().last_overlay_surface_keys {
                 damage = DamageRegion::from_rect(output_bounds);
+                supersample_damage = None;
                 history_damage = DamageRegion::from_rect(output_bounds);
                 preserve_contents = false;
                 for item in &mut items {
@@ -11025,6 +11044,7 @@ impl DrmOutputModel {
                     Some(output_clear_color(effect_color)),
                     linear_blend,
                     supersample,
+                    supersample_damage.as_ref(),
                 ) {
                     Ok(completion) => completion,
                     Err(error) => {
@@ -11069,6 +11089,9 @@ impl DrmOutputModel {
                         }
                     }
                 };
+                let physical_damage = preserve_contents
+                    .then_some(supersample_damage.as_ref().map(|ss| &ss.phys_damage))
+                    .flatten();
                 service_drm_output_capture(
                     &mut state.capture,
                     &state.objects,
@@ -11077,6 +11100,7 @@ impl DrmOutputModel {
                     drm_crtc_id,
                     self.output_id,
                     &damage,
+                    physical_damage,
                     render_completion.in_fence_fd.as_ref(),
                     capture_cursor.as_ref(),
                 );
@@ -11107,6 +11131,7 @@ impl DrmOutputModel {
                     drm_crtc_id,
                     &render_completion,
                     &damage,
+                    physical_damage,
                     &history_damage,
                     output_id,
                     scene,
@@ -11166,6 +11191,7 @@ impl DrmOutputModel {
                                 Some(output_clear_color(effect_color)),
                                 linear_blend,
                                 supersample,
+                                fallback_plan.supersample_damage.as_ref(),
                             ) {
                                 Ok(completion) => completion,
                                 Err(error) => {
@@ -11235,11 +11261,21 @@ impl DrmOutputModel {
                                 .chain(fallback_plan.software_cursor_items.iter())
                                 .filter_map(|item| item.release_token.clone())
                                 .collect();
+                            let fallback_physical_damage = fallback_plan
+                                .preserve_contents
+                                .then_some(
+                                    fallback_plan
+                                        .supersample_damage
+                                        .as_ref()
+                                        .map(|ss| &ss.phys_damage),
+                                )
+                                .flatten();
                             match kms_submit::submit_render_buffer(
                                 drm,
                                 drm_crtc_id,
                                 &fallback_render_completion,
                                 &fallback_plan.damage,
+                                fallback_physical_damage,
                                 &fallback_plan.history_damage,
                                 output_id,
                                 fallback_plan.scene,
@@ -12851,6 +12887,7 @@ pub(crate) fn render_virtual_output_capture(
                         clear_color: Some(clear_color),
                         linear_blend,
                         supersample: None,
+                        supersample_damage: None,
                     },
                 )
                 .ok()

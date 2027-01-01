@@ -656,6 +656,7 @@ fn render_into(
                 clear_color: Some([0.0, 0.0, 0.0, 0.0]),
                 linear_blend: None,
                 supersample: None,
+                supersample_damage: None,
             },
         )
     };
