@@ -3,18 +3,21 @@ use std::{os::fd::OwnedFd, rc::Rc};
 use crate::{
     color::{ColorRepresentation, ColorTransform},
     dmabuf::DmaBuf,
-    kms::{AtomicCommitFlags, AtomicReq, FbId},
+    kms::{AtomicCommitFlags, AtomicReq, FbId, ModeRect},
     region::RectI,
     sync::{AcquireSync, BufferReleaseToken},
 };
 
 use super::{
     color_pipeline::{stage_color_pipeline, PlannedColorPipeline},
-    kms_submit::{stage_plane_commit, PlaneCommit, PrimaryPlaneGeometry, PrimaryPlaneProps},
-    primary_plane_supports_dmabuf,
+    kms_submit::{
+        buffer_damage_to_mode_rects, stage_plane_commit, PlaneCommit, PrimaryPlaneGeometry,
+        PrimaryPlaneProps,
+    },
     render_planner::effect_damage_bounds,
-    scene_item_requires_non_color_compositing, CursorPlaneCandidate, Drm, DrmFrameBuffer,
-    FormatKind, Plane, RecordedFrameElement, SceneItem, SurfaceKey,
+    resolve_plane_scanout_format, scene_item_requires_non_color_compositing, CursorPlaneCandidate,
+    Drm, DrmFrameBuffer, FormatKind, Plane, RecordedFrameElement, ResolvedScanoutFormat, SceneItem,
+    SurfaceKey,
 };
 
 #[derive(Debug)]
@@ -34,6 +37,8 @@ pub(super) struct PlannedOverlay {
     pub(super) color_encoding: Option<u64>,
     pub(super) color_range: Option<u64>,
     pub(super) color_pipeline: Option<PlannedColorPipeline>,
+    pub(super) damage_rects: Vec<ModeRect>,
+    pub(super) pixel_blend_mode: Option<u64>,
 }
 
 fn rect_contains_rect(outer: RectI, inner: RectI) -> bool {
@@ -43,6 +48,18 @@ fn rect_contains_rect(outer: RectI, inner: RectI) -> bool {
         && inner.y >= outer.y
         && inner.x2() <= outer.x2()
         && inner.y2() <= outer.y2()
+}
+
+fn effect_overlaps_rect(element: &crate::render::EffectElement, bounds: RectI) -> bool {
+    match element {
+        crate::render::EffectElement::WindowBorder { ring, .. } => {
+            if !ring.outer.outer_rect.intersects(bounds) {
+                return false;
+            }
+            !(ring.inner.corner_radius == 0 && rect_contains_rect(ring.inner.outer_rect, bounds))
+        }
+        other => effect_damage_bounds(other).is_some_and(|rect| rect.intersects(bounds)),
+    }
 }
 
 /// Pure eligibility filter (unit-testable without KMS fd): returns indices into `items`
@@ -80,7 +97,7 @@ pub(super) fn select_overlay_candidate_indices(
                     .get(*other)
                     .is_some_and(|other_item| other_item.state.bounds.intersects(bounds)),
                 RecordedFrameElement::Effect { element, .. } => {
-                    effect_damage_bounds(element).is_some_and(|rect| rect.intersects(bounds))
+                    effect_overlaps_rect(element, bounds)
                 }
             });
         if !occluded {
@@ -94,17 +111,17 @@ pub(super) fn plane_supports_overlay(
     plane: &Plane,
     dmabuf: &DmaBuf,
     rep: ColorRepresentation,
-) -> Option<(Option<u64>, Option<u64>)> {
-    if !primary_plane_supports_dmabuf(plane, dmabuf) {
-        return None;
-    }
-    match dmabuf.format.kind {
+    is_fully_opaque: bool,
+) -> Option<(ResolvedScanoutFormat, (Option<u64>, Option<u64>))> {
+    let resolved = resolve_plane_scanout_format(plane, dmabuf, is_fully_opaque)?;
+    let yuv = match dmabuf.format.kind {
         FormatKind::Yuv { .. } => {
             let (encoding, range) = plane.yuv.resolve(rep)?;
-            Some((Some(encoding), Some(range)))
+            (Some(encoding), Some(range))
         }
-        FormatKind::Rgb8 | FormatKind::Rgb10 | FormatKind::Fp16 => Some((None, None)),
-    }
+        FormatKind::Rgb8 | FormatKind::Rgb10 | FormatKind::Fp16 => (None, None),
+    };
+    Some((resolved, yuv))
 }
 
 pub(super) fn resolve_overlay_color_pipeline(
@@ -183,14 +200,19 @@ pub(super) fn allocate_overlay_planes(
             continue;
         }
 
-        let Some((plane_idx, plane, (color_encoding, color_range), color_pipeline)) =
+        let Some((plane_idx, plane, resolved, (color_encoding, color_range), color_pipeline)) =
             overlay_planes.iter().enumerate().find_map(|(idx, plane)| {
                 if used_planes[idx] {
                     return None;
                 }
-                let yuv_props = plane_supports_overlay(plane, dmabuf, item.state.representation)?;
+                let (resolved, yuv_props) = plane_supports_overlay(
+                    plane,
+                    dmabuf,
+                    item.state.representation,
+                    item.fully_opaque_buffer,
+                )?;
                 let color_pipeline = resolve_overlay_color_pipeline(plane, item.color.as_deref())?;
-                Some((idx, plane, yuv_props, color_pipeline))
+                Some((idx, plane, resolved, yuv_props, color_pipeline))
             })
         else {
             continue;
@@ -205,7 +227,7 @@ pub(super) fn allocate_overlay_planes(
             },
         };
 
-        let Ok(framebuffer) = drm.get_or_create_scanout_fb(dmabuf, content) else {
+        let Ok(framebuffer) = drm.get_or_create_scanout_fb(dmabuf, resolved.fourcc, content) else {
             continue;
         };
 
@@ -235,6 +257,7 @@ pub(super) fn allocate_overlay_planes(
                 hotspot: None,
                 color_encoding: None,
                 color_range: None,
+                pixel_blend_mode: primary_props.pixel_blend_mode_premultiplied,
             },
         );
         match stage_color_pipeline(
@@ -261,6 +284,7 @@ pub(super) fn allocate_overlay_planes(
                     hotspot: None,
                     color_encoding: overlay.color_encoding,
                     color_range: overlay.color_range,
+                    pixel_blend_mode: overlay.pixel_blend_mode,
                 },
             );
             match stage_color_pipeline(
@@ -292,6 +316,7 @@ pub(super) fn allocate_overlay_planes(
                 hotspot: None,
                 color_encoding,
                 color_range,
+                pixel_blend_mode: resolved.pixel_blend_mode,
             },
         );
         match stage_color_pipeline(
@@ -326,6 +351,11 @@ pub(super) fn allocate_overlay_planes(
         drop(color_blob_guards);
         if test_ok {
             used_planes[plane_idx] = true;
+            let damage_rects = buffer_damage_to_mode_rects(
+                item.buffer_damage.as_ref(),
+                dmabuf.width as u32,
+                dmabuf.height as u32,
+            );
             accepted.push(PlannedOverlay {
                 item_index,
                 surface_key,
@@ -337,6 +367,8 @@ pub(super) fn allocate_overlay_planes(
                 color_encoding,
                 color_range,
                 color_pipeline,
+                damage_rects,
+                pixel_blend_mode: resolved.pixel_blend_mode,
             });
         }
     }
@@ -430,6 +462,7 @@ mod tests {
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: false,
             alpha: u8::MAX,
@@ -441,6 +474,7 @@ mod tests {
             overlay_buffer: Some(content),
             color: None,
             scanout_candidate: false,
+            fully_opaque_buffer: true,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
@@ -479,6 +513,7 @@ mod tests {
             yuv,
             zpos: Some(2),
             color_pipelines: Default::default(),
+            pixel_blend_mode: Default::default(),
         }
     }
 
@@ -656,26 +691,38 @@ mod tests {
         // Matching RGB format + modifier succeeds with (None, None).
         let rgb_linear = dummy_dmabuf(DrmFourcc::Xrgb8888, Modifier::LINEAR);
         assert_eq!(
-            plane_supports_overlay(&plane, &rgb_linear, ColorRepresentation::default()),
-            Some((None, None))
+            plane_supports_overlay(&plane, &rgb_linear, ColorRepresentation::default(), true),
+            Some((
+                super::ResolvedScanoutFormat {
+                    fourcc: DrmFourcc::Xrgb8888,
+                    pixel_blend_mode: None,
+                },
+                (None, None),
+            ))
         );
 
         // Mismatched modifier (without Modifier::INVALID wildcard) is rejected.
         let rgb_other_mod = dummy_dmabuf(DrmFourcc::Xrgb8888, Modifier(42));
         assert_eq!(
-            plane_supports_overlay(&plane, &rgb_other_mod, ColorRepresentation::default()),
+            plane_supports_overlay(&plane, &rgb_other_mod, ColorRepresentation::default(), true),
             None
         );
 
         // Missing format is rejected.
         let p010 = dummy_dmabuf(DrmFourcc::P010, Modifier::LINEAR);
-        assert_eq!(plane_supports_overlay(&plane, &p010, ColorRepresentation::default()), None);
+        assert_eq!(
+            plane_supports_overlay(&plane, &p010, ColorRepresentation::default(), true),
+            None
+        );
 
         // Matching YUV format resolves default BT.709 limited and explicit BT.601 full.
         let nv12 = dummy_dmabuf(DrmFourcc::Nv12, Modifier::LINEAR);
         assert_eq!(
-            plane_supports_overlay(&plane, &nv12, ColorRepresentation::default()),
-            Some((Some(2), Some(4)))
+            plane_supports_overlay(&plane, &nv12, ColorRepresentation::default(), true),
+            Some((
+                super::ResolvedScanoutFormat { fourcc: DrmFourcc::Nv12, pixel_blend_mode: None },
+                (Some(2), Some(4)),
+            ))
         );
         assert_eq!(
             plane_supports_overlay(
@@ -688,8 +735,12 @@ mod tests {
                     }),
                     ..Default::default()
                 },
+                true,
             ),
-            Some((Some(1), Some(5)))
+            Some((
+                super::ResolvedScanoutFormat { fourcc: DrmFourcc::Nv12, pixel_blend_mode: None },
+                (Some(1), Some(5)),
+            ))
         );
 
         // YUV encoding missing from plane props (BT.2020) or Identity is rejected.
@@ -704,6 +755,7 @@ mod tests {
                     }),
                     ..Default::default()
                 },
+                true,
             ),
             None
         );
@@ -718,6 +770,187 @@ mod tests {
                     }),
                     ..Default::default()
                 },
+                true,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn unrounded_window_border_allows_interior_overlay_while_rounded_border_blocks() {
+        let output = rect(0, 0, 1920, 1080);
+        let item_bounds = rect(100, 100, 800, 600);
+        let items = vec![make_overlay_item(1, item_bounds, DrmFourcc::Xrgb8888)];
+
+        let make_border = |outer: RectI, inner: RectI, inner_radius: i32| {
+            let color = crate::config::RgbaColor::new(255, 255, 255, 255);
+            RecordedFrameElement::Effect {
+                phase: FramePhase::Overlay,
+                element: EffectElement::WindowBorder {
+                    ring: crate::render::RoundedRing {
+                        outer: RootSurfaceClip::new(
+                            outer,
+                            inner_radius,
+                            crate::config::RoundingPower::DEFAULT,
+                        ),
+                        inner: RootSurfaceClip::new(
+                            inner,
+                            inner_radius,
+                            crate::config::RoundingPower::DEFAULT,
+                        ),
+                    },
+                    gradient: crate::render::BorderGradient {
+                        start_color: color.into(),
+                        end_color: color.into(),
+                        angle_degrees: 0,
+                    },
+                    alpha: u8::MAX,
+                },
+            }
+        };
+
+        // Unrounded border surrounding the item interior allows overlay promotion.
+        let unrounded_elements = vec![
+            RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 0 },
+            make_border(rect(96, 96, 808, 608), item_bounds, 0),
+        ];
+        assert_eq!(
+            select_overlay_candidate_indices(&items, &unrounded_elements, output, false),
+            vec![0]
+        );
+
+        // Unrounded border whose stroke overlaps the item still blocks promotion.
+        let overlapping_elements = vec![
+            RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 0 },
+            make_border(rect(96, 96, 808, 608), rect(104, 100, 796, 600), 0),
+        ];
+        assert!(select_overlay_candidate_indices(&items, &overlapping_elements, output, false)
+            .is_empty());
+
+        // Rounded border (corner_radius > 0) blocks promotion even when inner_rect contains bounds.
+        let rounded_elements = vec![
+            RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 0 },
+            make_border(rect(96, 96, 808, 608), item_bounds, 12),
+        ];
+        assert!(
+            select_overlay_candidate_indices(&items, &rounded_elements, output, false).is_empty()
+        );
+
+        // Disjoint rounded border elsewhere on screen does not block promotion.
+        let disjoint_elements = vec![
+            RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 0 },
+            make_border(rect(1000, 100, 200, 200), rect(1004, 104, 192, 192), 12),
+        ];
+        assert_eq!(
+            select_overlay_candidate_indices(&items, &disjoint_elements, output, false),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn opaque_argb8888_surface_promotes_via_blend_mode_none_or_linear_alias() {
+        let output = rect(0, 0, 1920, 1080);
+        let prop = |id: u32| PropId::new(id).unwrap();
+        let compressed_mod = Modifier(0x0200_0000_0010_0001);
+
+        let opaque_argb = make_overlay_item(1, rect(100, 100, 300, 300), DrmFourcc::Argb8888);
+        let mut translucent_argb =
+            make_overlay_item(2, rect(500, 100, 300, 300), DrmFourcc::Argb8888);
+        translucent_argb.overlay_buffer = None;
+        translucent_argb.fully_opaque_buffer = false;
+
+        let items = vec![opaque_argb, translucent_argb];
+        let frame_elements = vec![
+            RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 0 },
+            RecordedFrameElement::Texture { phase: FramePhase::Content, item_index: 1 },
+        ];
+        assert_eq!(
+            select_overlay_candidate_indices(&items, &frame_elements, output, false),
+            vec![0]
+        );
+
+        let argb_compressed = dummy_dmabuf(DrmFourcc::Argb8888, compressed_mod);
+        let argb_linear = dummy_dmabuf(DrmFourcc::Argb8888, Modifier::LINEAR);
+
+        // Tier 1 overlay plane: supports Argb8888 + pixel blend mode "None" & "Pre-multiplied".
+        let mut tier1_plane = dummy_plane(
+            HashMap::from([(
+                DrmFourcc::Argb8888,
+                PlaneFormat {
+                    format: known_format(DrmFourcc::Argb8888).unwrap().clone(),
+                    modifiers: BTreeSet::from([Modifier::LINEAR, compressed_mod]),
+                },
+            )]),
+            YuvPlaneProps::default(),
+        );
+        tier1_plane.pixel_blend_mode = super::super::PixelBlendModeProps {
+            prop: Some(prop(20)),
+            premultiplied: Some(1),
+            none: Some(0),
+        };
+        assert_eq!(
+            plane_supports_overlay(
+                &tier1_plane,
+                &argb_compressed,
+                ColorRepresentation::default(),
+                true
+            ),
+            Some((
+                super::ResolvedScanoutFormat {
+                    fourcc: DrmFourcc::Argb8888,
+                    pixel_blend_mode: Some(0),
+                },
+                (None, None),
+            ))
+        );
+        assert_eq!(
+            plane_supports_overlay(
+                &tier1_plane,
+                &argb_compressed,
+                ColorRepresentation::default(),
+                false,
+            ),
+            None
+        );
+
+        // Tier 2 overlay plane: no "None" blend mode, Xrgb8888 supports LINEAR + compressed_mod.
+        // Only LINEAR promotes via Xrgb8888 alias (restoring "Pre-multiplied"); compressed rejects.
+        let mut tier2_plane = dummy_plane(
+            HashMap::from([(
+                DrmFourcc::Xrgb8888,
+                PlaneFormat {
+                    format: known_format(DrmFourcc::Xrgb8888).unwrap().clone(),
+                    modifiers: BTreeSet::from([Modifier::LINEAR, compressed_mod]),
+                },
+            )]),
+            YuvPlaneProps::default(),
+        );
+        tier2_plane.pixel_blend_mode = super::super::PixelBlendModeProps {
+            prop: Some(prop(20)),
+            premultiplied: Some(1),
+            none: None,
+        };
+        assert_eq!(
+            plane_supports_overlay(
+                &tier2_plane,
+                &argb_linear,
+                ColorRepresentation::default(),
+                true
+            ),
+            Some((
+                super::ResolvedScanoutFormat {
+                    fourcc: DrmFourcc::Xrgb8888,
+                    pixel_blend_mode: Some(1),
+                },
+                (None, None),
+            ))
+        );
+        assert_eq!(
+            plane_supports_overlay(
+                &tier2_plane,
+                &argb_compressed,
+                ColorRepresentation::default(),
+                true
             ),
             None
         );

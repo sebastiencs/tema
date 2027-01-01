@@ -27,12 +27,12 @@ pub struct TimelinePresentInfo {
     pub sequence: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct TimelineCompletedSubmission {
     pub submission_id: u64,
     pub output_id: Option<OutputId>,
     pub zero_copy: bool,
-    pub damage_blob: Option<u64>,
+    pub damage_blobs: Vec<u64>,
     pub scene_build_duration: std::time::Duration,
     pub render_submit_duration: std::time::Duration,
     pub commit_duration: std::time::Duration,
@@ -42,7 +42,7 @@ pub struct TimelineCompletedSubmission {
 pub fn discard_frame_for_timeline<Cleanup, Deliver>(
     dispatcher: &mut Dispatcher,
     discarded: &[DiscardedFeedback],
-    damage_blob: Option<u64>,
+    damage_blobs: &[u64],
     mut cleanup_blob: Cleanup,
     deliver_outcome: Deliver,
 ) -> FrameCompletionOutcome
@@ -53,7 +53,7 @@ where
     if !discarded.is_empty() {
         PresentationSubsystem::dispatch_discarded(dispatcher, discarded);
     }
-    if let Some(blob) = damage_blob {
+    for &blob in damage_blobs {
         cleanup_blob(blob);
     }
     let outcome = FrameCompletionOutcome::Discarded;
@@ -96,7 +96,7 @@ where
             presented,
         );
     }
-    if let Some(blob) = completed_submission.damage_blob {
+    for blob in completed_submission.damage_blobs {
         cleanup_blob(blob);
     }
     let outcome = FrameCompletionOutcome::Presented(PresentSample {
@@ -208,7 +208,7 @@ mod tests {
                     submission_id: 7,
                     output_id: Some(timeline),
                     zero_copy: false,
-                    damage_blob: None,
+                    damage_blobs: Vec::new(),
                     scene_build_duration: Duration::ZERO,
                     render_submit_duration: Duration::ZERO,
                     commit_duration: Duration::ZERO,
@@ -234,5 +234,54 @@ mod tests {
             .is_some_and(
                 |delta| delta >= Duration::from_millis(1) && delta < Duration::from_millis(20)
             ));
+    }
+
+    #[test]
+    fn completion_and_discard_clean_up_all_damage_blobs() {
+        let timeline = OutputId::from(1usize);
+        let (tv_sec, tv_usec) = monotonic_event();
+        let mut presentation = PresentationSubsystem::default();
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        let mut cleaned_on_complete = Vec::new();
+        let outcome = complete_frame_for_timeline(
+            &mut dispatcher,
+            &mut presentation,
+            TimelinePresentInfo {
+                timeline,
+                nominal_refresh_millihz: 60_000,
+                refresh_is_constant: true,
+                tv_sec,
+                tv_usec,
+                sequence: 1,
+            },
+            || {
+                Some(TimelineCompletedSubmission {
+                    submission_id: 1,
+                    output_id: Some(timeline),
+                    zero_copy: true,
+                    damage_blobs: vec![101, 202, 303],
+                    scene_build_duration: Duration::ZERO,
+                    render_submit_duration: Duration::ZERO,
+                    commit_duration: Duration::ZERO,
+                    submitted_at: Instant::now(),
+                })
+            },
+            |blob| cleaned_on_complete.push(blob),
+            |_dispatcher, _outcome| {},
+        );
+        assert!(matches!(outcome, FrameCompletionOutcome::Presented(_)));
+        assert_eq!(cleaned_on_complete, vec![101, 202, 303]);
+
+        let mut cleaned_on_discard = Vec::new();
+        let discard_outcome = discard_frame_for_timeline(
+            &mut dispatcher,
+            &[],
+            &[404, 505],
+            |blob| cleaned_on_discard.push(blob),
+            |_dispatcher, _outcome| {},
+        );
+        assert!(matches!(discard_outcome, FrameCompletionOutcome::Discarded));
+        assert_eq!(cleaned_on_discard, vec![404, 505]);
     }
 }

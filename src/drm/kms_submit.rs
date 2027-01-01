@@ -73,6 +73,23 @@ pub(super) fn primary_plane_geometry_scaled(
     }
 }
 
+/// Primary-plane geometry to stage for a composited `RenderBuffer` commit:
+/// uses any pending modeset geometry, or restages `requested_geometry` when the
+/// last committed geometry differs (for example, exiting scaled direct scanout).
+pub(super) fn composited_primary_geometry_to_stage(
+    pending_modeset: Option<PrimaryPlaneGeometry>,
+    committed_geometry: Option<PrimaryPlaneGeometry>,
+    requested_geometry: PrimaryPlaneGeometry,
+) -> Option<PrimaryPlaneGeometry> {
+    if let Some(modeset_geom) = pending_modeset {
+        Some(modeset_geom)
+    } else if committed_geometry != Some(requested_geometry) {
+        Some(requested_geometry)
+    } else {
+        None
+    }
+}
+
 /// Copyable primary-plane property handles used during atomic commit construction,
 /// avoiding cloning `Plane.formats` and `Plane.size_hints` on every frame.
 #[derive(Clone, Copy, Debug)]
@@ -87,6 +104,8 @@ pub(super) struct PrimaryPlaneProps {
     pub(super) color_encoding: Option<PropId>,
     pub(super) color_range: Option<PropId>,
     pub(super) color_pipeline: Option<PropId>,
+    pub(super) pixel_blend_mode: Option<PropId>,
+    pub(super) pixel_blend_mode_premultiplied: Option<u64>,
     pub(super) geometry_props: [PropId; 8],
 }
 
@@ -172,6 +191,9 @@ pub(super) struct AsyncFlipGate {
     pub(super) hdr_dirty: bool,
     pub(super) content_type_dirty: bool,
     pub(super) plane_color_pipeline_active_or_changing: bool,
+    pub(super) primary_yuv_active_or_changing: bool,
+    pub(super) committed_primary_blend_mode: Option<u64>,
+    pub(super) primary_blend_mode: Option<u64>,
     pub(super) committed_vrr_enabled: Option<bool>,
     pub(super) vrr_enabled: bool,
     pub(super) overlays_active_or_detaching: bool,
@@ -196,7 +218,10 @@ pub(super) fn async_flip_block_reason(gate: &AsyncFlipGate) -> Option<AsyncFlipB
     if gate.pending_modeset || gate.drr_switch_pending {
         return Some(AsyncFlipBlock::Modeset);
     }
-    if gate.committed_geometry != Some(gate.geometry) {
+    if gate.committed_geometry != Some(gate.geometry)
+        || gate.geometry.src_width != (gate.geometry.crtc_width << 16)
+        || gate.geometry.src_height != (gate.geometry.crtc_height << 16)
+    {
         return Some(AsyncFlipBlock::Geometry);
     }
     if gate.cursor_newly_uploaded || gate.committed_cursor != Some(gate.cursor) {
@@ -208,6 +233,9 @@ pub(super) fn async_flip_block_reason(gate: &AsyncFlipGate) -> Option<AsyncFlipB
         || gate.hdr_dirty
         || gate.content_type_dirty
         || gate.plane_color_pipeline_active_or_changing
+        || gate.primary_yuv_active_or_changing
+        || (gate.primary_blend_mode.is_some()
+            && gate.committed_primary_blend_mode != gate.primary_blend_mode)
     {
         return Some(AsyncFlipBlock::Color);
     }
@@ -423,6 +451,7 @@ pub(super) enum PlaneCommit {
         hotspot: Option<(i32, i32)>,
         color_encoding: Option<u64>,
         color_range: Option<u64>,
+        pixel_blend_mode: Option<u64>,
     },
     /// Minimal plane detach (`FB_ID = 0, CRTC_ID = 0`), used for `stale_non_primary_planes`.
     Detach { handle: PlaneId, fb_id: PropId, crtc_id: PropId },
@@ -440,6 +469,7 @@ pub(super) fn stage_plane_commit(req: &mut AtomicReq, commit: &PlaneCommit) {
             hotspot,
             color_encoding,
             color_range,
+            pixel_blend_mode,
         } => {
             req.set(props.handle, props.fb_id, fb);
             req.set(props.handle, props.crtc_id, crtc);
@@ -464,6 +494,9 @@ pub(super) fn stage_plane_commit(req: &mut AtomicReq, commit: &PlaneCommit) {
                 req.set(props.handle, prop, val);
             }
             if let (Some(prop), Some(val)) = (props.color_range, color_range) {
+                req.set(props.handle, prop, val);
+            }
+            if let (Some(prop), Some(val)) = (props.pixel_blend_mode, pixel_blend_mode) {
                 req.set(props.handle, prop, val);
             }
         }
@@ -513,6 +546,76 @@ pub(super) fn fb_damage_clips_rects(
             Some(ModeRect { x1: mapped.x, y1: mapped.y, x2: mapped.x2(), y2: mapped.y2() })
         })
         .collect()
+}
+
+/// Convert optional buffer-space `DamageRegion` into clamped KMS `ModeRect`s `(0..buf_w, 0..buf_h)`.
+/// Returns empty `Vec` when `damage` is `None` (full-buffer invalidation) or has no non-empty rects.
+pub(super) fn buffer_damage_to_mode_rects(
+    damage: Option<&DamageRegion>,
+    buf_w: u32,
+    buf_h: u32,
+) -> Vec<ModeRect> {
+    let Some(damage) = damage else {
+        return Vec::new();
+    };
+    let (Ok(w), Ok(h)) = (i32::try_from(buf_w), i32::try_from(buf_h)) else {
+        return Vec::new();
+    };
+    let Some(bounds) = RectI::new(0, 0, w, h).filter(|r| !r.is_empty()) else {
+        return Vec::new();
+    };
+    damage
+        .rects()
+        .iter()
+        .filter_map(|rect| rect.intersection(bounds))
+        .map(|rect| ModeRect { x1: rect.x, y1: rect.y, x2: rect.x2(), y2: rect.y2() })
+        .collect()
+}
+
+/// Whether a steady-state direct-scanout commit may send partial `FB_DAMAGE_CLIPS`
+/// instead of forcing `FB_DAMAGE_CLIPS = 0`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn direct_scanout_can_send_damage_clips(
+    allow_fb_damage_clips: bool,
+    plane_has_prop: bool,
+    async_flip: bool,
+    color_pipeline_or_hdr_changing: bool,
+    committed_fb_kind: Option<CommittedFramebufferKind>,
+    committed_surface: Option<SurfaceKey>,
+    committed_geometry: Option<PrimaryPlaneGeometry>,
+    surface_key: SurfaceKey,
+    geometry: PrimaryPlaneGeometry,
+    rects_non_empty: bool,
+) -> bool {
+    ENABLE_DAMAGE
+        && allow_fb_damage_clips
+        && plane_has_prop
+        && !async_flip
+        && !color_pipeline_or_hdr_changing
+        && committed_fb_kind == Some(CommittedFramebufferKind::DirectScanout)
+        && committed_surface == Some(surface_key)
+        && committed_geometry == Some(geometry)
+        && rects_non_empty
+}
+
+/// Whether a steady-state hardware overlay commit may send partial `FB_DAMAGE_CLIPS`
+/// instead of forcing `FB_DAMAGE_CLIPS = 0`.
+pub(super) fn overlay_can_send_damage_clips(
+    allow_fb_damage_clips: bool,
+    plane_has_prop: bool,
+    committed_overlay_states: &[(PlaneId, SurfaceKey, PrimaryPlaneGeometry)],
+    plane_id: PlaneId,
+    surface_key: SurfaceKey,
+    geometry: PrimaryPlaneGeometry,
+    rects_non_empty: bool,
+) -> bool {
+    ENABLE_DAMAGE
+        && allow_fb_damage_clips
+        && plane_has_prop
+        && rects_non_empty
+        && committed_overlay_states
+            .iter()
+            .any(|&(p, s, g)| p == plane_id && s == surface_key && g == geometry)
 }
 
 impl Drm {
@@ -609,6 +712,7 @@ impl Drm {
                 hotspot,
                 color_encoding: None,
                 color_range: None,
+                pixel_blend_mode: None,
             },
         );
     }
@@ -620,6 +724,8 @@ impl Drm {
         cursor: Option<&CursorPlaneCandidate>,
         has_overlays: bool,
         has_primary_color_pipeline: bool,
+        primary_is_yuv: bool,
+        primary_blend_mode: Option<u64>,
         now: Instant,
     ) -> Option<AsyncFlipGate> {
         let output = self.output(drm_crtc_id)?;
@@ -639,6 +745,9 @@ impl Drm {
             content_type_dirty: output.content_type_update(now).is_some(),
             plane_color_pipeline_active_or_changing: has_primary_color_pipeline
                 || output.committed_primary_color_pipeline,
+            primary_yuv_active_or_changing: primary_is_yuv || output.committed_primary_is_yuv,
+            committed_primary_blend_mode: output.committed_primary_blend_mode,
+            primary_blend_mode,
             committed_vrr_enabled: output.committed_vrr_enabled,
             vrr_enabled: output.in_use.crtc.vrr_enabled,
             overlays_active_or_detaching: has_overlays
@@ -654,6 +763,8 @@ impl Drm {
         cursor: Option<&CursorPlaneCandidate>,
         has_overlays: bool,
         has_primary_color_pipeline: bool,
+        primary_is_yuv: bool,
+        primary_blend_mode: Option<u64>,
         now: Instant,
     ) -> Option<AsyncFlipBlock> {
         let Some(gate) = self.async_flip_gate(
@@ -662,6 +773,8 @@ impl Drm {
             cursor,
             has_overlays,
             has_primary_color_pipeline,
+            primary_is_yuv,
+            primary_blend_mode,
             now,
         ) else {
             return Some(AsyncFlipBlock::Capability);
@@ -676,6 +789,8 @@ impl Drm {
         cursor: Option<&CursorPlaneCandidate>,
         has_overlays: bool,
         has_primary_color_pipeline: bool,
+        primary_is_yuv: bool,
+        primary_blend_mode: Option<u64>,
         now: Instant,
     ) -> bool {
         self.async_flip_block(
@@ -684,6 +799,8 @@ impl Drm {
             cursor,
             has_overlays,
             has_primary_color_pipeline,
+            primary_is_yuv,
+            primary_blend_mode,
             now,
         )
         .is_none()
@@ -927,12 +1044,16 @@ impl Drm {
             fb_damage_clips_rects(damage, output_bounds, buf_size)
         };
         let (
+            primary_wants_damage_clips,
+            overlay_wants,
             want_damage_clips,
             want_in_fence,
             pending_modeset,
             crtc_commit,
             detached_planes,
             detached_overlay_planes,
+            committed_primary_blend_mode,
+            committed_overlay_blend_modes,
         ) = {
             let output = self.output(drm_crtc_id).unwrap();
             let pending_modeset = output.pending_modeset;
@@ -953,11 +1074,30 @@ impl Drm {
                 Vec::new()
             };
             let detached_overlay_planes = overlay_planes_to_detach(output, &overlays);
+            let primary_wants_damage_clips = ENABLE_DAMAGE
+                && output.allow_fb_damage_clips
+                && primary_plane.fb_damage_clips.is_some()
+                && !rects.is_empty();
+            let overlay_wants: Vec<bool> = overlays
+                .iter()
+                .map(|overlay| {
+                    overlay_can_send_damage_clips(
+                        output.allow_fb_damage_clips,
+                        overlay.plane_props.fb_damage_clips.is_some(),
+                        &output.committed_overlay_states,
+                        overlay.plane_props.handle,
+                        overlay.surface_key,
+                        overlay.geometry,
+                        !overlay.damage_rects.is_empty(),
+                    )
+                })
+                .collect();
+            let want_damage_clips =
+                primary_wants_damage_clips || overlay_wants.iter().any(|&wants| wants);
             (
-                ENABLE_DAMAGE
-                    && output.allow_fb_damage_clips
-                    && primary_plane.fb_damage_clips.is_some()
-                    && !rects.is_empty(),
+                primary_wants_damage_clips,
+                overlay_wants,
+                want_damage_clips,
                 output.allow_in_fence_fd
                     && ((primary_plane.in_fence_fd.is_some()
                         && render_completion.in_fence_fd.is_some())
@@ -968,16 +1108,24 @@ impl Drm {
                 crtc_commit,
                 detached_planes,
                 detached_overlay_planes,
+                output.committed_primary_blend_mode,
+                output.committed_overlay_blend_modes.clone(),
             )
         };
+        let desired_blend = primary_plane.pixel_blend_mode_premultiplied;
+        let requested_geometry = self.requested_render_geometry(drm_crtc_id);
+        let committed_primary_geometry = self
+            .output(drm_crtc_id)
+            .and_then(|o| o.committed_primary_geometry);
         if async_flip {
-            let geometry = self.requested_render_geometry(drm_crtc_id);
             if self.async_flip_allowed(
                 drm_crtc_id,
-                geometry,
+                requested_geometry,
                 cursor_plane.as_ref(),
                 !overlays.is_empty(),
                 false,
+                false,
+                desired_blend,
                 now,
             ) {
                 let use_damage_rects = ENABLE_DAMAGE
@@ -1006,10 +1154,15 @@ impl Drm {
                     Ok(damage_blob) => {
                         self.note_successful_commit(
                             drm_crtc_id,
-                            Some(geometry),
+                            Some(requested_geometry),
                             cursor_plane.as_ref(),
                             CommittedFramebufferKind::RenderBuffer,
                         );
+                        if let Some(output) = self.output_mut(drm_crtc_id) {
+                            output.committed_direct_scanout_surface = None;
+                            output.committed_overlay_states.clear();
+                            output.committed_primary_blend_mode = desired_blend;
+                        }
                         let submitted_at = Instant::now();
                         let render_submit_duration =
                             commit_started_at.saturating_duration_since(render_started_at);
@@ -1038,7 +1191,7 @@ impl Drm {
                                 buffer_index,
                                 damage: history_damage.clone(),
                                 submission,
-                                damage_blob,
+                                damage_blobs: damage_blob.into_iter().collect(),
                                 cursor_slot: cursor_plane.map(|cursor| cursor.slot),
                                 release_tokens,
                                 overlay_fbs: Vec::new(),
@@ -1126,15 +1279,15 @@ impl Drm {
             } else {
                 -1
             });
-            let mut damage_blob_guard = None;
-            let damage_clips = if primary_plane.fb_damage_clips.is_some() && attempt.damage_clips {
+            let mut damage_blob_guards: Vec<PropertyBlobGuard> = Vec::new();
+            let damage_clips = if primary_wants_damage_clips && attempt.damage_clips {
                 if let Ok(blob_id) = self
                     .fd
                     .kms()
                     .create_blob_slice(&rects)
                     .map(|id| u64::from(id.raw()))
                 {
-                    damage_blob_guard = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
+                    damage_blob_guards.push(PropertyBlobGuard::new(self.fd.clone(), blob_id));
                     Some(blob_id)
                 } else {
                     log::warn!(
@@ -1151,12 +1304,23 @@ impl Drm {
                     props: primary_plane,
                     crtc: Some(crtc),
                     fb: Some(fb),
-                    geometry: pending_modeset.map(|pending| pending.geometry),
+                    geometry: composited_primary_geometry_to_stage(
+                        pending_modeset.map(|p| p.geometry),
+                        committed_primary_geometry,
+                        requested_geometry,
+                    ),
                     in_fence_fd,
                     damage_clips,
                     hotspot: None,
                     color_encoding: None,
                     color_range: None,
+                    pixel_blend_mode: if pending_modeset.is_some()
+                        || committed_primary_blend_mode != desired_blend
+                    {
+                        desired_blend
+                    } else {
+                        None
+                    },
                 },
             );
             let mut plane_color_blobs = match stage_color_pipeline(
@@ -1195,7 +1359,7 @@ impl Drm {
                     }
                 }
             }
-            for overlay in &overlays {
+            for (idx, overlay) in overlays.iter().enumerate() {
                 let overlay_in_fence_fd = if attempt.in_fence {
                     overlay
                         .acquire_fence
@@ -1205,6 +1369,25 @@ impl Drm {
                 } else {
                     Some(-1)
                 };
+                let overlay_damage_clips = if overlay_wants[idx] && attempt.damage_clips {
+                    if let Ok(blob_id) = self
+                        .fd
+                        .kms()
+                        .create_blob_slice(&overlay.damage_rects)
+                        .map(|id| u64::from(id.raw()))
+                    {
+                        damage_blob_guards.push(PropertyBlobGuard::new(self.fd.clone(), blob_id));
+                        Some(blob_id)
+                    } else {
+                        log::warn!(
+                            "drm submit_render_buffer: failed to create overlay FB_DAMAGE_CLIPS blob, falling back to Blob(0)"
+                        );
+                        Some(0)
+                    }
+                } else {
+                    Some(0)
+                };
+                let desired_overlay_blend = overlay.pixel_blend_mode;
                 stage_plane_commit(
                     &mut changes,
                     &PlaneCommit::Attach {
@@ -1213,10 +1396,20 @@ impl Drm {
                         fb: Some(overlay.framebuffer.id()),
                         geometry: Some(overlay.geometry),
                         in_fence_fd: overlay_in_fence_fd,
-                        damage_clips: Some(0),
+                        damage_clips: overlay_damage_clips,
                         hotspot: None,
                         color_encoding: overlay.color_encoding,
                         color_range: overlay.color_range,
+                        pixel_blend_mode: if pending_modeset.is_some()
+                            || committed_overlay_blend_modes
+                                .get(&overlay.plane_props.handle)
+                                .copied()
+                                != desired_overlay_blend
+                        {
+                            desired_overlay_blend
+                        } else {
+                            None
+                        },
                     },
                 );
                 match stage_color_pipeline(
@@ -1276,9 +1469,10 @@ impl Drm {
             match commit_result {
                 Ok(()) => {
                     self.finish_drr_step_up_blob(drm_crtc_id, drr_blob_guard);
-                    let damage_blob = damage_blob_guard
-                        .as_mut()
-                        .and_then(PropertyBlobGuard::disarm);
+                    let damage_blobs: Vec<u64> = damage_blob_guards
+                        .iter_mut()
+                        .filter_map(PropertyBlobGuard::disarm)
+                        .collect();
                     let submitted_at = Instant::now();
                     let render_submit_duration =
                         commit_started_at.saturating_duration_since(render_started_at);
@@ -1367,7 +1561,11 @@ impl Drm {
                     }
                     self.note_successful_commit(
                         drm_crtc_id,
-                        pending_modeset.map(|pending| pending.geometry),
+                        Some(
+                            pending_modeset
+                                .map(|p| p.geometry)
+                                .unwrap_or(requested_geometry),
+                        ),
                         cursor_plane.as_ref(),
                         CommittedFramebufferKind::RenderBuffer,
                     );
@@ -1377,6 +1575,21 @@ impl Drm {
                         .collect();
                     let last_overlay_surface_keys: Vec<SurfaceKey> =
                         overlays.iter().map(|overlay| overlay.surface_key).collect();
+                    let committed_overlay_states: Vec<(PlaneId, SurfaceKey, PrimaryPlaneGeometry)> =
+                        overlays
+                            .iter()
+                            .map(|overlay| {
+                                (overlay.plane_props.handle, overlay.surface_key, overlay.geometry)
+                            })
+                            .collect();
+                    let committed_overlay_blend_updates: Vec<(PlaneId, u64)> = overlays
+                        .iter()
+                        .filter_map(|overlay| {
+                            overlay
+                                .pixel_blend_mode
+                                .map(|blend| (overlay.plane_props.handle, blend))
+                        })
+                        .collect();
                     let overlay_fbs: Vec<ExternalScanoutFb> = overlays
                         .into_iter()
                         .map(|overlay| ExternalScanoutFb {
@@ -1388,7 +1601,14 @@ impl Drm {
                         let output = self.output_mut(drm_crtc_id).unwrap();
                         output.committed_overlay_planes = committed_overlay_planes;
                         output.last_overlay_surface_keys = last_overlay_surface_keys;
+                        output.committed_overlay_states = committed_overlay_states;
+                        for (handle, blend) in committed_overlay_blend_updates {
+                            output.committed_overlay_blend_modes.insert(handle, blend);
+                        }
+                        output.committed_direct_scanout_surface = None;
                         output.committed_primary_color_pipeline = false;
+                        output.committed_primary_is_yuv = false;
+                        output.committed_primary_blend_mode = desired_blend;
                     }
                     let buffer_index = self.output(drm_crtc_id).unwrap().render_buffer_index();
                     let submission = self.output(drm_crtc_id).unwrap().build_submission(
@@ -1413,7 +1633,7 @@ impl Drm {
                             buffer_index,
                             damage: history_damage.clone(),
                             submission,
-                            damage_blob,
+                            damage_blobs,
                             cursor_slot: cursor_plane.map(|cursor| cursor.slot),
                             release_tokens,
                             overlay_fbs,
@@ -1435,7 +1655,7 @@ impl Drm {
                     let hdr_written = color_blobs.hdr_applied.is_some();
                     drop(plane_color_blobs);
                     drop(color_blobs);
-                    drop(damage_blob_guard);
+                    drop(damage_blob_guards);
                     let einval = error.raw_os_error() == Some(libc::EINVAL);
                     if einval {
                         color_einval.record(attempt, content_type_written, hdr_written);
@@ -1500,12 +1720,17 @@ impl Drm {
             && self
                 .output(drm_crtc_id)
                 .is_some_and(|output| output.allow_in_fence_fd);
-        let scanout_geometry =
-            primary_plane_geometry(candidate.bounds.width as u64, candidate.bounds.height as u64);
+        let scanout_geometry = primary_plane_geometry_scaled(
+            u64::from(candidate.buffer_size.0),
+            u64::from(candidate.buffer_size.1),
+            candidate.bounds.width as u64,
+            candidate.bounds.height as u64,
+        );
         let acquire_fence =
             resolve_scanout_acquire_fence(&candidate.sync.acquire, primary_allows_in_fence_fd)
                 .map_err(DirectScanoutSubmitError::ExportFence)?;
         let mut cursor_plane = cursor_plane.take();
+        let desired_blend = candidate.pixel_blend_mode;
         if async_flip
             && self.async_flip_allowed(
                 drm_crtc_id,
@@ -1513,6 +1738,8 @@ impl Drm {
                 cursor_plane.as_ref(),
                 false,
                 candidate.color_pipeline.is_some(),
+                candidate.color_encoding.is_some(),
+                desired_blend,
                 now,
             )
         {
@@ -1541,6 +1768,11 @@ impl Drm {
                         cursor_plane.as_ref(),
                         CommittedFramebufferKind::DirectScanout,
                     );
+                    if let Some(output) = self.output_mut(drm_crtc_id) {
+                        output.committed_direct_scanout_surface = Some(candidate.surface_key);
+                        output.committed_overlay_states.clear();
+                        output.committed_primary_blend_mode = desired_blend;
+                    }
                     let submitted_at = Instant::now();
                     let render_submit_duration = Duration::ZERO;
                     let commit_duration = submitted_at.saturating_duration_since(commit_started_at);
@@ -1568,6 +1800,7 @@ impl Drm {
                                 framebuffer: candidate.framebuffer,
                                 release_token: candidate.release_token,
                             },
+                            damage_blobs: Vec::new(),
                             cursor_slot: cursor_plane.map(|cursor| cursor.slot),
                             cursor_release_tokens,
                         },
@@ -1587,7 +1820,57 @@ impl Drm {
             }
         }
 
+        let rects = buffer_damage_to_mode_rects(
+            candidate.buffer_damage.as_ref(),
+            candidate.buffer_size.0,
+            candidate.buffer_size.1,
+        );
+        let has_primary_color_pipeline = candidate.color_pipeline.is_some();
+        let want_damage_clips = self.output(drm_crtc_id).is_some_and(|output| {
+            let color_pipeline_or_hdr_changing = has_primary_color_pipeline
+                != output.committed_primary_color_pipeline
+                || (candidate.color_encoding.is_some() != output.committed_primary_is_yuv)
+                || output.hdr_update().is_some()
+                || output.color_state.gamma_dirty
+                || output.color_state.degamma_dirty
+                || output.color_state.ctm_dirty;
+            direct_scanout_can_send_damage_clips(
+                output.allow_fb_damage_clips,
+                primary_plane.fb_damage_clips.is_some(),
+                false,
+                color_pipeline_or_hdr_changing,
+                output.committed_fb_kind,
+                output.committed_direct_scanout_surface,
+                output.committed_primary_geometry,
+                candidate.surface_key,
+                scanout_geometry,
+                !rects.is_empty(),
+            )
+        });
+        let mut damage_blob_guard: Option<PropertyBlobGuard> = None;
+        let damage_clips = if want_damage_clips {
+            if let Ok(blob_id) = self
+                .fd
+                .kms()
+                .create_blob_slice(&rects)
+                .map(|id| u64::from(id.raw()))
+            {
+                damage_blob_guard = Some(PropertyBlobGuard::new(self.fd.clone(), blob_id));
+                Some(blob_id)
+            } else {
+                log::warn!(
+                    "drm submit_direct_scanout: failed to create FB_DAMAGE_CLIPS blob, falling back to Blob(0)"
+                );
+                Some(0)
+            }
+        } else {
+            Some(0)
+        };
+
         let mut changes = AtomicReq::new();
+        let committed_primary_blend_mode = self
+            .output(drm_crtc_id)
+            .and_then(|output| output.committed_primary_blend_mode);
         let in_fence_fd = acquire_fence
             .as_fd()
             .map(|fd| fd.as_raw_fd() as i64)
@@ -1600,13 +1883,17 @@ impl Drm {
                 fb: Some(candidate.framebuffer.id()),
                 geometry: Some(scanout_geometry),
                 in_fence_fd,
-                damage_clips: Some(0),
+                damage_clips,
                 hotspot: None,
-                color_encoding: None,
-                color_range: None,
+                color_encoding: candidate.color_encoding,
+                color_range: candidate.color_range,
+                pixel_blend_mode: if committed_primary_blend_mode != desired_blend {
+                    desired_blend
+                } else {
+                    None
+                },
             },
         );
-        let has_primary_color_pipeline = candidate.color_pipeline.is_some();
         let plane_color_blobs = match stage_color_pipeline(
             &self.fd,
             &mut changes,
@@ -1650,22 +1937,55 @@ impl Drm {
             .output_mut(drm_crtc_id)
             .unwrap()
             .allocate_submission_id();
+        let retry_changes = damage_blob_guard.is_some().then(|| changes.clone());
         let commit_started_at = Instant::now();
-        let (commit_result, drr_blob_guard) = self.commit_with_optional_drr_step_up(
+        let (mut commit_result, mut drr_blob_guard) = self.commit_with_optional_drr_step_up(
             drm_crtc_id,
             changes,
             scanout_flags,
             submission_id,
             pending_modeset,
         );
+        if let Err(ref error) = commit_result {
+            if error.raw_os_error() == Some(libc::EINVAL) {
+                if let (Some(guard), Some(mut retry_changes), Some(prop)) =
+                    (damage_blob_guard.take(), retry_changes, primary_plane.fb_damage_clips)
+                {
+                    drop(guard);
+                    retry_changes.set(primary_plane.handle, prop, 0u64);
+                    let (retry_result, retry_drr_guard) = self.commit_with_optional_drr_step_up(
+                        drm_crtc_id,
+                        retry_changes,
+                        scanout_flags,
+                        submission_id,
+                        pending_modeset,
+                    );
+                    commit_result = retry_result;
+                    drr_blob_guard = retry_drr_guard;
+                    if commit_result.is_ok() {
+                        log::warn!(
+                            "drm submit_direct_scanout: driver rejected FB_DAMAGE_CLIPS on {}, disabling output damage clips",
+                            self.driver.name
+                        );
+                        self.output_mut(drm_crtc_id).unwrap().allow_fb_damage_clips = false;
+                    }
+                }
+            }
+        }
         drop(acquire_fence);
         if let Err(error) = commit_result {
+            drop(damage_blob_guard);
             drop(plane_color_blobs);
             drop(color_blobs);
             self.wait_cursor_render_from(cursor_plane.take());
             return Err(DirectScanoutSubmitError::Commit(error));
         }
         self.finish_drr_step_up_blob(drm_crtc_id, drr_blob_guard);
+        let damage_blobs: Vec<u64> = damage_blob_guard
+            .as_mut()
+            .and_then(PropertyBlobGuard::disarm)
+            .into_iter()
+            .collect();
         drop(plane_color_blobs);
         self.finish_output_color_commit(drm_crtc_id, color_blobs);
         self.note_successful_commit(
@@ -1678,7 +1998,11 @@ impl Drm {
             let output = self.output_mut(drm_crtc_id).unwrap();
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
+            output.committed_overlay_states.clear();
+            output.committed_direct_scanout_surface = Some(candidate.surface_key);
             output.committed_primary_color_pipeline = has_primary_color_pipeline;
+            output.committed_primary_is_yuv = candidate.color_encoding.is_some();
+            output.committed_primary_blend_mode = desired_blend;
         }
         let submitted_at = Instant::now();
         let render_submit_duration = Duration::ZERO;
@@ -1708,6 +2032,7 @@ impl Drm {
                     framebuffer: candidate.framebuffer,
                     release_token: candidate.release_token,
                 },
+                damage_blobs,
                 cursor_slot: cursor_plane.map(|cursor| cursor.slot),
                 cursor_release_tokens,
             });
@@ -2112,6 +2437,8 @@ mod tests {
             color_encoding: with_optional_props.then(|| test_prop(16)),
             color_range: with_optional_props.then(|| test_prop(17)),
             color_pipeline: None,
+            pixel_blend_mode: with_optional_props.then(|| test_prop(18)),
+            pixel_blend_mode_premultiplied: with_optional_props.then_some(1),
             geometry_props: [
                 test_prop(20),
                 test_prop(21),
@@ -2153,6 +2480,7 @@ mod tests {
                 hotspot: None,
                 color_encoding: None,
                 color_range: None,
+                pixel_blend_mode: None,
             },
         );
         let mut expected_primary = AtomicReq::new();
@@ -2179,6 +2507,7 @@ mod tests {
                 hotspot: Some((-3, 7)),
                 color_encoding: Some(2),
                 color_range: Some(1),
+                pixel_blend_mode: None,
             },
         );
         let mut expected_bare = AtomicReq::new();
@@ -2199,6 +2528,7 @@ mod tests {
                 hotspot: None,
                 color_encoding: None,
                 color_range: None,
+                pixel_blend_mode: None,
             },
         );
         let mut expected_omitted = AtomicReq::new();
@@ -2221,6 +2551,7 @@ mod tests {
                 hotspot: Some((-3, 7)),
                 color_encoding: None,
                 color_range: None,
+                pixel_blend_mode: None,
             },
         );
         let mut expected_cursor = AtomicReq::new();
@@ -2247,6 +2578,7 @@ mod tests {
                 hotspot: Some((0, 0)),
                 color_encoding: None,
                 color_range: None,
+                pixel_blend_mode: None,
             },
         );
         let mut expected_hidden = AtomicReq::new();
@@ -2290,6 +2622,7 @@ mod tests {
                 hotspot: None,
                 color_encoding: Some(2),
                 color_range: Some(1),
+                pixel_blend_mode: None,
             },
         );
         let mut expected_yuv = AtomicReq::new();
@@ -2301,6 +2634,172 @@ mod tests {
         expected_yuv.set(primary_props.handle, primary_props.color_encoding.unwrap(), 2u64);
         expected_yuv.set(primary_props.handle, primary_props.color_range.unwrap(), 1u64);
         assert_reqs_equal(&staged_yuv, &expected_yuv);
+    }
+
+    #[test]
+    fn stage_plane_commit_stages_pixel_blend_mode_when_supported() {
+        let crtc = CrtcId::new(40).unwrap();
+        let fb = FbId::new(50).unwrap();
+        let geom = primary_plane_geometry(1920, 1080);
+
+        let supported_props = test_plane_props(100, true, false);
+        let mut staged = AtomicReq::new();
+        stage_plane_commit(
+            &mut staged,
+            &PlaneCommit::Attach {
+                props: supported_props,
+                crtc: Some(crtc),
+                fb: Some(fb),
+                geometry: Some(geom),
+                in_fence_fd: None,
+                damage_clips: None,
+                hotspot: None,
+                color_encoding: None,
+                color_range: None,
+                pixel_blend_mode: supported_props.pixel_blend_mode_premultiplied,
+            },
+        );
+        let mut expected = AtomicReq::new();
+        expected.set(supported_props.handle, supported_props.fb_id, Some(fb));
+        expected.set(supported_props.handle, supported_props.crtc_id, Some(crtc));
+        append_primary_plane_geometry(&mut expected, supported_props, geom);
+        expected.set(supported_props.handle, supported_props.pixel_blend_mode.unwrap(), 1u64);
+        assert_reqs_equal(&staged, &expected);
+
+        let mut omitted = AtomicReq::new();
+        stage_plane_commit(
+            &mut omitted,
+            &PlaneCommit::Attach {
+                props: supported_props,
+                crtc: Some(crtc),
+                fb: Some(fb),
+                geometry: Some(geom),
+                in_fence_fd: None,
+                damage_clips: None,
+                hotspot: None,
+                color_encoding: None,
+                color_range: None,
+                pixel_blend_mode: None,
+            },
+        );
+        let mut expected_omitted = AtomicReq::new();
+        expected_omitted.set(supported_props.handle, supported_props.fb_id, Some(fb));
+        expected_omitted.set(supported_props.handle, supported_props.crtc_id, Some(crtc));
+        append_primary_plane_geometry(&mut expected_omitted, supported_props, geom);
+        assert_reqs_equal(&omitted, &expected_omitted);
+
+        let bare_props = test_plane_props(101, false, false);
+        let mut unsupported = AtomicReq::new();
+        stage_plane_commit(
+            &mut unsupported,
+            &PlaneCommit::Attach {
+                props: bare_props,
+                crtc: Some(crtc),
+                fb: Some(fb),
+                geometry: Some(geom),
+                in_fence_fd: None,
+                damage_clips: None,
+                hotspot: None,
+                color_encoding: None,
+                color_range: None,
+                pixel_blend_mode: Some(1),
+            },
+        );
+        let mut expected_unsupported = AtomicReq::new();
+        expected_unsupported.set(bare_props.handle, bare_props.fb_id, Some(fb));
+        expected_unsupported.set(bare_props.handle, bare_props.crtc_id, Some(crtc));
+        append_primary_plane_geometry(&mut expected_unsupported, bare_props, geom);
+        assert_reqs_equal(&unsupported, &expected_unsupported);
+    }
+
+    #[test]
+    fn async_flip_gate_blocks_on_pixel_blend_mode_transition() {
+        let geometry = primary_plane_geometry(1920, 1080);
+        let cursor = RecordedCursor::Shown(CommittedCursor {
+            slot: 0,
+            x: 10,
+            y: 20,
+            hotspot_x: 0,
+            hotspot_y: 0,
+        });
+        let mut gate = AsyncFlipGate {
+            supports_async_flip: true,
+            pending_modeset: false,
+            committed_geometry: Some(geometry),
+            geometry,
+            committed_cursor: Some(cursor),
+            cursor,
+            cursor_newly_uploaded: false,
+            gamma_dirty: false,
+            degamma_dirty: false,
+            ctm_dirty: false,
+            hdr_dirty: false,
+            content_type_dirty: false,
+            plane_color_pipeline_active_or_changing: false,
+            primary_yuv_active_or_changing: false,
+            committed_primary_blend_mode: Some(1),
+            primary_blend_mode: Some(1),
+            committed_vrr_enabled: Some(false),
+            vrr_enabled: false,
+            overlays_active_or_detaching: false,
+            drr_switch_pending: false,
+        };
+        assert_eq!(async_flip_block_reason(&gate), None);
+        assert!(async_flip_is_allowed(&gate));
+
+        gate.primary_blend_mode = Some(0);
+        assert_eq!(async_flip_block_reason(&gate), Some(AsyncFlipBlock::Color));
+        assert!(!async_flip_is_allowed(&gate));
+
+        gate.committed_primary_blend_mode = None;
+        gate.primary_blend_mode = Some(1);
+        assert_eq!(async_flip_block_reason(&gate), Some(AsyncFlipBlock::Color));
+        assert!(!async_flip_is_allowed(&gate));
+
+        gate.committed_primary_blend_mode = Some(1);
+        gate.primary_blend_mode = None;
+        assert_eq!(async_flip_block_reason(&gate), None);
+        assert!(async_flip_is_allowed(&gate));
+    }
+
+    #[test]
+    fn async_flip_gate_blocks_primary_yuv_direct_scanout() {
+        let geometry = primary_plane_geometry(1920, 1080);
+        let cursor = RecordedCursor::Shown(CommittedCursor {
+            slot: 0,
+            x: 10,
+            y: 20,
+            hotspot_x: 0,
+            hotspot_y: 0,
+        });
+        let mut gate = AsyncFlipGate {
+            supports_async_flip: true,
+            pending_modeset: false,
+            committed_geometry: Some(geometry),
+            geometry,
+            committed_cursor: Some(cursor),
+            cursor,
+            cursor_newly_uploaded: false,
+            gamma_dirty: false,
+            degamma_dirty: false,
+            ctm_dirty: false,
+            hdr_dirty: false,
+            content_type_dirty: false,
+            plane_color_pipeline_active_or_changing: false,
+            primary_yuv_active_or_changing: false,
+            committed_primary_blend_mode: None,
+            primary_blend_mode: None,
+            committed_vrr_enabled: Some(false),
+            vrr_enabled: false,
+            overlays_active_or_detaching: false,
+            drr_switch_pending: false,
+        };
+        assert_eq!(async_flip_block_reason(&gate), None);
+        assert!(async_flip_is_allowed(&gate));
+
+        gate.primary_yuv_active_or_changing = true;
+        assert_eq!(async_flip_block_reason(&gate), Some(AsyncFlipBlock::Color));
+        assert!(!async_flip_is_allowed(&gate));
     }
 
     #[test]
@@ -2327,6 +2826,9 @@ mod tests {
             hdr_dirty: false,
             content_type_dirty: false,
             plane_color_pipeline_active_or_changing: false,
+            primary_yuv_active_or_changing: false,
+            committed_primary_blend_mode: Some(1),
+            primary_blend_mode: Some(1),
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
             overlays_active_or_detaching: false,
@@ -2445,6 +2947,9 @@ mod tests {
             hdr_dirty: false,
             content_type_dirty: false,
             plane_color_pipeline_active_or_changing: false,
+            primary_yuv_active_or_changing: false,
+            committed_primary_blend_mode: None,
+            primary_blend_mode: None,
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
             overlays_active_or_detaching: false,
@@ -2525,6 +3030,337 @@ mod tests {
         ];
         for gate in blocking_cases {
             assert_eq!(gate.decide(), CursorOnlyDecision::FullPath);
+        }
+    }
+
+    #[test]
+    fn buffer_damage_to_mode_rects_clamps_to_buffer_bounds_and_handles_none() {
+        assert!(buffer_damage_to_mode_rects(None, 1920, 1080).is_empty());
+
+        let empty = DamageRegion::new();
+        assert!(buffer_damage_to_mode_rects(Some(&empty), 1920, 1080).is_empty());
+
+        let mut damage = DamageRegion::new();
+        damage.add_rect(RectI::new(-10, -5, 30, 25).unwrap());
+        damage.add_rect(RectI::new(1900, 1070, 50, 30).unwrap());
+        damage.add_rect(RectI::new(2000, 0, 10, 10).unwrap());
+
+        assert_eq!(
+            buffer_damage_to_mode_rects(Some(&damage), 1920, 1080),
+            vec![
+                ModeRect { x1: 0, y1: 0, x2: 20, y2: 20 },
+                ModeRect { x1: 1900, y1: 1070, x2: 1920, y2: 1080 },
+            ]
+        );
+        assert!(buffer_damage_to_mode_rects(Some(&damage), 0, 1080).is_empty());
+    }
+
+    #[test]
+    fn direct_scanout_and_overlay_damage_clips_require_steady_state_surface_and_geometry_and_block_async(
+    ) {
+        use crate::{
+            clients::{ClientId, Resolved},
+            protocol_generated::WlSurfaceId,
+            state::ObjectId,
+        };
+
+        let surf_a =
+            Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(1), ObjectId::from(1usize));
+        let surf_b =
+            Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(2), ObjectId::from(2usize));
+        let geom_a = primary_plane_geometry(1920, 1080);
+        let geom_b = primary_plane_geometry(1280, 720);
+
+        // Steady-state direct scanout succeeds.
+        assert!(direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            false,
+            false,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        // Any transition / mismatch / async / color change / empty damage / disabled flag forces false.
+        assert!(!direct_scanout_can_send_damage_clips(
+            false,
+            true,
+            false,
+            false,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!direct_scanout_can_send_damage_clips(
+            true,
+            false,
+            false,
+            false,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            true,
+            false,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            false,
+            true,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            false,
+            false,
+            Some(CommittedFramebufferKind::RenderBuffer),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            false,
+            false,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf_b),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            false,
+            false,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf_a),
+            Some(geom_b),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            false,
+            false,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            false,
+        ));
+
+        // Hardware overlays require matching (plane_id, surface_key, geometry).
+        let plane_1 = PlaneId::new(100).unwrap();
+        let plane_2 = PlaneId::new(101).unwrap();
+        let overlay_geom = PrimaryPlaneGeometry {
+            crtc_x: 100,
+            crtc_y: 50,
+            crtc_width: 640,
+            crtc_height: 360,
+            src_x: 0,
+            src_y: 0,
+            src_width: 640 << 16,
+            src_height: 360 << 16,
+        };
+        let committed_overlays = vec![(plane_1, surf_a, overlay_geom)];
+        assert!(overlay_can_send_damage_clips(
+            true,
+            true,
+            &committed_overlays,
+            plane_1,
+            surf_a,
+            overlay_geom,
+            true,
+        ));
+        // Wrong plane, wrong surface, moved/resized geometry, empty rects, or missing prop -> false.
+        assert!(!overlay_can_send_damage_clips(
+            true,
+            true,
+            &committed_overlays,
+            plane_2,
+            surf_a,
+            overlay_geom,
+            true,
+        ));
+        assert!(!overlay_can_send_damage_clips(
+            true,
+            true,
+            &committed_overlays,
+            plane_1,
+            surf_b,
+            overlay_geom,
+            true,
+        ));
+        assert!(!overlay_can_send_damage_clips(
+            true,
+            true,
+            &committed_overlays,
+            plane_1,
+            surf_a,
+            PrimaryPlaneGeometry { crtc_x: 101, ..overlay_geom },
+            true,
+        ));
+        assert!(!overlay_can_send_damage_clips(
+            true,
+            true,
+            &committed_overlays,
+            plane_1,
+            surf_a,
+            overlay_geom,
+            false,
+        ));
+        assert!(!overlay_can_send_damage_clips(
+            false,
+            true,
+            &committed_overlays,
+            plane_1,
+            surf_a,
+            overlay_geom,
+            true,
+        ));
+        assert!(!overlay_can_send_damage_clips(
+            true,
+            false,
+            &committed_overlays,
+            plane_1,
+            surf_a,
+            overlay_geom,
+            true,
+        ));
+    }
+
+    #[test]
+    fn composited_submit_restages_primary_geometry_after_scaled_direct_scanout() {
+        let crtc = CrtcId::new(40).unwrap();
+        let fb = FbId::new(50).unwrap();
+        let primary_props = test_plane_props(100, true, false);
+        let requested_geom = primary_plane_geometry_scaled(2880, 1800, 2880, 1800);
+        let scaled_scanout_geom = primary_plane_geometry_scaled(1920, 1080, 2880, 1800);
+        let modeset_geom = primary_plane_geometry_scaled(3840, 2160, 3840, 2160);
+
+        // Exiting scaled direct scanout with pending_modeset == None must restage requested_geom.
+        let restage =
+            composited_primary_geometry_to_stage(None, Some(scaled_scanout_geom), requested_geom);
+        assert_eq!(restage, Some(requested_geom));
+        assert_eq!(
+            composited_primary_geometry_to_stage(None, None, requested_geom),
+            Some(requested_geom)
+        );
+        assert_eq!(
+            composited_primary_geometry_to_stage(None, Some(requested_geom), requested_geom),
+            None
+        );
+        assert_eq!(
+            composited_primary_geometry_to_stage(
+                Some(modeset_geom),
+                Some(requested_geom),
+                requested_geom,
+            ),
+            Some(modeset_geom)
+        );
+
+        let mut staged = AtomicReq::new();
+        stage_plane_commit(
+            &mut staged,
+            &PlaneCommit::Attach {
+                props: primary_props,
+                crtc: Some(crtc),
+                fb: Some(fb),
+                geometry: restage,
+                in_fence_fd: Some(-1),
+                damage_clips: Some(0),
+                hotspot: None,
+                color_encoding: None,
+                color_range: None,
+                pixel_blend_mode: None,
+            },
+        );
+        let mut expected = AtomicReq::new();
+        expected.set(primary_props.handle, primary_props.fb_id, Some(fb));
+        expected.set(primary_props.handle, primary_props.crtc_id, Some(crtc));
+        append_primary_plane_geometry(&mut expected, primary_props, requested_geom);
+        expected.set(primary_props.handle, primary_props.in_fence_fd.unwrap(), -1i64);
+        expected.set(primary_props.handle, primary_props.fb_damage_clips.unwrap(), 0u64);
+        assert_reqs_equal(&staged, &expected);
+    }
+
+    #[test]
+    fn async_flip_gate_blocks_scaled_primary_geometry() {
+        let cursor = RecordedCursor::Shown(CommittedCursor {
+            slot: 0,
+            x: 10,
+            y: 20,
+            hotspot_x: 0,
+            hotspot_y: 0,
+        });
+        let unscaled = primary_plane_geometry(2880, 1800);
+        let scaled_both = primary_plane_geometry_scaled(1920, 1080, 2880, 1800);
+        let scaled_width = primary_plane_geometry_scaled(1920, 1800, 2880, 1800);
+        let scaled_height = primary_plane_geometry_scaled(2880, 1080, 2880, 1800);
+
+        let make_gate = |geometry| AsyncFlipGate {
+            supports_async_flip: true,
+            pending_modeset: false,
+            committed_geometry: Some(geometry),
+            geometry,
+            committed_cursor: Some(cursor),
+            cursor,
+            cursor_newly_uploaded: false,
+            gamma_dirty: false,
+            degamma_dirty: false,
+            ctm_dirty: false,
+            hdr_dirty: false,
+            content_type_dirty: false,
+            plane_color_pipeline_active_or_changing: false,
+            primary_yuv_active_or_changing: false,
+            committed_primary_blend_mode: None,
+            primary_blend_mode: None,
+            committed_vrr_enabled: Some(false),
+            vrr_enabled: false,
+            overlays_active_or_detaching: false,
+            drr_switch_pending: false,
+        };
+
+        assert_eq!(async_flip_block_reason(&make_gate(unscaled)), None);
+        assert!(async_flip_is_allowed(&make_gate(unscaled)));
+
+        for scaled in [scaled_both, scaled_width, scaled_height] {
+            let gate = make_gate(scaled);
+            assert_eq!(async_flip_block_reason(&gate), Some(AsyncFlipBlock::Geometry));
+            assert!(!async_flip_is_allowed(&gate));
         }
     }
 }

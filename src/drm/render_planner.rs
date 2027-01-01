@@ -148,6 +148,12 @@ pub(super) fn build_frame_plan_with_core(
         &mut frame_elements,
         cursor_plane.is_some(),
     );
+    for item in &mut items {
+        if item.opaque {
+            clip_opaque_region_for_mask(&mut item.opaque_region, &item.state.mask);
+            item.opaque = !item.opaque_region.is_empty();
+        }
+    }
     let culled_presentation_feedbacks =
         cull_occluded_elements(output_bounds, &mut items, &mut frame_elements);
     let (scene, in_frame_surfaces, presentation_feedbacks, surface_revisions) =
@@ -266,8 +272,8 @@ pub(super) fn build_frame_plan_with_core(
     }
 
     let scanout_blocked = super::direct_scanout_blocked(pending_modeset, protected);
-    // Item bounds are already framebuffer pixels. Direct scanout programs both
-    // CRTC and SRC from that size, so the client buffer has to be the mode size.
+    // Uncropped fullscreen surfaces (`items[0].state.bounds == output_bounds`) scale
+    // `SRC` (client buffer dimensions) to `CRTC` (`direct_scanout_bounds`, physical CRTC size).
     let sole_fullscreen = current_effects.is_empty()
         && items.len() == 1
         && items[0].state.bounds == output_bounds
@@ -277,24 +283,30 @@ pub(super) fn build_frame_plan_with_core(
     // here would send feedback again on every frame.
     let scanout_candidate =
         if !scanout_blocked && sole_fullscreen { items[0].state.surface_key } else { None };
-    let direct_scanout = if scanout_candidate.is_some() && !core.is_waiting_for_flip() {
-        let bounds = direct_scanout_bounds;
-        let sync = items[0].sync.clone();
-        let release_token = items[0].release_token.clone();
-        let color = items[0].color.as_deref().copied();
-        items[0]
-            .scanout_buffer
-            .take()
-            .map(|buffer| super::PendingDirectScanout {
-                bounds,
-                sync,
-                buffer,
-                release_token,
-                color,
-            })
-    } else {
-        None
-    };
+    let direct_scanout =
+        if let Some(surface_key) = scanout_candidate.filter(|_| !core.is_waiting_for_flip()) {
+            let bounds = direct_scanout_bounds;
+            let sync = items[0].sync.clone();
+            let release_token = items[0].release_token.clone();
+            let color = items[0].color.as_deref().copied();
+            let buffer_damage = items[0].buffer_damage.clone();
+            items[0]
+                .scanout_buffer
+                .take()
+                .map(|buffer| super::PendingDirectScanout {
+                    surface_key,
+                    bounds,
+                    sync,
+                    buffer,
+                    release_token,
+                    color,
+                    buffer_damage,
+                    fully_opaque_buffer: items[0].fully_opaque_buffer,
+                    representation: items[0].state.representation,
+                })
+        } else {
+            None
+        };
 
     super::FramePlan {
         items,
@@ -338,6 +350,67 @@ pub(super) fn incorporate_software_cursor(
         item_index: first_index + offset,
     }));
     items.append(software_cursor_items);
+}
+
+/// Physical-pixel AA safety margin added to `clip.corner_radius` when subtracting
+/// rounded corners from an item's `opaque_region` (`W2-D5`).
+const ROUNDED_OCCLUSION_AA_MARGIN_PX: i32 = 1;
+
+/// Conservative post-scale clipping of `opaque_region` against a rounded `SceneItemMask`.
+/// Never over-approximates (never calls `coalesce_extents`).
+pub(super) fn clip_opaque_region_for_mask(
+    opaque_region: &mut DamageRegion,
+    mask: &super::SceneItemMask,
+) {
+    match mask {
+        super::SceneItemMask::None => {}
+        super::SceneItemMask::FrameRing { .. } => {
+            opaque_region.clear();
+        }
+        super::SceneItemMask::RoundedClip { clip }
+        | super::SceneItemMask::RoundedClipUnderBorder { clip }
+        | super::SceneItemMask::CornerRoundedClip { clip } => {
+            opaque_region.intersect_rect(clip.outer_rect);
+            if opaque_region.is_empty() || clip.corner_radius <= 0 {
+                return;
+            }
+            let outer = clip.outer_rect;
+            let side = clip
+                .corner_radius
+                .saturating_add(ROUNDED_OCCLUSION_AA_MARGIN_PX);
+            let cw = side.min(outer.width);
+            let ch = side.min(outer.height);
+            if cw <= 0 || ch <= 0 {
+                return;
+            }
+            let right_x = outer.x2().saturating_sub(cw);
+            let bottom_y = outer.y2().saturating_sub(ch);
+            for corner in [
+                RectI::new(outer.x, outer.y, cw, ch),
+                RectI::new(right_x, outer.y, cw, ch),
+                RectI::new(outer.x, bottom_y, cw, ch),
+                RectI::new(right_x, bottom_y, cw, ch),
+            ] {
+                if let Some(rect) = corner {
+                    opaque_region.subtract_rect(rect);
+                }
+            }
+            // Cap rect count strictly by under-approximating (dropping excess rects),
+            // never by coalescing extents!
+            if opaque_region.rects().len() > MAX_DAMAGE_RECTS {
+                let kept: Vec<RectI> = opaque_region
+                    .rects()
+                    .iter()
+                    .take(MAX_DAMAGE_RECTS)
+                    .copied()
+                    .collect();
+                opaque_region.clear();
+                for rect in kept {
+                    opaque_region.add_rect(rect);
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn cull_occluded_elements(
@@ -847,6 +920,7 @@ mod tests {
             mask,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(damage),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: false,
             alpha,
@@ -858,6 +932,7 @@ mod tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
@@ -1567,7 +1642,7 @@ mod tests {
             buffer_index,
             damage: plan.history_damage,
             submission,
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: plan.cursor_plane.map(|cursor| cursor.slot),
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -2620,5 +2695,328 @@ mod tests {
         assert!(!ss.phys_damage.covers_rect(crtc_bounds));
         assert!(!ss.scene_damage.covers_rect(render_bounds));
         assert_eq!(plan3.damage, ss.scene_damage);
+    }
+
+    #[test]
+    fn rounded_clip_subtracts_four_corner_squares_and_clamps_to_outer_rect() {
+        let outer = RectI::new(10, 20, 100, 80).unwrap();
+        let radius = 10;
+        let side = radius + super::ROUNDED_OCCLUSION_AA_MARGIN_PX;
+        let root_clip = clip(outer.x, outer.y, outer.width, outer.height, radius);
+        let overhanging = RectI::new(0, 10, 130, 110).unwrap();
+
+        for mask in [
+            super::super::SceneItemMask::RoundedClip { clip: root_clip },
+            super::super::SceneItemMask::RoundedClipUnderBorder { clip: root_clip },
+            super::super::SceneItemMask::CornerRoundedClip { clip: root_clip },
+        ] {
+            let mut region = DamageRegion::from_rect(overhanging);
+            super::clip_opaque_region_for_mask(&mut region, &mask);
+
+            // Clamped strictly inside `outer_rect`.
+            for rect in region.rects() {
+                assert!(outer.contains(rect.x, rect.y));
+                assert!(rect.x2() <= outer.x2());
+                assert!(rect.y2() <= outer.y2());
+            }
+            // All four `(r + 1) x (r + 1)` corner AA squares are excluded.
+            let tl = RectI::new(outer.x, outer.y, side, side).unwrap();
+            let tr = RectI::new(outer.x2() - side, outer.y, side, side).unwrap();
+            let bl = RectI::new(outer.x, outer.y2() - side, side, side).unwrap();
+            let br = RectI::new(outer.x2() - side, outer.y2() - side, side, side).unwrap();
+            for corner in [tl, tr, bl, br] {
+                assert!(!region.intersects_rect(corner));
+            }
+            // Interior center and non-corner edge strips remain opaque.
+            assert!(region.covers_rect(
+                RectI::new(outer.x + side, outer.y, outer.width - 2 * side, outer.height).unwrap()
+            ));
+            assert!(region.covers_rect(
+                RectI::new(outer.x, outer.y + side, outer.width, outer.height - 2 * side).unwrap()
+            ));
+            assert!(region.rects().len() <= MAX_DAMAGE_RECTS);
+        }
+
+        // Tiny window where `width <= 2 * (r + 1)` and `height <= 2 * (r + 1)` becomes empty.
+        let tiny = clip(0, 0, 20, 20, 12);
+        let mut tiny_region = DamageRegion::from_rect(tiny.outer_rect);
+        super::clip_opaque_region_for_mask(
+            &mut tiny_region,
+            &super::super::SceneItemMask::RoundedClip { clip: tiny },
+        );
+        assert!(tiny_region.is_empty());
+
+        // Zero-radius rounded clip only clamps to `outer_rect`.
+        let sharp = clip(10, 20, 50, 40, 0);
+        let mut sharp_region = DamageRegion::from_rect(overhanging);
+        super::clip_opaque_region_for_mask(
+            &mut sharp_region,
+            &super::super::SceneItemMask::RoundedClip { clip: sharp },
+        );
+        assert_eq!(sharp_region.rects(), &[sharp.outer_rect]);
+
+        // FrameRing clears `opaque_region`.
+        let mut ring_region = DamageRegion::from_rect(outer);
+        super::clip_opaque_region_for_mask(
+            &mut ring_region,
+            &super::super::SceneItemMask::FrameRing {
+                ring: crate::render::RoundedRing { outer: root_clip, inner: root_clip },
+            },
+        );
+        assert!(ring_region.is_empty());
+    }
+
+    #[test]
+    fn rounded_window_culls_covered_interior_items_and_subtracts_visible_damage() {
+        for scale in [
+            crate::state::FractionalScale::ONE,
+            crate::state::FractionalScale::try_from_f64(1.5).unwrap(),
+        ] {
+            let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+            let logical_bounds = RectI::new(0, 0, 800, 600).unwrap();
+            let physical_bounds = logical_bounds.scaled(scale).unwrap();
+            let win_bounds = RectI::new(100, 100, 400, 300).unwrap();
+            let covered_bounds = RectI::new(150, 150, 300, 200).unwrap();
+            let radius = 12;
+
+            let mut wallpaper =
+                item(1, logical_bounds, u8::MAX, super::super::SceneItemMask::None, logical_bounds);
+            wallpaper.opaque = true;
+            wallpaper.opaque_region = DamageRegion::from_rect(logical_bounds);
+
+            let mut covered =
+                item(2, covered_bounds, u8::MAX, super::super::SceneItemMask::None, covered_bounds);
+            covered.opaque = true;
+            covered.opaque_region = DamageRegion::from_rect(covered_bounds);
+
+            let win_mask = super::super::SceneItemMask::RoundedClip {
+                clip: clip(win_bounds.x, win_bounds.y, win_bounds.width, win_bounds.height, radius),
+            };
+            let mut rounded = item(3, win_bounds, u8::MAX, win_mask, win_bounds);
+            rounded.opaque = true;
+            rounded.opaque_region = DamageRegion::from_rect(win_bounds);
+
+            let mut items = vec![wallpaper, covered, rounded];
+            super::super::scale_scene_items(&mut items, scale);
+
+            let phys_win = items[2].state.bounds;
+            let phys_radius = match items[2].mask {
+                super::super::SceneItemMask::RoundedClip { clip } => clip.corner_radius,
+                _ => unreachable!(),
+            };
+            let side = phys_radius + super::ROUNDED_OCCLUSION_AA_MARGIN_PX;
+
+            let elements = vec![
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 0,
+                },
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 1,
+                },
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 2,
+                },
+            ];
+
+            let plan = build_frame_plan_with_core(
+                physical_bounds,
+                physical_bounds,
+                false,
+                &mut core,
+                items,
+                Vec::new(),
+                elements,
+                None,
+                false,
+                false,
+                false,
+            );
+
+            // Interior covered item is culled; wallpaper and rounded window remain.
+            assert_eq!(plan.items.len(), 2);
+            assert_eq!(plan.items[0].state.surface_key, Some(surface_key(1)));
+            assert_eq!(plan.items[1].state.surface_key, Some(surface_key(3)));
+
+            // Wallpaper damage excludes the interior of the rounded window, while preserving
+            // both outside pixels and the 4 physical `(r + 1) x (r + 1)` AA corner squares.
+            let wp_damage = &plan.items[0].damage;
+            let interior = RectI::new(
+                phys_win.x + side,
+                phys_win.y + side,
+                phys_win.width - 2 * side,
+                phys_win.height - 2 * side,
+            )
+            .unwrap();
+            assert!(!wp_damage.intersects_rect(interior));
+            let tl_corner = RectI::new(phys_win.x, phys_win.y, side, side).unwrap();
+            let br_corner =
+                RectI::new(phys_win.x2() - side, phys_win.y2() - side, side, side).unwrap();
+            assert!(wp_damage.covers_rect(tl_corner));
+            assert!(wp_damage.covers_rect(br_corner));
+        }
+    }
+
+    #[test]
+    fn rounded_clip_preserves_partial_csd_opaque_region_and_skips_translucent_windows() {
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        let output_bounds = RectI::new(0, 0, 800, 600).unwrap();
+        let win_bounds = RectI::new(100, 100, 400, 300).unwrap();
+        // Partial CSD opaque region: translucent 40px headerbar at top, opaque body below.
+        let body_opaque = RectI::new(100, 140, 400, 260).unwrap();
+        let behind_header = RectI::new(150, 110, 100, 20).unwrap();
+        let behind_body = RectI::new(150, 180, 100, 100).unwrap();
+
+        let item_header =
+            item(1, behind_header, u8::MAX, super::super::SceneItemMask::None, behind_header);
+        let item_body =
+            item(2, behind_body, u8::MAX, super::super::SceneItemMask::None, behind_body);
+        let csd_mask = super::super::SceneItemMask::RoundedClipUnderBorder {
+            clip: clip(win_bounds.x, win_bounds.y, win_bounds.width, win_bounds.height, 10),
+        };
+        let mut csd_win = item(3, win_bounds, u8::MAX, csd_mask, win_bounds);
+        csd_win.opaque = true;
+        csd_win.opaque_region = DamageRegion::from_rect(body_opaque);
+
+        let elements = (0..3)
+            .map(|item_index| super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index,
+            })
+            .collect();
+        let plan = build_frame_plan_with_core(
+            output_bounds,
+            output_bounds,
+            false,
+            &mut core,
+            vec![item_header, item_body, csd_win],
+            Vec::new(),
+            elements,
+            None,
+            false,
+            false,
+            false,
+        );
+
+        // Item behind translucent CSD headerbar survives; item behind opaque body is culled.
+        assert_eq!(plan.items.len(), 2);
+        assert_eq!(plan.items[0].state.surface_key, Some(surface_key(1)));
+        assert_eq!(plan.items[1].state.surface_key, Some(surface_key(3)));
+
+        // Verify `push_scene_items_from_snapshots_with` preserves opaque_region for opaque
+        // rounded windows across all 3 WindowClip variants and clears it when translucent.
+        let mut state = crate::test_support::state_for_tests();
+        let obj_id = state.insert_object(crate::wayland_objects::wl_surface::WlSurface::new(
+            WlSurfaceId::from(10u32),
+            ClientId::from_raw(1),
+            6,
+        ));
+        let key = Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(10u32), obj_id);
+        state
+            .objects
+            .try_ref_object_mut::<crate::wayland_objects::wl_surface::WlSurface>(obj_id)
+            .unwrap()
+            .test_map(ObjectId::from(100usize), 100, 100, 400, 300);
+        let mut snaps = Vec::new();
+        super::super::collect_surface_snapshots(&mut state, key, 0, 0, true, &mut snaps);
+        let mut snap = snaps.pop().expect("mapped snapshot");
+        snap.opaque_region = DamageRegion::from_rect(body_opaque);
+
+        let frame_clip = crate::render::WindowClip::Frame(clip(100, 100, 400, 300, 10));
+        let corner_clip = crate::render::WindowClip::Corners(clip(100, 100, 400, 300, 10));
+        for (root_clip, under_border, alpha, mult, expected_opaque) in [
+            (Some(frame_clip), false, u8::MAX, u32::MAX, true),
+            (Some(frame_clip), true, u8::MAX, u32::MAX, true),
+            (Some(corner_clip), false, u8::MAX, u32::MAX, true),
+            (Some(frame_clip), false, 200, u32::MAX, false),
+            (Some(frame_clip), false, u8::MAX, u32::MAX / 2, false),
+        ] {
+            let mut s = snap.clone();
+            s.alpha_multiplier = mult;
+            let mut collected = Vec::new();
+            super::super::push_scene_items_from_snapshots_with(
+                &mut collected,
+                &mut state.objects,
+                output_bounds,
+                vec![s],
+                false,
+                root_clip,
+                under_border,
+                alpha,
+                None,
+                crate::state::FractionalScale::ONE,
+                crate::state::FractionalScale::ONE,
+                None,
+                false,
+                None,
+                false,
+                false,
+                |_| None,
+                |_, _| Some(crate::render::inert_texture()),
+                |_, _| false,
+                |_| false,
+                false,
+            );
+            assert_eq!(collected.len(), 1);
+            assert_eq!(collected[0].opaque, expected_opaque);
+            if expected_opaque {
+                assert_eq!(collected[0].opaque_region.rects(), &[body_opaque]);
+            } else {
+                assert!(collected[0].opaque_region.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn fullscreen_scaled_direct_scanout_emits_crtc_bounds_when_gpu_supersample_active() {
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        let output_bounds = RectI::new(0, 0, 2880, 1800).unwrap();
+        let direct_scanout_bounds = RectI::new(0, 0, 1920, 1200).unwrap();
+
+        let fd = std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let dmabuf = crate::dmabuf::DmaBuf {
+            id: crate::dmabuf::DmaBufId::next(),
+            width: 1280,
+            height: 800,
+            format: super::super::XRGB8888,
+            modifier: super::super::Modifier::LINEAR,
+            planes: Box::new([crate::dmabuf::DmaBufPlane { offset: 0, stride: 1280 * 4, fd }]),
+            sampling_device: None,
+        };
+        let mut fullscreen =
+            item(1, output_bounds, u8::MAX, super::super::SceneItemMask::None, output_bounds);
+        fullscreen.opaque = true;
+        fullscreen.opaque_region = DamageRegion::from_rect(output_bounds);
+        fullscreen.scanout_candidate = true;
+        fullscreen.scanout_buffer =
+            Some(crate::buffer_content::BufferContent::new_dmabuf(dmabuf, false, false));
+
+        let elements = vec![super::super::RecordedFrameElement::Texture {
+            phase: crate::render::FramePhase::Content,
+            item_index: 0,
+        }];
+
+        let plan = build_frame_plan_with_core(
+            output_bounds,
+            direct_scanout_bounds,
+            false,
+            &mut core,
+            vec![fullscreen],
+            Vec::new(),
+            elements,
+            None,
+            false,
+            false,
+            true,
+        );
+
+        assert_eq!(plan.scanout_candidate, Some(surface_key(1)));
+        let pending = plan
+            .direct_scanout
+            .expect("gpu_supersample_active must still emit fullscreen scaled direct scanout");
+        assert_eq!(pending.bounds, direct_scanout_bounds);
+        assert!(plan.supersample_damage.is_some());
     }
 }

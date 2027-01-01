@@ -788,13 +788,22 @@ pub struct DrmOutput {
     committed_primary_geometry: Option<PrimaryPlaneGeometry>,
     /// Whether the currently committed primary plane uses a non-bypass `COLOR_PIPELINE`.
     committed_primary_color_pipeline: bool,
+    /// Whether the currently committed primary plane scans out a YUV framebuffer.
+    pub(super) committed_primary_is_yuv: bool,
+    /// Last `pixel blend mode` enum value committed to KMS on the primary plane (`None` when
+    /// unknown/reset or unsupported by the plane).
+    pub(super) committed_primary_blend_mode: Option<u64>,
+    /// Last `pixel blend mode` enum value committed to KMS per overlay plane.
+    pub(super) committed_overlay_blend_modes: BTreeMap<PlaneId, u64>,
     /// `None` until a commit records it. `Some(Hidden)` is a committed cursor plane.
     committed_cursor: Option<RecordedCursor>,
     committed_vrr_enabled: Option<bool>,
     /// Render buffer or client buffer. Logged when it changes; not an async gate.
     committed_fb_kind: Option<CommittedFramebufferKind>,
+    committed_direct_scanout_surface: Option<SurfaceKey>,
     committed_overlay_planes: Vec<PlaneId>,
     last_overlay_surface_keys: Vec<SurfaceKey>,
+    committed_overlay_states: Vec<(PlaneId, SurfaceKey, PrimaryPlaneGeometry)>,
     async_flip_rejections: u64,
     scanout_backoff: ScanoutRejectionBackoff,
     /// Programmed with the modeset when the scanout buffer is 10-bit.
@@ -1308,6 +1317,7 @@ struct SceneItem {
     mask: SceneItemMask,
     texture: Rc<dyn Texture>,
     damage: DamageRegion,
+    pub(super) buffer_damage: Option<DamageRegion>,
     sample_damage_padding: i32,
     state_has_alpha: bool,
     alpha: u8,
@@ -1323,6 +1333,7 @@ struct SceneItem {
     color: Option<Rc<ColorTransform>>,
     /// Geometric direct-scanout match. The buffer format may still be wrong.
     scanout_candidate: bool,
+    pub(super) fully_opaque_buffer: bool,
     pub(crate) content_revision: u64,
     presentation_feedbacks: Vec<SurfacePresentationFeedback>,
     release_token: Option<BufferReleaseToken>,
@@ -1350,20 +1361,30 @@ impl ExternalScanoutFb {
 /// Sole fullscreen candidate selected by the render planner before lazy KMS FB lookup.
 #[derive(Debug)]
 struct PendingDirectScanout {
+    surface_key: SurfaceKey,
     bounds: RectI,
     sync: crate::sync::SurfaceSyncState,
     buffer: Rc<crate::buffer_content::BufferContent>,
     release_token: Option<BufferReleaseToken>,
     color: Option<ColorTransform>,
+    buffer_damage: Option<DamageRegion>,
+    fully_opaque_buffer: bool,
+    representation: crate::color::ColorRepresentation,
 }
 
 #[derive(Debug)]
 struct DirectScanoutCandidate {
+    surface_key: SurfaceKey,
     bounds: RectI,
+    buffer_size: (u32, u32),
     sync: crate::sync::SurfaceSyncState,
     framebuffer: Rc<DrmFrameBuffer>,
     release_token: Option<BufferReleaseToken>,
     color_pipeline: Option<color_pipeline::PlannedColorPipeline>,
+    buffer_damage: Option<DamageRegion>,
+    color_encoding: Option<u64>,
+    color_range: Option<u64>,
+    pixel_blend_mode: Option<u64>,
 }
 
 /// Cursor scanout buffer. Drop deletes the GPU target, then the DRM framebuffer,
@@ -1743,6 +1764,8 @@ impl Plane {
             color_encoding: self.yuv.color_encoding,
             color_range: self.yuv.color_range,
             color_pipeline: self.color_pipelines.prop,
+            pixel_blend_mode: self.pixel_blend_mode.prop,
+            pixel_blend_mode_premultiplied: self.pixel_blend_mode.premultiplied_value(),
             geometry_props: [
                 self.crtc.x.handle,
                 self.crtc.y.handle,
@@ -1757,17 +1780,7 @@ impl Plane {
     }
 }
 
-fn primary_plane_supports_dmabuf(plane: &Plane, dmabuf: &crate::dmabuf::DmaBuf) -> bool {
-    plane
-        .formats
-        .get(&dmabuf.format.drm)
-        .is_some_and(|plane_format| {
-            plane_format.modifiers.contains(&dmabuf.modifier)
-                || plane_format.modifiers.contains(&Modifier::INVALID)
-        })
-}
-
-/// Bounded LRU cache of imported KMS framebuffers keyed by client `DmaBufId`.
+/// Bounded LRU cache of imported KMS framebuffers keyed by `(DmaBufId, DrmFourcc)`.
 /// Entries hold a `Weak<BufferContent>` so dead buffers are pruned automatically,
 /// while live scanout frames hold `Rc<DrmFrameBuffer>` clones so cache eviction
 /// never issues `RMFB` on a framebuffer still being scanned out.
@@ -1779,6 +1792,7 @@ struct ScanoutFbCache {
 #[derive(Debug)]
 struct CachedScanoutFb {
     id: crate::dmabuf::DmaBufId,
+    fourcc: DrmFourcc,
     content: std::rc::Weak<crate::buffer_content::BufferContent>,
     framebuffer: Rc<DrmFrameBuffer>,
 }
@@ -1798,11 +1812,16 @@ impl ScanoutFbCache {
     fn get_or_insert_with(
         &mut self,
         id: crate::dmabuf::DmaBufId,
+        fourcc: DrmFourcc,
         content: &Rc<crate::buffer_content::BufferContent>,
         create: impl FnOnce() -> std::io::Result<DrmFrameBuffer>,
     ) -> std::io::Result<Rc<DrmFrameBuffer>> {
         self.prune();
-        if let Some(pos) = self.entries.iter().position(|entry| entry.id == id) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == id && entry.fourcc == fourcc)
+        {
             let entry = self.entries.remove(pos);
             let fb = Rc::clone(&entry.framebuffer);
             self.entries.push(entry);
@@ -1814,6 +1833,7 @@ impl ScanoutFbCache {
         }
         self.entries.push(CachedScanoutFb {
             id,
+            fourcc,
             content: Rc::downgrade(content),
             framebuffer: Rc::clone(&fb),
         });
@@ -2274,7 +2294,7 @@ enum SubmittedFrame {
         buffer_index: usize,
         damage: DamageRegion,
         submission: OutputSubmission,
-        damage_blob: Option<u64>,
+        damage_blobs: Vec<u64>,
         cursor_slot: Option<usize>,
         release_tokens: Vec<BufferReleaseToken>,
         overlay_fbs: Vec<ExternalScanoutFb>,
@@ -2282,6 +2302,7 @@ enum SubmittedFrame {
     DirectScanout {
         submission: OutputSubmission,
         scanout: ExternalScanoutFb,
+        damage_blobs: Vec<u64>,
         cursor_slot: Option<usize>,
         cursor_release_tokens: Vec<BufferReleaseToken>,
     },
@@ -2298,7 +2319,7 @@ enum SubmittedFrame {
 #[derive(Debug)]
 struct CompletedSubmission {
     submission: OutputSubmission,
-    damage_blob: Option<u64>,
+    damage_blobs: Vec<u64>,
     pub(super) mode_fastset: bool,
 }
 
@@ -2425,7 +2446,7 @@ impl DrmOutput {
 
     fn take_in_flight_presentation_feedbacks_for_discard(
         &mut self,
-    ) -> (Vec<SubmissionPresentationFeedback>, Option<u64>) {
+    ) -> (Vec<SubmissionPresentationFeedback>, Vec<u64>) {
         self.pipeline
             .take_in_flight_presentation_feedbacks_for_discard()
     }
@@ -2704,6 +2725,11 @@ fn output_disable_request(in_use: &ConnectorInUse) -> AtomicReq {
     for plane in &in_use.planes {
         changes.set(plane.handle, plane.fb_id, None::<FbId>);
         changes.set(plane.handle, plane.crtc_id, None::<CrtcId>);
+        if let (Some(prop), Some(val)) =
+            (plane.pixel_blend_mode.prop, plane.pixel_blend_mode.premultiplied_value())
+        {
+            changes.set(plane.handle, prop, val);
+        }
     }
     changes
 }
@@ -2728,6 +2754,14 @@ fn output_pause_reset_plan(in_use: &ConnectorInUse, blocking: bool) -> Option<Pa
     }
     if append_crtc_color_clear_properties(&mut nonmodeset, in_use.crtc.handle, &in_use.crtc.color) {
         has_nonmodeset = true;
+    }
+    for plane in &in_use.planes {
+        if let (Some(prop), Some(val)) =
+            (plane.pixel_blend_mode.prop, plane.pixel_blend_mode.premultiplied_value())
+        {
+            nonmodeset.set(plane.handle, prop, val);
+            has_nonmodeset = true;
+        }
     }
 
     let mut full = nonmodeset.clone();
@@ -2861,6 +2895,139 @@ impl YuvPlaneProps {
         };
         Some((encoding, range))
     }
+
+    pub(super) fn supports_any(&self) -> bool {
+        self.color_encoding.is_some()
+            && self.color_range.is_some()
+            && (self.encoding_bt601.is_some()
+                || self.encoding_bt709.is_some()
+                || self.encoding_bt2020.is_some())
+            && (self.range_limited.is_some() || self.range_full.is_some())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PixelBlendModeProps {
+    pub(super) prop: Option<PropId>,
+    pub(super) premultiplied: Option<u64>,
+    pub(super) none: Option<u64>,
+}
+
+impl PixelBlendModeProps {
+    pub(super) fn premultiplied_value(self) -> Option<u64> {
+        self.prop.and(self.premultiplied)
+    }
+
+    pub(super) fn none_value(self) -> Option<u64> {
+        if self.prop.is_some() && self.premultiplied.is_some() {
+            self.none
+        } else {
+            None
+        }
+    }
+}
+
+/// Maps an alpha-bearing client RGB FourCC to its opaque `X` counterpart.
+pub(super) fn opaque_fourcc_alias(fourcc: DrmFourcc) -> Option<DrmFourcc> {
+    match fourcc {
+        DrmFourcc::Argb8888 => Some(DrmFourcc::Xrgb8888),
+        DrmFourcc::Abgr8888 => Some(DrmFourcc::Xbgr8888),
+        DrmFourcc::Argb2101010 => Some(DrmFourcc::Xrgb2101010),
+        DrmFourcc::Abgr2101010 => Some(DrmFourcc::Xbgr2101010),
+        DrmFourcc::Abgr16161616f => Some(DrmFourcc::Xbgr16161616f),
+        _ => None,
+    }
+}
+
+/// Returns `true` strictly for explicitly uncompressed modifiers safe for FourCC aliasing.
+/// Explicitly rejects `Modifier::INVALID` and all compressed/vendor-tiled modifiers (DCC/CCS/AFBC).
+pub(super) fn is_explicitly_uncompressed_modifier(modifier: Modifier) -> bool {
+    modifier == Modifier::LINEAR
+}
+
+pub(super) fn plane_supports_fourcc_modifier(
+    plane: &Plane,
+    fourcc: DrmFourcc,
+    modifier: Modifier,
+) -> bool {
+    plane.formats.get(&fourcc).is_some_and(|plane_format| {
+        plane_format.modifiers.contains(&modifier)
+            || plane_format.modifiers.contains(&Modifier::INVALID)
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ResolvedScanoutFormat {
+    pub(super) fourcc: DrmFourcc,
+    pub(super) pixel_blend_mode: Option<u64>,
+}
+
+/// Resolve how `plane` can scan out `dmabuf`.
+/// - When `!dmabuf.format.has_alpha`: requires exact `(dmabuf.format.drm, dmabuf.modifier)`,
+///   staging `plane.pixel_blend_mode.premultiplied_value()`.
+/// - When `dmabuf.format.has_alpha && is_fully_opaque`:
+///   - Tier 1 (preferred, modifier-safe): keep real `(dmabuf.format.drm, dmabuf.modifier)` and
+///     stage `plane.pixel_blend_mode.none_value()` (requires `prop`, `none`, AND `premultiplied`
+///     all present so fallback can always restore `"Pre-multiplied"`!).
+///   - Tier 2 (fallback): alias to `opaque_fourcc_alias(dmabuf.format.drm)` strictly when
+///     `is_explicitly_uncompressed_modifier(dmabuf.modifier)` and `plane` supports `(alias, modifier)`,
+///     staging `plane.pixel_blend_mode.premultiplied_value()` (restoring `"Pre-multiplied"` if previously `"None"`!).
+/// - When `dmabuf.format.has_alpha && !is_fully_opaque`: returns `None`.
+pub(super) fn resolve_plane_scanout_format(
+    plane: &Plane,
+    dmabuf: &crate::dmabuf::DmaBuf,
+    is_fully_opaque: bool,
+) -> Option<ResolvedScanoutFormat> {
+    if !dmabuf.format.has_alpha {
+        return plane_supports_fourcc_modifier(plane, dmabuf.format.drm, dmabuf.modifier).then(
+            || ResolvedScanoutFormat {
+                fourcc: dmabuf.format.drm,
+                pixel_blend_mode: plane.pixel_blend_mode.premultiplied_value(),
+            },
+        );
+    }
+    if !is_fully_opaque {
+        return None;
+    }
+    if let Some(none) = plane.pixel_blend_mode.none_value() {
+        if plane_supports_fourcc_modifier(plane, dmabuf.format.drm, dmabuf.modifier) {
+            return Some(ResolvedScanoutFormat {
+                fourcc: dmabuf.format.drm,
+                pixel_blend_mode: Some(none),
+            });
+        }
+    }
+    if is_explicitly_uncompressed_modifier(dmabuf.modifier) {
+        if let Some(alias) = opaque_fourcc_alias(dmabuf.format.drm) {
+            if plane_supports_fourcc_modifier(plane, alias, dmabuf.modifier) {
+                return Some(ResolvedScanoutFormat {
+                    fourcc: alias,
+                    pixel_blend_mode: plane.pixel_blend_mode.premultiplied_value(),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Resolve primary-plane format, blend mode, and optional YUV `(color_encoding, color_range)`.
+/// Calls `resolve_plane_scanout_format` (from M6a Phase 3) and, for `FormatKind::Yuv`,
+/// requires `plane.yuv.resolve(representation)` to succeed.
+fn resolve_primary_plane_scanout(
+    plane: &Plane,
+    dmabuf: &crate::dmabuf::DmaBuf,
+    is_fully_opaque: bool,
+    representation: crate::color::ColorRepresentation,
+) -> Option<(ResolvedScanoutFormat, Option<u64>, Option<u64>)> {
+    let resolved = resolve_plane_scanout_format(plane, dmabuf, is_fully_opaque)?;
+    let (color_encoding, color_range) = match dmabuf.format.kind {
+        FormatKind::Yuv { .. } => {
+            let (enc, range) = plane.yuv.resolve(representation)?;
+            (Some(enc), Some(range))
+        }
+        FormatKind::Rgb8 | FormatKind::Rgb10 | FormatKind::Fp16 => (None, None),
+    };
+    Some((resolved, color_encoding, color_range))
 }
 
 #[derive(Clone, Debug)]
@@ -2883,6 +3050,7 @@ pub struct Plane {
     pub(super) yuv: YuvPlaneProps,
     pub(super) zpos: Option<u64>,
     color_pipelines: color_pipeline::PlaneColorPipelines,
+    pub(super) pixel_blend_mode: PixelBlendModeProps,
 }
 
 impl Plane {
@@ -3358,6 +3526,13 @@ fn append_modeset_request(
     if let Some(property) = plane.color_pipelines.prop {
         changes.set(plane.handle, property, 0u64);
     }
+    for plane in &in_use.planes {
+        if let (Some(prop), Some(val)) =
+            (plane.pixel_blend_mode.prop, plane.pixel_blend_mode.premultiplied_value())
+        {
+            changes.set(plane.handle, prop, val);
+        }
+    }
     for extra in &in_use.planes {
         if extra.handle == plane.handle {
             continue;
@@ -3549,6 +3724,60 @@ pub struct PlaneFormat {
 pub struct InFormat {
     format: DrmFourcc,
     modifiers: BTreeSet<Modifier>,
+}
+
+/// Format/modifier pairs `plane` can scan out without alpha blending:
+/// non-alpha RGB formats supported directly by the plane, alpha-bearing RGB
+/// formats eligible for Tier 1 (`pixel blend mode = None`) or Tier 2
+/// (explicitly uncompressed `XRGB`/`XBGR` FourCC aliasing), and YUV formats
+/// when `plane.yuv.supports_any()` holds.
+/// A plane that lists `INVALID` accepts every sample modifier of that format.
+pub(super) fn opaque_primary_scanout_pairs_for_plane(
+    plane: &Plane,
+    sample_formats: &[crate::render::FormatSupport],
+) -> Vec<(u32, u64)> {
+    let supports_blend_none = plane.pixel_blend_mode.none_value().is_some();
+    let mut pairs = Vec::new();
+    for sample in sample_formats {
+        let Some(mapped) = client_format(sample.fourcc) else {
+            continue;
+        };
+        if matches!(mapped.kind, FormatKind::Yuv { .. }) {
+            if plane.yuv.supports_any() {
+                for &modifier in &sample.modifiers {
+                    let modifier = Modifier(modifier);
+                    if plane_supports_fourcc_modifier(plane, mapped.drm, modifier) {
+                        pairs.push((mapped.drm as u32, modifier.0));
+                    }
+                }
+            }
+            continue;
+        }
+        if !mapped.has_alpha {
+            for &modifier in &sample.modifiers {
+                let modifier = Modifier(modifier);
+                if plane_supports_fourcc_modifier(plane, mapped.drm, modifier) {
+                    pairs.push((mapped.drm as u32, modifier.0));
+                }
+            }
+            continue;
+        }
+        let alias = opaque_fourcc_alias(mapped.drm);
+        for &modifier in &sample.modifiers {
+            let modifier = Modifier(modifier);
+            let tier1 =
+                supports_blend_none && plane_supports_fourcc_modifier(plane, mapped.drm, modifier);
+            let tier2 = is_explicitly_uncompressed_modifier(modifier)
+                && alias
+                    .is_some_and(|alias| plane_supports_fourcc_modifier(plane, alias, modifier));
+            if tier1 || tier2 {
+                pairs.push((mapped.drm as u32, modifier.0));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
 }
 
 impl Drm {
@@ -4841,6 +5070,11 @@ impl Drm {
         for output in self.outputs.values_mut() {
             output.committed_vrr_enabled = None;
             output.programmed_hdr = None;
+            output.committed_primary_is_yuv = false;
+            output.committed_primary_blend_mode = None;
+            output.committed_overlay_blend_modes.clear();
+            output.committed_direct_scanout_surface = None;
+            output.committed_overlay_states.clear();
             output
                 .color_state
                 .arm_for_crtc_properties(&output.in_use.crtc.color);
@@ -4901,8 +5135,13 @@ impl Drm {
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
             output.committed_primary_color_pipeline = false;
+            output.committed_primary_is_yuv = false;
+            output.committed_primary_blend_mode = None;
+            output.committed_overlay_blend_modes.clear();
+            output.committed_direct_scanout_surface = None;
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
+            output.committed_overlay_states.clear();
             output.pipeline.clear_external_scanout_fbs();
             output.drr = DrrOutputState::default();
         }
@@ -4952,8 +5191,13 @@ impl Drm {
                 .color_state
                 .arm_for_crtc_properties(&output.in_use.crtc.color);
             output.committed_primary_color_pipeline = false;
+            output.committed_primary_is_yuv = false;
+            output.committed_primary_blend_mode = None;
+            output.committed_overlay_blend_modes.clear();
+            output.committed_direct_scanout_surface = None;
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
+            output.committed_overlay_states.clear();
             output.pipeline.clear_external_scanout_fbs();
             output.drr = DrrOutputState::default();
             let pending = output
@@ -4989,7 +5233,7 @@ impl Drm {
     /// Failed CRTCs are returned so the caller can remove only those outputs.
     pub(crate) fn restore_outputs_in_place(
         &mut self,
-    ) -> Vec<(u32, Result<(Vec<SubmissionPresentationFeedback>, Option<u64>), OutputRestoreError>)>
+    ) -> Vec<(u32, Result<(Vec<SubmissionPresentationFeedback>, Vec<u64>), OutputRestoreError>)>
     {
         self.vt_switch_pending = false;
         let crtc_ids: Vec<u32> = self
@@ -5013,7 +5257,7 @@ impl Drm {
 
         let mut results: BTreeMap<
             u32,
-            Result<(Vec<SubmissionPresentationFeedback>, Option<u64>), OutputRestoreError>,
+            Result<(Vec<SubmissionPresentationFeedback>, Vec<u64>), OutputRestoreError>,
         > = BTreeMap::new();
         let mut candidates: Vec<(u32, PropertyBlobGuard)> = Vec::new();
 
@@ -5214,7 +5458,7 @@ impl Drm {
     fn arm_crtc_restore(
         &mut self,
         drm_crtc_id: u32,
-    ) -> Result<(Vec<SubmissionPresentationFeedback>, Option<u64>), OutputRestoreError> {
+    ) -> Result<(Vec<SubmissionPresentationFeedback>, Vec<u64>), OutputRestoreError> {
         let mode_blob_id = self.test_crtc_restore(drm_crtc_id)?;
         self.arm_tested_crtc_restore(drm_crtc_id, mode_blob_id)
     }
@@ -5534,6 +5778,10 @@ impl Drm {
             output.drm_mode = retired.drm_mode;
             output.configured_mode = retired.configured_mode;
             output.committed_primary_geometry = retired.geometry;
+            output.committed_primary_blend_mode = None;
+            output.committed_overlay_blend_modes.clear();
+            output.committed_direct_scanout_surface = None;
+            output.committed_overlay_states.clear();
             output.scanout_max_bpc = retired.scanout_max_bpc;
             output.gpu_supersample_size = None;
             output.drr = DrrOutputState::default();
@@ -5612,7 +5860,7 @@ impl Drm {
         &mut self,
         drm_crtc_id: u32,
         mode_blob_id: u64,
-    ) -> Result<(Vec<SubmissionPresentationFeedback>, Option<u64>), OutputRestoreError> {
+    ) -> Result<(Vec<SubmissionPresentationFeedback>, Vec<u64>), OutputRestoreError> {
         let configured_mode = self
             .output(drm_crtc_id)
             .map(|output| output.drm_mode)
@@ -5658,8 +5906,13 @@ impl Drm {
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
             output.committed_primary_color_pipeline = false;
+            output.committed_primary_is_yuv = false;
+            output.committed_primary_blend_mode = None;
+            output.committed_overlay_blend_modes.clear();
+            output.committed_direct_scanout_surface = None;
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
+            output.committed_overlay_states.clear();
             output.scanout_backoff.clear();
             output.drr = DrrOutputState::default();
             let bounds = output.output_bounds();
@@ -5891,35 +6144,16 @@ impl Drm {
         self.supports_syncobj_timeline && self.supports_syncobj_eventfd
     }
 
-    /// Opaque sample pairs the primary plane can also scan out.
+    /// Opaque sample pairs the primary plane can also scan out (including opaque-alpha pairs
+    /// eligible via `pixel blend mode = None` or uncompressed `XRGB`/`XBGR` FourCC aliasing,
+    /// and YUV formats when the primary plane supports `COLOR_ENCODING`/`COLOR_RANGE`).
     /// A plane that lists `INVALID` accepts every sample modifier of that format.
     pub(crate) fn opaque_primary_scanout_pairs(&self, drm_crtc_id: u32) -> Vec<(u32, u64)> {
         let Some(output) = self.output(drm_crtc_id) else {
             return Vec::new();
         };
         let plane = &output.in_use.planes[output.in_use.primary_plane_index];
-        let mut pairs = Vec::new();
-        for sample in &self.renderer.capabilities().sample_formats {
-            let Some(mapped) = client_format(sample.fourcc) else {
-                continue;
-            };
-            if mapped.has_alpha || matches!(mapped.kind, FormatKind::Yuv { .. }) {
-                continue;
-            }
-            let Some(plane_format) = plane.formats.get(&sample.fourcc) else {
-                continue;
-            };
-            let implicit = plane_format.modifiers.contains(&Modifier::INVALID);
-            for modifier in &sample.modifiers {
-                let modifier = Modifier(*modifier);
-                if implicit || plane_format.modifiers.contains(&modifier) {
-                    pairs.push((mapped.drm as u32, modifier.0));
-                }
-            }
-        }
-        pairs.sort_unstable();
-        pairs.dedup();
-        pairs
+        opaque_primary_scanout_pairs_for_plane(plane, &self.renderer.capabilities().sample_formats)
     }
 
     pub(crate) fn accepts_shm_format(&self, fourcc: DrmFourcc) -> bool {
@@ -5976,10 +6210,13 @@ impl Drm {
     fn get_or_create_scanout_fb(
         &mut self,
         dmabuf: &crate::dmabuf::DmaBuf,
+        fourcc: DrmFourcc,
         content: &Rc<crate::buffer_content::BufferContent>,
     ) -> std::io::Result<Rc<DrmFrameBuffer>> {
         let Drm { fd, scanout_fb_cache, .. } = self;
-        scanout_fb_cache.get_or_insert_with(dmabuf.id, content, || Drm::add_framebuffer(fd, dmabuf))
+        scanout_fb_cache.get_or_insert_with(dmabuf.id, fourcc, content, || {
+            Drm::add_framebuffer(fd, dmabuf, fourcc)
+        })
     }
 
     pub(crate) fn prune_scanout_fb_cache(&mut self) {
@@ -6476,7 +6713,7 @@ impl Drm {
                     failures.push(format!("{allocation:?}: {reason}"));
                     continue;
                 }
-                let framebuffer = match Self::add_framebuffer(&self.fd, dmabuf) {
+                let framebuffer = match Self::add_framebuffer(&self.fd, dmabuf, dmabuf.format.drm) {
                     Ok(framebuffer) => framebuffer,
                     Err(error) => {
                         log::debug!(
@@ -6951,11 +7188,16 @@ impl Drm {
             }),
             committed_primary_geometry: None,
             committed_primary_color_pipeline: false,
+            committed_primary_is_yuv: false,
+            committed_primary_blend_mode: None,
+            committed_overlay_blend_modes: BTreeMap::new(),
             committed_cursor: None,
             committed_vrr_enabled: None,
             committed_fb_kind: None,
+            committed_direct_scanout_surface: None,
             committed_overlay_planes: Vec::new(),
             last_overlay_surface_keys: Vec::new(),
+            committed_overlay_states: Vec::new(),
             async_flip_rejections: 0,
             scanout_backoff: ScanoutRejectionBackoff::default(),
             scanout_max_bpc: max_bpc,
@@ -7025,6 +7267,12 @@ impl Drm {
             changes.set(primary_plane.handle, primary_plane.fb_id, Some(buffers[0].drm_fb.id()));
             changes.set(primary_plane.handle, primary_plane.crtc_id, Some(in_use.crtc.handle));
             append_primary_plane_geometry(&mut changes, primary_plane.commit_props(), geometry);
+            if let (Some(prop), Some(val)) = (
+                primary_plane.pixel_blend_mode.prop,
+                primary_plane.pixel_blend_mode.premultiplied_value(),
+            ) {
+                changes.set(primary_plane.handle, prop, val);
+            }
             if let Some(mode_blob_id) = mode_blob_id {
                 // The same CRTC, connector and plane writes the first frame commits.
                 append_pending_crtc_properties(
@@ -7160,7 +7408,7 @@ impl Drm {
             dmabuf.modifier,
             dmabuf.planes.len()
         );
-        let drm_fb = match Self::add_framebuffer(drm, dmabuf) {
+        let drm_fb = match Self::add_framebuffer(drm, dmabuf, dmabuf.format.drm) {
             Ok(framebuffer) => framebuffer,
             Err(error) => {
                 log::error!(
@@ -7194,7 +7442,11 @@ impl Drm {
         })
     }
 
-    fn add_framebuffer(drm: &DrmFd, dmabuf: &DmaBuf) -> std::io::Result<DrmFrameBuffer> {
+    fn add_framebuffer(
+        drm: &DrmFd,
+        dmabuf: &DmaBuf,
+        fourcc: DrmFourcc,
+    ) -> std::io::Result<DrmFrameBuffer> {
         if dmabuf.planes.is_empty() || dmabuf.planes.len() > 4 {
             return Err(std::io::Error::other("dmabuf plane count is outside 1..=4"));
         }
@@ -7228,7 +7480,7 @@ impl Drm {
         let fb_id = match drm.kms().add_framebuffer(&FbParams {
             width: dmabuf.width as u32,
             height: dmabuf.height as u32,
-            fourcc: dmabuf.format.drm,
+            fourcc,
             handles: handles.map(GemHandle::new),
             pitches: strides,
             offsets,
@@ -7659,6 +7911,13 @@ impl Drm {
         };
         let zpos = props.get("zpos").map(|(value, _)| *value);
         let color_pipelines = color_pipeline::probe_plane_color_pipelines(drm, &props);
+        let pixel_blend_mode_prop = props.get("pixel blend mode");
+        let pixel_blend_mode = PixelBlendModeProps {
+            prop: pixel_blend_mode_prop.map(|(_, info)| info.id),
+            premultiplied: pixel_blend_mode_prop
+                .and_then(|(_, info)| colorspace_enum(info, b"Pre-multiplied")),
+            none: pixel_blend_mode_prop.and_then(|(_, info)| colorspace_enum(info, b"None")),
+        };
         let size_hints = match props
             .get("SIZE_HINTS")
             .and_then(|&(blob_id, _)| u32::try_from(blob_id).ok().and_then(BlobId::new))
@@ -7696,6 +7955,7 @@ impl Drm {
             yuv,
             zpos,
             color_pipelines,
+            pixel_blend_mode,
         };
 
         Some((handle, plane))
@@ -8991,9 +9251,9 @@ pub fn discard_backend_presentation_feedbacks(
 ) {
     let discarded_damage_blobs = {
         let drm = state.drm.get_mut(drm_id);
-        let mut blobs = Vec::with_capacity(drm.outputs.len());
+        let mut blobs = Vec::new();
         for output in drm.outputs.values_mut() {
-            blobs.push(output.take_in_flight_presentation_feedbacks_for_discard().1);
+            blobs.extend(output.take_in_flight_presentation_feedbacks_for_discard().1);
         }
         blobs
     };
@@ -9002,9 +9262,9 @@ pub fn discard_backend_presentation_feedbacks(
     for output_id in output_ids {
         discarded_feedbacks.extend(state.presentation.discard_timeline(output_id));
     }
-    for damage_blob in discarded_damage_blobs {
-        if let Some(blob) = damage_blob {
-            let drm = state.drm.get(drm_id);
+    if !discarded_damage_blobs.is_empty() {
+        let drm = state.drm.get(drm_id);
+        for blob in discarded_damage_blobs {
             drm.fd.destroy_blob_u64(blob);
         }
     }
@@ -10324,12 +10584,10 @@ impl DrmOutputModel {
         let (already_lost, damage_blobs, drm_fd) =
             if let Some(drm) = state.drm.try_get_mut(self.drm_id) {
                 let already_lost = std::mem::replace(&mut drm.device_lost, true);
-                let mut damage_blobs = Vec::with_capacity(drm.outputs.len());
+                let mut damage_blobs = Vec::new();
                 for output in drm.outputs.values_mut() {
-                    let (_, b) = output.pipeline.quiesce();
-                    if let Some(blob) = b {
-                        damage_blobs.push(blob);
-                    }
+                    let (_, blobs) = output.pipeline.quiesce();
+                    damage_blobs.extend(blobs);
                 }
                 (already_lost, damage_blobs, Some(drm.fd.clone()))
             } else {
@@ -10507,7 +10765,7 @@ impl DrmOutputModel {
                         discard_frame_for_timeline(
                             dispatcher,
                             &[],
-                            None,
+                            &[],
                             |_| {},
                             |dispatcher, completion| {
                                 dispatcher.dispatch_to(
@@ -10608,7 +10866,7 @@ impl DrmOutputModel {
                 discard_frame_for_timeline(
                     dispatcher,
                     &[],
-                    None,
+                    &[],
                     |_| {},
                     |dispatcher, completion| {
                         dispatcher.dispatch_to(
@@ -11068,8 +11326,28 @@ impl DrmOutputModel {
                     }
                     None => Some(None),
                 };
-                if let (Some(color_pipeline), Some(dmabuf)) =
-                    (color_pipeline, pending.buffer.dmabuf())
+                let resolved = pending.buffer.dmabuf().and_then(|dmabuf| {
+                    resolve_primary_plane_scanout(
+                        drm.output(drm_crtc_id).unwrap().in_use.primary_plane().0,
+                        dmabuf,
+                        pending.fully_opaque_buffer,
+                        pending.representation,
+                    )
+                });
+                let buffer_size = pending.buffer.dmabuf().and_then(|dmabuf| {
+                    let (Ok(buf_w), Ok(buf_h)) =
+                        (u32::try_from(dmabuf.width), u32::try_from(dmabuf.height))
+                    else {
+                        return None;
+                    };
+                    (buf_w > 0 && buf_h > 0).then_some((buf_w, buf_h))
+                });
+                if let (
+                    Some(color_pipeline),
+                    Some(dmabuf),
+                    Some((resolved, color_encoding, color_range)),
+                    Some(buffer_size),
+                ) = (color_pipeline, pending.buffer.dmabuf(), resolved, buffer_size)
                 {
                     let dmabuf_id = dmabuf.id;
                     if drm
@@ -11084,7 +11362,8 @@ impl DrmOutputModel {
                             dmabuf_id
                         );
                     } else {
-                        match drm.get_or_create_scanout_fb(dmabuf, &pending.buffer) {
+                        match drm.get_or_create_scanout_fb(dmabuf, resolved.fourcc, &pending.buffer)
+                        {
                             Err(error) => {
                                 log::debug!(
                                     "direct scanout add_framebuffer failed on {:?}: {error:?}",
@@ -11099,27 +11378,38 @@ impl DrmOutputModel {
                             }
                             Ok(framebuffer) => {
                                 let candidate = DirectScanoutCandidate {
+                                    surface_key: pending.surface_key,
                                     bounds: pending.bounds,
+                                    buffer_size,
                                     sync: pending.sync,
                                     framebuffer,
                                     release_token: pending.release_token,
                                     color_pipeline,
+                                    buffer_damage: pending.buffer_damage,
+                                    color_encoding,
+                                    color_range,
+                                    pixel_blend_mode: resolved.pixel_blend_mode,
                                 };
                                 let submitted_cursor = cursor_plane.is_some();
                                 let cursor_release_tokens = software_cursor_items
                                     .iter()
                                     .filter_map(|item| item.release_token.clone())
                                     .collect();
-                                let scanout_geometry = primary_plane_geometry(
+                                let scanout_geometry = primary_plane_geometry_scaled(
+                                    u64::from(candidate.buffer_size.0),
+                                    u64::from(candidate.buffer_size.1),
                                     candidate.bounds.width as u64,
                                     candidate.bounds.height as u64,
                                 );
+                                let scanout_blend_mode = candidate.pixel_blend_mode;
                                 let scanout_block = drm.async_flip_block(
                                     drm_crtc_id,
                                     scanout_geometry,
                                     cursor_plane.as_ref(),
                                     false,
                                     candidate.color_pipeline.is_some(),
+                                    candidate.color_encoding.is_some(),
+                                    scanout_blend_mode,
                                     Instant::now(),
                                 );
                                 match kms_submit::submit_direct_scanout(
@@ -11535,7 +11825,7 @@ impl DrmOutputModel {
                                     &[crate::scheduler::presentation::DiscardedFeedback {
                                         feedbacks: presentation_feedbacks,
                                     }],
-                                    None,
+                                    &[],
                                     |_| {},
                                     |dispatcher, completion| {
                                         dispatcher.dispatch_to(
@@ -11573,12 +11863,22 @@ impl DrmOutputModel {
                     log::debug!("Submitting DRM frame with cursor plane enabled");
                 }
                 let render_geometry = drm.requested_render_geometry(drm_crtc_id);
+                let render_blend_mode = drm
+                    .output(drm_crtc_id)
+                    .unwrap()
+                    .in_use
+                    .primary_plane()
+                    .0
+                    .pixel_blend_mode
+                    .premultiplied_value();
                 let render_block = drm.async_flip_block(
                     drm_crtc_id,
                     render_geometry,
                     cursor_plane.as_ref(),
                     !overlays.is_empty(),
                     false,
+                    false,
+                    render_blend_mode,
                     Instant::now(),
                 );
                 let release_tokens = items
@@ -11687,7 +11987,7 @@ impl DrmOutputModel {
                                                 &[crate::scheduler::presentation::DiscardedFeedback {
                                                     feedbacks: fallback_plan.presentation_feedbacks,
                                                 }],
-                                                None,
+                                                &[],
                                                 |_| {},
                                                 |dispatcher, completion| {
                                                     dispatcher.dispatch_to(
@@ -11711,12 +12011,22 @@ impl DrmOutputModel {
                                 }
                             };
                             let fallback_geometry = drm.requested_render_geometry(drm_crtc_id);
+                            let fallback_blend_mode = drm
+                                .output(drm_crtc_id)
+                                .unwrap()
+                                .in_use
+                                .primary_plane()
+                                .0
+                                .pixel_blend_mode
+                                .premultiplied_value();
                             let fallback_block = drm.async_flip_block(
                                 drm_crtc_id,
                                 fallback_geometry,
                                 None,
                                 false,
                                 false,
+                                false,
+                                fallback_blend_mode,
                                 Instant::now(),
                             );
                             let fallback_release_tokens = fallback_plan
@@ -11863,7 +12173,7 @@ impl DrmOutputModel {
                                         &[crate::scheduler::presentation::DiscardedFeedback {
                                             feedbacks: fallback_plan.presentation_feedbacks.clone(),
                                         }],
-                                        None,
+                                        &[],
                                         |_| {},
                                         |dispatcher, completion| {
                                             dispatcher.dispatch_to(
@@ -11930,7 +12240,7 @@ impl DrmOutputModel {
                                 &[crate::scheduler::presentation::DiscardedFeedback {
                                     feedbacks: presentation_feedbacks.clone(),
                                 }],
-                                None,
+                                &[],
                                 |_| {},
                                 |dispatcher, completion| {
                                     dispatcher.dispatch_to(
@@ -11987,7 +12297,7 @@ impl DrmOutputModel {
                             &[crate::scheduler::presentation::DiscardedFeedback {
                                 feedbacks: presentation_feedbacks.clone(),
                             }],
-                            None,
+                            &[],
                             |_| {},
                             |dispatcher, completion| {
                                 dispatcher.dispatch_to(
@@ -12137,7 +12447,7 @@ impl DrmOutputModel {
                         submission_id: completed_submission.submission.id,
                         output_id: completed_submission.submission.output_id,
                         zero_copy: completed_submission.submission.zero_copy,
-                        damage_blob: completed_submission.damage_blob,
+                        damage_blobs: completed_submission.damage_blobs,
                         scene_build_duration: completed_submission.submission.scene_build_duration,
                         render_submit_duration: completed_submission
                             .submission
@@ -12434,14 +12744,14 @@ impl DrmOutputModel {
             crate::output_power::PowerStep::TurnOn => {
                 let result = state.drm.get_mut(self.drm_id).arm_crtc_restore(drm_crtc_id);
                 match result {
-                    Ok((feedbacks, damage_blob)) => {
+                    Ok((feedbacks, damage_blobs)) => {
                         settle_pipeline_reset(
                             state,
                             dispatcher,
                             self.drm_id,
                             self.output_id,
                             feedbacks,
-                            damage_blob,
+                            damage_blobs,
                         );
                         log::info!("output {:?}: CRTC power on armed", self.output_id);
                         dispatcher.dispatch_to(
@@ -12547,11 +12857,18 @@ pub(crate) fn resume_drm_backend(
     let mut failed = Vec::new();
     for (crtc_id, result) in results {
         match result {
-            Ok((feedbacks, damage_blob)) => {
+            Ok((feedbacks, damage_blobs)) => {
                 let Some(output_id) = state.output_id_for_drm_crtc(drm_id, crtc_id) else {
                     continue;
                 };
-                settle_pipeline_reset(state, dispatcher, drm_id, output_id, feedbacks, damage_blob);
+                settle_pipeline_reset(
+                    state,
+                    dispatcher,
+                    drm_id,
+                    output_id,
+                    feedbacks,
+                    damage_blobs,
+                );
                 // The restore above already armed this CRTC, so the output is lit.
                 // Set the wanted state directly: a SyncPower here could resume the
                 // frame clock before the DRM fd is confirmed. confirm_ready_outputs
@@ -12619,7 +12936,7 @@ pub(crate) fn quiesce_output(
     let Some(drm_crtc_id) = state.output_crtc_id(output_id) else {
         return;
     };
-    let (feedbacks, damage_blob) = {
+    let (feedbacks, damage_blobs) = {
         let Some(output) = state
             .drm
             .try_get_mut(drm_id)
@@ -12633,7 +12950,7 @@ pub(crate) fn quiesce_output(
     if let Some(out) = state.outputs.try_get_mut(output_id) {
         out.drr_refresh_millihz = None;
     }
-    settle_pipeline_reset(state, dispatcher, drm_id, output_id, feedbacks, damage_blob);
+    settle_pipeline_reset(state, dispatcher, drm_id, output_id, feedbacks, damage_blobs);
 }
 
 /// The user wants this output on and its CRTC is on (or turns on with the next commit).
@@ -12778,7 +13095,7 @@ pub(crate) fn reactivate_output(
         discard_reactivation(state, output_id, mode_blob_id);
         return Err("backend disappeared".to_string());
     }
-    let (feedbacks, damage_blob) = {
+    let (feedbacks, damage_blobs) = {
         // `arm_tested_crtc_restore` destroys the blob itself on its own errors.
         let drm = state
             .drm
@@ -12792,7 +13109,7 @@ pub(crate) fn reactivate_output(
         }
         reset
     };
-    settle_pipeline_reset(state, dispatcher, drm_id, output_id, feedbacks, damage_blob);
+    settle_pipeline_reset(state, dispatcher, drm_id, output_id, feedbacks, damage_blobs);
     dispatcher.dispatch_to(output_scheduler_id(output_id), OutputSchedulerAction::Restored);
     Ok(())
 }
@@ -12862,17 +13179,17 @@ fn settle_pipeline_reset(
     drm_id: DrmId,
     output_id: OutputId,
     feedbacks: Vec<SubmissionPresentationFeedback>,
-    damage_blob: Option<u64>,
+    damage_blobs: Vec<u64>,
 ) {
     state.drain_pending_buffer_releases(dispatcher);
-    if feedbacks.is_empty() && damage_blob.is_none() {
+    if feedbacks.is_empty() && damage_blobs.is_empty() {
         return;
     }
     log::info!("clearing in-flight pipeline state for output {output_id:?}");
     discard_frame_for_timeline(
         dispatcher,
         &[crate::scheduler::presentation::DiscardedFeedback { feedbacks }],
-        damage_blob,
+        &damage_blobs,
         |blob| {
             let drm = state.drm.get(drm_id);
             drm.fd.destroy_blob_u64(blob);
@@ -12992,6 +13309,7 @@ fn lock_blank_item(
         mask: SceneItemMask::None,
         texture,
         damage: DamageRegion::new(),
+        buffer_damage: None,
         sample_damage_padding: 0,
         state_has_alpha: false,
         alpha: u8::MAX,
@@ -13003,6 +13321,7 @@ fn lock_blank_item(
         overlay_buffer: None,
         color,
         scanout_candidate: false,
+        fully_opaque_buffer: true,
         content_revision: 0,
         presentation_feedbacks: Vec::new(),
         release_token: None,
@@ -13693,6 +14012,7 @@ fn named_cursor_scene_item(
         mask: SceneItemMask::None,
         texture,
         damage: DamageRegion::from_rect(bounds),
+        buffer_damage: None,
         sample_damage_padding: 0,
         state_has_alpha: true,
         alpha: u8::MAX,
@@ -13704,6 +14024,7 @@ fn named_cursor_scene_item(
         overlay_buffer: None,
         color,
         scanout_candidate: false,
+        fully_opaque_buffer: false,
         content_revision: 0,
         presentation_feedbacks: Vec::new(),
         release_token: None,
@@ -14367,9 +14688,15 @@ fn push_scene_items_from_snapshots(
         |buffer, wl| {
             import_client_texture_parts(single_pixel_textures, renderer.as_mut(), buffer, wl)
         },
-        |dmabuf| {
+        |dmabuf, representation| {
             output.is_some_and(|output| {
-                primary_plane_supports_dmabuf(output.in_use.primary_plane().0, dmabuf)
+                resolve_primary_plane_scanout(
+                    output.in_use.primary_plane().0,
+                    dmabuf,
+                    true,
+                    representation,
+                )
+                .is_some()
             })
         },
         |transform| {
@@ -14446,7 +14773,7 @@ fn push_scene_items_from_snapshots_with(
     root_clip_under_border: bool,
     alpha: u8,
     content_mapping: Option<crate::render::RectMapping>,
-    output_scale: crate::state::FractionalScale,
+    _output_scale: crate::state::FractionalScale,
     render_scale: crate::state::FractionalScale,
     output_color: Option<&ImageDescription>,
     consume_for_output: bool,
@@ -14458,7 +14785,10 @@ fn push_scene_items_from_snapshots_with(
         &crate::buffer_content::BufferContent,
         Option<&WlSurface>,
     ) -> Option<Rc<dyn Texture>>,
-    mut supports_direct_scanout: impl FnMut(&crate::dmabuf::DmaBuf) -> bool,
+    mut supports_direct_scanout: impl FnMut(
+        &crate::dmabuf::DmaBuf,
+        crate::color::ColorRepresentation,
+    ) -> bool,
     mut supports_primary_color_transform: impl FnMut(&ColorTransform) -> bool,
     has_overlay_color_pipelines: bool,
 ) {
@@ -14489,27 +14819,28 @@ fn push_scene_items_from_snapshots_with(
         let surface = surface_state
             .surface
             .expect("rendered surface snapshots carry their object id");
-        let (damage, presentation_feedbacks) = if consume_for_output {
+        let (damage, buffer_damage, presentation_feedbacks) = if consume_for_output {
             let last_rev = last_surface_revision(surface);
-            let mut damage = objects
-                .try_ref_object::<WlSurface>(surface.object_id())
+            let wl_ref = objects.try_ref_object::<WlSurface>(surface.object_id());
+            let mut damage = wl_ref
                 .map(|wl| wl.damage_since_at_origin(last_rev, surface_state.x, surface_state.y))
                 .unwrap_or_else(|| DamageRegion::from_rect(bounds));
             damage.intersect_rect(bounds);
             if content_mapping.is_none() {
                 damage.intersect_rect(output_bounds);
             }
+            let buffer_damage = wl_ref.and_then(|wl| wl.buffer_damage_since(last_rev));
             let presentation_feedbacks = objects
                 .try_ref_object_mut::<WlSurface>(surface.object_id())
                 .map(|wl| wl.take_presentation_feedbacks())
                 .unwrap_or_default();
-            (damage, presentation_feedbacks)
+            (damage, buffer_damage, presentation_feedbacks)
         } else {
             let mut damage = DamageRegion::from_rect(bounds);
             if content_mapping.is_none() {
                 damage.intersect_rect(output_bounds);
             }
-            (damage, Vec::new())
+            (damage, None, Vec::new())
         };
         let mut opaque_region = if buffer.format().has_alpha {
             surface_state.opaque_region.clone()
@@ -14520,11 +14851,9 @@ fn push_scene_items_from_snapshots_with(
         if content_mapping.is_none() {
             opaque_region.intersect_rect(output_bounds);
         }
+        let fully_opaque_surface = !buffer.format().has_alpha || opaque_region.covers_rect(bounds);
         let tex_transform = buffer.base_tex_transform().mul(surface_state.tex_transform);
         let (buffer_width, buffer_height) = buffer.dimensions();
-        let destination_matches_buffer =
-            scaled_destination_size(bounds, output_bounds, output_scale)
-                == Some((buffer_width, buffer_height));
         let sample_damage_padding = sample_damage_padding_for(
             surface_state.tex_transform,
             content_mapping.map_or(bounds, |m| m.map_rect(bounds)),
@@ -14553,7 +14882,6 @@ fn push_scene_items_from_snapshots_with(
         let color = color_result.transform().map(Rc::new);
         // A singular transform has to stay off scanout; a non-identity transform requires
         // a matching hardware plane color pipeline (otherwise it runs in the GPU shader).
-        // YUV needs COLOR_ENCODING and COLOR_RANGE on the primary plane; keep it in the shader.
         let scanout_candidate = (color_result.is_identity()
             || color_result
                 .transform()
@@ -14561,19 +14889,22 @@ fn push_scene_items_from_snapshots_with(
                 .is_some_and(&mut supports_primary_color_transform))
             && surface_state
                 .representation
-                .allows_direct_scanout(buffer.format().has_alpha)
-            && !matches!(buffer.format().kind, FormatKind::Yuv { .. })
+                .allows_direct_scanout(!fully_opaque_surface)
             && surface_allows_direct_scanout(root_clip, alpha, surface_state.alpha_multiplier)
             && allow_direct_scanout
-            && buffer.dmabuf().is_some()
+            && content_mapping.is_none()
+            && buffer
+                .dmabuf()
+                .is_some_and(|dmabuf| dmabuf.width > 0 && dmabuf.height > 0)
             && !buffer.y_inverted()
             && bounds == output_bounds
-            && destination_matches_buffer
             && tex_transform == transform::Mat3::identity()
             && scanout_sync_ok;
         let scanout_buffer = if scanout_candidate
-            && !buffer.format().has_alpha
-            && buffer.dmabuf().is_some_and(&mut supports_direct_scanout)
+            && fully_opaque_surface
+            && buffer
+                .dmabuf()
+                .is_some_and(|dmabuf| supports_direct_scanout(dmabuf, surface_state.representation))
         {
             Some(Rc::clone(buffer))
         } else {
@@ -14582,10 +14913,10 @@ fn push_scene_items_from_snapshots_with(
         let overlay_buffer = if (color_result.is_identity()
             || (color_result.transform().is_some() && has_overlay_color_pipelines))
             && allow_direct_scanout
-            && !buffer.format().has_alpha
+            && fully_opaque_surface
             && surface_state
                 .representation
-                .allows_direct_scanout(buffer.format().has_alpha)
+                .allows_direct_scanout(!fully_opaque_surface)
             && surface_allows_direct_scanout(root_clip, alpha, surface_state.alpha_multiplier)
             && !buffer.y_inverted()
             && tex_transform == transform::Mat3::identity()
@@ -14605,7 +14936,8 @@ fn push_scene_items_from_snapshots_with(
                     WindowClip::Frame(clip) => SceneItemMask::RoundedClip { clip },
                     WindowClip::Corners(clip) => SceneItemMask::CornerRoundedClip { clip },
                 };
-                (mask, DamageRegion::new(), false)
+                let opaque = !opaque_region.is_empty();
+                (mask, opaque_region, opaque)
             } else {
                 let opaque = !opaque_region.is_empty();
                 (SceneItemMask::None, opaque_region, opaque)
@@ -14638,6 +14970,7 @@ fn push_scene_items_from_snapshots_with(
             mask,
             texture,
             damage,
+            buffer_damage,
             sample_damage_padding,
             state_has_alpha: buffer.format().has_alpha
                 || alpha < u8::MAX
@@ -14651,6 +14984,7 @@ fn push_scene_items_from_snapshots_with(
             overlay_buffer,
             color,
             scanout_candidate,
+            fully_opaque_buffer: fully_opaque_surface,
             content_revision: surface_state.content_revision,
             presentation_feedbacks,
             release_token: surface_state.release_token,
@@ -15865,6 +16199,7 @@ fn append_closing_snapshots(
             mask: SceneItemMask::None,
             texture: snapshot.texture(),
             damage: DamageRegion::from_rect(bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: true,
             alpha,
@@ -15876,6 +16211,7 @@ fn append_closing_snapshots(
             overlay_buffer: None,
             color,
             scanout_candidate: false,
+            fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
@@ -18171,6 +18507,7 @@ mod window_animation_tests {
             mask: super::SceneItemMask::RoundedClip { clip },
             texture: crate::render::inert_texture(),
             damage: crate::region::DamageRegion::from_rect(bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: false,
             alpha: 200,
@@ -18182,6 +18519,7 @@ mod window_animation_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
@@ -18325,7 +18663,7 @@ mod window_animation_tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -19924,6 +20262,7 @@ mod render_recipe_tests {
             mask: SceneItemMask::RoundedClip { clip },
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(item_bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: false,
             alpha: u8::MAX,
@@ -19935,6 +20274,7 @@ mod render_recipe_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
@@ -19982,6 +20322,7 @@ mod render_recipe_tests {
             mask: SceneItemMask::RoundedClipUnderBorder { clip },
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(item_bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: false,
             alpha: u8::MAX,
@@ -19993,6 +20334,7 @@ mod render_recipe_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
@@ -20091,6 +20433,7 @@ mod render_recipe_tests {
             mask: SceneItemMask::CornerRoundedClip { clip },
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(item_bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: false,
             alpha: u8::MAX,
@@ -20102,6 +20445,7 @@ mod render_recipe_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
@@ -20253,6 +20597,7 @@ mod render_recipe_tests {
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: false,
             alpha: u8::MAX,
@@ -20264,6 +20609,7 @@ mod render_recipe_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
@@ -20328,6 +20674,7 @@ mod render_recipe_tests {
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: true,
             alpha: u8::MAX,
@@ -20339,6 +20686,7 @@ mod render_recipe_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
@@ -21019,7 +21367,7 @@ mod render_recipe_tests {
                 import_calls += 1;
                 Some(crate::render::inert_texture())
             },
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -21097,6 +21445,7 @@ mod render_recipe_tests {
                 mask: SceneItemMask::None,
                 texture: crate::render::inert_texture(),
                 damage: DamageRegion::from_rect(bounds_a),
+                buffer_damage: None,
                 sample_damage_padding: 0,
                 state_has_alpha: true,
                 alpha: u8::MAX,
@@ -21108,6 +21457,7 @@ mod render_recipe_tests {
                 overlay_buffer: None,
                 color: None,
                 scanout_candidate: false,
+                fully_opaque_buffer: false,
                 content_revision: 0,
                 presentation_feedbacks: Vec::new(),
                 release_token: None,
@@ -21136,6 +21486,7 @@ mod render_recipe_tests {
                 mask: SceneItemMask::None,
                 texture: crate::render::inert_texture(),
                 damage: DamageRegion::from_rect(bounds_b),
+                buffer_damage: None,
                 sample_damage_padding: 0,
                 state_has_alpha: true,
                 alpha: u8::MAX,
@@ -21147,6 +21498,7 @@ mod render_recipe_tests {
                 overlay_buffer: None,
                 color: None,
                 scanout_candidate: false,
+                fully_opaque_buffer: false,
                 content_revision: 0,
                 presentation_feedbacks: Vec::new(),
                 release_token: None,
@@ -21326,6 +21678,7 @@ mod render_recipe_tests {
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(item_bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: true,
             alpha: u8::MAX,
@@ -21337,6 +21690,7 @@ mod render_recipe_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
@@ -21433,12 +21787,12 @@ mod presentation_timing_tests {
             take_plan_frame_callbacks, take_retired_mode_for_rollback, AsyncFencePlan,
             AsyncFlipBlock, AsyncFlipGate, AsyncFlipStep, CommittedCursor, ContentTypeWrite,
             CursorBufferAllocation, CursorPlaneContentKey, CursorSurfaceContentKey, DrmFd,
-            DrmFrameBuffer, Duration, Instant, Modifier, OptionalColorEinval, PendingModesetScope,
-            ProgrammedHdr, RecordedCursor, RenderCommitAttempt, RenderFailureAction,
-            RenderSyncMode, ScanoutAcquireFence, ScanoutFbCache, ScanoutRejectionBackoff,
-            SceneItem, SceneItemContentKey, SceneItemKey, SceneItemMask, SceneItemState,
-            SubmissionPresentationFeedback, ARGB8888, CONTENT_TYPE_WRITE_INTERVAL, CURSOR_CLEAR,
-            DRM_CONTENT_TYPE_NO_DATA, MODESET_FLIP_WATCHDOG_FLOOR,
+            DrmFourcc, DrmFrameBuffer, Duration, Instant, Modifier, OptionalColorEinval,
+            PendingModesetScope, ProgrammedHdr, RecordedCursor, RenderCommitAttempt,
+            RenderFailureAction, RenderSyncMode, ScanoutAcquireFence, ScanoutFbCache,
+            ScanoutRejectionBackoff, SceneItem, SceneItemContentKey, SceneItemKey, SceneItemMask,
+            SceneItemState, SubmissionPresentationFeedback, ARGB8888, CONTENT_TYPE_WRITE_INTERVAL,
+            CURSOR_CLEAR, DRM_CONTENT_TYPE_NO_DATA, MODESET_FLIP_WATCHDOG_FLOOR,
         },
         crate::{
             clients::{ClientId, Resolved},
@@ -21507,6 +21861,7 @@ mod presentation_timing_tests {
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: true,
             alpha: u8::MAX,
@@ -21518,6 +21873,7 @@ mod presentation_timing_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: feedbacks,
             release_token: None,
@@ -21973,6 +22329,9 @@ mod presentation_timing_tests {
             hdr_dirty: false,
             content_type_dirty: false,
             plane_color_pipeline_active_or_changing: false,
+            primary_yuv_active_or_changing: false,
+            committed_primary_blend_mode: None,
+            primary_blend_mode: None,
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
             overlays_active_or_detaching: false,
@@ -23048,7 +23407,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |_| true,
+            |_, _| true,
             |_| false,
             false,
         );
@@ -23079,7 +23438,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |_| true,
+            |_, _| true,
             |_| true,
             true,
         );
@@ -23202,7 +23561,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -23236,7 +23595,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -23297,6 +23656,7 @@ mod presentation_timing_tests {
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: false,
             alpha: u8::MAX,
@@ -23308,6 +23668,7 @@ mod presentation_timing_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
@@ -23377,7 +23738,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -23411,7 +23772,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_, _| None,
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -23447,7 +23808,7 @@ mod presentation_timing_tests {
             false,
             |_| Some(surface_rev),
             |_, _| Some(crate::render::inert_texture()),
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -23484,7 +23845,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -23565,7 +23926,7 @@ mod presentation_timing_tests {
             false,
             |_| None,
             |_, _| Some(crate::render::inert_texture()),
-            |_| false,
+            |_, _| false,
             |_| false,
             false,
         );
@@ -23650,7 +24011,7 @@ mod presentation_timing_tests {
         let mut creates = 0usize;
 
         let fb1 = cache
-            .get_or_insert_with(id1, &buf1, || {
+            .get_or_insert_with(id1, DrmFourcc::Xrgb8888, &buf1, || {
                 creates += 1;
                 Ok(make_fb())
             })
@@ -23658,7 +24019,7 @@ mod presentation_timing_tests {
         assert_eq!(creates, 1);
 
         let fb1_hit = cache
-            .get_or_insert_with(id1, &buf1, || {
+            .get_or_insert_with(id1, DrmFourcc::Xrgb8888, &buf1, || {
                 creates += 1;
                 Ok(make_fb())
             })
@@ -23669,7 +24030,7 @@ mod presentation_timing_tests {
         let buf_dead = crate::buffer_content::BufferContent::new_single_pixel(1, 1, 1, u32::MAX);
         let id_dead = DmaBufId::next();
         let _fb_dead = cache
-            .get_or_insert_with(id_dead, &buf_dead, || {
+            .get_or_insert_with(id_dead, DrmFourcc::Xrgb8888, &buf_dead, || {
                 creates += 1;
                 Ok(make_fb())
             })
@@ -23683,14 +24044,16 @@ mod presentation_timing_tests {
         let buf2 = crate::buffer_content::BufferContent::new_single_pixel(2, 2, 2, u32::MAX);
         let id2 = DmaBufId::next();
         let held_fb2 = cache
-            .get_or_insert_with(id2, &buf2, || {
+            .get_or_insert_with(id2, DrmFourcc::Xrgb8888, &buf2, || {
                 creates += 1;
                 Ok(make_fb())
             })
             .expect("second insert");
         drop(fb1_hit);
         let _ = cache
-            .get_or_insert_with(id1, &buf1, || panic!("id1 should still be cached"))
+            .get_or_insert_with(id1, DrmFourcc::Xrgb8888, &buf1, || {
+                panic!("id1 should still be cached")
+            })
             .expect("refresh id1");
 
         // Fill up to MAX_ENTRIES (currently 2 entries: id2, id1), then insert 1 more to evict id2.
@@ -23699,7 +24062,7 @@ mod presentation_timing_tests {
             let buf = crate::buffer_content::BufferContent::new_single_pixel(3, 3, 3, u32::MAX);
             let id = DmaBufId::next();
             let _ = cache
-                .get_or_insert_with(id, &buf, || {
+                .get_or_insert_with(id, DrmFourcc::Xrgb8888, &buf, || {
                     creates += 1;
                     Ok(make_fb())
                 })
@@ -24322,6 +24685,7 @@ mod crtc_assignment_tests {
             yuv: super::YuvPlaneProps::default(),
             zpos: None,
             color_pipelines: Default::default(),
+            pixel_blend_mode: Default::default(),
         };
         (handle, plane)
     }
@@ -24852,16 +25216,18 @@ mod crtc_assignment_tests {
 
     #[test]
     fn output_disable_request_resets_vrr_max_bpc_hdr_and_crtc_color_props() {
-        let (_, plane) = test_primary_plane(140);
+        let (_, mut plane) = test_primary_plane(140);
+        let (_, mut overlay) = test_primary_plane(141);
+        overlay.kind = PlaneType::Overlay;
         let (_, mut crtc) = test_crtc(40, 0, true, 140);
         let (_, mut connector) = test_connector(7, ConnectorState::Connected, &[40], Some(40));
         let base_in_use = ConnectorInUse {
             crtc: crtc.clone(),
             connector: connector.clone(),
-            planes: vec![plane.clone()],
+            planes: vec![plane.clone(), overlay.clone()],
             primary_plane_index: 0,
             cursor_plane_index: None,
-            overlay_plane_indices: Vec::new(),
+            overlay_plane_indices: vec![1],
         };
         let without_optional = output_disable_request(&base_in_use);
         assert_eq!(req_prop_value(&without_optional, 40, 961), None);
@@ -24871,7 +25237,19 @@ mod crtc_assignment_tests {
         assert_eq!(req_prop_value(&without_optional, 7, 962), None);
         assert_eq!(req_prop_value(&without_optional, 7, 967), None);
         assert_eq!(req_prop_value(&without_optional, 7, 968), None);
+        assert_eq!(req_prop_value(&without_optional, 140, 969), None);
+        assert_eq!(req_prop_value(&without_optional, 141, 970), None);
 
+        plane.pixel_blend_mode = super::PixelBlendModeProps {
+            prop: Some(prop(969)),
+            premultiplied: Some(1),
+            none: None,
+        };
+        overlay.pixel_blend_mode = super::PixelBlendModeProps {
+            prop: Some(prop(970)),
+            premultiplied: Some(2),
+            none: None,
+        };
         crtc.vrr_enabled_prop = Some(prop(961));
         crtc.vrr_enabled = true;
         crtc.color = CrtcColorProperties {
@@ -24890,10 +25268,10 @@ mod crtc_assignment_tests {
         let mut in_use = ConnectorInUse {
             crtc,
             connector,
-            planes: vec![plane],
+            planes: vec![plane, overlay],
             primary_plane_index: 0,
             cursor_plane_index: None,
-            overlay_plane_indices: Vec::new(),
+            overlay_plane_indices: vec![1],
         };
 
         let req = output_disable_request(&in_use);
@@ -24904,6 +25282,8 @@ mod crtc_assignment_tests {
         assert_eq!(req_prop_value(&req, 7, 962), Some(8));
         assert_eq!(req_prop_value(&req, 7, 967), Some(3));
         assert_eq!(req_prop_value(&req, 7, 968), Some(0));
+        assert_eq!(req_prop_value(&req, 140, 969), Some(1));
+        assert_eq!(req_prop_value(&req, 141, 970), Some(2));
 
         in_use.connector.max_bpc = Some(ConnectorMaxBpc { handle: prop(962), min: 10, max: 12 });
         let clamped = output_disable_request(&in_use);
@@ -24930,8 +25310,29 @@ mod crtc_assignment_tests {
         assert!(output_pause_reset_plan(&make_in_use(), false).is_none());
         assert!(output_pause_reset_plan(&make_in_use(), true).is_none());
 
-        // 2. NONBLOCK only and no fallback when only non-modeset properties exist.
+        // 2. NONBLOCK only and no fallback when only non-modeset properties exist (including pixel blend mode).
         let mut nonmodeset_only = make_in_use();
+        let (_, mut overlay) = test_primary_plane(141);
+        overlay.kind = PlaneType::Overlay;
+        overlay.pixel_blend_mode = super::PixelBlendModeProps {
+            prop: Some(prop(970)),
+            premultiplied: Some(2),
+            none: None,
+        };
+        nonmodeset_only.planes[0].pixel_blend_mode = super::PixelBlendModeProps {
+            prop: Some(prop(969)),
+            premultiplied: Some(1),
+            none: None,
+        };
+        nonmodeset_only.planes.push(overlay);
+        nonmodeset_only.overlay_plane_indices.push(1);
+        let blend_only_plan =
+            output_pause_reset_plan(&nonmodeset_only, false).expect("blend-only plan expected");
+        assert_eq!(blend_only_plan.full_flags, AtomicCommitFlags::NONBLOCK);
+        assert!(blend_only_plan.nonmodeset_fallback.is_none());
+        assert_eq!(req_prop_value(&blend_only_plan.full, 140, 969), Some(1));
+        assert_eq!(req_prop_value(&blend_only_plan.full, 141, 970), Some(2));
+
         nonmodeset_only.crtc.vrr_enabled_prop = Some(prop(963));
         nonmodeset_only.crtc.color = CrtcColorProperties {
             gamma_lut: Some(prop(964)),
@@ -24948,6 +25349,8 @@ mod crtc_assignment_tests {
         assert_eq!(req_prop_value(&plan.full, 40, 964), Some(0));
         assert_eq!(req_prop_value(&plan.full, 40, 965), Some(0));
         assert_eq!(req_prop_value(&plan.full, 40, 966), Some(0));
+        assert_eq!(req_prop_value(&plan.full, 140, 969), Some(1));
+        assert_eq!(req_prop_value(&plan.full, 141, 970), Some(2));
 
         let blocking_plan = output_pause_reset_plan(&nonmodeset_only, true)
             .expect("blocking non-modeset plan expected");
@@ -24971,6 +25374,8 @@ mod crtc_assignment_tests {
         assert_eq!(req_prop_value(&plan.full, 40, 964), Some(0));
         assert_eq!(req_prop_value(&plan.full, 40, 965), Some(0));
         assert_eq!(req_prop_value(&plan.full, 40, 966), Some(0));
+        assert_eq!(req_prop_value(&plan.full, 140, 969), Some(1));
+        assert_eq!(req_prop_value(&plan.full, 141, 970), Some(2));
         assert_eq!(req_prop_value(&plan.full, 7, 962), Some(8));
         assert_eq!(req_prop_value(&plan.full, 7, 967), Some(4));
         assert_eq!(req_prop_value(&plan.full, 7, 968), Some(0));
@@ -24982,6 +25387,8 @@ mod crtc_assignment_tests {
         assert_eq!(req_prop_value(fallback, 40, 964), Some(0));
         assert_eq!(req_prop_value(fallback, 40, 965), Some(0));
         assert_eq!(req_prop_value(fallback, 40, 966), Some(0));
+        assert_eq!(req_prop_value(fallback, 140, 969), Some(1));
+        assert_eq!(req_prop_value(fallback, 141, 970), Some(2));
         assert_eq!(req_prop_value(fallback, 7, 962), None);
         assert_eq!(req_prop_value(fallback, 7, 967), None);
         assert_eq!(req_prop_value(fallback, 7, 968), None);
@@ -25023,6 +25430,11 @@ mod crtc_assignment_tests {
         plane.in_fence_fd = Some(prop(922));
         plane.fb_damage_clips = Some(prop(923));
         plane.color_pipelines.prop = Some(prop(924));
+        plane.pixel_blend_mode = super::PixelBlendModeProps {
+            prop: Some(prop(925)),
+            premultiplied: Some(1),
+            none: None,
+        };
 
         let props = plane.commit_props();
         assert_eq!(props.handle, plane.handle);
@@ -25031,16 +25443,26 @@ mod crtc_assignment_tests {
         assert_eq!(props.in_fence_fd, Some(prop(922)));
         assert_eq!(props.fb_damage_clips, Some(prop(923)));
         assert_eq!(props.color_pipeline, Some(prop(924)));
+        assert_eq!(props.pixel_blend_mode, Some(prop(925)));
+        assert_eq!(props.pixel_blend_mode_premultiplied, Some(1));
+
+        let (_, mut overlay) = test_primary_plane(141);
+        overlay.kind = PlaneType::Overlay;
+        overlay.pixel_blend_mode = super::PixelBlendModeProps {
+            prop: Some(prop(926)),
+            premultiplied: Some(2),
+            none: None,
+        };
 
         let (_, crtc) = test_crtc(40, 0, true, 140);
         let (_, connector) = test_connector(7, ConnectorState::Connected, &[40], Some(40));
         let in_use = ConnectorInUse {
             crtc,
             connector,
-            planes: vec![plane],
+            planes: vec![plane, overlay],
             primary_plane_index: 0,
             cursor_plane_index: None,
-            overlay_plane_indices: Vec::new(),
+            overlay_plane_indices: vec![1],
         };
         let mut req = AtomicReq::new();
         super::append_modeset_request(
@@ -25053,6 +25475,8 @@ mod crtc_assignment_tests {
             None,
         );
         assert_eq!(req_prop_value(&req, 140, 924), Some(0));
+        assert_eq!(req_prop_value(&req, 140, 925), Some(1));
+        assert_eq!(req_prop_value(&req, 141, 926), Some(2));
         assert_eq!(
             props.geometry_props,
             [
@@ -26081,6 +26505,7 @@ mod overlay_tests {
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::from_rect(bounds),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: true,
             alpha: u8::MAX,
@@ -26092,6 +26517,7 @@ mod overlay_tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
@@ -27449,6 +27875,7 @@ mod tests {
         core.mark_frame_submitted(SubmittedFrame::DirectScanout {
             submission: make_submission(scanout_id, false),
             scanout: ExternalScanoutFb::test_dummy(None),
+            damage_blobs: Vec::new(),
             cursor_slot: Some(0),
             cursor_release_tokens: Vec::new(),
         });
@@ -27467,7 +27894,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::new(),
             submission: make_submission(overlay_id, false),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: Some(0),
             release_tokens: Vec::new(),
             overlay_fbs: vec![ExternalScanoutFb::test_dummy(None)],
@@ -27524,6 +27951,7 @@ mod tests {
             mask: SceneItemMask::None,
             texture: crate::render::inert_texture(),
             damage: DamageRegion::new(),
+            buffer_damage: None,
             sample_damage_padding: 0,
             state_has_alpha: true,
             alpha: u8::MAX,
@@ -27535,6 +27963,7 @@ mod tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,
@@ -27559,7 +27988,7 @@ mod tests {
             buffer_index: 0,
             damage: plan.history_damage,
             submission: make_submission(sw_id, false),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -27577,5 +28006,890 @@ mod tests {
         assert!(cursor_surface.has_pending_frame_callbacks_or_feedback());
         assert_eq!(cursor_surface.take_presentation_feedbacks().len(), 1);
         assert!(!cursor_surface.has_pending_frame_callbacks_or_feedback());
+    }
+
+    #[test]
+    fn scanout_fb_cache_keys_entries_by_dmabuf_id_and_fourcc() {
+        use {
+            super::{DrmFd, DrmFourcc, DrmFrameBuffer, ScanoutFbCache},
+            crate::{dmabuf::DmaBufId, kms::FbId},
+        };
+
+        let (read_fd, _write_fd) = nix::unistd::pipe().expect("pipe");
+        let drm = DrmFd::from_owned(read_fd);
+        let mut next_handle = 1u32;
+        let mut make_fb = || {
+            let handle = FbId::new(next_handle).expect("non-zero");
+            next_handle += 1;
+            DrmFrameBuffer { drm: drm.clone(), handle }
+        };
+
+        let mut cache = ScanoutFbCache::default();
+        let buf = crate::buffer_content::BufferContent::new_single_pixel(0, 0, 0, u32::MAX);
+        let id = DmaBufId::next();
+        let mut creates = 0usize;
+
+        let fb_argb = cache
+            .get_or_insert_with(id, DrmFourcc::Argb8888, &buf, || {
+                creates += 1;
+                Ok(make_fb())
+            })
+            .expect("insert argb8888");
+        assert_eq!(creates, 1);
+
+        let fb_argb_hit = cache
+            .get_or_insert_with(id, DrmFourcc::Argb8888, &buf, || {
+                creates += 1;
+                Ok(make_fb())
+            })
+            .expect("hit argb8888");
+        assert_eq!(creates, 1);
+        assert!(std::rc::Rc::ptr_eq(&fb_argb, &fb_argb_hit));
+
+        // Same DmaBufId under aliased Xrgb8888 must allocate a distinct FB and not collide.
+        let fb_xrgb = cache
+            .get_or_insert_with(id, DrmFourcc::Xrgb8888, &buf, || {
+                creates += 1;
+                Ok(make_fb())
+            })
+            .expect("insert xrgb8888");
+        assert_eq!(creates, 2);
+        assert!(!std::rc::Rc::ptr_eq(&fb_argb, &fb_xrgb));
+
+        let fb_xrgb_hit = cache
+            .get_or_insert_with(id, DrmFourcc::Xrgb8888, &buf, || {
+                creates += 1;
+                Ok(make_fb())
+            })
+            .expect("hit xrgb8888");
+        assert_eq!(creates, 2);
+        assert!(std::rc::Rc::ptr_eq(&fb_xrgb, &fb_xrgb_hit));
+
+        let fb_argb_still_cached = cache
+            .get_or_insert_with(id, DrmFourcc::Argb8888, &buf, || {
+                panic!("argb8888 entry should still be cached")
+            })
+            .expect("still cached argb8888");
+        assert!(std::rc::Rc::ptr_eq(&fb_argb, &fb_argb_still_cached));
+
+        // Distinct DmaBufId under the same FourCC must also miss.
+        let other_id = DmaBufId::next();
+        let fb_other = cache
+            .get_or_insert_with(other_id, DrmFourcc::Xrgb8888, &buf, || {
+                creates += 1;
+                Ok(make_fb())
+            })
+            .expect("insert other id");
+        assert_eq!(creates, 3);
+        assert!(!std::rc::Rc::ptr_eq(&fb_xrgb, &fb_other));
+
+        drop(buf);
+        cache.prune();
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn opaque_primary_scanout_pairs_exposes_tier1_and_tier2_alpha_pairs() {
+        use std::collections::{BTreeSet, HashMap};
+
+        use {
+            super::{
+                known_format, opaque_fourcc_alias, opaque_primary_scanout_pairs_for_plane,
+                DrmFourcc, Geometry, Modifier, PixelBlendModeProps, Plane, PlaneFormat, Property,
+            },
+            crate::{
+                kms::{PlaneId, PlaneType, PropId},
+                render::FormatSupport,
+            },
+        };
+
+        let prop = |id| PropId::new(id).unwrap();
+        let val = |id| Property { value: 0, handle: prop(id) };
+        let geom = || Geometry { x: val(1), y: val(2), width: val(3), height: val(4) };
+        let make_plane = |formats: &[(DrmFourcc, &[Modifier])], blend: PixelBlendModeProps| Plane {
+            handle: PlaneId::new(10).unwrap(),
+            kind: PlaneType::Primary,
+            crtc: geom(),
+            src: geom(),
+            formats: formats
+                .iter()
+                .map(|&(fourcc, mods)| {
+                    (
+                        fourcc,
+                        PlaneFormat {
+                            format: known_format(fourcc).unwrap().clone(),
+                            modifiers: mods.iter().copied().collect::<BTreeSet<_>>(),
+                        },
+                    )
+                })
+                .collect::<HashMap<_, _>>(),
+            possible_crtcs: 1,
+            crtc_handle: None,
+            fb_id: prop(5),
+            crtc_id: prop(6),
+            in_fence_fd: None,
+            fb_damage_clips: None,
+            fb_handle: None,
+            hotspot_x: None,
+            hotspot_y: None,
+            size_hints: Vec::new(),
+            yuv: Default::default(),
+            zpos: None,
+            color_pipelines: Default::default(),
+            pixel_blend_mode: blend,
+        };
+
+        // Check opaque_fourcc_alias mappings.
+        assert_eq!(opaque_fourcc_alias(DrmFourcc::Argb8888), Some(DrmFourcc::Xrgb8888));
+        assert_eq!(opaque_fourcc_alias(DrmFourcc::Abgr8888), Some(DrmFourcc::Xbgr8888));
+        assert_eq!(opaque_fourcc_alias(DrmFourcc::Argb2101010), Some(DrmFourcc::Xrgb2101010));
+        assert_eq!(opaque_fourcc_alias(DrmFourcc::Abgr2101010), Some(DrmFourcc::Xbgr2101010));
+        assert_eq!(opaque_fourcc_alias(DrmFourcc::Abgr16161616f), Some(DrmFourcc::Xbgr16161616f));
+        assert_eq!(opaque_fourcc_alias(DrmFourcc::Xrgb8888), None);
+        assert_eq!(opaque_fourcc_alias(DrmFourcc::Nv12), None);
+
+        let compressed_mod = Modifier(0x0200_0000_0010_0001);
+        let sample_formats = vec![
+            FormatSupport {
+                fourcc: DrmFourcc::Xrgb8888,
+                modifiers: vec![Modifier::LINEAR.0, compressed_mod.0],
+            },
+            FormatSupport {
+                fourcc: DrmFourcc::Argb8888,
+                modifiers: vec![Modifier::LINEAR.0, compressed_mod.0, Modifier::INVALID.0],
+            },
+            FormatSupport {
+                fourcc: DrmFourcc::Abgr8888,
+                modifiers: vec![Modifier::LINEAR.0, compressed_mod.0],
+            },
+            FormatSupport {
+                fourcc: DrmFourcc::Abgr2101010,
+                modifiers: vec![Modifier::LINEAR.0, compressed_mod.0],
+            },
+            FormatSupport {
+                fourcc: DrmFourcc::Abgr16161616f,
+                modifiers: vec![Modifier::LINEAR.0, compressed_mod.0],
+            },
+            FormatSupport { fourcc: DrmFourcc::Nv12, modifiers: vec![Modifier::LINEAR.0] },
+        ];
+
+        // Tier 1: plane supports pixel blend mode "None" + "Pre-multiplied" -> compressed alpha pairs exposed.
+        let tier1_plane = make_plane(
+            &[
+                (DrmFourcc::Xrgb8888, &[Modifier::LINEAR, compressed_mod]),
+                (DrmFourcc::Argb8888, &[Modifier::LINEAR, compressed_mod]),
+                (DrmFourcc::Abgr16161616f, &[compressed_mod]),
+                (DrmFourcc::Nv12, &[Modifier::LINEAR]),
+            ],
+            PixelBlendModeProps { prop: Some(prop(20)), premultiplied: Some(1), none: Some(0) },
+        );
+        let mut expected_tier1 = vec![
+            (DrmFourcc::Xrgb8888 as u32, Modifier::LINEAR.0),
+            (DrmFourcc::Xrgb8888 as u32, compressed_mod.0),
+            (DrmFourcc::Argb8888 as u32, Modifier::LINEAR.0),
+            (DrmFourcc::Argb8888 as u32, compressed_mod.0),
+            (DrmFourcc::Abgr16161616f as u32, compressed_mod.0),
+        ];
+        expected_tier1.sort_unstable();
+        assert_eq!(
+            opaque_primary_scanout_pairs_for_plane(&tier1_plane, &sample_formats),
+            expected_tier1
+        );
+
+        // Missing "Pre-multiplied" disables Tier 1 (cannot restore fallback blend mode).
+        let no_premult_plane = make_plane(
+            &[
+                (DrmFourcc::Xrgb8888, &[Modifier::LINEAR, compressed_mod]),
+                (DrmFourcc::Argb8888, &[compressed_mod]),
+                (DrmFourcc::Abgr16161616f, &[compressed_mod]),
+            ],
+            PixelBlendModeProps { prop: Some(prop(20)), premultiplied: None, none: Some(0) },
+        );
+        let mut expected_no_premult = vec![
+            (DrmFourcc::Xrgb8888 as u32, Modifier::LINEAR.0),
+            (DrmFourcc::Xrgb8888 as u32, compressed_mod.0),
+            (DrmFourcc::Argb8888 as u32, Modifier::LINEAR.0),
+        ];
+        expected_no_premult.sort_unstable();
+        assert_eq!(
+            opaque_primary_scanout_pairs_for_plane(&no_premult_plane, &sample_formats),
+            expected_no_premult
+        );
+
+        // Tier 2: without "None" blend mode, only LINEAR pairs with supported X-alias are exposed.
+        // Compressed modifiers and Modifier::INVALID must be rejected even if the X-alias lists INVALID!
+        let tier2_plane = make_plane(
+            &[
+                (DrmFourcc::Argb8888, &[compressed_mod]),
+                (DrmFourcc::Xrgb8888, &[Modifier::LINEAR, compressed_mod, Modifier::INVALID]),
+                (DrmFourcc::Xbgr8888, &[Modifier::LINEAR]),
+                (DrmFourcc::Xbgr2101010, &[compressed_mod]),
+                (DrmFourcc::Xbgr16161616f, &[Modifier::LINEAR]),
+            ],
+            PixelBlendModeProps { prop: Some(prop(20)), premultiplied: Some(1), none: None },
+        );
+        let mut expected_tier2 = vec![
+            // Xrgb8888 matches every sample modifier because plane lists Modifier::INVALID for Xrgb8888.
+            (DrmFourcc::Xrgb8888 as u32, Modifier::LINEAR.0),
+            (DrmFourcc::Xrgb8888 as u32, compressed_mod.0),
+            // Argb8888: only LINEAR exposed via Tier 2 Xrgb8888 alias; compressed & INVALID rejected.
+            (DrmFourcc::Argb8888 as u32, Modifier::LINEAR.0),
+            // Abgr8888: LINEAR exposed via Xbgr8888 alias.
+            (DrmFourcc::Abgr8888 as u32, Modifier::LINEAR.0),
+            // Abgr2101010: Xbgr2101010 only has compressed_mod -> nothing exposed.
+            // Abgr16161616f: LINEAR exposed via Xbgr16161616f alias.
+            (DrmFourcc::Abgr16161616f as u32, Modifier::LINEAR.0),
+        ];
+        expected_tier2.sort_unstable();
+        assert_eq!(
+            opaque_primary_scanout_pairs_for_plane(&tier2_plane, &sample_formats),
+            expected_tier2
+        );
+    }
+
+    #[test]
+    fn resolve_plane_scanout_format_prefers_blend_mode_none_and_restricts_alias_to_linear() {
+        use std::collections::{BTreeSet, HashMap};
+
+        use {
+            super::{
+                known_format, resolve_plane_scanout_format, DrmFourcc, Geometry, Modifier,
+                PixelBlendModeProps, Plane, PlaneFormat, Property, ResolvedScanoutFormat,
+            },
+            crate::{
+                dmabuf::{DmaBuf, DmaBufId, DmaBufPlane},
+                kms::{PlaneId, PlaneType, PropId},
+            },
+            std::os::fd::OwnedFd,
+        };
+
+        let prop = |id| PropId::new(id).unwrap();
+        let val = |id| Property { value: 0, handle: prop(id) };
+        let geom = || Geometry { x: val(1), y: val(2), width: val(3), height: val(4) };
+        let make_plane = |formats: &[(DrmFourcc, &[Modifier])], blend: PixelBlendModeProps| Plane {
+            handle: PlaneId::new(10).unwrap(),
+            kind: PlaneType::Primary,
+            crtc: geom(),
+            src: geom(),
+            formats: formats
+                .iter()
+                .map(|&(fourcc, mods)| {
+                    (
+                        fourcc,
+                        PlaneFormat {
+                            format: known_format(fourcc).unwrap().clone(),
+                            modifiers: mods.iter().copied().collect::<BTreeSet<_>>(),
+                        },
+                    )
+                })
+                .collect::<HashMap<_, _>>(),
+            possible_crtcs: 1,
+            crtc_handle: None,
+            fb_id: prop(5),
+            crtc_id: prop(6),
+            in_fence_fd: None,
+            fb_damage_clips: None,
+            fb_handle: None,
+            hotspot_x: None,
+            hotspot_y: None,
+            size_hints: Vec::new(),
+            yuv: Default::default(),
+            zpos: None,
+            color_pipelines: Default::default(),
+            pixel_blend_mode: blend,
+        };
+        let dummy_dmabuf = |fourcc: DrmFourcc, modifier: Modifier| {
+            let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+            DmaBuf {
+                id: DmaBufId::next(),
+                width: 100,
+                height: 100,
+                format: known_format(fourcc).expect("known format"),
+                modifier,
+                planes: Box::new([DmaBufPlane { offset: 0, stride: 400, fd }]),
+                sampling_device: None,
+            }
+        };
+
+        let compressed_mod = Modifier(0x0200_0000_0010_0001);
+        let xrgb_compressed = dummy_dmabuf(DrmFourcc::Xrgb8888, compressed_mod);
+        let argb_linear = dummy_dmabuf(DrmFourcc::Argb8888, Modifier::LINEAR);
+        let argb_compressed = dummy_dmabuf(DrmFourcc::Argb8888, compressed_mod);
+        let argb_invalid = dummy_dmabuf(DrmFourcc::Argb8888, Modifier::INVALID);
+        let abgr16_linear = dummy_dmabuf(DrmFourcc::Abgr16161616f, Modifier::LINEAR);
+
+        // Tier 1 plane: supports both Argb8888 and Xrgb8888 plus "None" & "Pre-multiplied".
+        let tier1_plane = make_plane(
+            &[
+                (DrmFourcc::Xrgb8888, &[Modifier::LINEAR, compressed_mod]),
+                (DrmFourcc::Argb8888, &[Modifier::LINEAR, compressed_mod]),
+            ],
+            PixelBlendModeProps { prop: Some(prop(20)), premultiplied: Some(1), none: Some(0) },
+        );
+        // Non-alpha buffer stages "Pre-multiplied".
+        assert_eq!(
+            resolve_plane_scanout_format(&tier1_plane, &xrgb_compressed, true),
+            Some(ResolvedScanoutFormat { fourcc: DrmFourcc::Xrgb8888, pixel_blend_mode: Some(1) })
+        );
+        assert_eq!(
+            resolve_plane_scanout_format(&tier1_plane, &xrgb_compressed, false),
+            Some(ResolvedScanoutFormat { fourcc: DrmFourcc::Xrgb8888, pixel_blend_mode: Some(1) })
+        );
+        // Non-opaque alpha buffer is rejected even on Tier 1 plane.
+        assert_eq!(resolve_plane_scanout_format(&tier1_plane, &argb_linear, false), None);
+        // Tier 1 wins for both compressed and LINEAR modifiers, keeping real FourCC + "None".
+        assert_eq!(
+            resolve_plane_scanout_format(&tier1_plane, &argb_compressed, true),
+            Some(ResolvedScanoutFormat { fourcc: DrmFourcc::Argb8888, pixel_blend_mode: Some(0) })
+        );
+        assert_eq!(
+            resolve_plane_scanout_format(&tier1_plane, &argb_linear, true),
+            Some(ResolvedScanoutFormat { fourcc: DrmFourcc::Argb8888, pixel_blend_mode: Some(0) })
+        );
+
+        // Missing "Pre-multiplied" disables Tier 1 (cannot restore fallback blend mode).
+        let no_premult_plane = make_plane(
+            &[(DrmFourcc::Argb8888, &[compressed_mod]), (DrmFourcc::Xrgb8888, &[Modifier::LINEAR])],
+            PixelBlendModeProps { prop: Some(prop(20)), premultiplied: None, none: Some(0) },
+        );
+        assert_eq!(resolve_plane_scanout_format(&no_premult_plane, &argb_compressed, true), None);
+        assert_eq!(
+            resolve_plane_scanout_format(&no_premult_plane, &argb_linear, true),
+            Some(ResolvedScanoutFormat { fourcc: DrmFourcc::Xrgb8888, pixel_blend_mode: None })
+        );
+
+        // Tier 2 plane (no "None" blend mode): aliases strictly LINEAR to X-format and restores "Pre-multiplied".
+        // Compressed modifiers and Modifier::INVALID are rejected even if Xrgb8888 lists them.
+        let tier2_plane = make_plane(
+            &[
+                (DrmFourcc::Argb8888, &[compressed_mod]),
+                (DrmFourcc::Xrgb8888, &[Modifier::LINEAR, compressed_mod, Modifier::INVALID]),
+                (DrmFourcc::Xbgr16161616f, &[Modifier::LINEAR]),
+            ],
+            PixelBlendModeProps { prop: Some(prop(20)), premultiplied: Some(1), none: None },
+        );
+        assert_eq!(
+            resolve_plane_scanout_format(&tier2_plane, &argb_linear, true),
+            Some(ResolvedScanoutFormat { fourcc: DrmFourcc::Xrgb8888, pixel_blend_mode: Some(1) })
+        );
+        assert_eq!(resolve_plane_scanout_format(&tier2_plane, &argb_compressed, true), None);
+        assert_eq!(resolve_plane_scanout_format(&tier2_plane, &argb_invalid, true), None);
+        assert_eq!(
+            resolve_plane_scanout_format(&tier2_plane, &abgr16_linear, true),
+            Some(ResolvedScanoutFormat {
+                fourcc: DrmFourcc::Xbgr16161616f,
+                pixel_blend_mode: Some(1),
+            })
+        );
+    }
+
+    #[test]
+    fn direct_scanout_accepts_fully_opaque_argb8888_and_rejects_translucent_argb8888() {
+        use std::collections::{BTreeSet, HashMap};
+
+        use {
+            super::{
+                known_format, resolve_plane_scanout_format, DrmFourcc, Geometry, Modifier,
+                PixelBlendModeProps, Plane, PlaneFormat, Property, ResolvedScanoutFormat,
+            },
+            crate::{
+                color::yuv::AlphaMode,
+                kms::{PlaneId, PlaneType, PropId},
+                region::{DamageRegion, RectI},
+                state::{FractionalScale, ObjectId},
+                test_support::state_for_tests,
+                transform,
+            },
+            std::os::fd::OwnedFd,
+        };
+
+        let mut state = state_for_tests();
+        let object_id = crate::test_support::insert_root_surface(&mut state, 10);
+        let surface_key = crate::test_support::resolved_wl_surface(&state, object_id);
+        let buf_id = crate::protocol_generated::WlBufferId::from(100);
+        let buf_resolved = crate::clients::Resolved::new(
+            crate::clients::ClientId::from_raw(1),
+            buf_id,
+            ObjectId::from(100usize),
+        );
+        let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let compressed_mod = Modifier(0x0200_0000_0010_0001);
+        let dmabuf = crate::dmabuf::DmaBuf {
+            id: crate::dmabuf::DmaBufId::next(),
+            width: 100,
+            height: 100,
+            format: known_format(DrmFourcc::Argb8888).unwrap(),
+            modifier: compressed_mod,
+            planes: Box::new([crate::dmabuf::DmaBufPlane { offset: 0, stride: 400, fd }]),
+            sampling_device: None,
+        };
+        let attached = crate::buffer_content::AttachedBuffer {
+            object: buf_resolved,
+            content: crate::buffer_content::BufferContent::new_dmabuf(dmabuf, false, false),
+        };
+        let output_bounds = RectI::new(0, 0, 100, 100).unwrap();
+        let output_color = state.color_manager.srgb_gamma22();
+
+        let prop = |id| PropId::new(id).unwrap();
+        let val = |id| Property { value: 0, handle: prop(id) };
+        let geom = || Geometry { x: val(1), y: val(2), width: val(3), height: val(4) };
+        let tier1_plane = Plane {
+            handle: PlaneId::new(10).unwrap(),
+            kind: PlaneType::Primary,
+            crtc: geom(),
+            src: geom(),
+            formats: HashMap::from([(
+                DrmFourcc::Argb8888,
+                PlaneFormat {
+                    format: known_format(DrmFourcc::Argb8888).unwrap().clone(),
+                    modifiers: BTreeSet::from([compressed_mod]),
+                },
+            )]),
+            possible_crtcs: 1,
+            crtc_handle: None,
+            fb_id: prop(5),
+            crtc_id: prop(6),
+            in_fence_fd: None,
+            fb_damage_clips: None,
+            fb_handle: None,
+            hotspot_x: None,
+            hotspot_y: None,
+            size_hints: Vec::new(),
+            yuv: Default::default(),
+            zpos: None,
+            color_pipelines: Default::default(),
+            pixel_blend_mode: PixelBlendModeProps {
+                prop: Some(prop(20)),
+                premultiplied: Some(1),
+                none: Some(0),
+            },
+        };
+
+        let make_snapshot =
+            |opaque_region: DamageRegion| crate::wayland_objects::wl_surface::SurfaceRenderState {
+                surface: Some(surface_key),
+                content_revision: 1,
+                buffer: attached.clone(),
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+                tex_transform: transform::Mat3::identity(),
+                damage: DamageRegion::from_rect(output_bounds),
+                opaque_region,
+                sync: crate::sync::SurfaceSyncState::default(),
+                presentation_feedbacks: Vec::new(),
+                inherit_root_clip: false,
+                alpha_multiplier: u32::MAX,
+                color_description: output_color.clone(),
+                render_intent: crate::color::RenderIntent::Perceptual,
+                representation: crate::color::ColorRepresentation {
+                    alpha_mode: Some(AlphaMode::Straight),
+                    ..Default::default()
+                },
+                release_token: None,
+            };
+
+        // 1. Fully opaque ARGB8888 (opaque_region covers bounds): eligible for direct scanout & overlay,
+        //    even with Straight alpha_mode, and resolves via Tier 1 ("None").
+        let mut opaque_items = Vec::new();
+        super::push_scene_items_from_snapshots_with(
+            &mut opaque_items,
+            &mut state.objects,
+            output_bounds,
+            vec![make_snapshot(DamageRegion::from_rect(output_bounds))],
+            true,
+            None,
+            false,
+            u8::MAX,
+            None,
+            FractionalScale::ONE,
+            FractionalScale::ONE,
+            Some(&output_color),
+            false,
+            None,
+            false,
+            false,
+            |_| None,
+            |_, _| Some(crate::render::inert_texture()),
+            |dmabuf, _| resolve_plane_scanout_format(&tier1_plane, dmabuf, true).is_some(),
+            |_| false,
+            false,
+        );
+        assert_eq!(opaque_items.len(), 1);
+        assert!(opaque_items[0].fully_opaque_buffer);
+        assert!(opaque_items[0].scanout_candidate);
+        assert!(opaque_items[0].scanout_buffer.is_some());
+        assert!(opaque_items[0].overlay_buffer.is_some());
+        assert_eq!(
+            resolve_plane_scanout_format(
+                &tier1_plane,
+                opaque_items[0]
+                    .scanout_buffer
+                    .as_ref()
+                    .unwrap()
+                    .dmabuf()
+                    .unwrap(),
+                opaque_items[0].fully_opaque_buffer,
+            ),
+            Some(ResolvedScanoutFormat { fourcc: DrmFourcc::Argb8888, pixel_blend_mode: Some(0) })
+        );
+
+        // 2. Translucent ARGB8888 (partial opaque_region): rejected for direct scanout & overlay.
+        let mut translucent_items = Vec::new();
+        super::push_scene_items_from_snapshots_with(
+            &mut translucent_items,
+            &mut state.objects,
+            output_bounds,
+            vec![make_snapshot(DamageRegion::from_rect(RectI::new(0, 0, 50, 100).unwrap()))],
+            true,
+            None,
+            false,
+            u8::MAX,
+            None,
+            FractionalScale::ONE,
+            FractionalScale::ONE,
+            Some(&output_color),
+            false,
+            None,
+            false,
+            false,
+            |_| None,
+            |_, _| Some(crate::render::inert_texture()),
+            |dmabuf, _| resolve_plane_scanout_format(&tier1_plane, dmabuf, true).is_some(),
+            |_| false,
+            false,
+        );
+        assert_eq!(translucent_items.len(), 1);
+        assert!(!translucent_items[0].fully_opaque_buffer);
+        assert!(!translucent_items[0].scanout_candidate);
+        assert!(translucent_items[0].scanout_buffer.is_none());
+        assert!(translucent_items[0].overlay_buffer.is_none());
+    }
+
+    #[test]
+    fn primary_direct_scanout_accepts_supported_yuv_and_rejects_missing_yuv_props() {
+        use std::collections::{BTreeSet, HashMap};
+
+        use {
+            super::{
+                known_format, opaque_primary_scanout_pairs_for_plane,
+                resolve_primary_plane_scanout, DrmFourcc, Geometry, Modifier, PixelBlendModeProps,
+                Plane, PlaneFormat, Property, ResolvedScanoutFormat, YuvPlaneProps,
+            },
+            crate::{
+                color::{
+                    yuv::{CoefficientKind, Coefficients, VideoRange},
+                    ColorRepresentation,
+                },
+                dmabuf::{DmaBuf, DmaBufId, DmaBufPlane},
+                kms::{PlaneId, PlaneType, PropId},
+                render::FormatSupport,
+            },
+            std::os::fd::OwnedFd,
+        };
+
+        let prop = |id| PropId::new(id).unwrap();
+        let val = |id| Property { value: 0, handle: prop(id) };
+        let geom = || Geometry { x: val(1), y: val(2), width: val(3), height: val(4) };
+        let make_plane = |yuv: YuvPlaneProps| Plane {
+            handle: PlaneId::new(10).unwrap(),
+            kind: PlaneType::Primary,
+            crtc: geom(),
+            src: geom(),
+            formats: HashMap::from([
+                (
+                    DrmFourcc::Xrgb8888,
+                    PlaneFormat {
+                        format: known_format(DrmFourcc::Xrgb8888).unwrap().clone(),
+                        modifiers: BTreeSet::from([Modifier::LINEAR]),
+                    },
+                ),
+                (
+                    DrmFourcc::Nv12,
+                    PlaneFormat {
+                        format: known_format(DrmFourcc::Nv12).unwrap().clone(),
+                        modifiers: BTreeSet::from([Modifier::LINEAR]),
+                    },
+                ),
+            ]),
+            possible_crtcs: 1,
+            crtc_handle: None,
+            fb_id: prop(5),
+            crtc_id: prop(6),
+            in_fence_fd: None,
+            fb_damage_clips: None,
+            fb_handle: None,
+            hotspot_x: None,
+            hotspot_y: None,
+            size_hints: Vec::new(),
+            yuv,
+            zpos: None,
+            color_pipelines: Default::default(),
+            pixel_blend_mode: PixelBlendModeProps {
+                prop: Some(prop(20)),
+                premultiplied: Some(1),
+                none: Some(0),
+            },
+        };
+        let dummy_dmabuf = |fourcc: DrmFourcc| {
+            let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+            DmaBuf {
+                id: DmaBufId::next(),
+                width: 1920,
+                height: 1080,
+                format: known_format(fourcc).expect("known format"),
+                modifier: Modifier::LINEAR,
+                planes: Box::new([DmaBufPlane { offset: 0, stride: 1920, fd }]),
+                sampling_device: None,
+            }
+        };
+
+        let yuv_props = YuvPlaneProps {
+            color_encoding: Some(prop(30)),
+            encoding_bt601: Some(1),
+            encoding_bt709: Some(2),
+            encoding_bt2020: Some(3),
+            color_range: Some(prop(31)),
+            range_limited: Some(4),
+            range_full: Some(5),
+        };
+        let yuv_plane = make_plane(yuv_props);
+        let no_yuv_plane = make_plane(YuvPlaneProps::default());
+        let incomplete_yuv_plane = make_plane(YuvPlaneProps { color_range: None, ..yuv_props });
+
+        let nv12 = dummy_dmabuf(DrmFourcc::Nv12);
+        let xrgb = dummy_dmabuf(DrmFourcc::Xrgb8888);
+
+        let bt601_full = ColorRepresentation {
+            coefficients: Some(Coefficients {
+                kind: CoefficientKind::Bt601,
+                range: VideoRange::Full,
+            }),
+            ..Default::default()
+        };
+        let identity = ColorRepresentation {
+            coefficients: Some(Coefficients {
+                kind: CoefficientKind::Identity,
+                range: VideoRange::Full,
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            resolve_primary_plane_scanout(&yuv_plane, &nv12, true, ColorRepresentation::default()),
+            Some((
+                ResolvedScanoutFormat { fourcc: DrmFourcc::Nv12, pixel_blend_mode: Some(1) },
+                Some(2),
+                Some(4),
+            ))
+        );
+        assert_eq!(
+            resolve_primary_plane_scanout(&yuv_plane, &nv12, true, bt601_full),
+            Some((
+                ResolvedScanoutFormat { fourcc: DrmFourcc::Nv12, pixel_blend_mode: Some(1) },
+                Some(1),
+                Some(5),
+            ))
+        );
+        assert_eq!(resolve_primary_plane_scanout(&yuv_plane, &nv12, true, identity), None);
+        assert_eq!(
+            resolve_primary_plane_scanout(
+                &no_yuv_plane,
+                &nv12,
+                true,
+                ColorRepresentation::default()
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_primary_plane_scanout(
+                &incomplete_yuv_plane,
+                &nv12,
+                true,
+                ColorRepresentation::default()
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_primary_plane_scanout(
+                &no_yuv_plane,
+                &xrgb,
+                true,
+                ColorRepresentation::default()
+            ),
+            Some((
+                ResolvedScanoutFormat { fourcc: DrmFourcc::Xrgb8888, pixel_blend_mode: Some(1) },
+                None,
+                None,
+            ))
+        );
+
+        let sample_formats = vec![
+            FormatSupport {
+                fourcc: DrmFourcc::Xrgb8888,
+                modifiers: vec![Modifier::LINEAR.0],
+            },
+            FormatSupport { fourcc: DrmFourcc::Nv12, modifiers: vec![Modifier::LINEAR.0] },
+        ];
+        let mut expected_yuv = vec![
+            (DrmFourcc::Xrgb8888 as u32, Modifier::LINEAR.0),
+            (DrmFourcc::Nv12 as u32, Modifier::LINEAR.0),
+        ];
+        expected_yuv.sort_unstable();
+        assert_eq!(
+            opaque_primary_scanout_pairs_for_plane(&yuv_plane, &sample_formats),
+            expected_yuv
+        );
+        assert_eq!(
+            opaque_primary_scanout_pairs_for_plane(&no_yuv_plane, &sample_formats),
+            vec![(DrmFourcc::Xrgb8888 as u32, Modifier::LINEAR.0)]
+        );
+        assert_eq!(
+            opaque_primary_scanout_pairs_for_plane(&incomplete_yuv_plane, &sample_formats),
+            vec![(DrmFourcc::Xrgb8888 as u32, Modifier::LINEAR.0)]
+        );
+    }
+
+    #[test]
+    fn direct_scanout_accepts_uncropped_fullscreen_scaled_buffer_and_rejects_subrect() {
+        use {
+            super::{DrmFourcc, Modifier},
+            crate::{
+                dmabuf::{DmaBuf, DmaBufId, DmaBufPlane},
+                region::{DamageRegion, RectI},
+                render::RectMapping,
+                state::{FractionalScale, ObjectId},
+                test_support::state_for_tests,
+                transform,
+            },
+            std::os::fd::OwnedFd,
+        };
+
+        let mut state = state_for_tests();
+        let object_id = crate::test_support::insert_root_surface(&mut state, 10);
+        let surface_key = crate::test_support::resolved_wl_surface(&state, object_id);
+        let buf_id = crate::protocol_generated::WlBufferId::from(100);
+        let buf_resolved = crate::clients::Resolved::new(
+            crate::clients::ClientId::from_raw(1),
+            buf_id,
+            ObjectId::from(100usize),
+        );
+        let output_bounds = RectI::new(0, 0, 2880, 1800).unwrap();
+        let output_color = state.color_manager.srgb_gamma22();
+
+        let make_snapshot = |width: i32,
+                             height: i32,
+                             dmabuf_w: i32,
+                             dmabuf_h: i32,
+                             y_inverted: bool,
+                             tex_transform: transform::Mat3| {
+            let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+            let dmabuf = DmaBuf {
+                id: DmaBufId::next(),
+                width: dmabuf_w,
+                height: dmabuf_h,
+                format: super::known_format(DrmFourcc::Xrgb8888).unwrap(),
+                modifier: Modifier::LINEAR,
+                planes: Box::new([DmaBufPlane { offset: 0, stride: 1920 * 4, fd }]),
+                sampling_device: None,
+            };
+            let attached = crate::buffer_content::AttachedBuffer {
+                object: buf_resolved,
+                content: crate::buffer_content::BufferContent::new_dmabuf(
+                    dmabuf, y_inverted, false,
+                ),
+            };
+            let bounds = RectI::new(0, 0, width, height).unwrap();
+            crate::wayland_objects::wl_surface::SurfaceRenderState {
+                surface: Some(surface_key),
+                content_revision: 1,
+                buffer: attached,
+                x: 0,
+                y: 0,
+                width,
+                height,
+                tex_transform,
+                damage: DamageRegion::from_rect(bounds),
+                opaque_region: DamageRegion::from_rect(bounds),
+                sync: crate::sync::SurfaceSyncState::default(),
+                presentation_feedbacks: Vec::new(),
+                inherit_root_clip: false,
+                alpha_multiplier: u32::MAX,
+                color_description: output_color.clone(),
+                render_intent: crate::color::RenderIntent::Perceptual,
+                representation: crate::color::ColorRepresentation::default(),
+                release_token: None,
+            }
+        };
+
+        let mut run = |snapshot, content_mapping| {
+            let mut items = Vec::new();
+            super::push_scene_items_from_snapshots_with(
+                &mut items,
+                &mut state.objects,
+                output_bounds,
+                vec![snapshot],
+                true,
+                None,
+                false,
+                u8::MAX,
+                content_mapping,
+                FractionalScale::from_v120(180),
+                FractionalScale::TWO,
+                Some(&output_color),
+                false,
+                None,
+                false,
+                false,
+                |_| None,
+                |_, _| Some(crate::render::inert_texture()),
+                |_, _| true,
+                |_| false,
+                false,
+            );
+            assert_eq!(items.len(), 1);
+            items.pop().unwrap()
+        };
+
+        // 1. Uncropped fullscreen 1920x1080 buffer on 2880x1800 output is accepted.
+        let accepted =
+            run(make_snapshot(2880, 1800, 1920, 1080, false, transform::Mat3::identity()), None);
+        assert!(accepted.scanout_candidate);
+        assert!(accepted.scanout_buffer.is_some());
+
+        // 2. Subrect (bounds != output_bounds) is rejected.
+        let subrect =
+            run(make_snapshot(1920, 1080, 1920, 1080, false, transform::Mat3::identity()), None);
+        assert!(!subrect.scanout_candidate);
+        assert!(subrect.scanout_buffer.is_none());
+
+        // 3. Cropped tex_transform != Mat3::identity() is rejected.
+        let cropped = run(
+            make_snapshot(2880, 1800, 1920, 1080, false, transform::Mat3::translation(0.1, 0.0)),
+            None,
+        );
+        assert!(!cropped.scanout_candidate);
+        assert!(cropped.scanout_buffer.is_none());
+
+        // 4. y_inverted buffer is rejected.
+        let inverted =
+            run(make_snapshot(2880, 1800, 1920, 1080, true, transform::Mat3::identity()), None);
+        assert!(!inverted.scanout_candidate);
+        assert!(inverted.scanout_buffer.is_none());
+
+        // 5. content_mapping.is_some() is rejected.
+        let mapped = run(
+            make_snapshot(2880, 1800, 1920, 1080, false, transform::Mat3::identity()),
+            RectMapping::between(output_bounds, RectI::new(0, 0, 1440, 900).unwrap()),
+        );
+        assert!(!mapped.scanout_candidate);
+        assert!(mapped.scanout_buffer.is_none());
+
+        // 6. Non-positive dmabuf.width is rejected.
+        let zero_width =
+            run(make_snapshot(2880, 1800, 0, 1080, false, transform::Mat3::identity()), None);
+        assert!(!zero_width.scanout_candidate);
+        assert!(zero_width.scanout_buffer.is_none());
     }
 }

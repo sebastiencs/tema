@@ -506,6 +506,17 @@ struct SurfaceShmUploadState {
     evicted_revision: u64,
 }
 
+#[derive(Clone, Debug, Default)]
+struct BufferDamageState {
+    /// Buffer pixel dimensions of the last recorded commit; size change resets history.
+    buffer_size: Option<(i32, i32)>,
+    /// Highest content revision evicted from the front of `history` (matching `shm_state.evicted_revision`).
+    evicted_revision: u64,
+    /// Bounded ring of `(content_revision, buffer_space_damage)` entries (cap `SURFACE_DAMAGE_HISTORY_CAP`).
+    /// `None` damage in an entry represents full-buffer invalidation.
+    history: VecDeque<(u64, Option<DamageRegion>)>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ShmUploadPlan {
     None,
@@ -608,6 +619,7 @@ pub struct WlSurface {
     closed_window_focus: Option<crate::input::focus::ClosedWindowFocus>,
     shm_texture_key: crate::render::ShmTextureKey,
     shm_state: SurfaceShmUploadState,
+    buffer_damage_state: BufferDamageState,
 }
 
 impl Drop for WlSurface {
@@ -1091,6 +1103,7 @@ impl WlSurface {
             closed_window_focus: None,
             shm_texture_key: crate::render::ShmTextureKey::next(),
             shm_state: SurfaceShmUploadState::default(),
+            buffer_damage_state: BufferDamageState::default(),
         }
     }
 
@@ -3223,6 +3236,31 @@ impl WlSurface {
             .unwrap_or_default()
     }
 
+    /// Buffer-space damage accumulated strictly after `last_revision`, in raw buffer pixels
+    /// `(0..buf_w, 0..buf_h)`. Returns `None` when full-buffer damage is required (unknown
+    /// revision, evicted history, unrecorded revision, or size/mapping change).
+    pub(crate) fn buffer_damage_since(&self, last_revision: Option<u64>) -> Option<DamageRegion> {
+        let current = self.content_revision();
+        if last_revision == Some(current) {
+            return Some(DamageRegion::new());
+        }
+        let last_rev = last_revision?;
+        if self.buffer_damage_state.history.back().map(|(r, _)| *r) != Some(current)
+            || last_rev < self.buffer_damage_state.evicted_revision
+            || last_rev > current
+        {
+            return None;
+        }
+        let mut unioned = DamageRegion::new();
+        for (rev, entry) in &self.buffer_damage_state.history {
+            if *rev > last_rev {
+                let damage = entry.as_ref()?;
+                unioned.add_region_capped(damage, crate::region::MAX_DAMAGE_RECTS);
+            }
+        }
+        Some(unioned)
+    }
+
     pub fn take_presentation_feedbacks(&mut self) -> Vec<SurfacePresentationFeedback> {
         std::mem::take(&mut self.on_screen.presentation_feedbacks)
     }
@@ -3266,7 +3304,7 @@ impl WlSurface {
         crate::buffer_content::queue_shm_invalidation(self.shm_texture_key);
     }
 
-    fn collect_shm_buffer_damage(
+    fn collect_buffer_damage(
         damage_buffer: &[DamageRect],
         damage_surface: &[DamageRect],
         full_rect: RectI,
@@ -3378,7 +3416,7 @@ impl WlSurface {
                 }
                 bounds
             };
-            let buf_damage = Self::collect_shm_buffer_damage(
+            let buf_damage = Self::collect_buffer_damage(
                 &payload.damage_buffer,
                 &payload.damage_surface,
                 full_rect,
@@ -3440,7 +3478,7 @@ impl WlSurface {
             .logical_size
             .and_then(|s| RectI::new(0, 0, s.width, s.height))
             .filter(|b| !b.is_empty());
-        let mut buf_damage = Self::collect_shm_buffer_damage(
+        let mut buf_damage = Self::collect_buffer_damage(
             &payload.damage_buffer,
             &payload.damage_surface,
             full_rect,
@@ -3632,6 +3670,7 @@ impl WlSurface {
         } else {
             self.clear_shm_upload_state();
         }
+        self.buffer_damage_state = BufferDamageState::default();
     }
 
     #[cfg(test)]
@@ -3641,6 +3680,7 @@ impl WlSurface {
         self.on_screen.logical_size = None;
         self.on_screen.opaque_region_clipped.clear();
         self.clear_shm_upload_state();
+        self.buffer_damage_state = BufferDamageState::default();
     }
 
     #[cfg(test)]
@@ -4003,6 +4043,7 @@ impl Resolved<WlSurfaceId> {
         };
         s.retire_current();
         s.clear_shm_upload_state();
+        s.buffer_damage_state = BufferDamageState::default();
         let content_revision = s.next_content_revision();
         s.on_screen = OnScreen {
             buffer: None,
@@ -4193,6 +4234,7 @@ impl Resolved<WlSurfaceId> {
         tail: &mut CommitTail,
     ) -> bool {
         let (
+            rev_before,
             changes,
             multiplier_changed,
             color_changed,
@@ -4201,6 +4243,7 @@ impl Resolved<WlSurfaceId> {
             previous_feedbacks,
         ) = {
             let s = self.ref_mut(state);
+            let rev_before = s.content_revision();
             let changes = s.get_changes_for_payload(payload);
             let multiplier_changed = payload.alpha_multiplier != s.on_screen.alpha_multiplier;
             let color_changed = surface_color_changed(&s.on_screen.color, &payload.color);
@@ -4208,6 +4251,7 @@ impl Resolved<WlSurfaceId> {
             let representation_changed = next_representation != s.on_screen.representation;
             let previous_feedbacks = std::mem::take(&mut s.on_screen.presentation_feedbacks);
             (
+                rev_before,
                 changes,
                 multiplier_changed,
                 color_changed,
@@ -4228,6 +4272,7 @@ impl Resolved<WlSurfaceId> {
                     let s = self.ref_mut(state);
                     s.retire_current();
                     s.clear_shm_upload_state();
+                    s.buffer_damage_state = BufferDamageState::default();
                     let content_revision = s.next_content_revision();
                     let color = committed_surface_color(&s.on_screen.color, &payload.color);
                     let representation = next_representation;
@@ -4371,6 +4416,54 @@ impl Resolved<WlSurfaceId> {
                 }
             }
             s.record_shm_commit(payload, matches!(payload.buffer, Some(Some(_))));
+            if s.content_revision() != rev_before {
+                if let Some(buffer) = s.on_screen.buffer.as_ref() {
+                    let rev = s.content_revision();
+                    let (buf_w, buf_h) = buffer.content.dimensions();
+                    let logical_bounds = s
+                        .on_screen
+                        .logical_size
+                        .and_then(|sz| RectI::new(0, 0, sz.width, sz.height))
+                        .filter(|b| !b.is_empty());
+                    let entry = if let Some(full_rect) =
+                        RectI::new(0, 0, buf_w, buf_h).filter(|r| !r.is_empty())
+                    {
+                        let full_invalidation = s.buffer_damage_state.buffer_size
+                            != Some((buf_w, buf_h))
+                            || changes.mapping_changed
+                            || color_changed
+                            || representation_changed
+                            || multiplier_changed
+                            || (changes.buffer_changed
+                                && payload.damage_buffer.is_empty()
+                                && payload.damage_surface.is_empty())
+                            || (!payload.damage_surface.is_empty() && logical_bounds.is_none());
+                        if full_invalidation {
+                            None
+                        } else {
+                            Some(WlSurface::collect_buffer_damage(
+                                &payload.damage_buffer,
+                                &payload.damage_surface,
+                                full_rect,
+                                logical_bounds,
+                                s.on_screen.buffer_transform,
+                                s.on_screen.buffer_scale,
+                                s.on_screen.viewport,
+                            ))
+                        }
+                    } else {
+                        None
+                    };
+                    s.buffer_damage_state.buffer_size = Some((buf_w, buf_h));
+                    s.buffer_damage_state.history.push_back((rev, entry));
+                    while s.buffer_damage_state.history.len() > SURFACE_DAMAGE_HISTORY_CAP {
+                        if let Some((evicted_rev, _)) = s.buffer_damage_state.history.pop_front() {
+                            s.buffer_damage_state.evicted_revision =
+                                s.buffer_damage_state.evicted_revision.max(evicted_rev);
+                        }
+                    }
+                }
+            }
 
             if !committed_damage.is_empty() {
                 log::debug!(
@@ -5102,6 +5195,7 @@ impl Resolved<WlSurfaceId> {
         if let Some(s) = self.try_ref_mut(state) {
             s.retire_current();
             s.clear_shm_upload_state();
+            s.buffer_damage_state = BufferDamageState::default();
             s.on_screen.logical_size = None;
             s.on_screen.damage.clear();
             s.latest.buffer = None;
@@ -5271,6 +5365,7 @@ impl Resolved<WlSurfaceId> {
             let s = self.ref_mut(state);
             s.retire_current();
             s.clear_shm_upload_state();
+            s.buffer_damage_state = BufferDamageState::default();
         }
         state.commit_gate.forget_surface(self);
         self.ref_mut(state).cleanup_extension_objects();
@@ -13423,6 +13518,243 @@ mod tests {
 
         let evicted = surface.damage_since_at_origin(Some(initial_rev), 10, 20);
         assert_eq!(evicted.rects(), &[RectI { x: 10, y: 20, width: 200, height: 80 }]);
+    }
+
+    #[test]
+    fn buffer_damage_since_preserves_partial_dmabuf_damage_and_resets_on_resize() {
+        let attach_dmabuf =
+            |commit: &mut WireScaledCommit, buf_id: u32, width: i32, height: i32| {
+                let (plane_fd, _other) = acquire_pipe();
+                let dmabuf = crate::dmabuf::DmaBuf {
+                    id: crate::dmabuf::DmaBufId::next(),
+                    width,
+                    height,
+                    format: crate::drm::ARGB8888,
+                    modifier: crate::drm::Modifier(0),
+                    planes: vec![crate::dmabuf::DmaBufPlane {
+                        offset: 0,
+                        stride: (width as u32).saturating_mul(4),
+                        fd: plane_fd,
+                    }]
+                    .into_boxed_slice(),
+                    sampling_device: None,
+                };
+                let attached = crate::buffer_content::AttachedBuffer {
+                    object: Resolved::new(
+                        commit.client.client_id(),
+                        WlBufferId::from(buf_id),
+                        ObjectId::from(buf_id as usize),
+                    ),
+                    content: crate::buffer_content::BufferContent::new_dmabuf(dmabuf, false, false),
+                };
+                commit.with_surface(|surface| surface.pending.buffer = Some(Some(attached)));
+            };
+
+        let mut commit = WireScaledCommit::new(WireScale::ONE);
+
+        // Initial attach -> full invalidation (`None`).
+        attach_dmabuf(&mut commit, 9200, 100, 80);
+        commit.with_surface(|surface| {
+            surface
+                .pending
+                .damage_buffer
+                .push(DamageRect { x: 0, y: 0, width: 10, height: 10 });
+        });
+        commit.commit();
+        let rev1 = commit.surface.rref(&commit.state).content_revision();
+        assert_eq!(rev1, 1);
+        assert_eq!(commit.surface.rref(&commit.state).buffer_damage_since(None), None);
+        assert_eq!(
+            commit
+                .surface
+                .rref(&commit.state)
+                .buffer_damage_since(Some(rev1)),
+            Some(DamageRegion::new())
+        );
+
+        // Consecutive DMABUF attaches with partial buffer_damage and surface_damage.
+        attach_dmabuf(&mut commit, 9201, 100, 80);
+        commit.with_surface(|surface| {
+            surface
+                .pending
+                .damage_buffer
+                .push(DamageRect { x: 5, y: 6, width: 12, height: 8 });
+        });
+        commit.commit();
+        let rev2 = commit.surface.rref(&commit.state).content_revision();
+        assert_eq!(rev2, 2);
+        assert_eq!(
+            commit
+                .surface
+                .rref(&commit.state)
+                .buffer_damage_since(Some(rev1))
+                .as_ref()
+                .map(DamageRegion::rects),
+            Some(&[RectI { x: 5, y: 6, width: 12, height: 8 }][..])
+        );
+
+        // Attach another DMABUF with 2x scale so surface_damage transforms to buffer space,
+        // and clamp out-of-bounds rects to (0..100, 0..80).
+        attach_dmabuf(&mut commit, 9202, 100, 80);
+        commit.with_surface(|surface| {
+            surface
+                .pending
+                .damage_buffer
+                .push(DamageRect { x: 90, y: 70, width: 30, height: 30 });
+        });
+        commit.commit();
+        let rev3 = commit.surface.rref(&commit.state).content_revision();
+        assert_eq!(rev3, 3);
+        assert_eq!(
+            commit
+                .surface
+                .rref(&commit.state)
+                .buffer_damage_since(Some(rev1))
+                .as_ref()
+                .map(DamageRegion::rects),
+            Some(
+                &[
+                    RectI { x: 5, y: 6, width: 12, height: 8 },
+                    RectI { x: 90, y: 70, width: 10, height: 10 },
+                ][..]
+            )
+        );
+
+        // No-op commit (e.g. frame callback / region only) must NOT advance revision or push duplicates.
+        commit.with_surface(|surface| {
+            let mut region = crate::region::RegionSpec::default();
+            region.add_rect(RectI::new(0, 0, 100, 80).unwrap());
+            surface.pending.opaque_region = Some(crate::region::RegionValue::from_spec(region));
+        });
+        commit.commit();
+        assert_eq!(commit.surface.rref(&commit.state).content_revision(), rev3);
+        assert_eq!(
+            commit
+                .surface
+                .rref(&commit.state)
+                .buffer_damage_since(Some(rev3)),
+            Some(DamageRegion::new())
+        );
+
+        // Eviction boundary via evicted_revision.
+        let mut last_rev = rev3;
+        for i in 0..(super::SURFACE_DAMAGE_HISTORY_CAP + 2) {
+            attach_dmabuf(&mut commit, 9300 + i as u32, 100, 80);
+            commit.with_surface(|surface| {
+                surface
+                    .pending
+                    .damage_buffer
+                    .push(DamageRect { x: 1, y: 1, width: 2, height: 2 });
+            });
+            commit.commit();
+            last_rev = commit.surface.rref(&commit.state).content_revision();
+        }
+        assert!(
+            commit
+                .surface
+                .rref(&commit.state)
+                .buffer_damage_state
+                .evicted_revision
+                > rev1
+        );
+        assert_eq!(
+            commit
+                .surface
+                .rref(&commit.state)
+                .buffer_damage_since(Some(rev1)),
+            None
+        );
+        assert_eq!(
+            commit
+                .surface
+                .rref(&commit.state)
+                .buffer_damage_since(Some(last_rev - 1))
+                .as_ref()
+                .map(DamageRegion::rects),
+            Some(&[RectI { x: 1, y: 1, width: 2, height: 2 }][..])
+        );
+
+        // Mapping change (buffer_scale) resets to full invalidation (`None`), then partial resumes.
+        attach_dmabuf(&mut commit, 9400, 100, 80);
+        commit.with_surface(|surface| {
+            surface.pending.buffer_scale = 2;
+            surface
+                .pending
+                .damage_buffer
+                .push(DamageRect { x: 0, y: 0, width: 10, height: 10 });
+        });
+        commit.commit();
+        let rev_scale = commit.surface.rref(&commit.state).content_revision();
+        assert_eq!(
+            commit
+                .surface
+                .rref(&commit.state)
+                .buffer_damage_since(Some(last_rev)),
+            None
+        );
+
+        // Surface damage on scale 2 transforms to 2x buffer coordinates.
+        attach_dmabuf(&mut commit, 9401, 100, 80);
+        commit.with_surface(|surface| {
+            surface
+                .pending
+                .damage_surface
+                .push(DamageRect { x: 10, y: 5, width: 10, height: 10 });
+        });
+        commit.commit();
+        let rev_scaled_dmg = commit.surface.rref(&commit.state).content_revision();
+        assert_eq!(
+            commit
+                .surface
+                .rref(&commit.state)
+                .buffer_damage_since(Some(rev_scale))
+                .as_ref()
+                .map(DamageRegion::rects),
+            Some(&[RectI { x: 20, y: 10, width: 20, height: 20 }][..])
+        );
+
+        // Buffer resize resets to full invalidation (`None`).
+        attach_dmabuf(&mut commit, 9402, 200, 160);
+        commit.with_surface(|surface| {
+            surface
+                .pending
+                .damage_buffer
+                .push(DamageRect { x: 0, y: 0, width: 5, height: 5 });
+        });
+        commit.commit();
+        assert_eq!(
+            commit
+                .surface
+                .rref(&commit.state)
+                .buffer_damage_since(Some(rev_scaled_dmg)),
+            None
+        );
+        let rev_resized = commit.surface.rref(&commit.state).content_revision();
+
+        // Unmap (null attach) clears buffer_damage_state.
+        commit.with_surface(|surface| surface.pending.buffer = Some(None));
+        commit.commit();
+        assert!(commit
+            .surface
+            .rref(&commit.state)
+            .buffer_damage_state
+            .history
+            .is_empty());
+        assert_eq!(
+            commit
+                .surface
+                .rref(&commit.state)
+                .buffer_damage_state
+                .buffer_size,
+            None
+        );
+        assert_eq!(
+            commit
+                .surface
+                .rref(&commit.state)
+                .buffer_damage_since(Some(rev_resized)),
+            None
+        );
     }
 
     #[test]
