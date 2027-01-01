@@ -6680,6 +6680,7 @@ mod tests {
                 status: BatteryStatus::Discharging,
                 time_to_empty_secs: 5400,
                 time_to_full_secs: 0,
+                energy_rate_watts: None,
             },
             brightness: BrightnessState {
                 device: Some("intel_backlight".to_string()),
@@ -12127,6 +12128,7 @@ mod tests {
                 status: BatteryStatus::Discharging,
                 time_to_empty_secs: 3600,
                 time_to_full_secs: 0,
+                energy_rate_watts: None,
             },
             upower_root: UpowerRootState {
                 synced: true,

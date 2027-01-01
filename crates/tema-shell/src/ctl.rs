@@ -88,6 +88,7 @@ pub enum CtlRequest {
     ToggleControlCenter,
     ToggleDnd,
     ToggleStats,
+    ToggleDebugHud,
     ToggleClipboard,
     ToggleEmoji,
     ToggleLauncher {
@@ -198,6 +199,7 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
         "toggle-control-center" => Ok(CtlRequest::ToggleControlCenter),
         "toggle-dnd" => Ok(CtlRequest::ToggleDnd),
         "toggle-stats" => Ok(CtlRequest::ToggleStats),
+        "toggle-debug-hud" => Ok(CtlRequest::ToggleDebugHud),
         "clipboard" | "toggle-clipboard" => Ok(CtlRequest::ToggleClipboard),
         "emoji" | "toggle-emoji" => Ok(CtlRequest::ToggleEmoji),
         "toggle-launcher" => Ok(CtlRequest::ToggleLauncher { mode: LauncherMode::All }),
@@ -205,7 +207,7 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
         "inspect" => Ok(CtlRequest::Inspect),
         "quit" => Ok(CtlRequest::Quit),
         _ => Err(format!(
-            "unknown control command '{arg}' (expected one of: reload, toggle-audio, toggle-calendar, toggle-control-center, toggle-dnd, toggle-stats, clipboard, emoji, toggle-launcher, screenshot, record, osd, brightness, inspect, quit)"
+            "unknown control command '{arg}' (expected one of: reload, toggle-audio, toggle-calendar, toggle-control-center, toggle-dnd, toggle-stats, toggle-debug-hud, clipboard, emoji, toggle-launcher, screenshot, record, osd, brightness, inspect, quit)"
         )),
     }
 }
@@ -213,7 +215,7 @@ pub fn parse_ctl_cli_arg(arg: &str) -> Result<CtlRequest, String> {
 pub fn parse_ctl_cli_args(args: &[String]) -> Result<CtlRequest, String> {
     let Some(cmd) = args.first() else {
         return Err(
-            "missing control command after `ctl` (expected one of: reload, toggle-audio, toggle-calendar, toggle-control-center, toggle-dnd, toggle-stats, clipboard, emoji, toggle-launcher, screenshot, record, osd, brightness, inspect, quit)".to_string(),
+            "missing control command after `ctl` (expected one of: reload, toggle-audio, toggle-calendar, toggle-control-center, toggle-dnd, toggle-stats, toggle-debug-hud, clipboard, emoji, toggle-launcher, screenshot, record, osd, brightness, inspect, quit)".to_string(),
         );
     };
 
@@ -927,6 +929,7 @@ mod tests {
             CtlRequest::ToggleControlCenter,
             CtlRequest::ToggleDnd,
             CtlRequest::ToggleStats,
+            CtlRequest::ToggleDebugHud,
             CtlRequest::Quit,
         ];
 
@@ -981,6 +984,7 @@ mod tests {
         assert_eq!(parse_ctl_cli_arg("toggle-control-center"), Ok(CtlRequest::ToggleControlCenter));
         assert_eq!(parse_ctl_cli_arg("toggle-dnd"), Ok(CtlRequest::ToggleDnd));
         assert_eq!(parse_ctl_cli_arg("toggle-stats"), Ok(CtlRequest::ToggleStats));
+        assert_eq!(parse_ctl_cli_arg("toggle-debug-hud"), Ok(CtlRequest::ToggleDebugHud));
         assert_eq!(parse_ctl_cli_arg("inspect"), Ok(CtlRequest::Inspect));
         assert_eq!(parse_ctl_cli_arg("quit"), Ok(CtlRequest::Quit));
         assert!(parse_ctl_cli_arg("unknown").is_err());
@@ -1806,5 +1810,25 @@ mod tests {
 
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggle_debug_hud_ctl_cli_and_json_roundtrip() {
+        let to_args =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        assert_eq!(parse_ctl_cli_arg("toggle-debug-hud"), Ok(CtlRequest::ToggleDebugHud));
+        assert_eq!(
+            parse_ctl_cli_args(&to_args(&["toggle-debug-hud"])),
+            Ok(CtlRequest::ToggleDebugHud)
+        );
+        assert!(parse_ctl_cli_args(&to_args(&["toggle-debug-hud", "extra"])).is_err());
+
+        let json =
+            serde_json::to_string(&CtlRequest::ToggleDebugHud).expect("serialize toggle-debug-hud");
+        assert_eq!(json, r#"{"command":"toggle-debug-hud"}"#);
+        let decoded: CtlRequest =
+            serde_json::from_str(&json).expect("deserialize toggle-debug-hud");
+        assert_eq!(decoded, CtlRequest::ToggleDebugHud);
     }
 }

@@ -951,6 +951,7 @@ mod tests {
             status,
             time_to_empty_secs: 0,
             time_to_full_secs: 0,
+            energy_rate_watts: None,
         }
     }
 

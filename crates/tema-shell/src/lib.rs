@@ -13,6 +13,7 @@ pub mod config;
 pub mod ctl;
 pub mod dbus;
 pub mod ddc;
+pub mod debug_hud;
 pub mod device_rules;
 pub mod emoji;
 pub mod fprintd;

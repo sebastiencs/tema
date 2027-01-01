@@ -8,6 +8,7 @@ pub enum ShellActionKind {
     Screenshot(ScreenshotMode),
     ToggleControlCenter,
     ToggleStats,
+    ToggleDebugHud,
     ReloadConfig,
 }
 
@@ -123,6 +124,15 @@ const BUILTIN_ACTIONS: &[BuiltinAction] = &[
         kind: ShellActionKind::ToggleStats,
     },
     BuiltinAction {
+        id: "debug-hud",
+        title: "Toggle Presentation Debug HUD",
+        subtitle: "Cycle the compositor presentation telemetry overlay (Off, Compact, Full)",
+        icon_name: "utilities-system-monitor",
+        badge: "Shell",
+        keywords: &["debug", "hud", "presentation", "fps", "underlay", "telemetry", "overlay"],
+        kind: ShellActionKind::ToggleDebugHud,
+    },
+    BuiltinAction {
         id: "reload-config",
         title: "Reload Config",
         subtitle: "Reload tema-shell config.kdl immediately",
@@ -146,7 +156,7 @@ mod tests {
     #[test]
     fn builtin_actions_catalog_is_complete_and_unique() {
         let actions = builtin_actions();
-        assert_eq!(actions.len(), 12);
+        assert_eq!(actions.len(), 13);
 
         let mut ids = HashSet::new();
         for action in actions {
@@ -171,6 +181,7 @@ mod tests {
         assert!(kinds.contains(&ShellActionKind::Screenshot(ScreenshotMode::Window)));
         assert!(kinds.contains(&ShellActionKind::ToggleControlCenter));
         assert!(kinds.contains(&ShellActionKind::ToggleStats));
+        assert!(kinds.contains(&ShellActionKind::ToggleDebugHud));
         assert!(kinds.contains(&ShellActionKind::ReloadConfig));
     }
 }

@@ -30,6 +30,7 @@ pub struct BatteryState {
     pub status: BatteryStatus,
     pub time_to_empty_secs: i64,
     pub time_to_full_secs: i64,
+    pub energy_rate_watts: Option<f64>,
 }
 
 /// Map a UPower `org.freedesktop.UPower.Device.State` code to [`BatteryStatus`].
@@ -78,6 +79,9 @@ where
             ("State", Value::Uint32(code)) => state.status = status_from_upower_u32(*code),
             ("TimeToEmpty", Value::Int64(secs)) => state.time_to_empty_secs = *secs,
             ("TimeToFull", Value::Int64(secs)) => state.time_to_full_secs = *secs,
+            ("EnergyRate", Value::Double(watts)) => {
+                state.energy_rate_watts = (*watts > 0.0).then_some(*watts);
+            }
             _ => {}
         }
     }
@@ -127,6 +131,7 @@ mod tests {
                 status: BatteryStatus::Charging,
                 time_to_empty_secs: 0,
                 time_to_full_secs: 1200,
+                energy_rate_watts: None,
             }
         );
         assert_eq!(format_battery_label(&state).as_deref(), Some("85%+"));
@@ -143,5 +148,23 @@ mod tests {
             [("Percentage", &v_negative), ("State", &v_full_state)],
         );
         assert_eq!(format_battery_label(&state).as_deref(), Some("0%"));
+    }
+
+    #[test]
+    fn battery_extracts_energy_rate_watts() {
+        let mut state = BatteryState::default();
+        assert_eq!(state.energy_rate_watts, None);
+
+        let v_watts = Value::Variant(Box::new(Value::Double(14.25)));
+        assert!(apply_upower_properties(&mut state, [("EnergyRate", &v_watts)]));
+        assert_eq!(state.energy_rate_watts, Some(14.25));
+
+        let v_zero = Value::Double(0.0);
+        assert!(apply_upower_properties(&mut state, [("EnergyRate", &v_zero)]));
+        assert_eq!(state.energy_rate_watts, None);
+
+        let v_neg = Value::Double(-2.5);
+        assert!(!apply_upower_properties(&mut state, [("EnergyRate", &v_neg)]));
+        assert_eq!(state.energy_rate_watts, None);
     }
 }
