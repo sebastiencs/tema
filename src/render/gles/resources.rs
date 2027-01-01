@@ -247,9 +247,8 @@ pub(super) struct BlurProgram {
     pub(super) position_location: gl::Uint,
     pub(super) texcoord_location: gl::Uint,
     pub(super) sampler_location: gl::Int,
-    pub(super) direction_location: gl::Int,
-    pub(super) texel_size_location: gl::Int,
-    pub(super) radius_location: gl::Int,
+    pub(super) halfpixel_location: gl::Int,
+    pub(super) offset_location: gl::Int,
     pub(super) transform_location: gl::Int,
     pub(super) tex_transform_location: gl::Int,
     pub(super) item_size_location: gl::Int,
@@ -320,34 +319,35 @@ pub(super) struct BlurScratchKey {
     pub(super) format: super::offscreen::TextureBufferFormat,
     pub(super) width: i32,
     pub(super) height: i32,
+    pub(super) iterations: u8,
 }
 
 #[derive(Debug)]
-pub(super) struct BlurScratchTriple {
-    pub(super) input: super::offscreen::TextureFrameBuffer,
-    pub(super) scratch_a: super::offscreen::TextureFrameBuffer,
-    pub(super) scratch_b: super::offscreen::TextureFrameBuffer,
+pub(super) struct BlurScratchPyramid {
+    pub(super) levels: Vec<super::offscreen::TextureFrameBuffer>,
 }
 
 /// Programs compiled once per GLES device and shared by that device's swapchain buffers.
 #[derive(Debug)]
 pub(super) struct GlesPrograms {
     pub(super) texture: RefCell<HashMap<GlesTextureProgramKey, Result<TextureProgram, String>>>,
-    pub(super) blur: RefCell<Option<Result<BlurProgram, String>>>,
+    pub(super) blur_down: RefCell<Option<Result<BlurProgram, String>>>,
+    pub(super) blur_up: RefCell<Option<Result<BlurProgram, String>>>,
     pub(super) border: RefCell<Option<Result<BorderProgram, String>>>,
     pub(super) shadow: RefCell<Option<Result<ShadowProgram, String>>>,
     pub(super) downsample_programs: RefCell<HashMap<u32, Result<DownsampleProgram, String>>>,
     pub(super) supersample_targets: RefCell<Option<SupersampleTargets>>,
     pub(super) dim: RefCell<Option<Rc<GlTexture>>>,
     pub(super) blur_targets:
-        RefCell<crate::render::BoundedLruCache<BlurScratchKey, BlurScratchTriple>>,
+        RefCell<crate::render::BoundedLruCache<BlurScratchKey, BlurScratchPyramid>>,
 }
 
 impl GlesPrograms {
     pub(super) fn new() -> Self {
         Self {
             texture: RefCell::new(HashMap::new()),
-            blur: RefCell::new(None),
+            blur_down: RefCell::new(None),
+            blur_up: RefCell::new(None),
             border: RefCell::new(None),
             shadow: RefCell::new(None),
             downsample_programs: RefCell::new(HashMap::new()),
@@ -359,12 +359,12 @@ impl GlesPrograms {
         }
     }
 
-    pub(super) fn take_blur_scratch(&self, key: BlurScratchKey) -> Option<BlurScratchTriple> {
+    pub(super) fn take_blur_scratch(&self, key: BlurScratchKey) -> Option<BlurScratchPyramid> {
         self.blur_targets.borrow_mut().remove(&key)
     }
 
-    pub(super) fn return_blur_scratch(&self, key: BlurScratchKey, triple: BlurScratchTriple) {
-        self.blur_targets.borrow_mut().insert(key, triple);
+    pub(super) fn return_blur_scratch(&self, key: BlurScratchKey, pyramid: BlurScratchPyramid) {
+        self.blur_targets.borrow_mut().insert(key, pyramid);
     }
 
     pub(super) fn clear_blur_targets(&self) {
@@ -378,7 +378,10 @@ impl GlesPrograms {
                 unsafe { gl::DeleteProgram(program.program) };
             }
         }
-        if let Some(Ok(program)) = self.blur.borrow_mut().take() {
+        if let Some(Ok(program)) = self.blur_down.borrow_mut().take() {
+            unsafe { gl::DeleteProgram(program.program) };
+        }
+        if let Some(Ok(program)) = self.blur_up.borrow_mut().take() {
             unsafe { gl::DeleteProgram(program.program) };
         }
         if let Some(Ok(program)) = self.border.borrow_mut().take() {
@@ -415,23 +418,54 @@ mod tests {
 
     #[test]
     fn blur_scratch_key_distinguishes_format_and_dimensions() {
-        let k_rgba8 = BlurScratchKey { format: TextureBufferFormat::Rgba8, width: 100, height: 50 };
-        let k_rgba8_same =
-            BlurScratchKey { format: TextureBufferFormat::Rgba8, width: 100, height: 50 };
-        let k_rgb10 =
-            BlurScratchKey { format: TextureBufferFormat::Rgb10A2, width: 100, height: 50 };
-        let k_rgba16f =
-            BlurScratchKey { format: TextureBufferFormat::Rgba16f, width: 100, height: 50 };
-        let k_diff_w =
-            BlurScratchKey { format: TextureBufferFormat::Rgba8, width: 101, height: 50 };
-        let k_diff_h =
-            BlurScratchKey { format: TextureBufferFormat::Rgba8, width: 100, height: 51 };
+        let k_rgba8 = BlurScratchKey {
+            format: TextureBufferFormat::Rgba8,
+            width: 100,
+            height: 50,
+            iterations: 1,
+        };
+        let k_rgba8_same = BlurScratchKey {
+            format: TextureBufferFormat::Rgba8,
+            width: 100,
+            height: 50,
+            iterations: 1,
+        };
+        let k_rgb10 = BlurScratchKey {
+            format: TextureBufferFormat::Rgb10A2,
+            width: 100,
+            height: 50,
+            iterations: 1,
+        };
+        let k_rgba16f = BlurScratchKey {
+            format: TextureBufferFormat::Rgba16f,
+            width: 100,
+            height: 50,
+            iterations: 1,
+        };
+        let k_diff_w = BlurScratchKey {
+            format: TextureBufferFormat::Rgba8,
+            width: 101,
+            height: 50,
+            iterations: 1,
+        };
+        let k_diff_h = BlurScratchKey {
+            format: TextureBufferFormat::Rgba8,
+            width: 100,
+            height: 51,
+            iterations: 1,
+        };
+        let k_diff_iter = BlurScratchKey {
+            format: TextureBufferFormat::Rgba8,
+            width: 100,
+            height: 50,
+            iterations: 2,
+        };
 
         assert_eq!(k_rgba8, k_rgba8_same);
         let mut set = HashSet::new();
-        for key in [k_rgba8, k_rgba8_same, k_rgb10, k_rgba16f, k_diff_w, k_diff_h] {
+        for key in [k_rgba8, k_rgba8_same, k_rgb10, k_rgba16f, k_diff_w, k_diff_h, k_diff_iter] {
             set.insert(key);
         }
-        assert_eq!(set.len(), 5);
+        assert_eq!(set.len(), 6);
     }
 }

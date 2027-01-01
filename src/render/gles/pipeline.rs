@@ -13,7 +13,7 @@ use {
         offscreen::{TextureBufferFormat, TextureFrameBuffer},
         readback::read_flip_y_framebuffer,
         resources::{
-            BlurProgram, BlurScratchKey, BlurScratchTriple, BorderProgram, DownsampleProgram,
+            BlurProgram, BlurScratchKey, BlurScratchPyramid, BorderProgram, DownsampleProgram,
             EglFrameBuffer, GlesPrograms, GlesTextureProgramKey, LinearBlendSlot,
             LinearBlendTarget, ShadowProgram, SupersampleTargets, TextureProgram,
         },
@@ -24,9 +24,9 @@ use {
         drm::{FormatKind, RenderSyncMode},
         region::{DamageRegion, RectI},
         render::{
-            shadow_geometry, BlurVisualStyle, EffectElement, FrameElement, GpuSupersampleFrame,
-            OutputFrameRecipe, RenderCompletion, RenderDeviceId, RenderFrame, RendererError,
-            Texture,
+            shadow_geometry, BlurVisualStyle, DualKawasePlan, EffectElement, FrameElement,
+            GpuSupersampleFrame, OutputFrameRecipe, RenderCompletion, RenderDeviceId, RenderFrame,
+            RendererError, Texture,
         },
         state::RootSurfaceClip,
         transform::{Mat3, OutputPresentationTransform},
@@ -727,12 +727,23 @@ impl GlesDraw<'_> {
         compiled
     }
 
-    fn blur_program(&self) -> Result<BlurProgram, String> {
-        if let Some(cached) = self.programs.blur.borrow().as_ref() {
+    fn blur_down_program(&self) -> Result<BlurProgram, String> {
+        if let Some(cached) = self.programs.blur_down.borrow().as_ref() {
             return cached.clone();
         }
-        let compiled = create_blur_program();
-        *self.programs.blur.borrow_mut() = Some(compiled.clone());
+        let compiled =
+            create_blur_program(include_str!("../../shaders/blur_down.frag"), "blur_down program");
+        *self.programs.blur_down.borrow_mut() = Some(compiled.clone());
+        compiled
+    }
+
+    fn blur_up_program(&self) -> Result<BlurProgram, String> {
+        if let Some(cached) = self.programs.blur_up.borrow().as_ref() {
+            return cached.clone();
+        }
+        let compiled =
+            create_blur_program(include_str!("../../shaders/blur_up.frag"), "blur_up program");
+        *self.programs.blur_up.borrow_mut() = Some(compiled.clone());
         compiled
     }
 
@@ -1227,28 +1238,33 @@ impl GlesDraw<'_> {
         blur_bounds: RectI,
         blur_style: BlurVisualStyle,
         output_transform: OutputPresentationTransform,
-    ) -> Option<(BlurScratchKey, BlurScratchTriple, RectI)> {
+    ) -> Option<(BlurScratchKey, BlurScratchPyramid, RectI)> {
         if blur_bounds.is_empty() {
             return None;
         }
+        let plan =
+            DualKawasePlan::new(blur_bounds.width as u32, blur_bounds.height as u32, blur_style)?;
         let copy_rect = framebuffer_rect_for_target(target_height, blur_bounds, output_transform)?;
         let key = BlurScratchKey {
             format: self.blur_format,
             width: blur_bounds.width,
             height: blur_bounds.height,
+            iterations: plan.iterations,
         };
-        let mut triple = match self.programs.take_blur_scratch(key) {
-            Some(triple) => triple,
-            None => BlurScratchTriple {
-                input: self.allocate_blur_buffer(blur_bounds.width, blur_bounds.height)?,
-                scratch_a: self.allocate_blur_buffer(blur_bounds.width, blur_bounds.height)?,
-                scratch_b: self.allocate_blur_buffer(blur_bounds.width, blur_bounds.height)?,
-            },
+        let mut pyramid = match self.programs.take_blur_scratch(key) {
+            Some(pyramid) => pyramid,
+            None => {
+                let mut levels = Vec::with_capacity(plan.levels.len());
+                for &(w, h) in &plan.levels {
+                    levels.push(self.allocate_blur_buffer(w as i32, h as i32)?);
+                }
+                BlurScratchPyramid { levels }
+            }
         };
         let copy_error = unsafe {
             super::drain_gl_errors();
             gl::BindFramebuffer(gl::FRAMEBUFFER as _, framebuffer_object);
-            gl::BindTexture(gl::TEXTURE_2D as _, triple.input.texture);
+            gl::BindTexture(gl::TEXTURE_2D as _, pyramid.levels[0].texture);
             gl::CopyTexSubImage2D(
                 gl::TEXTURE_2D as _,
                 0,
@@ -1267,48 +1283,33 @@ impl GlesDraw<'_> {
             super::drain_gl_errors();
             return None;
         }
-        self.blur_texture(
-            triple.input.texture,
-            &mut triple.scratch_a,
-            &mut triple.scratch_b,
-            blur_bounds.width,
-            blur_bounds.height,
-            blur_style.radius.max(1) as f32,
-            blur_style.passes.max(1),
-            output_transform,
-        );
-        Some((key, triple, blur_bounds))
+        self.blur_texture(&mut pyramid, &plan, output_transform);
+        Some((key, pyramid, blur_bounds))
     }
 
     fn blur_texture(
         &self,
-        input_texture: gl::GLuint,
-        scratch_a: &mut TextureFrameBuffer,
-        scratch_b: &mut TextureFrameBuffer,
-        width: i32,
-        height: i32,
-        radius: f32,
-        passes: u8,
+        pyramid: &mut BlurScratchPyramid,
+        plan: &DualKawasePlan,
         output_transform: OutputPresentationTransform,
     ) {
-        let program = match self.blur_program() {
+        let down = match self.blur_down_program() {
             Ok(program) => program,
             Err(error) => {
-                log::error!("blur shader is unavailable: {error}");
+                log::error!("blur_down shader is unavailable: {error}");
+                return;
+            }
+        };
+        let up = match self.blur_up_program() {
+            Ok(program) => program,
+            Err(error) => {
+                log::error!("blur_up shader is unavailable: {error}");
                 return;
             }
         };
         let vertices: [f32; 16] =
             [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
         let stride = (4 * std::mem::size_of::<f32>()) as i32;
-        let projection = crate::transform::output_projection(
-            width as f32,
-            height as f32,
-            OutputPresentationTransform::FlipY,
-        );
-        let transform =
-            crate::transform::project_box(0.0, 0.0, width as f32, height as f32, projection)
-                .to_gl_array();
         let first_tex_transform = match output_transform {
             OutputPresentationTransform::FlipY => Mat3::identity().to_gl_array(),
             OutputPresentationTransform::Normal => {
@@ -1316,85 +1317,79 @@ impl GlesDraw<'_> {
             }
         };
         let identity_tex_transform = Mat3::identity().to_gl_array();
-        let sanitized_radius = radius.max(1.0);
-        let pass_draws =
-            blur_pass_draws(input_texture, scratch_a.texture, scratch_b.texture, passes);
         unsafe {
-            gl::UseProgram(program.program);
-            gl::Uniform1i(program.sampler_location, 0);
-            gl::Uniform2f(program.texel_size_location, 1.0 / width as f32, 1.0 / height as f32);
-            gl::Uniform1f(program.radius_location, sanitized_radius);
-            gl::UniformMatrix3fv(program.transform_location, 1, 0, transform.as_ptr());
-            gl::Uniform2f(program.item_size_location, width as f32, height as f32);
-            gl::EnableVertexAttribArray(program.position_location);
-            gl::EnableVertexAttribArray(program.texcoord_location);
-            gl::VertexAttribPointer(
-                program.position_location,
-                2,
-                gl::FLOAT as _,
-                0,
-                stride,
-                vertices.as_ptr().cast(),
-            );
-            gl::VertexAttribPointer(
-                program.texcoord_location,
-                2,
-                gl::FLOAT as _,
-                0,
-                stride,
-                vertices.as_ptr().add(2).cast(),
-            );
+            gl::Disable(gl::BLEND as _);
+            gl::Disable(gl::SCISSOR_TEST as _);
             gl::ActiveTexture(gl::TEXTURE0 as _);
         }
-        for (index, (source_texture, target_texture, direction)) in pass_draws.iter().enumerate() {
-            let target = if *target_texture == scratch_a.texture {
-                scratch_a.framebuffer_object
-            } else {
-                scratch_b.framebuffer_object
-            };
+        let mut active_program: Option<BlurProgram> = None;
+        for (index, pass) in plan.passes.iter().enumerate() {
+            let program = if pass.is_up { up } else { down };
+            if active_program.is_none_or(|prev| prev.program != program.program) {
+                if let Some(prev) = active_program {
+                    unsafe {
+                        gl::DisableVertexAttribArray(prev.position_location);
+                        gl::DisableVertexAttribArray(prev.texcoord_location);
+                    }
+                }
+                unsafe {
+                    gl::UseProgram(program.program);
+                    gl::Uniform1i(program.sampler_location, 0);
+                    gl::EnableVertexAttribArray(program.position_location);
+                    gl::EnableVertexAttribArray(program.texcoord_location);
+                    gl::VertexAttribPointer(
+                        program.position_location,
+                        2,
+                        gl::FLOAT as _,
+                        0,
+                        stride,
+                        vertices.as_ptr().cast(),
+                    );
+                    gl::VertexAttribPointer(
+                        program.texcoord_location,
+                        2,
+                        gl::FLOAT as _,
+                        0,
+                        stride,
+                        vertices.as_ptr().add(2).cast(),
+                    );
+                }
+                active_program = Some(program);
+            }
+            let src_texture = pyramid.levels[pass.src_level].texture;
+            let dst_fbo = pyramid.levels[pass.dst_level].framebuffer_object;
+            let dst_w = pass.dst_width as f32;
+            let dst_h = pass.dst_height as f32;
+            let projection = crate::transform::output_projection(
+                dst_w,
+                dst_h,
+                OutputPresentationTransform::FlipY,
+            );
+            let transform =
+                crate::transform::project_box(0.0, 0.0, dst_w, dst_h, projection).to_gl_array();
             let tex_transform =
                 if index == 0 { &first_tex_transform } else { &identity_tex_transform };
             unsafe {
-                gl::BindFramebuffer(gl::FRAMEBUFFER as _, target);
-                gl::Viewport(0, 0, width, height);
+                gl::BindTexture(gl::TEXTURE_2D as _, src_texture);
+                gl::BindFramebuffer(gl::FRAMEBUFFER as _, dst_fbo);
+                gl::Viewport(0, 0, pass.dst_width as i32, pass.dst_height as i32);
+                gl::UniformMatrix3fv(program.transform_location, 1, 0, transform.as_ptr());
                 gl::UniformMatrix3fv(program.tex_transform_location, 1, 0, tex_transform.as_ptr());
-                gl::Uniform2f(program.direction_location, direction[0], direction[1]);
-                gl::BindTexture(gl::TEXTURE_2D as _, *source_texture);
+                gl::Uniform2f(program.item_size_location, dst_w, dst_h);
+                gl::Uniform2f(program.halfpixel_location, pass.halfpixel[0], pass.halfpixel[1]);
+                gl::Uniform1f(program.offset_location, pass.offset);
                 gl::DrawArrays(gl::TRIANGLE_STRIP as _, 0, 4);
             }
         }
         unsafe {
             gl::BindTexture(gl::TEXTURE_2D as _, 0);
-            gl::DisableVertexAttribArray(program.position_location);
-            gl::DisableVertexAttribArray(program.texcoord_location);
+            if let Some(prev) = active_program {
+                gl::DisableVertexAttribArray(prev.position_location);
+                gl::DisableVertexAttribArray(prev.texcoord_location);
+            }
             gl::UseProgram(0);
         }
-        if pass_draws
-            .last()
-            .is_some_and(|(_, target_texture, _)| *target_texture == scratch_b.texture)
-        {
-            std::mem::swap(scratch_a, scratch_b);
-        }
     }
-}
-
-fn blur_pass_draws(
-    input_texture: gl::GLuint,
-    scratch_a_texture: gl::GLuint,
-    scratch_b_texture: gl::GLuint,
-    passes: u8,
-) -> Vec<(gl::GLuint, gl::GLuint, [f32; 2])> {
-    let mut draws = Vec::with_capacity(usize::from(passes.max(1)) * 2);
-    let mut source_texture = input_texture;
-    for _ in 0..passes.max(1) {
-        for (target_texture, direction) in
-            [(scratch_a_texture, [1.0f32, 0.0f32]), (scratch_b_texture, [0.0f32, 1.0f32])]
-        {
-            draws.push((source_texture, target_texture, direction));
-            source_texture = target_texture;
-        }
-    }
-    draws
 }
 
 impl EglFrameBuffer {
@@ -1543,7 +1538,7 @@ impl GlesDraw<'_> {
                             }) {
                                 continue;
                             }
-                            let Some((key, triple, blur_bounds)) = self.build_blurred_backdrop(
+                            let Some((key, pyramid, blur_bounds)) = self.build_blurred_backdrop(
                                 framebuffer_object,
                                 target_height,
                                 blur_bounds,
@@ -1552,7 +1547,7 @@ impl GlesDraw<'_> {
                             ) else {
                                 continue;
                             };
-                            let borrowed = self.borrowed_texture(triple.scratch_a.texture);
+                            let borrowed = self.borrowed_texture(pyramid.levels[0].texture);
                             let item = TextureDrawRef {
                                 texture: &borrowed,
                                 x: blur_bounds.x,
@@ -1597,7 +1592,7 @@ impl GlesDraw<'_> {
                                 damage,
                                 output_transform,
                             );
-                            self.programs.return_blur_scratch(key, triple);
+                            self.programs.return_blur_scratch(key, pyramid);
                         }
                         EffectElement::WindowBorder { ring, gradient, alpha } => {
                             self.render_border_element_to_target(
@@ -1660,7 +1655,7 @@ impl GlesDraw<'_> {
                             if surviving.is_empty() {
                                 continue;
                             }
-                            let Some((key, triple, blur_bounds)) = self.build_blurred_backdrop(
+                            let Some((key, pyramid, blur_bounds)) = self.build_blurred_backdrop(
                                 framebuffer_object,
                                 target_height,
                                 blur_bounds,
@@ -1669,7 +1664,7 @@ impl GlesDraw<'_> {
                             ) else {
                                 continue;
                             };
-                            let borrowed = self.borrowed_texture(triple.scratch_a.texture);
+                            let borrowed = self.borrowed_texture(pyramid.levels[0].texture);
                             self.render_texture_draw_items(
                                 framebuffer_object,
                                 target_width,
@@ -1697,7 +1692,7 @@ impl GlesDraw<'_> {
                                 damage,
                                 output_transform,
                             );
-                            self.programs.return_blur_scratch(key, triple);
+                            self.programs.return_blur_scratch(key, pyramid);
                         }
                         EffectElement::DimOverlay { clip, alpha } => {
                             let Some(texture) = self.dim_texture() else {
@@ -2228,12 +2223,11 @@ fn create_downsample_program(dst_tf_id: u32) -> Result<DownsampleProgram, String
     })
 }
 
-fn create_blur_program() -> Result<BlurProgram, String> {
+fn create_blur_program(fragment_source: &str, label: &str) -> Result<BlurProgram, String> {
     let vertex_source = include_str!("../../shaders/blur.vert");
-    let fragment_source = include_str!("../../shaders/blur.frag");
     let vertex_shader = compile_shader(gl::VERTEX_SHADER as _, vertex_source)?;
     let fragment_shader = compile_shader(gl::FRAGMENT_SHADER as _, fragment_source)?;
-    let program = link_program(vertex_shader, fragment_shader, "blur program")?;
+    let program = link_program(vertex_shader, fragment_shader, label)?;
     Ok(BlurProgram {
         program,
         position_location: unsafe {
@@ -2245,13 +2239,10 @@ fn create_blur_program() -> Result<BlurProgram, String> {
         sampler_location: unsafe {
             gl::GetUniformLocation(program, b"u_texture\0".as_ptr().cast())
         },
-        direction_location: unsafe {
-            gl::GetUniformLocation(program, b"u_direction\0".as_ptr().cast())
+        halfpixel_location: unsafe {
+            gl::GetUniformLocation(program, b"u_halfpixel\0".as_ptr().cast())
         },
-        texel_size_location: unsafe {
-            gl::GetUniformLocation(program, b"u_texel_size\0".as_ptr().cast())
-        },
-        radius_location: unsafe { gl::GetUniformLocation(program, b"u_radius\0".as_ptr().cast()) },
+        offset_location: unsafe { gl::GetUniformLocation(program, b"u_offset\0".as_ptr().cast()) },
         transform_location: unsafe {
             gl::GetUniformLocation(program, b"u_transform\0".as_ptr().cast())
         },
@@ -2388,10 +2379,7 @@ fn shadow_color_with_alpha(color: crate::config::RgbaColor, alpha: u8) -> [f32; 
 #[cfg(test)]
 mod tests {
     use {
-        super::{
-            blur_pass_draws, downsample_filter_id, framebuffer_rect_for_target,
-            shadow_color_with_alpha,
-        },
+        super::{downsample_filter_id, framebuffer_rect_for_target, shadow_color_with_alpha},
         crate::{
             config::{RgbaColor, SupersampleFilter},
             region::RectI,
@@ -2401,26 +2389,14 @@ mod tests {
     };
 
     #[test]
-    fn blur_pass_draws_ping_pongs_previous_result_across_multiple_passes() {
-        let draws = blur_pass_draws(10, 20, 30, 2);
-
-        assert_eq!(
-            draws,
-            vec![
-                (10, 20, [1.0, 0.0]),
-                (20, 30, [0.0, 1.0]),
-                (30, 20, [1.0, 0.0]),
-                (20, 30, [0.0, 1.0]),
-            ]
-        );
-    }
-
-    #[test]
     fn blur_shader_uses_radius_in_sample_offsets() {
-        let source = include_str!("../../shaders/blur.frag");
+        let down = include_str!("../../shaders/blur_down.frag");
+        let up = include_str!("../../shaders/blur_up.frag");
 
-        assert!(source.contains("1.384615 * radius"));
-        assert!(source.contains("3.230769 * radius"));
+        assert!(down.contains("u_halfpixel * u_offset"));
+        assert!(down.contains("sum * 0.125"));
+        assert!(up.contains("u_halfpixel * u_offset"));
+        assert!(up.contains("sum / 12.0"));
     }
 
     #[test]
