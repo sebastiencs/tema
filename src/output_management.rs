@@ -745,7 +745,14 @@ pub(crate) fn set_output_enabled_transient(
     match apply_configuration(state, dispatcher, &[request], ApplyKind::Apply) {
         Ok(()) => {
             dispatcher.dispatch(crate::clients::ClientManagerAction::OutputHeadsChanged);
-            dispatcher.dispatch(crate::ipc::IpcServerAction::Refresh);
+            crate::ipc::mark_dirty_topics(
+                state,
+                dispatcher,
+                crate::ipc::TopicMask::OUTPUTS
+                    | crate::ipc::TopicMask::WORKSPACES
+                    | crate::ipc::TopicMask::WINDOWS
+                    | crate::ipc::TopicMask::FOCUSED_WINDOW,
+            );
             Ok(())
         }
         Err(failure) => Err(format_config_failure(failure)),
@@ -782,7 +789,14 @@ pub(crate) fn restore_disabled_output_if_none_enabled(
     match apply_configuration(state, dispatcher, &[request], ApplyKind::Apply) {
         Ok(()) => {
             dispatcher.dispatch(crate::clients::ClientManagerAction::OutputHeadsChanged);
-            dispatcher.dispatch(crate::ipc::IpcServerAction::Refresh);
+            crate::ipc::mark_dirty_topics(
+                state,
+                dispatcher,
+                crate::ipc::TopicMask::OUTPUTS
+                    | crate::ipc::TopicMask::WORKSPACES
+                    | crate::ipc::TopicMask::WINDOWS
+                    | crate::ipc::TopicMask::FOCUSED_WINDOW,
+            );
             log::info!("auto-restored disabled output {name} after last enabled output unplugged");
             true
         }
@@ -1349,6 +1363,7 @@ mod tests {
     #[test]
     fn restore_disabled_output_if_none_enabled_prefers_internal_and_skips_when_enabled_exists() {
         let mut state = state_for_tests();
+        state.ipc_enabled = true;
         let mut dispatcher = Dispatcher::default();
 
         let (hdmi_id, _) = crate::virtual_output::create_virtual_output(
@@ -1421,6 +1436,7 @@ mod tests {
         crate::udev::remove_output_node(edp_id, &mut state, &mut dispatcher);
         let _ = dispatcher.test_take_queued_actions::<ClientManagerAction>();
         let _ = dispatcher.test_take_queued_actions::<crate::ipc::IpcServerAction>();
+        state.ipc_dirty_topics = crate::ipc::TopicMask::empty();
 
         assert!(restore_disabled_output_if_none_enabled(&mut state, &mut dispatcher));
         assert!(state.outputs[dp2_id].enabled);

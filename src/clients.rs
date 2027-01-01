@@ -756,7 +756,14 @@ impl Model for ClientManager {
                 }
             }
             OutputStateChanged { output_id } => {
-                crate::ipc::mark_dirty(state, dispatcher);
+                crate::ipc::mark_dirty_topics(
+                    state,
+                    dispatcher,
+                    crate::ipc::TopicMask::OUTPUTS
+                        | crate::ipc::TopicMask::WORKSPACES
+                        | crate::ipc::TopicMask::WINDOWS
+                        | crate::ipc::TopicMask::FOCUSED_WINDOW,
+                );
                 // The output's new scale is already stored. Queue `SetWireScale`
                 // before this broadcast so the Xwayland client applies S first.
                 self.queue_xwayland_wire_scale(state, dispatcher);
@@ -769,7 +776,14 @@ impl Model for ClientManager {
                 }
             }
             OutputRemoved { output_id } => {
-                crate::ipc::mark_dirty(state, dispatcher);
+                crate::ipc::mark_dirty_topics(
+                    state,
+                    dispatcher,
+                    crate::ipc::TopicMask::OUTPUTS
+                        | crate::ipc::TopicMask::WORKSPACES
+                        | crate::ipc::TopicMask::WINDOWS
+                        | crate::ipc::TopicMask::FOCUSED_WINDOW,
+                );
                 // The output has already left the layout. Recompute S before the
                 // clients are told it is gone.
                 self.queue_xwayland_wire_scale(state, dispatcher);
@@ -892,7 +906,14 @@ fn reconcile_layout_with_clients(
         crate::drm::request_outputs(state, pending.affected_outputs.iter().copied(), dispatcher);
     }
     if pending.workspace {
-        crate::ipc::mark_dirty(state, dispatcher);
+        crate::ipc::mark_dirty_topics(
+            state,
+            dispatcher,
+            crate::ipc::TopicMask::OUTPUTS
+                | crate::ipc::TopicMask::WORKSPACES
+                | crate::ipc::TopicMask::WINDOWS
+                | crate::ipc::TopicMask::FOCUSED_WINDOW,
+        );
         crate::session::note_window_changed(state, dispatcher);
     }
     crate::idle_inhibit::refresh(state, dispatcher, std::time::Instant::now());

@@ -310,7 +310,7 @@ mod tests {
         set_tag(&mut fixture, "main").unwrap();
         assert_eq!(take_refreshes(&mut fixture), 1);
         assert_eq!(focused_tag(&mut fixture).as_deref(), Some("main"));
-        fixture.state.ipc_dirty = false;
+        fixture.state.ipc_dirty_topics = crate::ipc::TopicMask::empty();
 
         set_tag(&mut fixture, "main").unwrap();
         assert_eq!(take_refreshes(&mut fixture), 0);
@@ -328,13 +328,13 @@ mod tests {
 
         fixture.state.ipc_enabled = true;
         let _ = take_refreshes(&mut fixture);
-        fixture.state.ipc_dirty = false;
+        fixture.state.ipc_dirty_topics = crate::ipc::TopicMask::empty();
 
         set_description(&mut fixture, "settings").unwrap();
         assert_eq!(take_refreshes(&mut fixture), 1);
         assert_eq!(focused_tag(&mut fixture).as_deref(), Some("main"));
         assert_eq!(focused_description(&mut fixture).as_deref(), Some("settings"));
-        fixture.state.ipc_dirty = false;
+        fixture.state.ipc_dirty_topics = crate::ipc::TopicMask::empty();
 
         set_tag(&mut fixture, "").unwrap();
         assert_eq!(take_refreshes(&mut fixture), 1);

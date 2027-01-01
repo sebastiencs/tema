@@ -421,7 +421,11 @@ pub(crate) fn publish_locked_hint(state: &mut State, dispatcher: &mut crate::run
     dispatcher.dispatch(crate::dbus::DbusAction::SetLockedHint {
         locked: state.session_lock.input_gated(),
     });
-    crate::ipc::mark_dirty(state, dispatcher);
+    crate::ipc::mark_dirty_topics(
+        state,
+        dispatcher,
+        crate::ipc::TopicMask::SESSION_LOCK | crate::ipc::TopicMask::ANR,
+    );
 }
 
 /// Mode, scale, and enable changes. A disabled output leaves the barrier without

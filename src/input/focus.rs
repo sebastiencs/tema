@@ -211,7 +211,13 @@ pub(crate) fn promote_monocle_window_for_root(
             );
             refresh_pointer_focus_only(state, dispatcher, seat);
             state.schedule_workspace_reconcile(dispatcher);
-            crate::ipc::mark_dirty(state, dispatcher);
+            crate::ipc::mark_dirty_topics(
+                state,
+                dispatcher,
+                crate::ipc::TopicMask::WORKSPACES
+                    | crate::ipc::TopicMask::WINDOWS
+                    | crate::ipc::TopicMask::FOCUSED_WINDOW,
+            );
             return true;
         }
     }

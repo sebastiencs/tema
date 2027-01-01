@@ -2893,7 +2893,13 @@ pub mod xdg_toplevel {
                     }
                     this.ref_mut(state).dialog_modal = false;
                     // A dialog of this window may have been modal; IPC re-reads it.
-                    crate::ipc::mark_dirty(state, dispatcher);
+                    crate::ipc::mark_dirty_topics(
+                        state,
+                        dispatcher,
+                        crate::ipc::TopicMask::FOCUSED_WINDOW
+                            | crate::ipc::TopicMask::WINDOWS
+                            | crate::ipc::TopicMask::ANR,
+                    );
                     // Exports of this toplevel end; importers get `destroyed`.
                     crate::wayland_objects::xdg_foreign::toplevel_destroyed(
                         state, dispatcher, this,
@@ -2965,7 +2971,11 @@ pub mod xdg_toplevel {
                     };
                     crate::capture::note_window_parent(state, dispatcher, window, parent_window);
                     if modal_changed {
-                        crate::ipc::mark_dirty(state, dispatcher);
+                        crate::ipc::mark_dirty_topics(
+                            state,
+                            dispatcher,
+                            crate::ipc::TopicMask::FOCUSED_WINDOW | crate::ipc::TopicMask::WINDOWS,
+                        );
                     }
                 }
                 SetTitle { title } => {

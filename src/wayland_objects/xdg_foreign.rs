@@ -242,7 +242,11 @@ pub(crate) fn set_parent_of(
     }
     crate::capture::note_window_parent(state, dispatcher, child_window, Some(parent_window));
     if modal_after != modal_before {
-        crate::ipc::mark_dirty(state, dispatcher);
+        crate::ipc::mark_dirty_topics(
+            state,
+            dispatcher,
+            crate::ipc::TopicMask::FOCUSED_WINDOW | crate::ipc::TopicMask::WINDOWS,
+        );
     }
 }
 
@@ -270,7 +274,11 @@ fn clear_links(
         let window = toplevel.window();
         crate::capture::note_window_parent(state, dispatcher, window, None);
         if modal_after != modal_before {
-            crate::ipc::mark_dirty(state, dispatcher);
+            crate::ipc::mark_dirty_topics(
+                state,
+                dispatcher,
+                crate::ipc::TopicMask::FOCUSED_WINDOW | crate::ipc::TopicMask::WINDOWS,
+            );
         }
     }
 }

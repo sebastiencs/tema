@@ -16,13 +16,79 @@ use std::time::{Duration, Instant};
 
 use crate::{runner::Dispatcher, state::State, window::WindowId};
 
+bitflags::bitflags! {
+    /// Bitmask over the 10 snapshot-backed `tema_ipc::Topic` variants.
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct TopicMask: u16 {
+        const FOCUSED_WINDOW  = 1 << 0;
+        const WORKSPACES      = 1 << 1;
+        const OUTPUTS         = 1 << 2;
+        const NIGHT_LIGHT     = 1 << 3;
+        const WINDOWS         = 1 << 4;
+        const WINDOW_SWITCHER = 1 << 5;
+        const CONFIG_ERRORS   = 1 << 6;
+        const ANR             = 1 << 7;
+        const SESSION_LOCK    = 1 << 8;
+        const KEYBOARD_STATE  = 1 << 9;
+
+        const DEFAULT_SNAPSHOT =
+            Self::FOCUSED_WINDOW.bits()
+            | Self::WORKSPACES.bits()
+            | Self::OUTPUTS.bits()
+            | Self::NIGHT_LIGHT.bits();
+        const ALL =
+            Self::FOCUSED_WINDOW.bits()
+            | Self::WORKSPACES.bits()
+            | Self::OUTPUTS.bits()
+            | Self::NIGHT_LIGHT.bits()
+            | Self::WINDOWS.bits()
+            | Self::WINDOW_SWITCHER.bits()
+            | Self::CONFIG_ERRORS.bits()
+            | Self::ANR.bits()
+            | Self::SESSION_LOCK.bits()
+            | Self::KEYBOARD_STATE.bits();
+    }
+}
+
+impl TopicMask {
+    pub(crate) fn from_topic(topic: tema_ipc::Topic) -> Self {
+        match topic {
+            tema_ipc::Topic::FocusedWindow => Self::FOCUSED_WINDOW,
+            tema_ipc::Topic::Workspaces => Self::WORKSPACES,
+            tema_ipc::Topic::Outputs => Self::OUTPUTS,
+            tema_ipc::Topic::NightLight => Self::NIGHT_LIGHT,
+            tema_ipc::Topic::Windows => Self::WINDOWS,
+            tema_ipc::Topic::WindowSwitcher => Self::WINDOW_SWITCHER,
+            tema_ipc::Topic::ConfigErrors => Self::CONFIG_ERRORS,
+            tema_ipc::Topic::Anr => Self::ANR,
+            tema_ipc::Topic::SessionLock => Self::SESSION_LOCK,
+            tema_ipc::Topic::KeyboardState => Self::KEYBOARD_STATE,
+            tema_ipc::Topic::Bell | tema_ipc::Topic::GlobalShortcuts => Self::empty(),
+        }
+    }
+
+    pub(crate) fn for_subscriber(topics: &std::collections::BTreeSet<tema_ipc::Topic>) -> Self {
+        if topics.is_empty() {
+            Self::DEFAULT_SNAPSHOT
+        } else {
+            topics
+                .iter()
+                .copied()
+                .fold(Self::empty(), |acc, t| acc | Self::from_topic(t))
+        }
+    }
+}
+
 /// Coalesce every IPC-visible change in this runner turn into one [`IpcServerAction::Refresh`].
-pub(crate) fn mark_dirty(state: &mut State, dispatcher: &mut Dispatcher) {
-    if !state.ipc_enabled || state.ipc_dirty {
+pub(crate) fn mark_dirty_topics(state: &mut State, dispatcher: &mut Dispatcher, topics: TopicMask) {
+    if !state.ipc_enabled || topics.is_empty() {
         return;
     }
-    state.ipc_dirty = true;
-    dispatcher.dispatch(IpcServerAction::Refresh);
+    let was_empty = state.ipc_dirty_topics.is_empty();
+    state.ipc_dirty_topics |= topics;
+    if was_empty {
+        dispatcher.dispatch(IpcServerAction::Refresh);
+    }
 }
 
 /// One `bell` event per window per 100 ms. `None` is a ring with no surface.
@@ -59,14 +125,17 @@ mod tests {
     fn mark_dirty_queues_one_refresh_until_the_flag_clears() {
         let mut state = crate::test_support::state_for_tests();
         let mut dispatcher = Dispatcher::default();
-        super::mark_dirty(&mut state, &mut dispatcher);
-        assert!(!state.ipc_dirty);
+        super::mark_dirty_topics(&mut state, &mut dispatcher, super::TopicMask::OUTPUTS);
+        assert!(state.ipc_dirty_topics.is_empty());
         assert_eq!(dispatcher.test_count_queued_action::<IpcServerAction>(|_| true), 0);
 
         state.ipc_enabled = true;
-        super::mark_dirty(&mut state, &mut dispatcher);
-        super::mark_dirty(&mut state, &mut dispatcher);
-        assert!(state.ipc_dirty);
+        super::mark_dirty_topics(&mut state, &mut dispatcher, super::TopicMask::OUTPUTS);
+        super::mark_dirty_topics(&mut state, &mut dispatcher, super::TopicMask::NIGHT_LIGHT);
+        assert_eq!(
+            state.ipc_dirty_topics,
+            super::TopicMask::OUTPUTS | super::TopicMask::NIGHT_LIGHT
+        );
         assert_eq!(
             dispatcher.test_count_queued_action::<IpcServerAction>(|action| {
                 matches!(action, IpcServerAction::Refresh)
@@ -74,8 +143,9 @@ mod tests {
             1
         );
 
-        state.ipc_dirty = false;
-        super::mark_dirty(&mut state, &mut dispatcher);
+        state.ipc_dirty_topics = super::TopicMask::empty();
+        super::mark_dirty_topics(&mut state, &mut dispatcher, super::TopicMask::FOCUSED_WINDOW);
+        assert_eq!(state.ipc_dirty_topics, super::TopicMask::FOCUSED_WINDOW);
         assert_eq!(
             dispatcher.test_count_queued_action::<IpcServerAction>(|action| {
                 matches!(action, IpcServerAction::Refresh)

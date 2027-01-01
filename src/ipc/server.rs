@@ -30,10 +30,24 @@ use super::{
     connection::{IpcConnection, IpcConnectionAction, IpcConnectionId},
     proto,
     snapshot::{self, IpcSnapshot},
+    TopicMask,
 };
 
 /// Live connections. The next accepted fd is closed once this many are open.
 const MAX_CONNECTIONS: usize = 64;
+
+const SNAPSHOT_TOPICS: [proto::Topic; 10] = [
+    proto::Topic::FocusedWindow,
+    proto::Topic::Workspaces,
+    proto::Topic::Outputs,
+    proto::Topic::NightLight,
+    proto::Topic::Windows,
+    proto::Topic::WindowSwitcher,
+    proto::Topic::ConfigErrors,
+    proto::Topic::Anr,
+    proto::Topic::SessionLock,
+    proto::Topic::KeyboardState,
+];
 
 pub(crate) struct IpcServer {
     listener: UnixListener,
@@ -275,9 +289,13 @@ impl Model for IpcServer {
             }
             IpcServerAction::Subscribed { id, topics } => {
                 if self.connections.contains(&id) {
+                    let prev_mask = self.subscribed_snapshot_mask();
+                    let new_mask = TopicMask::for_subscriber(&topics);
                     self.subscribers.insert(id, topics);
-                    // The connection just sent this snapshot. Later diffs start here.
-                    self.last = snapshot::build(state);
+                    let newly_subscribed = new_mask & !prev_mask;
+                    // The connection just sent this snapshot. Initialize only newly
+                    // subscribed topics so existing subscribers' pending diffs stay intact.
+                    snapshot::update_topics(state, &mut self.last, newly_subscribed);
                 }
             }
             IpcServerAction::Refresh => self.refresh(state, dispatcher),
@@ -387,16 +405,26 @@ fn monocle_target_workspace(
 }
 
 impl IpcServer {
+    fn subscribed_snapshot_mask(&self) -> TopicMask {
+        self.subscribers
+            .values()
+            .fold(TopicMask::empty(), |acc, topics| acc | TopicMask::for_subscriber(topics))
+    }
+
     fn refresh(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
-        state.ipc_dirty = false;
-        if self.subscribers.is_empty() {
+        let dirty = std::mem::take(&mut state.ipc_dirty_topics);
+        let subscribed = self.subscribed_snapshot_mask();
+        let to_check = dirty & subscribed;
+        if to_check.is_empty() {
             return;
         }
-        let next = snapshot::build(state);
-        let topics = changed_topics(&self.last, &next);
-        self.last = next;
-        for topic in topics {
-            let event = snapshot::topic(&self.last, topic).expect("bell is not a snapshot topic");
+        for topic in SNAPSHOT_TOPICS {
+            if !to_check.contains(TopicMask::from_topic(topic)) {
+                continue;
+            }
+            let Some(event) = snapshot::diff_and_update_topic(state, &mut self.last, topic) else {
+                continue;
+            };
             let bytes: Rc<[u8]> = Rc::from(proto::encode_line(&event));
             for (id, subscribed) in &self.subscribers {
                 if (subscribed.is_empty() && !is_opt_in_topic(topic)) || subscribed.contains(&topic)
@@ -446,6 +474,7 @@ fn is_opt_in_topic(topic: proto::Topic) -> bool {
 }
 
 /// Focused window, workspaces, outputs, then night light. Same order as an empty subscribe.
+#[cfg(test)]
 fn changed_topics(previous: &IpcSnapshot, next: &IpcSnapshot) -> Vec<proto::Topic> {
     let mut topics = Vec::new();
     if previous.focused_window != next.focused_window {
@@ -645,7 +674,7 @@ mod tests {
             .process(&mut fixture.state, IpcServerAction::Refresh, &mut fixture.dispatcher)
             .unwrap();
         assert!(sent_lines(&mut fixture.dispatcher, id).is_empty());
-        assert!(!fixture.state.ipc_dirty);
+        assert!(fixture.state.ipc_dirty_topics.is_empty());
     }
 
     #[test]
@@ -797,7 +826,7 @@ mod tests {
         assert_eq!(sent_lines(&mut dispatcher, all_id), vec![line.to_string()]);
         assert!(sent_lines(&mut dispatcher, focused_id).is_empty());
         assert_eq!(server.last, before);
-        assert!(!state.ipc_dirty);
+        assert!(state.ipc_dirty_topics.is_empty());
     }
 
     fn initial_bytes(state: &State) -> Vec<u8> {
@@ -1026,7 +1055,11 @@ mod tests {
             selected: 0,
             output: Some("DP-1".to_string()),
         });
-        crate::ipc::mark_dirty(&mut fixture.state, &mut fixture.dispatcher);
+        crate::ipc::mark_dirty_topics(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            super::TopicMask::WINDOW_SWITCHER,
+        );
         drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
         let active = snapshot::build(&fixture.state);
         assert_eq!(
@@ -1036,7 +1069,11 @@ mod tests {
         assert!(sent_lines(&mut fixture.dispatcher, all_id).is_empty());
 
         fixture.state.window_switcher = None;
-        crate::ipc::mark_dirty(&mut fixture.state, &mut fixture.dispatcher);
+        crate::ipc::mark_dirty_topics(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            super::TopicMask::WINDOW_SWITCHER,
+        );
         drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
         let inactive = snapshot::build(&fixture.state);
         assert_eq!(
@@ -1105,6 +1142,7 @@ mod tests {
 
         let mut dispatcher = Dispatcher::default();
         state.config_errors = vec!["unknown key `foo`".to_string()];
+        state.ipc_dirty_topics |= super::TopicMask::CONFIG_ERRORS;
         server
             .process(&mut state, IpcServerAction::Refresh, &mut dispatcher)
             .unwrap();
@@ -1115,6 +1153,7 @@ mod tests {
         assert!(sent_lines(&mut dispatcher, all_id).is_empty());
 
         state.config_errors.clear();
+        state.ipc_dirty_topics |= super::TopicMask::CONFIG_ERRORS;
         server
             .process(&mut state, IpcServerAction::Refresh, &mut dispatcher)
             .unwrap();
@@ -1224,6 +1263,7 @@ mod tests {
         );
         // Also verify `refresh` skips opt-out `all_id` subscriber when `session_locked` differs.
         server.last.session_locked = true;
+        state.ipc_dirty_topics |= super::TopicMask::SESSION_LOCK;
         server
             .process(&mut state, IpcServerAction::Refresh, &mut dispatcher)
             .unwrap();
@@ -1327,12 +1367,12 @@ mod tests {
 
         insert_named_output(&mut state, "DP-1");
         state.night_light.enabled = true;
-        state.ipc_dirty = true;
+        state.ipc_dirty_topics |= super::TopicMask::OUTPUTS | super::TopicMask::NIGHT_LIGHT;
 
         server
             .process(&mut state, IpcServerAction::Refresh, &mut dispatcher)
             .unwrap();
-        assert!(!state.ipc_dirty);
+        assert!(state.ipc_dirty_topics.is_empty());
         assert_eq!(server.last, initial_last);
         assert_ne!(server.last, snapshot::build(&state));
 
@@ -1354,14 +1394,19 @@ mod tests {
         for action in dispatcher.test_take_queued_actions::<IpcServerAction>() {
             server.process(&mut state, action, &mut dispatcher).unwrap();
         }
-        assert_eq!(server.last, snapshot::build(&state));
+        let full = snapshot::build(&state);
+        assert_eq!(server.last.focused_window, full.focused_window);
+        assert_eq!(server.last.workspaces, full.workspaces);
+        assert_eq!(server.last.outputs, full.outputs);
+        assert_eq!(server.last.night_light, full.night_light);
+        assert_eq!(server.last.keyboard_state, proto::KeyboardStateInfo::default());
 
         state.night_light.enabled = false;
-        state.ipc_dirty = true;
+        state.ipc_dirty_topics |= super::TopicMask::NIGHT_LIGHT;
         server
             .process(&mut state, IpcServerAction::Refresh, &mut dispatcher)
             .unwrap();
-        assert!(!state.ipc_dirty);
+        assert!(state.ipc_dirty_topics.is_empty());
         assert_eq!(
             sent_lines(&mut dispatcher, id),
             vec!["{\"event\":\"night_light\",\"enabled\":false,\"temperature\":3500,\"brightness\":1.0}\n"]
@@ -1375,5 +1420,101 @@ mod tests {
         output.model = "U2723QE".to_string();
         output.description = "Dell Inc. U2723QE".to_string();
         state.insert_output(output)
+    }
+
+    #[test]
+    fn refresh_skips_unsubscribed_and_unchanged_topics() {
+        let dir = TempDir::new();
+        let mut server = IpcServer::bind(dir.path.join("ipc")).unwrap();
+        let mut state = state_for_tests();
+        state.ipc_enabled = true;
+        let mut dispatcher = Dispatcher::default();
+
+        let id = IpcConnectionId::from(1);
+        server.connections.insert(id);
+        server
+            .process(
+                &mut state,
+                IpcServerAction::Subscribed { id, topics: BTreeSet::new() },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(server.last.keyboard_state, proto::KeyboardStateInfo::default());
+
+        // Marking an unsubscribed topic dirty skips building and encoding it.
+        state.ipc_dirty_topics = super::TopicMask::KEYBOARD_STATE;
+        server
+            .process(&mut state, IpcServerAction::Refresh, &mut dispatcher)
+            .unwrap();
+        assert_eq!(server.last.keyboard_state, proto::KeyboardStateInfo::default());
+        assert!(sent_lines(&mut dispatcher, id).is_empty());
+        assert!(state.ipc_dirty_topics.is_empty());
+
+        // Marking a subscribed but unchanged topic dirty sends nothing.
+        state.ipc_dirty_topics = super::TopicMask::NIGHT_LIGHT;
+        server
+            .process(&mut state, IpcServerAction::Refresh, &mut dispatcher)
+            .unwrap();
+        assert!(sent_lines(&mut dispatcher, id).is_empty());
+        assert!(state.ipc_dirty_topics.is_empty());
+    }
+
+    #[test]
+    fn new_subscriber_does_not_clobber_existing_subscriber_pending_diffs() {
+        let dir = TempDir::new();
+        let mut server = IpcServer::bind(dir.path.join("ipc")).unwrap();
+        let mut state = state_for_tests();
+        state.ipc_enabled = true;
+        let mut dispatcher = Dispatcher::default();
+
+        let sub_a = IpcConnectionId::from(1);
+        server.connections.insert(sub_a);
+        server
+            .process(
+                &mut state,
+                IpcServerAction::Subscribed {
+                    id: sub_a,
+                    topics: BTreeSet::from([proto::Topic::Outputs]),
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(server.last.outputs.is_empty());
+
+        // An output changes before Refresh runs, and another subscriber joins with
+        // an overlapping topic (`Outputs`) plus a new topic (`SessionLock`).
+        insert_named_output(&mut state, "DP-1");
+        state.ipc_dirty_topics |= super::TopicMask::OUTPUTS;
+        server.last.session_locked = true;
+
+        let sub_b = IpcConnectionId::from(2);
+        server.connections.insert(sub_b);
+        server
+            .process(
+                &mut state,
+                IpcServerAction::Subscribed {
+                    id: sub_b,
+                    topics: BTreeSet::from([proto::Topic::Outputs, proto::Topic::SessionLock]),
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        // Only `session_locked` (new) was initialized; `outputs` (already subscribed)
+        // was not clobbered.
+        assert!(!server.last.session_locked);
+        assert!(server.last.outputs.is_empty());
+
+        server
+            .process(&mut state, IpcServerAction::Refresh, &mut dispatcher)
+            .unwrap();
+        let expected_outputs = snapshot::outputs(&state);
+        assert_eq!(server.last.outputs, expected_outputs);
+        let expected_line = String::from_utf8(proto::encode_line(&proto::Event::Outputs {
+            outputs: expected_outputs,
+        }))
+        .unwrap();
+        assert_eq!(sent_lines(&mut dispatcher, sub_a), vec![expected_line.clone()]);
+        assert_eq!(sent_lines(&mut dispatcher, sub_b), vec![expected_line]);
     }
 }

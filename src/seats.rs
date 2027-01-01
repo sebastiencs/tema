@@ -630,7 +630,6 @@ pub(crate) fn create_seat(
         // A seat created while locked focuses the lock surface at once.
         crate::input::focus::refresh_scene_focus(state, dispatcher, id);
     }
-    crate::ipc::mark_dirty(state, dispatcher);
     log::info!("created seat {name} ({id:?}, {origin:?})");
     Ok(id)
 }
@@ -708,7 +707,11 @@ pub(crate) fn remove_seat(state: &mut State, dispatcher: &mut Dispatcher, seat: 
     state.seats.retire(seat);
     dispatcher.dispatch(ClientManagerAction::PurgeRetiredSeats);
     crate::capture::sync_activated_from_keyboard_focus(state, dispatcher);
-    crate::ipc::mark_dirty(state, dispatcher);
+    crate::ipc::mark_dirty_topics(
+        state,
+        dispatcher,
+        crate::ipc::TopicMask::FOCUSED_WINDOW | crate::ipc::TopicMask::WORKSPACES,
+    );
     true
 }
 
@@ -857,7 +860,7 @@ pub(crate) fn move_input_to_seat(
         input.set_seat(seat);
     }
     log::info!("input device moved to seat {}", state.seats[seat].name());
-    crate::ipc::mark_dirty(state, dispatcher);
+    crate::ipc::mark_dirty_topics(state, dispatcher, crate::ipc::TopicMask::KEYBOARD_STATE);
 }
 
 /// Inputs that `device` names: an exact sysname, else every device whose

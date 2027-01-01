@@ -143,7 +143,11 @@ pub(crate) fn content_type_applied(
     surface: Resolved<WlSurfaceId>,
 ) {
     if state.window_for_root(surface).is_some() {
-        crate::ipc::mark_dirty(state, dispatcher);
+        crate::ipc::mark_dirty_topics(
+            state,
+            dispatcher,
+            crate::ipc::TopicMask::FOCUSED_WINDOW | crate::ipc::TopicMask::WINDOWS,
+        );
     }
     let outputs: Vec<_> = state
         .outputs
@@ -385,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn a_change_on_a_window_root_marks_ipc_dirty() {
+    fn a_change_on_a_window_root_marks_ipc_dirty_topics() {
         let mut state = state_for_tests();
         let (mut client, _) = test_client_and_dispatcher(1);
         insert_output(&mut state);
@@ -396,11 +400,14 @@ mod tests {
         let bare = insert_root(&mut state, &mut client, 42);
 
         state.ipc_enabled = true;
-        state.ipc_dirty = false;
+        state.ipc_dirty_topics = crate::ipc::TopicMask::empty();
         let mut dispatcher = Dispatcher::default();
         content_type_applied(&mut state, &mut dispatcher, bare);
-        assert!(!state.ipc_dirty);
+        assert!(state.ipc_dirty_topics.is_empty());
         content_type_applied(&mut state, &mut dispatcher, root);
-        assert!(state.ipc_dirty);
+        assert_eq!(
+            state.ipc_dirty_topics,
+            crate::ipc::TopicMask::FOCUSED_WINDOW | crate::ipc::TopicMask::WINDOWS
+        );
     }
 }
