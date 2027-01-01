@@ -812,8 +812,7 @@ impl Drm {
                 drop(guard);
                 if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ERANGE)) {
                     if let Some(output) = self.output_mut(drm_crtc_id) {
-                        output.drr.fastset_supported = Some(false);
-                        output.drr.pending_step_down = None;
+                        output.drr.on_fastset_commit_failed(false);
                     }
                     if let Some(retry_changes) = base_changes {
                         result = self
@@ -1957,7 +1956,7 @@ pub(super) fn submit_drr_mode_fastset(
             ));
         };
         let target_mode = if step_down {
-            let Some((low_mode, _)) = output.drr.low_mode else {
+            let Some((low_mode, _)) = output.drr.low_mode() else {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "no DRR low-refresh mode cached",
@@ -1988,8 +1987,7 @@ pub(super) fn submit_drr_mode_fastset(
     ) {
         drop(blob_guard);
         if let Some(output) = drm.output_mut(drm_crtc_id) {
-            output.drr.fastset_supported = Some(false);
-            output.drr.pending_step_down = None;
+            output.drr.on_fastset_commit_failed(step_down);
         }
         return Err(error);
     }

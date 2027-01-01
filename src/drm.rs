@@ -830,15 +830,42 @@ pub struct DrmOutput {
     pub(crate) drr: DrrOutputState,
 }
 
+pub(crate) const DRR_MIN_REFRESH_MILLIHZ: i32 = 48_000;
+pub(crate) const DRR_MIN_STEP_DELTA_MILLIHZ: i32 = 10_000;
+
 #[derive(Debug, Default)]
 pub(crate) struct DrrOutputState {
-    pub(crate) low_mode: Option<(Mode, i32)>,
-    /// `None` = not yet probed, `Some(true)` = seamless fastset works, `Some(false)` = permanently disabled for this mode pair.
+    /// Seamless-fastset-verified low-refresh modes ordered ascending by refresh_millihz.
+    pub(crate) verified_modes: Vec<(Mode, i32)>,
+    /// `None` = not yet probed, `Some(true)` = at least one seamless fastset mode cached,
+    /// `Some(false)` = probed and no seamless fastset mode available for this active mode.
     pub(crate) fastset_supported: Option<bool>,
-    /// `true` while CRTC is currently scanned out at `low_mode`.
+    /// `true` while CRTC is currently scanned out at a DRR low mode.
     pub(crate) stepped_down: bool,
     /// Pending target mode to apply via seamless `MODE_ID` on next commit (`Some(true)` = step down, `Some(false)` = step up).
     pub(crate) pending_step_down: Option<bool>,
+}
+
+impl DrrOutputState {
+    pub(crate) fn low_mode(&self) -> Option<(Mode, i32)> {
+        self.verified_modes.first().copied()
+    }
+
+    /// Record a live fastset atomic commit failure: on step-down, evict the failed
+    /// lowest entry so the next step-down falls back to any remaining verified mode;
+    /// on step-up, clear all verified modes and disable fastset for this active mode.
+    pub(crate) fn on_fastset_commit_failed(&mut self, step_down: bool) {
+        if step_down {
+            if !self.verified_modes.is_empty() {
+                self.verified_modes.remove(0);
+            }
+            self.fastset_supported = Some(!self.verified_modes.is_empty());
+        } else {
+            self.verified_modes.clear();
+            self.fastset_supported = Some(false);
+        }
+        self.pending_step_down = None;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5651,8 +5678,8 @@ impl Drm {
         self.fd.destroy_blob_u64(mode_blob_id);
     }
 
-    /// Probes whether seamless `MODE_ID` switching without `ALLOW_MODESET` is supported
-    /// for the output's active mode and its DRR low-refresh candidate.
+    /// Probes all seamless `MODE_ID` candidate modes without `ALLOW_MODESET` for the
+    /// output's active mode and caches all verified modes ordered lowest refresh first.
     pub(crate) fn probe_drr_fastset(&mut self, drm_crtc_id: u32) -> bool {
         let (cached, active_mode, modes, crtc_handle, mode_id_prop, inactive) = {
             let Some(output) = self.output(drm_crtc_id) else {
@@ -5677,38 +5704,38 @@ impl Drm {
         if inactive {
             return false;
         }
-        let Some(low_mode) = select_drr_low_mode(&active_mode, &modes) else {
+        let candidates = drr_candidate_modes(&active_mode, &modes);
+        let Some(mode_id_prop) = mode_id_prop.filter(|_| !candidates.is_empty()) else {
             if let Some(output) = self.output_mut(drm_crtc_id) {
                 output.drr.fastset_supported = Some(false);
-                output.drr.low_mode = None;
+                output.drr.verified_modes.clear();
             }
             return false;
         };
-        let Some(mode_id_prop) = mode_id_prop else {
-            if let Some(output) = self.output_mut(drm_crtc_id) {
-                output.drr.fastset_supported = Some(false);
-                output.drr.low_mode = None;
-            }
+        let Ok(verified) = collect_verified_drr_modes(&candidates, |mode| {
+            let blob_id = match self.fd.kms().create_blob_typed(mode.raw()) {
+                Ok(id) => u64::from(id.raw()),
+                Err(error) => {
+                    log::debug!("drm probe_drr_fastset: failed to create MODE_ID blob: {error}");
+                    return Err(());
+                }
+            };
+            let guard = PropertyBlobGuard::new(self.fd.clone(), blob_id);
+            let req = build_drr_mode_fastset_req(crtc_handle, mode_id_prop, blob_id);
+            let ok = self
+                .fd
+                .kms()
+                .atomic_commit(&req, AtomicCommitFlags::TEST_ONLY, 0)
+                .is_ok();
+            drop(guard);
+            Ok(ok)
+        }) else {
             return false;
         };
-        let blob_id = match self.fd.kms().create_blob_typed(low_mode.0.raw()) {
-            Ok(id) => u64::from(id.raw()),
-            Err(error) => {
-                log::debug!("drm probe_drr_fastset: failed to create MODE_ID blob: {error}");
-                return false;
-            }
-        };
-        let guard = PropertyBlobGuard::new(self.fd.clone(), blob_id);
-        let req = build_drr_mode_fastset_req(crtc_handle, mode_id_prop, blob_id);
-        let ok = self
-            .fd
-            .kms()
-            .atomic_commit(&req, AtomicCommitFlags::TEST_ONLY, 0)
-            .is_ok();
-        drop(guard);
+        let ok = !verified.is_empty();
         if let Some(output) = self.output_mut(drm_crtc_id) {
+            output.drr.verified_modes = verified;
             output.drr.fastset_supported = Some(ok);
-            output.drr.low_mode = ok.then_some(low_mode);
         }
         ok
     }
@@ -7836,28 +7863,62 @@ fn filter_supported_connector_modes(modes: &[Mode]) -> (Vec<Mode>, Option<Mode>)
     (supported, preferred)
 }
 
-/// Pure candidate selector: given an active mode (> 65 Hz) and connector modes,
-/// pick the same-resolution supported mode with refresh in [48_000, 65_000] mHz
-/// closest to 60_000 mHz (tie-break: higher refresh).
-pub(crate) fn select_drr_low_mode(active_mode: &Mode, modes: &[Mode]) -> Option<(Mode, i32)> {
-    let active = OutputMode::from_drm_mode(active_mode)?;
-    if active.refresh_millihz <= 65_000 {
-        return None;
+/// Return all progressive same-resolution DRR candidate modes with
+/// `DRR_MIN_REFRESH_MILLIHZ <= refresh <= active.refresh_millihz - DRR_MIN_STEP_DELTA_MILLIHZ`,
+/// ordered ascending by `refresh_millihz` (preserving connector mode order for equal refresh
+/// so alternate timings at the same Hz can all be probed with `TEST_ONLY`).
+pub(crate) fn drr_candidate_modes(active_mode: &Mode, modes: &[Mode]) -> Vec<(Mode, i32)> {
+    let Some(active) = OutputMode::from_drm_mode(active_mode) else {
+        return Vec::new();
+    };
+    let max_refresh = active.refresh_millihz - DRR_MIN_STEP_DELTA_MILLIHZ;
+    if max_refresh < DRR_MIN_REFRESH_MILLIHZ {
+        return Vec::new();
     }
-    modes
+    let mut candidates: Vec<(usize, Mode, i32)> = modes
         .iter()
-        .copied()
-        .filter_map(|candidate| {
-            let parsed = OutputMode::from_drm_mode(&candidate)?;
-            if parsed.width != active.width || parsed.height != active.height {
-                return None;
+        .enumerate()
+        .filter_map(|(idx, mode)| {
+            let parsed = OutputMode::from_drm_mode(mode)?;
+            if parsed.width == active.width
+                && parsed.height == active.height
+                && parsed.refresh_millihz >= DRR_MIN_REFRESH_MILLIHZ
+                && parsed.refresh_millihz <= max_refresh
+            {
+                Some((idx, *mode, parsed.refresh_millihz))
+            } else {
+                None
             }
-            if !(48_000..=65_000).contains(&parsed.refresh_millihz) {
-                return None;
-            }
-            Some((candidate, parsed.refresh_millihz))
         })
-        .min_by_key(|&(_, refresh)| ((refresh - 60_000).abs(), std::cmp::Reverse(refresh)))
+        .collect();
+    candidates.sort_by_key(|(idx, _, refresh)| (*refresh, *idx));
+    candidates
+        .into_iter()
+        .map(|(_, mode, refresh)| (mode, refresh))
+        .collect()
+}
+
+/// Probe ranked `candidates` via `test_mode`, returning all verified modes in candidate order.
+/// Returns `Err(())` only if `test_mode` returned a transient error (e.g. `create_blob_typed`
+/// failure) and zero modes were verified, so callers avoid permanently caching `Some(false)`.
+fn collect_verified_drr_modes(
+    candidates: &[(Mode, i32)],
+    mut test_mode: impl FnMut(Mode) -> Result<bool, ()>,
+) -> Result<Vec<(Mode, i32)>, ()> {
+    let mut verified = Vec::new();
+    let mut saw_transient_err = false;
+    for &(mode, refresh) in candidates {
+        match test_mode(mode) {
+            Ok(true) => verified.push((mode, refresh)),
+            Ok(false) => {}
+            Err(()) => saw_transient_err = true,
+        }
+    }
+    if verified.is_empty() && saw_transient_err {
+        Err(())
+    } else {
+        Ok(verified)
+    }
 }
 
 fn connector_hdr_properties(
@@ -11978,7 +12039,7 @@ impl DrmOutputModel {
             let Some(output) = drm.output_mut(drm_crtc_id) else {
                 return;
             };
-            let low_refresh_mhz = output.drr.low_mode.map(|(_, mhz)| mhz);
+            let low_refresh_mhz = output.drr.low_mode().map(|(_, mhz)| mhz);
             if output.drr.stepped_down {
                 output.drr.pending_step_down = None;
                 (true, low_refresh_mhz, false)
@@ -26793,7 +26854,7 @@ mod phase_tests {
 #[cfg(test)]
 mod tests {
     use {
-        super::select_drr_low_mode,
+        super::{collect_verified_drr_modes, drr_candidate_modes, DrrOutputState},
         crate::{
             kms::{Mode, ModeFlags, ModeInfo},
             state::OutputMode,
@@ -26832,58 +26893,152 @@ mod tests {
     }
 
     #[test]
-    fn select_drr_low_mode_picks_60hz_for_120hz_and_ignores_60hz_panels() {
+    fn drr_candidate_modes_ranks_lowest_first_from_48hz_including_60hz_panels() {
+        let mode_144 = test_mode(1920, 1080, 144, 0);
         let mode_120 = test_mode(1920, 1080, 120, 0);
         let mode_60 = test_mode(1920, 1080, 60, 0);
+        let mode_55 = test_mode(1920, 1080, 55, 0);
         let mode_50 = test_mode(1920, 1080, 50, 0);
         let mode_48 = test_mode(1920, 1080, 48, 0);
+        let mode_47_999 = test_mode_millihz(1920, 1080, 47_999);
         let mode_30 = test_mode(1920, 1080, 30, 0);
-        let mode_720p_60 = test_mode(1280, 720, 60, 0);
+        let mode_720p_48 = test_mode(1280, 720, 48, 0);
+        let interlaced_48 = test_mode(1920, 1080, 48, ModeFlags::INTERLACE.bits());
 
-        let expected_60_mhz = OutputMode::from_drm_mode(&mode_60).unwrap().refresh_millihz;
+        let mhz_120 = OutputMode::from_drm_mode(&mode_120)
+            .unwrap()
+            .refresh_millihz;
+        let mhz_60 = OutputMode::from_drm_mode(&mode_60).unwrap().refresh_millihz;
+        let mhz_50 = OutputMode::from_drm_mode(&mode_50).unwrap().refresh_millihz;
+        let mhz_48 = OutputMode::from_drm_mode(&mode_48).unwrap().refresh_millihz;
+
+        // 60 Hz panel with [60, 50, 48] -> [48, 50].
         assert_eq!(
-            select_drr_low_mode(
+            drr_candidate_modes(&mode_60, &[mode_60, mode_50, mode_48]),
+            vec![(mode_48, mhz_48), (mode_50, mhz_50)]
+        );
+
+        // 120 Hz panel with [120, 60, 48] -> [48, 60].
+        assert_eq!(
+            drr_candidate_modes(&mode_120, &[mode_120, mode_60, mode_48]),
+            vec![(mode_48, mhz_48), (mode_60, mhz_60)]
+        );
+
+        // 144 Hz panel with [144, 120, 60, 48] -> [48, 60, 120].
+        assert_eq!(
+            drr_candidate_modes(&mode_144, &[mode_144, mode_120, mode_60, mode_48]),
+            vec![(mode_48, mhz_48), (mode_60, mhz_60), (mode_120, mhz_120)]
+        );
+
+        // 60 Hz panel with [60, 55] -> [] because 55 > 60 - 10.
+        assert_eq!(drr_candidate_modes(&mode_60, &[mode_60, mode_55]), Vec::new());
+
+        // Rejects < 48 Hz (including 47_999 mHz), interlaced, and different resolutions.
+        assert_eq!(
+            drr_candidate_modes(
                 &mode_120,
-                &[mode_120, mode_30, mode_48, mode_50, mode_60, mode_720p_60]
+                &[mode_120, mode_30, mode_47_999, interlaced_48, mode_720p_48]
             ),
-            Some((mode_60, expected_60_mhz))
+            Vec::new()
         );
 
-        // <= 65 Hz panels are ignored.
-        assert_eq!(select_drr_low_mode(&mode_60, &[mode_60, mode_48]), None);
-        let mode_65 = test_mode(1920, 1080, 65, 0);
-        assert_eq!(select_drr_low_mode(&mode_65, &[mode_65, mode_60]), None);
+        // Preserves connector order for two distinct 60_000 mHz timings.
+        let timing_a = test_mode(1920, 1080, 60, 0);
+        let timing_b = test_mode_millihz(1920, 1080, 60_000);
+        assert_ne!(timing_a, timing_b);
+        assert_eq!(
+            drr_candidate_modes(&mode_120, &[mode_120, timing_a, timing_b]),
+            vec![(timing_a, 60_000), (timing_b, 60_000)]
+        );
+        assert_eq!(
+            drr_candidate_modes(&mode_120, &[mode_120, timing_b, timing_a]),
+            vec![(timing_b, 60_000), (timing_a, 60_000)]
+        );
+    }
 
-        // Interlaced 60 Hz is ignored; falls back to progressive 50 Hz.
-        let interlaced_60 = test_mode(1920, 1080, 60, ModeFlags::INTERLACE.bits());
-        let expected_50_mhz = OutputMode::from_drm_mode(&mode_50).unwrap().refresh_millihz;
-        assert_eq!(
-            select_drr_low_mode(&mode_120, &[mode_120, interlaced_60, mode_50]),
-            Some((mode_50, expected_50_mhz))
-        );
+    #[test]
+    fn collect_verified_drr_modes_preserves_60hz_only_panel_and_transient_error_behavior() {
+        let mode_60 = test_mode(1920, 1080, 60, 0);
+        let mode_48 = test_mode(1920, 1080, 48, 0);
+        let mhz_60 = OutputMode::from_drm_mode(&mode_60).unwrap().refresh_millihz;
+        let mhz_48 = OutputMode::from_drm_mode(&mode_48).unwrap().refresh_millihz;
+        let candidates = [(mode_48, mhz_48), (mode_60, mhz_60)];
 
-        // Tie-break: equidistant from 60_000 mHz prefers higher refresh.
-        let m_59_940 = test_mode_millihz(1920, 1080, 59_940);
-        let m_60_060 = test_mode_millihz(1920, 1080, 60_060);
-        let m_144_000 = test_mode_millihz(1920, 1080, 144_000);
-        assert_eq!(
-            OutputMode::from_drm_mode(&m_59_940)
-                .unwrap()
-                .refresh_millihz,
-            59_940
-        );
-        assert_eq!(
-            OutputMode::from_drm_mode(&m_60_060)
-                .unwrap()
-                .refresh_millihz,
-            60_060
-        );
-        assert_eq!(
-            select_drr_low_mode(&m_144_000, &[m_144_000, m_59_940, m_60_060]),
-            Some((m_60_060, 60_060))
-        );
+        // 48 Hz fails TEST_ONLY + 60 Hz passes -> returns [60 Hz].
+        let verified_60_only =
+            collect_verified_drr_modes(&candidates, |m| Ok(m == mode_60)).unwrap();
+        assert_eq!(verified_60_only, vec![(mode_60, mhz_60)]);
 
-        // Only out-of-range or different-resolution modes -> None.
-        assert_eq!(select_drr_low_mode(&mode_120, &[mode_120, mode_30, mode_720p_60]), None);
+        // Both pass -> [48 Hz, 60 Hz] with low_mode() == 48 Hz.
+        let verified_both = collect_verified_drr_modes(&candidates, |_| Ok(true)).unwrap();
+        assert_eq!(verified_both, vec![(mode_48, mhz_48), (mode_60, mhz_60)]);
+        let state = DrrOutputState {
+            verified_modes: verified_both,
+            fastset_supported: Some(true),
+            ..DrrOutputState::default()
+        };
+        assert_eq!(state.low_mode(), Some((mode_48, mhz_48)));
+
+        // All fail with transient blob error -> Err(()).
+        assert_eq!(collect_verified_drr_modes(&candidates, |_| Err(())), Err(()));
+
+        // 48 Hz hits transient error while 60 Hz passes -> Ok([60 Hz]).
+        let verified_partial_err =
+            collect_verified_drr_modes(
+                &candidates,
+                |m| {
+                    if m == mode_48 {
+                        Err(())
+                    } else {
+                        Ok(true)
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(verified_partial_err, vec![(mode_60, mhz_60)]);
+    }
+
+    #[test]
+    fn drr_fastset_commit_failure_evicts_lowest_mode_and_clears_on_step_up() {
+        let mode_60 = test_mode(1920, 1080, 60, 0);
+        let mode_48 = test_mode(1920, 1080, 48, 0);
+        let mhz_60 = OutputMode::from_drm_mode(&mode_60).unwrap().refresh_millihz;
+        let mhz_48 = OutputMode::from_drm_mode(&mode_48).unwrap().refresh_millihz;
+
+        let mut drr = DrrOutputState {
+            verified_modes: vec![(mode_48, mhz_48), (mode_60, mhz_60)],
+            fastset_supported: Some(true),
+            stepped_down: false,
+            pending_step_down: Some(true),
+        };
+        assert_eq!(drr.low_mode(), Some((mode_48, mhz_48)));
+
+        // First step-down failure evicts 48 Hz, falling back to 60 Hz.
+        drr.on_fastset_commit_failed(true);
+        assert_eq!(drr.verified_modes, vec![(mode_60, mhz_60)]);
+        assert_eq!(drr.fastset_supported, Some(true));
+        assert_eq!(drr.low_mode(), Some((mode_60, mhz_60)));
+        assert_eq!(drr.pending_step_down, None);
+
+        // Second step-down failure evicts remaining 60 Hz and disables fastset.
+        drr.pending_step_down = Some(true);
+        drr.on_fastset_commit_failed(true);
+        assert!(drr.verified_modes.is_empty());
+        assert_eq!(drr.fastset_supported, Some(false));
+        assert_eq!(drr.low_mode(), None);
+        assert_eq!(drr.pending_step_down, None);
+
+        // Step-up failure clears all modes immediately.
+        let mut drr_step_up = DrrOutputState {
+            verified_modes: vec![(mode_48, mhz_48), (mode_60, mhz_60)],
+            fastset_supported: Some(true),
+            stepped_down: true,
+            pending_step_down: Some(false),
+        };
+        drr_step_up.on_fastset_commit_failed(false);
+        assert!(drr_step_up.verified_modes.is_empty());
+        assert_eq!(drr_step_up.fastset_supported, Some(false));
+        assert_eq!(drr_step_up.low_mode(), None);
+        assert_eq!(drr_step_up.pending_step_down, None);
     }
 }
