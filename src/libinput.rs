@@ -36,6 +36,77 @@ use crate::{
 
 use {input::LibinputInterface, nix::unistd::dup};
 
+struct PendingPointerMotionBatch {
+    seat: crate::seats::SeatId,
+    last_input_time: crate::seat::InputTime,
+    points: Vec<(f64, f64)>,
+}
+
+fn flush_pending_motion_batch(
+    batch: &mut Option<PendingPointerMotionBatch>,
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+) {
+    if let Some(batch) = batch.take() {
+        crate::seat::finish_pointer_motion_batch(
+            state,
+            dispatcher,
+            batch.seat,
+            batch.last_input_time,
+            &batch.points,
+        );
+    }
+}
+
+/// Process one relative pointer motion event into `pending_motion` (factored out of
+/// `Libinput::process` so unit tests can exercise seat-change flushing, point batching,
+/// and `BarrierCrossed` handling directly without constructing C `input::Event` values).
+#[allow(clippy::too_many_arguments)]
+fn push_pointer_motion_step(
+    pending_motion: &mut Option<PendingPointerMotionBatch>,
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    seat: crate::seats::SeatId,
+    dx: f64,
+    dy: f64,
+    dx_unaccel: f64,
+    dy_unaccel: f64,
+    time: u32,
+    time_usec: u64,
+) {
+    if pending_motion
+        .as_ref()
+        .is_some_and(|batch| batch.seat != seat)
+    {
+        flush_pending_motion_batch(pending_motion, state, dispatcher);
+    }
+    match crate::seat::apply_pointer_motion_step(
+        state, dispatcher, seat, dx, dy, dx_unaccel, dy_unaccel, time, time_usec,
+    ) {
+        crate::seat::PointerMotionStepOutcome::Moved(step) => match pending_motion {
+            Some(batch) => {
+                batch.last_input_time = step.input_time;
+                batch.points.push(step.new_pos);
+            }
+            None => {
+                *pending_motion = Some(PendingPointerMotionBatch {
+                    seat,
+                    last_input_time: step.input_time,
+                    points: vec![step.old_pos, step.new_pos],
+                });
+            }
+        },
+        crate::seat::PointerMotionStepOutcome::BarrierCrossed => {
+            // Do NOT call `finish_pointer_motion_batch` — EIS capture has already cleared
+            // focus/cursor; only request redraws on previously traversed outputs.
+            if let Some(batch) = pending_motion.take() {
+                crate::drm::request_outputs_for_points(state, batch.points, dispatcher);
+            }
+        }
+        crate::seat::PointerMotionStepOutcome::Consumed => {}
+    }
+}
+
 struct Interface {
     dev_to_fd: Arc<Mutex<BTreeMap<u64, OwnedFd>>>,
 }
@@ -603,8 +674,12 @@ impl Model for Libinput {
                     log::error!("libinput dispatch failed: {error}");
                     return Ok(());
                 }
+                let mut pending_motion = None;
                 while let Some(event) = self.next_event() {
                     let seat = self.seat_for_event(state, &event);
+                    if !matches!(event, input::Event::Pointer(PointerEvent::Motion(_))) {
+                        flush_pending_motion_batch(&mut pending_motion, state, dispatcher);
+                    }
                     match event {
                         input::Event::Pointer(pointer) => match pointer {
                             PointerEvent::Motion(motion) => {
@@ -616,7 +691,8 @@ impl Model for Libinput {
                                     motion.dy(),
                                     motion.time()
                                 );
-                                seat::handle_pointer_motion(
+                                push_pointer_motion_step(
+                                    &mut pending_motion,
                                     state,
                                     dispatcher,
                                     seat,
@@ -626,7 +702,7 @@ impl Model for Libinput {
                                     motion.dy_unaccelerated(),
                                     motion.time(),
                                     motion.time_usec(),
-                                )
+                                );
                             }
                             PointerEvent::MotionAbsolute(motion) => {
                                 record_real_input(state, dispatcher, seat);
@@ -773,6 +849,7 @@ impl Model for Libinput {
                         _ => {}
                     }
                 }
+                flush_pending_motion_batch(&mut pending_motion, state, dispatcher);
             }
             OpenInput { devnode, fd, devnum } => {
                 if dispatcher.shutdown_requested() {
@@ -1486,6 +1563,211 @@ mod tests {
         assert_eq!(vertical.value, 7.5);
         assert_eq!(vertical.value120, 60.0);
         assert!(horizontal.is_none());
+    }
+
+    #[test]
+    fn flush_pending_motion_batch_preserves_order_and_barrier_crossing_does_not_refocus() {
+        use {
+            super::{flush_pending_motion_batch, push_pointer_motion_step},
+            crate::{
+                clients::{ClientAction, ClientId},
+                eis::{
+                    barriers::{enable_capture, is_capturing, register_session, set_barriers},
+                    client::EisClientId,
+                    control::EisControlConnId,
+                    BarrierSpec, EisSessionMode,
+                },
+                protocol_generated::WlSurfaceId,
+                scheduler::{output_scheduler_id, OutputSchedulerAction, RequestFrameReason},
+                seat::SeatClientEvent,
+                state::ObjectId,
+                test_support::{
+                    mark_test_xwayland_shown, test_client_and_dispatcher, test_output_drm1_crtc,
+                },
+                wayland_objects::wl_surface::WlSurface,
+            },
+        };
+
+        let mut state = state_for_tests();
+        let left = state.insert_output(test_output_drm1_crtc(1, 0, 0, 1000, 1000));
+        let right = state.insert_output(test_output_drm1_crtc(2, 1000, 0, 1000, 1000));
+        let seat1 = state.seats.insert_test_seat("seat1");
+        state.seats[seat1].pointer_devices = 1;
+        let mut dispatcher = Dispatcher::default();
+
+        // Map one surface on `left` (targeted by SEAT0) and one on `right` (targeted by seat1).
+        let (mut client_a, _) = test_client_and_dispatcher(10);
+        let (surface_a, _) = client_a.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(10), ClientId::from_raw(10), 6),
+        );
+        surface_a.try_ref_mut(&mut state).unwrap().test_map(
+            ObjectId::from(100usize),
+            100,
+            100,
+            200,
+            200,
+        );
+        state.register_root_surface(surface_a);
+        mark_test_xwayland_shown(&mut state, surface_a);
+
+        let (mut client_b, _) = test_client_and_dispatcher(11);
+        let (surface_b, _) = client_b.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(11), ClientId::from_raw(11), 6),
+        );
+        surface_b.try_ref_mut(&mut state).unwrap().test_map(
+            ObjectId::from(101usize),
+            1100,
+            100,
+            200,
+            200,
+        );
+        state.register_root_surface(surface_b);
+        mark_test_xwayland_shown(&mut state, surface_b);
+
+        state.seats[SeatId::SEAT0].pointer_pos = (50.0, 50.0);
+        state.seats[seat1].pointer_pos = (1050.0, 50.0);
+
+        let mut pending = None;
+        // Two consecutive steps on SEAT0 moving onto surface_a (150, 150).
+        push_pointer_motion_step(
+            &mut pending,
+            &mut state,
+            &mut dispatcher,
+            SeatId::SEAT0,
+            50.0,
+            50.0,
+            50.0,
+            50.0,
+            10,
+            10_000,
+        );
+        push_pointer_motion_step(
+            &mut pending,
+            &mut state,
+            &mut dispatcher,
+            SeatId::SEAT0,
+            50.0,
+            50.0,
+            50.0,
+            50.0,
+            11,
+            11_000,
+        );
+        // Nothing flushed yet for SEAT0.
+        assert!(state.seats[SeatId::SEAT0].pointer_focus.is_none());
+
+        // Switching to seat1 flushes SEAT0 first, leaving seat1 pending.
+        push_pointer_motion_step(
+            &mut pending,
+            &mut state,
+            &mut dispatcher,
+            seat1,
+            100.0,
+            100.0,
+            100.0,
+            100.0,
+            12,
+            12_000,
+        );
+        assert_eq!(
+            state.seats[SeatId::SEAT0]
+                .pointer_focus
+                .map(|f| f.target.surface),
+            Some(surface_a)
+        );
+        assert!(state.seats[seat1].pointer_focus.is_none());
+
+        flush_pending_motion_batch(&mut pending, &mut state, &mut dispatcher);
+        assert_eq!(state.seats[seat1].pointer_focus.map(|f| f.target.surface), Some(surface_b));
+
+        // Verify ClientAction::SeatEvent order: SEAT0 (client 10) preceded seat1 (client 11).
+        let mut seat_event_order = Vec::new();
+        dispatcher.test_for_each_queued_action::<ClientAction>(|action| {
+            if let ClientAction::SeatEvent { seat, event: SeatClientEvent::PointerEnter { .. } } =
+                action
+            {
+                seat_event_order.push(*seat);
+            }
+        });
+        assert_eq!(seat_event_order, vec![SeatId::SEAT0, seat1]);
+
+        // Now test BarrierCrossed after traversing from `left` into `right` and crossing x=2000.
+        const SESSION_ID: u64 = 77;
+        register_session(
+            &mut state,
+            SESSION_ID,
+            EisControlConnId::from(1),
+            EisClientId::from(SESSION_ID),
+            SeatId::SEAT0,
+            EisSessionMode::Receiver,
+        );
+        let failed = set_barriers(
+            &mut state,
+            SESSION_ID,
+            &[BarrierSpec { id: 1, x1: 2000, y1: 0, x2: 2000, y2: 1000 }],
+        )
+        .unwrap();
+        assert!(failed.is_empty());
+        enable_capture(&mut state, SESSION_ID).unwrap();
+
+        let mut barrier_dispatcher = Dispatcher::default();
+        let mut barrier_pending = None;
+        state.seats[SeatId::SEAT0].pointer_pos = (500.0, 150.0);
+        // Step 1 moves onto `right` inside `surface_b` (at 1200, 150), buffered in batch.
+        push_pointer_motion_step(
+            &mut barrier_pending,
+            &mut state,
+            &mut barrier_dispatcher,
+            SeatId::SEAT0,
+            700.0,
+            0.0,
+            700.0,
+            0.0,
+            20,
+            20_000,
+        );
+        // Step 2 crosses the outer-right barrier at x=2000.
+        push_pointer_motion_step(
+            &mut barrier_pending,
+            &mut state,
+            &mut barrier_dispatcher,
+            SeatId::SEAT0,
+            900.0,
+            0.0,
+            900.0,
+            0.0,
+            21,
+            21_000,
+        );
+        assert!(barrier_pending.is_none());
+        flush_pending_motion_batch(&mut barrier_pending, &mut state, &mut barrier_dispatcher);
+
+        assert!(is_capturing(&state, SeatId::SEAT0));
+        assert!(state.seats[SeatId::SEAT0].pointer_focus.is_none());
+        assert!(!state.seats[SeatId::SEAT0].cursor_is_visible());
+        assert!(!barrier_dispatcher.test_has_queued_action::<ClientAction>(|action| matches!(
+            action,
+            ClientAction::SeatEvent {
+                seat,
+                event: SeatClientEvent::PointerEnter { .. } | SeatClientEvent::PointerMotion { .. }
+            } if *seat == SeatId::SEAT0
+        )));
+
+        let requested = |output| {
+            barrier_dispatcher.test_has_queued_action_for::<OutputSchedulerAction, _>(
+                output_scheduler_id(output),
+                |action| {
+                    matches!(
+                        action,
+                        OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage }
+                    )
+                },
+            )
+        };
+        assert!(requested(left));
+        assert!(requested(right));
     }
 }
 
