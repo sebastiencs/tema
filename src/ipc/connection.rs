@@ -37,6 +37,9 @@ const READ_LEN: usize = 4 * 1024;
 /// Pending outgoing bytes, including the write that is in flight.
 const MAX_QUEUED: usize = 1024 * 1024;
 
+/// Retain at most this many bytes of spare capacity in `out_queue` once drained empty.
+const OUT_QUEUE_SHRINK_THRESHOLD: usize = 4 * 1024;
+
 model_instance_id!(pub(crate) IpcConnectionId => IpcConnection);
 
 pub(crate) struct IpcConnection {
@@ -150,6 +153,9 @@ impl IpcConnection {
         }
         let written = written.min(self.inflight_len);
         self.out_queue.drain(..written);
+        if self.out_queue.is_empty() && self.out_queue.capacity() > OUT_QUEUE_SHRINK_THRESHOLD {
+            self.out_queue.shrink_to(OUT_QUEUE_SHRINK_THRESHOLD);
+        }
         self.inflight_len = 0;
         self.write_in_flight = false;
     }
@@ -386,10 +392,12 @@ impl IpcConnection {
         dispatcher: &mut Dispatcher,
     ) -> bool {
         let topics: BTreeSet<_> = events.iter().copied().collect();
-        let snapshot = snapshot::build(state);
+        let mask = super::TopicMask::for_subscriber(&topics);
+        let mut initial = snapshot::IpcSnapshot::default();
+        snapshot::update_topics(state, &mut initial, mask);
         let mut bytes = proto::encode_line(&Reply::Ok(Response::Subscribed));
         for topic in initial_topics(events) {
-            let Some(event) = snapshot::topic(&snapshot, topic) else {
+            let Some(event) = snapshot::topic(&initial, topic) else {
                 continue;
             };
             bytes.extend(proto::encode_line(&event));
@@ -433,6 +441,7 @@ impl IpcConnection {
     fn halt(&mut self, dispatcher: &mut Dispatcher) {
         self.closing = true;
         self.out_queue.clear();
+        self.out_queue.shrink_to(0);
         self.write_in_flight = false;
         self.inflight_len = 0;
         if let Some(read_op_id) = self.read_op_id.take() {
@@ -455,11 +464,11 @@ fn handle_request(state: &State, request: Request) -> Reply {
             protocol: PROTOCOL_VERSION,
         })),
         Request::Info => Reply::Ok(Response::Info(snapshot::system_info(state))),
-        Request::Outputs => Reply::Ok(Response::Outputs(snapshot::build(state).outputs)),
-        Request::Workspaces => Reply::Ok(Response::Workspaces(snapshot::build(state).workspaces)),
-        Request::Windows => Reply::Ok(Response::Windows(snapshot::build(state).windows)),
+        Request::Outputs => Reply::Ok(Response::Outputs(snapshot::outputs(state))),
+        Request::Workspaces => Reply::Ok(Response::Workspaces(snapshot::workspaces(state))),
+        Request::Windows => Reply::Ok(Response::Windows(snapshot::windows(state))),
         Request::FocusedWindow { seat: None } => {
-            Reply::Ok(Response::FocusedWindow(snapshot::build(state).focused_window))
+            Reply::Ok(Response::FocusedWindow(snapshot::focused_window(state)))
         }
         Request::FocusedWindow { seat: Some(seat) } => {
             match snapshot::focused_window_on(state, &seat) {
@@ -1691,5 +1700,27 @@ mod tests {
         let mut dispatcher = Dispatcher::default();
         assert!(connection.ingest(&mut state, b"{\"request\":\"info\"}\n", &mut dispatcher));
         assert_eq!(connection.take_queued(), expected);
+    }
+
+    #[test]
+    fn out_queue_shrinks_after_large_burst_drains() {
+        let mut connection = open_connection();
+        let burst = vec![b'x'; 70 * 1024];
+        assert!(connection.enqueue(&burst));
+        assert!(connection.out_queue.capacity() >= burst.len());
+
+        let write = connection.take_write().unwrap();
+        assert_eq!(write.len(), burst.len());
+        connection.note_written(write.len());
+        assert!(connection.out_queue.is_empty());
+        assert!(connection.out_queue.capacity() <= 8192);
+
+        let mut connection = open_connection();
+        assert!(connection.enqueue(&burst));
+        assert!(connection.out_queue.capacity() >= burst.len());
+        let mut dispatcher = Dispatcher::default();
+        connection.halt(&mut dispatcher);
+        assert!(connection.out_queue.is_empty());
+        assert_eq!(connection.out_queue.capacity(), 0);
     }
 }

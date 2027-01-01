@@ -8,7 +8,7 @@ use crate::{
     window::WindowId,
 };
 
-use super::proto;
+use super::{proto, TopicMask};
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub(crate) struct IpcSnapshot {
@@ -24,22 +24,86 @@ pub(crate) struct IpcSnapshot {
     pub keyboard_state: proto::KeyboardStateInfo,
 }
 
+#[cfg(test)]
 pub(crate) fn build(state: &State) -> IpcSnapshot {
-    IpcSnapshot {
-        focused_window: focused_window(state),
-        windows: windows(state),
-        workspaces: workspaces(state),
-        outputs: outputs(state),
-        night_light: night_light(state),
-        window_switcher: state
-            .window_switcher
-            .as_ref()
-            .map_or_else(proto::WindowSwitcherState::default, |s| s.to_ipc_state()),
-        config_errors: config_errors(state),
-        anr: anr(state),
-        session_locked: state.session_lock.input_gated(),
-        keyboard_state: keyboard_state(state),
+    let mut snap = IpcSnapshot::default();
+    update_topics(state, &mut snap, TopicMask::ALL);
+    snap
+}
+
+pub(crate) fn update_topics(state: &State, target: &mut IpcSnapshot, mask: TopicMask) {
+    if mask.contains(TopicMask::FOCUSED_WINDOW) {
+        target.focused_window = focused_window(state);
     }
+    if mask.contains(TopicMask::WINDOWS) {
+        target.windows = windows(state);
+    }
+    if mask.contains(TopicMask::WORKSPACES) {
+        target.workspaces = workspaces(state);
+    }
+    if mask.contains(TopicMask::OUTPUTS) {
+        target.outputs = outputs(state);
+    }
+    if mask.contains(TopicMask::NIGHT_LIGHT) {
+        target.night_light = night_light(state);
+    }
+    if mask.contains(TopicMask::WINDOW_SWITCHER) {
+        target.window_switcher = window_switcher(state);
+    }
+    if mask.contains(TopicMask::CONFIG_ERRORS) {
+        target.config_errors = config_errors(state);
+    }
+    if mask.contains(TopicMask::ANR) {
+        target.anr = anr(state);
+    }
+    if mask.contains(TopicMask::SESSION_LOCK) {
+        target.session_locked = session_locked(state);
+    }
+    if mask.contains(TopicMask::KEYBOARD_STATE) {
+        target.keyboard_state = keyboard_state(state);
+    }
+}
+
+fn diff_field<T: PartialEq>(slot: &mut T, next: T) -> bool {
+    if *slot == next {
+        return false;
+    }
+    *slot = next;
+    true
+}
+
+pub(crate) fn diff_and_update_topic(
+    state: &State,
+    last: &mut IpcSnapshot,
+    topic: proto::Topic,
+) -> Option<proto::Event> {
+    let changed = match topic {
+        proto::Topic::FocusedWindow => diff_field(&mut last.focused_window, focused_window(state)),
+        proto::Topic::Windows => diff_field(&mut last.windows, windows(state)),
+        proto::Topic::Workspaces => diff_field(&mut last.workspaces, workspaces(state)),
+        proto::Topic::Outputs => diff_field(&mut last.outputs, outputs(state)),
+        proto::Topic::NightLight => diff_field(&mut last.night_light, night_light(state)),
+        proto::Topic::ConfigErrors => diff_field(&mut last.config_errors, config_errors(state)),
+        proto::Topic::WindowSwitcher => {
+            diff_field(&mut last.window_switcher, window_switcher(state))
+        }
+        proto::Topic::Anr => diff_field(&mut last.anr, anr(state)),
+        proto::Topic::SessionLock => diff_field(&mut last.session_locked, session_locked(state)),
+        proto::Topic::KeyboardState => diff_field(&mut last.keyboard_state, keyboard_state(state)),
+        proto::Topic::Bell | proto::Topic::GlobalShortcuts => return None,
+    };
+    changed.then(|| self::topic(last, topic)).flatten()
+}
+
+fn window_switcher(state: &State) -> proto::WindowSwitcherState {
+    state
+        .window_switcher
+        .as_ref()
+        .map_or_else(proto::WindowSwitcherState::default, |s| s.to_ipc_state())
+}
+
+fn session_locked(state: &State) -> bool {
+    state.session_lock.input_gated()
 }
 
 fn keyboard_state(state: &State) -> proto::KeyboardStateInfo {
@@ -113,11 +177,11 @@ pub(crate) fn topic(snapshot: &IpcSnapshot, topic: proto::Topic) -> Option<proto
 }
 
 /// `None` when nothing has keyboard focus, or the focused window has no open toplevel record.
-fn focused_window(state: &State) -> Option<proto::Window> {
+pub(crate) fn focused_window(state: &State) -> Option<proto::Window> {
     window_info(state, state.focused_window()?)
 }
 
-fn windows(state: &State) -> Vec<proto::Window> {
+pub(crate) fn windows(state: &State) -> Vec<proto::Window> {
     capture::mapped_window_ids(state)
         .into_iter()
         .filter_map(|window| window_info(state, window))
@@ -283,7 +347,7 @@ pub(crate) fn window_icon(
     })
 }
 
-fn workspaces(state: &State) -> Vec<proto::Workspace> {
+pub(crate) fn workspaces(state: &State) -> Vec<proto::Workspace> {
     let focused = state.focused_window().and_then(|window| {
         state
             .managed_window_state(window)
@@ -348,7 +412,7 @@ fn workspaces(state: &State) -> Vec<proto::Workspace> {
         .collect()
 }
 
-fn outputs(state: &State) -> Vec<proto::Output> {
+pub(crate) fn outputs(state: &State) -> Vec<proto::Output> {
     let mut rows: Vec<proto::Output> = state
         .outputs
         .iter()

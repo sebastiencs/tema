@@ -1505,6 +1505,8 @@ pub struct State {
     pub xkb: Xkb,
     /// Set when a hook changed IPC state. Cleared when the IPC server handles `Refresh`.
     pub ipc_dirty: bool,
+    /// Snapshot topics marked dirty since the last IPC `Refresh`.
+    pub(crate) ipc_dirty_topics: crate::ipc::TopicMask,
     /// False when the IPC socket failed to bind. Hooks then skip `Refresh`: the runner
     /// logs and drops an action whose model was never registered.
     pub(crate) ipc_enabled: bool,
@@ -1762,6 +1764,7 @@ impl State {
             seats: crate::seats::Seats::new(keyboard, xkb.create_keyboard_state()),
             xkb,
             ipc_dirty: false,
+            ipc_dirty_topics: crate::ipc::TopicMask::empty(),
             ipc_enabled: false,
             bell_last: BTreeMap::new(),
             session_store: None,
