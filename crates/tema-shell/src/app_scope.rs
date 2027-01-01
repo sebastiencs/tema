@@ -109,6 +109,7 @@ fn configure_command(
     if let Some(dir) = working_dir.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
+    crate::mem_hygiene::scrub_child_env(cmd);
     for &(k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -277,6 +278,23 @@ mod tests {
             assert!(
                 envs.contains(&(OsStr::new("DESKTOP_STARTUP_ID"), Some(OsStr::new("tok-abc")),))
             );
+        }
+    }
+
+    #[test]
+    fn configure_command_scrubs_allocator_and_mesa_env() {
+        for use_systemd in [true, false] {
+            let mut cmd = build_scoped_command(
+                OsStr::new("firefox"),
+                &[],
+                "org.mozilla.firefox.desktop",
+                Some("Firefox"),
+                use_systemd,
+            );
+            configure_command(&mut cmd, None, false, &[]);
+            let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+            assert!(envs.contains(&(OsStr::new("MALLOC_ARENA_MAX"), None)));
+            assert!(envs.contains(&(OsStr::new("mesa_glthread"), None)));
         }
     }
 }

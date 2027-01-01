@@ -1,6 +1,14 @@
 #![feature(iter_array_chunks, arbitrary_self_types)]
 #![allow(dead_code)]
 
+// Production `tema` enforces `count_threads() == Ok(1)` before `become_reaped`/`spawn_forker`,
+// so `mimalloc` is safe at runtime. Under `#[cfg(test)]`, `libtest` runs multi-threaded while
+// `process::forker` tests call `fork()` without `exec`, which can deadlock on `mimalloc` locks
+// (no `pthread_atfork` handlers).
+#[cfg(not(test))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 macro_rules! wayland_id {
     ($($name:ident,)+) => ($(
         #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::From, derive_more::Into)]
@@ -276,6 +284,7 @@ fn main() -> std::process::ExitCode {
         Err(error) => abort_startup(&format!("tema: could not count threads: {error}")),
     }
     let forker = process::spawn_forker(Some(reaper));
+    tune_glibc_arenas();
     if let Err(error) = logger::install() {
         eprintln!("failed to install logger: {error}");
         if let Err(error) = &forker {
@@ -303,6 +312,13 @@ fn main() -> std::process::ExitCode {
             log::logger().flush();
             std::process::ExitCode::from(1)
         }
+    }
+}
+
+fn tune_glibc_arenas() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
     }
 }
 

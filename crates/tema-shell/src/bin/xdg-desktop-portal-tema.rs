@@ -1,3 +1,6 @@
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     collections::HashMap,
     env,
@@ -1031,6 +1034,7 @@ fn system_callbacks() -> DbusCallbacks {
 }
 
 fn run() -> Result<(), String> {
+    tema_shell::mem_hygiene::tune_glibc_arenas();
     init_logger();
 
     let opts = parse_cli_args_from(env::args_os().skip(1))?;

@@ -492,13 +492,15 @@ pub fn open_screenshot_file(path: &Path) {
     if let Err(err) = std::thread::Builder::new()
         .name("tema-open-file".into())
         .spawn(move || {
-            let try_gio = Command::new("gio")
+            let mut gio_cmd = Command::new("gio");
+            gio_cmd
                 .arg("open")
                 .arg(&path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output();
+                .stderr(Stdio::piped());
+            crate::mem_hygiene::scrub_child_env(&mut gio_cmd);
+            let try_gio = gio_cmd.output();
             if let Ok(output) = try_gio {
                 if output.status.success() {
                     return;
@@ -512,13 +514,14 @@ pub fn open_screenshot_file(path: &Path) {
                 );
             }
 
-            match Command::new("xdg-open")
+            let mut xdg_cmd = Command::new("xdg-open");
+            xdg_cmd
                 .arg(&path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-            {
+                .stderr(Stdio::piped());
+            crate::mem_hygiene::scrub_child_env(&mut xdg_cmd);
+            match xdg_cmd.output() {
                 Ok(output) if output.status.success() => {}
                 Ok(output) => {
                     let stderr = String::from_utf8_lossy(&output.stderr);

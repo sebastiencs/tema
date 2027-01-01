@@ -156,6 +156,9 @@ impl std::fmt::Debug for IoUringAction {
 
 impl ModelAction for IoUringAction {}
 
+/// Maximum number of idle `RecvmsgData` buffers retained for reuse.
+const RECVMSG_POOL_CAP: usize = 32;
+
 pub struct IoUringState<S: RunnerState> {
     ring: IoUring,
     /// Pushed to the sq
@@ -163,6 +166,8 @@ pub struct IoUringState<S: RunnerState> {
     completed: VecDeque<Completed>,
     /// Operations that needs to be pushed to the sqe
     to_push: VecDeque<Operation>,
+    /// Bounded freelist of reusable `RecvmsgData` allocations (64 KiB each).
+    recvmsg_pool: Vec<Box<RecvmsgData>>,
     /// New submissions are refused and completions are not redispatched.
     draining: bool,
     drained: bool,
@@ -176,6 +181,7 @@ impl<S: RunnerState> IoUringState<S> {
             pending: PendingOps::new(),
             completed: VecDeque::with_capacity(128),
             to_push: VecDeque::with_capacity(32),
+            recvmsg_pool: Vec::new(),
             draining: false,
             drained: false,
             _state: PhantomData,
@@ -268,21 +274,7 @@ impl<S: RunnerState> Model for IoUringState<S> {
             }
             IoUringAction::Recvmsg { id, fd, dispatch_to } => {
                 let id = id.unwrap_or_else(RingId::fresh);
-                let buffer_read = vec![0; RECVMSG_BUFFER_LEN];
-                let buffer_aux = vec![0; 32 * 1024];
-                let mut data = Box::new(RecvmsgData {
-                    iovec: libc::iovec {
-                        iov_base: buffer_read.as_ptr() as *mut _,
-                        iov_len: buffer_read.len(),
-                    },
-                    msghdr: empty_msghdr(),
-                    buffer_aux,
-                    buffer_read,
-                });
-                data.msghdr.msg_iov = &data.iovec as *const _ as *mut _;
-                data.msghdr.msg_iovlen = 1;
-                data.msghdr.msg_control = data.buffer_aux.as_ptr() as *mut _;
-                data.msghdr.msg_controllen = data.buffer_aux.len() as _;
+                let data = self.take_recvmsg_data();
                 self.push_op(Operation::Recvmsg { id, fd, data, dispatch_to });
             }
             IoUringAction::Sendmsg { id, fd, buffer, fds, dispatch_to } => {
@@ -346,6 +338,35 @@ pub const RECVMSG_BUFFER_LEN: usize = 32 * 1024;
 impl<S: RunnerState> IoUringState<S> {
     fn make_buffer(length: usize) -> Box<[u8]> {
         Box::<[u8]>::from(vec![0; length])
+    }
+
+    fn take_recvmsg_data(&mut self) -> Box<RecvmsgData> {
+        let mut data = self.recvmsg_pool.pop().unwrap_or_else(|| {
+            let buffer_read = vec![0; RECVMSG_BUFFER_LEN];
+            let buffer_aux = vec![0; 32 * 1024];
+            Box::new(RecvmsgData {
+                iovec: libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 },
+                msghdr: empty_msghdr(),
+                buffer_aux,
+                buffer_read,
+            })
+        });
+        data.iovec = libc::iovec {
+            iov_base: data.buffer_read.as_mut_ptr().cast(),
+            iov_len: data.buffer_read.len(),
+        };
+        data.msghdr = empty_msghdr();
+        data.msghdr.msg_iov = &raw mut data.iovec;
+        data.msghdr.msg_iovlen = 1;
+        data.msghdr.msg_control = data.buffer_aux.as_mut_ptr().cast();
+        data.msghdr.msg_controllen = data.buffer_aux.len() as _;
+        data
+    }
+
+    fn recycle_recvmsg_data(&mut self, data: Box<RecvmsgData>) {
+        if self.recvmsg_pool.len() < RECVMSG_POOL_CAP {
+            self.recvmsg_pool.push(data);
+        }
     }
 
     fn next_id(&mut self) -> RingId {
@@ -447,6 +468,7 @@ impl<S: RunnerState> IoUringState<S> {
             }
         }
         self.pending.clear_and_release();
+        self.recvmsg_pool.clear();
         self.drained = true;
     }
 
@@ -485,11 +507,23 @@ impl<S: RunnerState> IoUringState<S> {
         // A cancelled or late completion must not call back into a model that
         // shutdown has already stopped.
         if self.draining || was_ignored {
-            if let Operation::Accept { .. } = op {
-                if result >= 0 {
-                    // Nobody will adopt this connection; close it instead of leaking it.
-                    drop(unsafe { OwnedFd::from_raw_fd(result) });
+            match op {
+                Operation::Accept { .. } => {
+                    if result >= 0 {
+                        // Nobody will adopt this connection; close it instead of leaking it.
+                        drop(unsafe { OwnedFd::from_raw_fd(result) });
+                    }
                 }
+                Operation::Recvmsg { data, .. } => {
+                    if result >= 0 {
+                        // Close any received SCM_RIGHTS fds instead of leaking them.
+                        drop(read_fds(&data.buffer_aux[..data.msghdr.msg_controllen as usize]));
+                    }
+                    if !self.draining {
+                        self.recycle_recvmsg_data(data);
+                    }
+                }
+                _ => {}
             }
             id.release();
             return;
@@ -523,7 +557,8 @@ impl<S: RunnerState> IoUringState<S> {
                 Operation::ReadWrite { dispatch_to, .. } => {
                     dispatcher.redispatch_to(dispatch_to, Err(io_err()));
                 }
-                Operation::Recvmsg { dispatch_to, .. } => {
+                Operation::Recvmsg { data, dispatch_to, .. } => {
+                    self.recycle_recvmsg_data(data);
                     dispatcher.redispatch_to(dispatch_to, Err(io_err()));
                 }
                 Operation::Sendmsg { fd, dispatch_to, .. } => {
@@ -571,6 +606,7 @@ impl<S: RunnerState> IoUringState<S> {
                 let buffer = Box::from(&data.buffer_read[..nbytes]);
                 let fds = read_fds(&data.buffer_aux[..data.msghdr.msg_controllen as usize])
                     .unwrap_or_default();
+                self.recycle_recvmsg_data(data);
                 dispatcher.redispatch_to(to, Ok(RecvmsgCompleted { fd, buffer, fds }));
             }
             Operation::ReadSome { id: _, fd, offset, buffer, dispatch_to: to } => {
@@ -1443,5 +1479,208 @@ mod write_fds_tests {
         assert_eq!(received_bytes.len(), expected_payload.len());
         assert_eq!(received_bytes, expected_payload);
         assert_eq!(received_fds.len(), 1, "expected exactly 1 FD without resending");
+    }
+}
+
+#[cfg(test)]
+mod recvmsg_pool_tests {
+    use std::{
+        cell::RefCell,
+        os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd},
+            unix::net::UnixStream,
+        },
+        rc::Rc,
+    };
+
+    use crate::runner::{AnyAction, Redispatcher};
+
+    use super::*;
+
+    fn pipe() -> (OwnedFd, OwnedFd) {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        (read, write)
+    }
+
+    fn pump(
+        ring: &mut IoUringState<DummyState>,
+        dispatcher: &mut Dispatcher<DummyState>,
+        done: impl Fn(&IoUringState<DummyState>) -> bool,
+    ) {
+        for _ in 0..200 {
+            ring.push_op(Operation::NoOp);
+            ring.ring.submit(Submit::All).unwrap();
+            ring.harvest(dispatcher);
+            if done(ring) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the ring did not settle");
+    }
+
+    #[test]
+    fn recvmsg_pool_reuses_allocation_across_completions() {
+        let Ok(mut ring) = IoUringState::<DummyState>::try_new() else {
+            return;
+        };
+        let mut state = DummyState;
+        let mut dispatcher = Dispatcher::<DummyState>::default();
+        let (receiver, sender) = UnixStream::pair().unwrap();
+
+        let completion: Rc<RefCell<Option<std::io::Result<RecvmsgCompleted>>>> =
+            Rc::new(RefCell::new(None));
+
+        let cb1 = completion.clone();
+        ring.process(
+            &mut state,
+            IoUringAction::Recvmsg {
+                id: None,
+                fd: receiver.as_raw_fd(),
+                dispatch_to: Redispatcher::to_any(
+                    move |result: std::io::Result<RecvmsgCompleted>| {
+                        *cb1.borrow_mut() = Some(result);
+                        AnyAction::empty()
+                    },
+                ),
+            },
+            &mut dispatcher,
+        )
+        .unwrap();
+
+        let (_pipe_read, pipe_write) = pipe();
+        let first_payload = b"first-longer-message";
+        let control = write_fds(&[pipe_write.as_raw_fd()]);
+        let mut iovec = libc::iovec {
+            iov_base: first_payload.as_ptr() as *mut _,
+            iov_len: first_payload.len(),
+        };
+        let mut msghdr = empty_msghdr();
+        msghdr.msg_iov = &mut iovec;
+        msghdr.msg_iovlen = 1;
+        msghdr.msg_control = control.as_ptr() as *mut _;
+        msghdr.msg_controllen = control.len() as _;
+        assert_eq!(
+            unsafe { libc::sendmsg(sender.as_raw_fd(), &msghdr, 0) },
+            first_payload.len() as isize
+        );
+
+        pump(&mut ring, &mut dispatcher, |ring| {
+            ring.pending.is_empty() && completion.borrow().is_some()
+        });
+        let first = completion
+            .borrow_mut()
+            .take()
+            .expect("first recvmsg completion")
+            .expect("first recvmsg ok");
+        assert_eq!(&*first.buffer, first_payload);
+        assert_eq!(first.fds.len(), 1);
+        drop(first);
+
+        assert_eq!(ring.recvmsg_pool.len(), 1);
+        let first_box_ptr = (&*ring.recvmsg_pool[0]) as *const RecvmsgData;
+        let first_buf_ptr = ring.recvmsg_pool[0].buffer_read.as_ptr();
+
+        let cb2 = completion.clone();
+        ring.process(
+            &mut state,
+            IoUringAction::Recvmsg {
+                id: None,
+                fd: receiver.as_raw_fd(),
+                dispatch_to: Redispatcher::to_any(
+                    move |result: std::io::Result<RecvmsgCompleted>| {
+                        *cb2.borrow_mut() = Some(result);
+                        AnyAction::empty()
+                    },
+                ),
+            },
+            &mut dispatcher,
+        )
+        .unwrap();
+        assert!(ring.recvmsg_pool.is_empty());
+
+        let second_payload = b"hi";
+        let mut iovec2 = libc::iovec {
+            iov_base: second_payload.as_ptr() as *mut _,
+            iov_len: second_payload.len(),
+        };
+        let mut msghdr2 = empty_msghdr();
+        msghdr2.msg_iov = &mut iovec2;
+        msghdr2.msg_iovlen = 1;
+        assert_eq!(
+            unsafe { libc::sendmsg(sender.as_raw_fd(), &msghdr2, 0) },
+            second_payload.len() as isize
+        );
+
+        pump(&mut ring, &mut dispatcher, |ring| {
+            ring.pending.is_empty() && completion.borrow().is_some()
+        });
+        let second = completion
+            .borrow_mut()
+            .take()
+            .expect("second recvmsg completion")
+            .expect("second recvmsg ok");
+        assert_eq!(&*second.buffer, second_payload);
+        assert!(second.fds.is_empty());
+
+        assert_eq!(ring.recvmsg_pool.len(), 1);
+        assert_eq!((&*ring.recvmsg_pool[0]) as *const RecvmsgData, first_box_ptr);
+        assert_eq!(ring.recvmsg_pool[0].buffer_read.as_ptr(), first_buf_ptr);
+    }
+
+    #[test]
+    fn recvmsg_pool_respects_cap() {
+        let Ok(mut ring) = IoUringState::<DummyState>::try_new() else {
+            return;
+        };
+        let items: Vec<_> = (0..(RECVMSG_POOL_CAP + 5))
+            .map(|_| ring.take_recvmsg_data())
+            .collect();
+        for data in items {
+            ring.recycle_recvmsg_data(data);
+        }
+        assert_eq!(ring.recvmsg_pool.len(), RECVMSG_POOL_CAP);
+    }
+
+    #[test]
+    fn recvmsg_pool_recycles_on_error_and_clears_on_drain() {
+        let Ok(mut ring) = IoUringState::<DummyState>::try_new() else {
+            return;
+        };
+        let mut state = DummyState;
+        let mut dispatcher = Dispatcher::<DummyState>::default();
+        let completion: Rc<RefCell<Option<std::io::Result<RecvmsgCompleted>>>> =
+            Rc::new(RefCell::new(None));
+        let cb = completion.clone();
+
+        ring.process(
+            &mut state,
+            IoUringAction::Recvmsg {
+                id: None,
+                fd: -1,
+                dispatch_to: Redispatcher::to_any(
+                    move |result: std::io::Result<RecvmsgCompleted>| {
+                        *cb.borrow_mut() = Some(result);
+                        AnyAction::empty()
+                    },
+                ),
+            },
+            &mut dispatcher,
+        )
+        .unwrap();
+
+        pump(&mut ring, &mut dispatcher, |ring| {
+            ring.pending.is_empty() && completion.borrow().is_some()
+        });
+        let result = completion.borrow_mut().take().expect("recvmsg completion");
+        assert!(result.is_err());
+        assert_eq!(ring.recvmsg_pool.len(), 1);
+
+        ring.process(&mut state, IoUringAction::Drain, &mut dispatcher)
+            .unwrap();
+        assert!(ring.recvmsg_pool.is_empty());
     }
 }

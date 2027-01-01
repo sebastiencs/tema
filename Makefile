@@ -1,6 +1,7 @@
 CARGO ?= cargo
 PROFILE ?= release
-TARGET_DIR ?= $(CURDIR)/target/$(PROFILE)
+TARGET_SUBDIR := $(if $(filter dev,$(PROFILE)),debug,$(PROFILE))
+TARGET_DIR ?= $(CURDIR)/target/$(TARGET_SUBDIR)
 
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
@@ -39,8 +40,12 @@ SHELL_SERVICE := $(CURDIR)/data/tema-shell.service
 
 ifeq ($(PROFILE),release)
 CARGO_PROFILE_FLAG := --release
-else
+else ifeq ($(PROFILE),dev)
 CARGO_PROFILE_FLAG :=
+else ifeq ($(PROFILE),debug)
+CARGO_PROFILE_FLAG :=
+else
+CARGO_PROFILE_FLAG := --profile $(PROFILE)
 endif
 
 .DEFAULT_GOAL := help
@@ -55,6 +60,7 @@ help:
 	@printf "  make uninstall-user   Remove user-local binaries/symlinks & portal configs\n"
 	@printf "  make install          Install system-wide (PREFIX=%s DESTDIR=%s)\n" "$(PREFIX)" "$(DESTDIR)"
 	@printf "  make uninstall        Remove system-wide installation\n"
+	@printf "  Profiles: release (default), dist (thin-LTO production), dev\n"
 
 build:
 	$(CARGO) build --workspace $(CARGO_PROFILE_FLAG)

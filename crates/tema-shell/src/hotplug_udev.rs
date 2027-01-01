@@ -330,13 +330,13 @@ pub fn spawn_gio_mount_and_open(
                 }
             }
 
-            let mut child = match Command::new(&program)
-                .arg(&uri)
+            let mut cmd = Command::new(&program);
+            cmd.arg(&uri)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
+                .stderr(Stdio::null());
+            crate::mem_hygiene::scrub_child_env(&mut cmd);
+            let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(err) => {
                     on_error(format!("Failed to launch {program}: {err}"));
