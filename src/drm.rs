@@ -2274,7 +2274,7 @@ enum SubmittedFrame {
         buffer_index: usize,
         damage: DamageRegion,
         submission: OutputSubmission,
-        damage_blob: Option<u64>,
+        damage_blobs: Vec<u64>,
         cursor_slot: Option<usize>,
         release_tokens: Vec<BufferReleaseToken>,
         overlay_fbs: Vec<ExternalScanoutFb>,
@@ -2282,6 +2282,7 @@ enum SubmittedFrame {
     DirectScanout {
         submission: OutputSubmission,
         scanout: ExternalScanoutFb,
+        damage_blobs: Vec<u64>,
         cursor_slot: Option<usize>,
         cursor_release_tokens: Vec<BufferReleaseToken>,
     },
@@ -2298,7 +2299,7 @@ enum SubmittedFrame {
 #[derive(Debug)]
 struct CompletedSubmission {
     submission: OutputSubmission,
-    damage_blob: Option<u64>,
+    damage_blobs: Vec<u64>,
     pub(super) mode_fastset: bool,
 }
 
@@ -2425,7 +2426,7 @@ impl DrmOutput {
 
     fn take_in_flight_presentation_feedbacks_for_discard(
         &mut self,
-    ) -> (Vec<SubmissionPresentationFeedback>, Option<u64>) {
+    ) -> (Vec<SubmissionPresentationFeedback>, Vec<u64>) {
         self.pipeline
             .take_in_flight_presentation_feedbacks_for_discard()
     }
@@ -4989,7 +4990,7 @@ impl Drm {
     /// Failed CRTCs are returned so the caller can remove only those outputs.
     pub(crate) fn restore_outputs_in_place(
         &mut self,
-    ) -> Vec<(u32, Result<(Vec<SubmissionPresentationFeedback>, Option<u64>), OutputRestoreError>)>
+    ) -> Vec<(u32, Result<(Vec<SubmissionPresentationFeedback>, Vec<u64>), OutputRestoreError>)>
     {
         self.vt_switch_pending = false;
         let crtc_ids: Vec<u32> = self
@@ -5013,7 +5014,7 @@ impl Drm {
 
         let mut results: BTreeMap<
             u32,
-            Result<(Vec<SubmissionPresentationFeedback>, Option<u64>), OutputRestoreError>,
+            Result<(Vec<SubmissionPresentationFeedback>, Vec<u64>), OutputRestoreError>,
         > = BTreeMap::new();
         let mut candidates: Vec<(u32, PropertyBlobGuard)> = Vec::new();
 
@@ -5214,7 +5215,7 @@ impl Drm {
     fn arm_crtc_restore(
         &mut self,
         drm_crtc_id: u32,
-    ) -> Result<(Vec<SubmissionPresentationFeedback>, Option<u64>), OutputRestoreError> {
+    ) -> Result<(Vec<SubmissionPresentationFeedback>, Vec<u64>), OutputRestoreError> {
         let mode_blob_id = self.test_crtc_restore(drm_crtc_id)?;
         self.arm_tested_crtc_restore(drm_crtc_id, mode_blob_id)
     }
@@ -5612,7 +5613,7 @@ impl Drm {
         &mut self,
         drm_crtc_id: u32,
         mode_blob_id: u64,
-    ) -> Result<(Vec<SubmissionPresentationFeedback>, Option<u64>), OutputRestoreError> {
+    ) -> Result<(Vec<SubmissionPresentationFeedback>, Vec<u64>), OutputRestoreError> {
         let configured_mode = self
             .output(drm_crtc_id)
             .map(|output| output.drm_mode)
@@ -8991,9 +8992,9 @@ pub fn discard_backend_presentation_feedbacks(
 ) {
     let discarded_damage_blobs = {
         let drm = state.drm.get_mut(drm_id);
-        let mut blobs = Vec::with_capacity(drm.outputs.len());
+        let mut blobs = Vec::new();
         for output in drm.outputs.values_mut() {
-            blobs.push(output.take_in_flight_presentation_feedbacks_for_discard().1);
+            blobs.extend(output.take_in_flight_presentation_feedbacks_for_discard().1);
         }
         blobs
     };
@@ -9002,9 +9003,9 @@ pub fn discard_backend_presentation_feedbacks(
     for output_id in output_ids {
         discarded_feedbacks.extend(state.presentation.discard_timeline(output_id));
     }
-    for damage_blob in discarded_damage_blobs {
-        if let Some(blob) = damage_blob {
-            let drm = state.drm.get(drm_id);
+    if !discarded_damage_blobs.is_empty() {
+        let drm = state.drm.get(drm_id);
+        for blob in discarded_damage_blobs {
             drm.fd.destroy_blob_u64(blob);
         }
     }
@@ -10324,12 +10325,10 @@ impl DrmOutputModel {
         let (already_lost, damage_blobs, drm_fd) =
             if let Some(drm) = state.drm.try_get_mut(self.drm_id) {
                 let already_lost = std::mem::replace(&mut drm.device_lost, true);
-                let mut damage_blobs = Vec::with_capacity(drm.outputs.len());
+                let mut damage_blobs = Vec::new();
                 for output in drm.outputs.values_mut() {
-                    let (_, b) = output.pipeline.quiesce();
-                    if let Some(blob) = b {
-                        damage_blobs.push(blob);
-                    }
+                    let (_, blobs) = output.pipeline.quiesce();
+                    damage_blobs.extend(blobs);
                 }
                 (already_lost, damage_blobs, Some(drm.fd.clone()))
             } else {
@@ -10507,7 +10506,7 @@ impl DrmOutputModel {
                         discard_frame_for_timeline(
                             dispatcher,
                             &[],
-                            None,
+                            &[],
                             |_| {},
                             |dispatcher, completion| {
                                 dispatcher.dispatch_to(
@@ -10608,7 +10607,7 @@ impl DrmOutputModel {
                 discard_frame_for_timeline(
                     dispatcher,
                     &[],
-                    None,
+                    &[],
                     |_| {},
                     |dispatcher, completion| {
                         dispatcher.dispatch_to(
@@ -11535,7 +11534,7 @@ impl DrmOutputModel {
                                     &[crate::scheduler::presentation::DiscardedFeedback {
                                         feedbacks: presentation_feedbacks,
                                     }],
-                                    None,
+                                    &[],
                                     |_| {},
                                     |dispatcher, completion| {
                                         dispatcher.dispatch_to(
@@ -11687,7 +11686,7 @@ impl DrmOutputModel {
                                                 &[crate::scheduler::presentation::DiscardedFeedback {
                                                     feedbacks: fallback_plan.presentation_feedbacks,
                                                 }],
-                                                None,
+                                                &[],
                                                 |_| {},
                                                 |dispatcher, completion| {
                                                     dispatcher.dispatch_to(
@@ -11863,7 +11862,7 @@ impl DrmOutputModel {
                                         &[crate::scheduler::presentation::DiscardedFeedback {
                                             feedbacks: fallback_plan.presentation_feedbacks.clone(),
                                         }],
-                                        None,
+                                        &[],
                                         |_| {},
                                         |dispatcher, completion| {
                                             dispatcher.dispatch_to(
@@ -11930,7 +11929,7 @@ impl DrmOutputModel {
                                 &[crate::scheduler::presentation::DiscardedFeedback {
                                     feedbacks: presentation_feedbacks.clone(),
                                 }],
-                                None,
+                                &[],
                                 |_| {},
                                 |dispatcher, completion| {
                                     dispatcher.dispatch_to(
@@ -11987,7 +11986,7 @@ impl DrmOutputModel {
                             &[crate::scheduler::presentation::DiscardedFeedback {
                                 feedbacks: presentation_feedbacks.clone(),
                             }],
-                            None,
+                            &[],
                             |_| {},
                             |dispatcher, completion| {
                                 dispatcher.dispatch_to(
@@ -12137,7 +12136,7 @@ impl DrmOutputModel {
                         submission_id: completed_submission.submission.id,
                         output_id: completed_submission.submission.output_id,
                         zero_copy: completed_submission.submission.zero_copy,
-                        damage_blob: completed_submission.damage_blob,
+                        damage_blobs: completed_submission.damage_blobs,
                         scene_build_duration: completed_submission.submission.scene_build_duration,
                         render_submit_duration: completed_submission
                             .submission
@@ -12434,14 +12433,14 @@ impl DrmOutputModel {
             crate::output_power::PowerStep::TurnOn => {
                 let result = state.drm.get_mut(self.drm_id).arm_crtc_restore(drm_crtc_id);
                 match result {
-                    Ok((feedbacks, damage_blob)) => {
+                    Ok((feedbacks, damage_blobs)) => {
                         settle_pipeline_reset(
                             state,
                             dispatcher,
                             self.drm_id,
                             self.output_id,
                             feedbacks,
-                            damage_blob,
+                            damage_blobs,
                         );
                         log::info!("output {:?}: CRTC power on armed", self.output_id);
                         dispatcher.dispatch_to(
@@ -12547,11 +12546,18 @@ pub(crate) fn resume_drm_backend(
     let mut failed = Vec::new();
     for (crtc_id, result) in results {
         match result {
-            Ok((feedbacks, damage_blob)) => {
+            Ok((feedbacks, damage_blobs)) => {
                 let Some(output_id) = state.output_id_for_drm_crtc(drm_id, crtc_id) else {
                     continue;
                 };
-                settle_pipeline_reset(state, dispatcher, drm_id, output_id, feedbacks, damage_blob);
+                settle_pipeline_reset(
+                    state,
+                    dispatcher,
+                    drm_id,
+                    output_id,
+                    feedbacks,
+                    damage_blobs,
+                );
                 // The restore above already armed this CRTC, so the output is lit.
                 // Set the wanted state directly: a SyncPower here could resume the
                 // frame clock before the DRM fd is confirmed. confirm_ready_outputs
@@ -12619,7 +12625,7 @@ pub(crate) fn quiesce_output(
     let Some(drm_crtc_id) = state.output_crtc_id(output_id) else {
         return;
     };
-    let (feedbacks, damage_blob) = {
+    let (feedbacks, damage_blobs) = {
         let Some(output) = state
             .drm
             .try_get_mut(drm_id)
@@ -12633,7 +12639,7 @@ pub(crate) fn quiesce_output(
     if let Some(out) = state.outputs.try_get_mut(output_id) {
         out.drr_refresh_millihz = None;
     }
-    settle_pipeline_reset(state, dispatcher, drm_id, output_id, feedbacks, damage_blob);
+    settle_pipeline_reset(state, dispatcher, drm_id, output_id, feedbacks, damage_blobs);
 }
 
 /// The user wants this output on and its CRTC is on (or turns on with the next commit).
@@ -12778,7 +12784,7 @@ pub(crate) fn reactivate_output(
         discard_reactivation(state, output_id, mode_blob_id);
         return Err("backend disappeared".to_string());
     }
-    let (feedbacks, damage_blob) = {
+    let (feedbacks, damage_blobs) = {
         // `arm_tested_crtc_restore` destroys the blob itself on its own errors.
         let drm = state
             .drm
@@ -12792,7 +12798,7 @@ pub(crate) fn reactivate_output(
         }
         reset
     };
-    settle_pipeline_reset(state, dispatcher, drm_id, output_id, feedbacks, damage_blob);
+    settle_pipeline_reset(state, dispatcher, drm_id, output_id, feedbacks, damage_blobs);
     dispatcher.dispatch_to(output_scheduler_id(output_id), OutputSchedulerAction::Restored);
     Ok(())
 }
@@ -12862,17 +12868,17 @@ fn settle_pipeline_reset(
     drm_id: DrmId,
     output_id: OutputId,
     feedbacks: Vec<SubmissionPresentationFeedback>,
-    damage_blob: Option<u64>,
+    damage_blobs: Vec<u64>,
 ) {
     state.drain_pending_buffer_releases(dispatcher);
-    if feedbacks.is_empty() && damage_blob.is_none() {
+    if feedbacks.is_empty() && damage_blobs.is_empty() {
         return;
     }
     log::info!("clearing in-flight pipeline state for output {output_id:?}");
     discard_frame_for_timeline(
         dispatcher,
         &[crate::scheduler::presentation::DiscardedFeedback { feedbacks }],
-        damage_blob,
+        &damage_blobs,
         |blob| {
             let drm = state.drm.get(drm_id);
             drm.fd.destroy_blob_u64(blob);
@@ -27450,6 +27456,7 @@ mod tests {
         core.mark_frame_submitted(SubmittedFrame::DirectScanout {
             submission: make_submission(scanout_id, false),
             scanout: ExternalScanoutFb::test_dummy(None),
+            damage_blobs: Vec::new(),
             cursor_slot: Some(0),
             cursor_release_tokens: Vec::new(),
         });
@@ -27468,7 +27475,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::new(),
             submission: make_submission(overlay_id, false),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: Some(0),
             release_tokens: Vec::new(),
             overlay_fbs: vec![ExternalScanoutFb::test_dummy(None)],
@@ -27560,7 +27567,7 @@ mod tests {
             buffer_index: 0,
             damage: plan.history_damage,
             submission: make_submission(sw_id, false),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),

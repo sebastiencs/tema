@@ -1634,7 +1634,7 @@ mod tests {
             buffer_index,
             damage: plan.history_damage,
             submission,
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: plan.cursor_plane.map(|cursor| cursor.slot),
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),

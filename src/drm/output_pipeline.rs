@@ -305,21 +305,21 @@ impl OutputPipeline {
 
     pub(super) fn take_in_flight_presentation_feedbacks_for_discard(
         &mut self,
-    ) -> (Vec<SubmissionPresentationFeedback>, Option<u64>) {
+    ) -> (Vec<SubmissionPresentationFeedback>, Vec<u64>) {
         self.core
             .take_in_flight_presentation_feedbacks_for_discard()
     }
 
     pub(super) fn reset_after_session_resume(
         &mut self,
-    ) -> (Vec<SubmissionPresentationFeedback>, Option<u64>) {
-        let (feedbacks, damage_blob) = self.take_in_flight_presentation_feedbacks_for_discard();
+    ) -> (Vec<SubmissionPresentationFeedback>, Vec<u64>) {
+        let (feedbacks, damage_blobs) = self.take_in_flight_presentation_feedbacks_for_discard();
         self.mark_render_failed();
-        (feedbacks, damage_blob)
+        (feedbacks, damage_blobs)
     }
 
     /// Stop new commits, drop in-flight bookkeeping, and keep the next frame full.
-    pub(super) fn quiesce(&mut self) -> (Vec<SubmissionPresentationFeedback>, Option<u64>) {
+    pub(super) fn quiesce(&mut self) -> (Vec<SubmissionPresentationFeedback>, Vec<u64>) {
         self.core.quiesce()
     }
 
@@ -659,12 +659,12 @@ impl OutputPipelineCore {
         self.clear_primary_fb_tracking();
     }
 
-    fn quiesce(&mut self) -> (Vec<SubmissionPresentationFeedback>, Option<u64>) {
+    fn quiesce(&mut self) -> (Vec<SubmissionPresentationFeedback>, Vec<u64>) {
         self.commits_stopped = true;
         self.last_presented_protected = None;
-        let (feedbacks, damage_blob) = self.take_in_flight_presentation_feedbacks_for_discard();
+        let (feedbacks, damage_blobs) = self.take_in_flight_presentation_feedbacks_for_discard();
         self.mark_render_failed();
-        (feedbacks, damage_blob)
+        (feedbacks, damage_blobs)
     }
 
     pub(super) fn is_waiting_for_flip(&self) -> bool {
@@ -737,7 +737,7 @@ impl OutputPipelineCore {
                 buffer_index,
                 damage,
                 submission,
-                damage_blob,
+                damage_blobs,
                 cursor_slot,
                 release_tokens: _,
                 overlay_fbs,
@@ -784,11 +784,12 @@ impl OutputPipelineCore {
                 self.presented_scene_gen = self.submitted_scene_gen.take();
                 self.last_presented_has_software_cursor = self.submitted_has_software_cursor;
                 self.submitted_has_software_cursor = false;
-                Some(CompletedSubmission { submission, damage_blob, mode_fastset: false })
+                Some(CompletedSubmission { submission, damage_blobs, mode_fastset: false })
             }
             Some(SubmittedFrame::DirectScanout {
                 submission,
                 scanout,
+                damage_blobs,
                 cursor_slot,
                 cursor_release_tokens: _,
             }) => {
@@ -821,7 +822,7 @@ impl OutputPipelineCore {
                 self.displayed_cursor_slot = cursor_slot;
                 self.rendered_buffer_present_id = [None, None];
                 self.damage_history.clear();
-                Some(CompletedSubmission { submission, damage_blob: None, mode_fastset: false })
+                Some(CompletedSubmission { submission, damage_blobs, mode_fastset: false })
             }
             Some(SubmittedFrame::CursorOnly {
                 submission,
@@ -832,14 +833,14 @@ impl OutputPipelineCore {
                 self.retiring_cursor_slot = None;
                 return Some(CompletedSubmission {
                     submission,
-                    damage_blob: None,
+                    damage_blobs: Vec::new(),
                     mode_fastset: false,
                 });
             }
             Some(SubmittedFrame::ModeFastset { submission }) => {
                 return Some(CompletedSubmission {
                     submission,
-                    damage_blob: None,
+                    damage_blobs: Vec::new(),
                     mode_fastset: true,
                 });
             }
@@ -853,7 +854,7 @@ impl OutputPipelineCore {
 
     fn take_in_flight_presentation_feedbacks_for_discard(
         &mut self,
-    ) -> (Vec<SubmissionPresentationFeedback>, Option<u64>) {
+    ) -> (Vec<SubmissionPresentationFeedback>, Vec<u64>) {
         self.phase = PipelinePhase::Idle;
         self.waiting_for_flip_since = None;
         self.submitted_full_redraw_generation = None;
@@ -870,12 +871,12 @@ impl OutputPipelineCore {
             if self.displayed_cursor_slot.is_none() {
                 self.displayed_cursor_slot = self.retiring_cursor_slot.take();
             }
-            return (Vec::new(), None);
+            return (Vec::new(), Vec::new());
         };
         match in_flight {
             SubmittedFrame::Composited {
                 submission,
-                damage_blob,
+                damage_blobs,
                 cursor_slot,
                 overlay_fbs,
                 ..
@@ -892,9 +893,15 @@ impl OutputPipelineCore {
                     self.displayed_cursor_slot =
                         cursor_slot.or_else(|| self.retiring_cursor_slot.take());
                 }
-                (submission.presentation_feedbacks, damage_blob)
+                (submission.presentation_feedbacks, damage_blobs)
             }
-            SubmittedFrame::DirectScanout { submission, scanout, cursor_slot, .. } => {
+            SubmittedFrame::DirectScanout {
+                submission,
+                scanout,
+                damage_blobs,
+                cursor_slot,
+                ..
+            } => {
                 // Park the in-flight scanout fb so we never RMFB a framebuffer KMS may
                 // still be scanning out across VT quiesce or resume.
                 self.displayed_external_fb = Some(scanout);
@@ -905,16 +912,18 @@ impl OutputPipelineCore {
                     self.displayed_cursor_slot =
                         cursor_slot.or_else(|| self.retiring_cursor_slot.take());
                 }
-                (submission.presentation_feedbacks, None)
+                (submission.presentation_feedbacks, damage_blobs)
             }
             SubmittedFrame::CursorOnly { submission, cursor_slot, .. } => {
                 if self.displayed_cursor_slot.is_none() {
                     self.displayed_cursor_slot =
                         cursor_slot.or_else(|| self.retiring_cursor_slot.take());
                 }
-                (submission.presentation_feedbacks, None)
+                (submission.presentation_feedbacks, Vec::new())
             }
-            SubmittedFrame::ModeFastset { submission } => (submission.presentation_feedbacks, None),
+            SubmittedFrame::ModeFastset { submission } => {
+                (submission.presentation_feedbacks, Vec::new())
+            }
         }
     }
 }
@@ -957,7 +966,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::new(),
             submission: test_submission(1),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1007,7 +1016,7 @@ mod tests {
             buffer_index: 0,
             damage: DamageRegion::new(),
             submission: test_submission(1),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1139,7 +1148,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::new(),
             submission: test_submission(7),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1168,15 +1177,15 @@ mod tests {
             buffer_index: 0,
             damage: DamageRegion::new(),
             submission: test_submission(1),
-            damage_blob: Some(99),
+            damage_blobs: vec![99],
             cursor_slot: Some(1),
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
         });
         assert_eq!(with_in_flight_slot.displayed_cursor_slot, None);
         assert_eq!(with_in_flight_slot.retiring_cursor_slot, Some(0));
-        let (_, blob) = with_in_flight_slot.take_in_flight_presentation_feedbacks_for_discard();
-        assert_eq!(blob, Some(99));
+        let (_, blobs) = with_in_flight_slot.take_in_flight_presentation_feedbacks_for_discard();
+        assert_eq!(blobs, vec![99]);
         assert_eq!(with_in_flight_slot.displayed_cursor_slot, Some(1));
         assert_eq!(with_in_flight_slot.phase(), PipelinePhase::Idle);
 
@@ -1186,7 +1195,7 @@ mod tests {
             buffer_index: 0,
             damage: DamageRegion::new(),
             submission: test_submission(2),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1227,7 +1236,7 @@ mod tests {
             buffer_index: 0,
             damage: DamageRegion::new(),
             submission: test_submission(1),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: vec![comp_token],
             overlay_fbs: Vec::new(),
@@ -1251,6 +1260,7 @@ mod tests {
         core.mark_frame_submitted(SubmittedFrame::DirectScanout {
             submission: test_submission(2),
             scanout: ExternalScanoutFb::test_dummy(Some(scanout_token)),
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             cursor_release_tokens: vec![cursor_token],
         });
@@ -1269,7 +1279,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::new(),
             submission: test_submission(3),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1289,6 +1299,7 @@ mod tests {
         core.mark_frame_submitted(SubmittedFrame::DirectScanout {
             submission: test_submission(4),
             scanout: ExternalScanoutFb::test_dummy(Some(scanout_token2)),
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             cursor_release_tokens: Vec::new(),
         });
@@ -1323,7 +1334,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::new(),
             submission: test_submission(3),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: Some(1),
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1352,7 +1363,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::new(),
             submission: test_submission(id1),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1370,7 +1381,7 @@ mod tests {
             buffer_index: 0,
             damage: DamageRegion::new(),
             submission: test_submission(id2),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1414,7 +1425,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::new(),
             submission: sub1,
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1439,7 +1450,7 @@ mod tests {
             buffer_index: 0,
             damage: DamageRegion::new(),
             submission: sub2,
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1489,7 +1500,7 @@ mod tests {
             buffer_index: 0,
             damage: DamageRegion::new(),
             submission: test_submission(1),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: vec![ExternalScanoutFb::test_dummy(Some(ov_token1))],
@@ -1504,7 +1515,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::new(),
             submission: test_submission(2),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1528,7 +1539,7 @@ mod tests {
             buffer_index: 0,
             damage: DamageRegion::new(),
             submission: test_submission(3),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: vec![ExternalScanoutFb::test_dummy(Some(ov_token2))],
@@ -1543,7 +1554,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::new(),
             submission: test_submission(4),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1558,6 +1569,7 @@ mod tests {
         core.mark_frame_submitted(SubmittedFrame::DirectScanout {
             submission: test_submission(5),
             scanout: ExternalScanoutFb::test_dummy(Some(scanout_token)),
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             cursor_release_tokens: Vec::new(),
         });
@@ -1589,7 +1601,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::new(),
             submission: test_submission(id1),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1606,7 +1618,7 @@ mod tests {
             buffer_index: 0,
             damage: DamageRegion::new(),
             submission: protected_sub,
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1620,6 +1632,7 @@ mod tests {
         core.mark_frame_submitted(SubmittedFrame::DirectScanout {
             submission: test_submission(id3),
             scanout: ExternalScanoutFb::test_dummy(None),
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             cursor_release_tokens: Vec::new(),
         });
@@ -1633,7 +1646,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::new(),
             submission: test_submission(id4),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1650,7 +1663,7 @@ mod tests {
             buffer_index: 0,
             damage: DamageRegion::new(),
             submission: test_submission(id5),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1669,7 +1682,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::new(),
             submission: protected_sub2,
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1710,7 +1723,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::from_rect(rect(0, 0, 10, 10)),
             submission: test_submission(id1),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: Some(0),
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1725,7 +1738,7 @@ mod tests {
             buffer_index: 0,
             damage: DamageRegion::from_rect(rect(10, 0, 10, 10)),
             submission: sub2,
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: Some(0),
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1758,7 +1771,7 @@ mod tests {
             .finish_page_flip(id3)
             .expect("CursorOnly flip must complete");
         assert_eq!(completed.submission.id, id3);
-        assert!(completed.damage_blob.is_none());
+        assert!(completed.damage_blobs.is_empty());
         assert_eq!(core.phase(), PipelinePhase::Idle);
         assert_eq!(core.displayed_cursor_slot, Some(1));
         assert_eq!(core.retiring_cursor_slot, None);
@@ -1824,7 +1837,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::new(),
             submission: test_submission(id1),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: Some(0),
             release_tokens: Vec::new(),
             overlay_fbs: vec![ExternalScanoutFb::test_dummy(Some(ov_token))],
@@ -1867,9 +1880,9 @@ mod tests {
             cursor_slot: Some(0),
             cursor_release_tokens: Vec::new(),
         });
-        let (feedbacks, blob) = core.take_in_flight_presentation_feedbacks_for_discard();
+        let (feedbacks, blobs) = core.take_in_flight_presentation_feedbacks_for_discard();
         assert!(feedbacks.is_empty());
-        assert!(blob.is_none());
+        assert!(blobs.is_empty());
         assert!(queue.is_empty());
         assert_eq!(core.phase(), PipelinePhase::Idle);
         assert_eq!(core.displayed_overlay_fbs.len(), 1);
@@ -1881,6 +1894,7 @@ mod tests {
         core.mark_frame_submitted(SubmittedFrame::DirectScanout {
             submission: test_submission(id5),
             scanout: ExternalScanoutFb::test_dummy(Some(scanout_token)),
+            damage_blobs: Vec::new(),
             cursor_slot: Some(1),
             cursor_release_tokens: Vec::new(),
         });
@@ -1915,8 +1929,8 @@ mod tests {
             cursor_slot: Some(1),
             cursor_release_tokens: vec![cursor_token],
         });
-        let (_, blob) = core.take_in_flight_presentation_feedbacks_for_discard();
-        assert!(blob.is_none());
+        let (_, blobs) = core.take_in_flight_presentation_feedbacks_for_discard();
+        assert!(blobs.is_empty());
         assert!(core.displayed_external_fb.is_some());
         assert_eq!(core.displayed_cursor_slot, Some(1));
 
@@ -1967,7 +1981,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::from_rect(rect(0, 0, 10, 10)),
             submission: test_submission(id1),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: Some(0),
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -1983,7 +1997,7 @@ mod tests {
             buffer_index: 0,
             damage: DamageRegion::from_rect(rect(10, 0, 10, 10)),
             submission: sub2,
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: Some(1),
             release_tokens: Vec::new(),
             overlay_fbs: vec![ExternalScanoutFb::test_dummy(Some(ov_token))],
@@ -2005,7 +2019,7 @@ mod tests {
             .expect("ModeFastset flip must complete");
         assert_eq!(completed.submission.id, id3);
         assert!(completed.mode_fastset);
-        assert!(completed.damage_blob.is_none());
+        assert!(completed.damage_blobs.is_empty());
         assert_eq!(core.phase(), PipelinePhase::Idle);
         assert_eq!(core.present_count, 2);
         assert_eq!(core.displayed_buffer_index, 0);
@@ -2023,6 +2037,7 @@ mod tests {
         core.mark_frame_submitted(SubmittedFrame::DirectScanout {
             submission: test_submission(id4),
             scanout: ExternalScanoutFb::test_dummy(Some(scanout_token)),
+            damage_blobs: Vec::new(),
             cursor_slot: Some(0),
             cursor_release_tokens: Vec::new(),
         });
@@ -2049,8 +2064,8 @@ mod tests {
 
         let id7 = core.allocate_submission_id();
         core.mark_frame_submitted(SubmittedFrame::ModeFastset { submission: test_submission(id7) });
-        let (_, blob) = core.take_in_flight_presentation_feedbacks_for_discard();
-        assert!(blob.is_none());
+        let (_, blobs) = core.take_in_flight_presentation_feedbacks_for_discard();
+        assert!(blobs.is_empty());
         assert!(core.displayed_external_fb.is_some());
         assert_eq!(core.displayed_cursor_slot, Some(0));
         assert!(queue.is_empty());
@@ -2078,6 +2093,7 @@ mod tests {
         core.mark_frame_submitted(SubmittedFrame::DirectScanout {
             submission: sub1,
             scanout: ExternalScanoutFb::test_dummy(None),
+            damage_blobs: Vec::new(),
             cursor_slot: Some(0),
             cursor_release_tokens: Vec::new(),
         });
@@ -2102,7 +2118,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::new(),
             submission: test_submission(id2),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -2134,7 +2150,7 @@ mod tests {
             buffer_index: 1,
             damage: DamageRegion::new(),
             submission: sub1,
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -2181,7 +2197,7 @@ mod tests {
             buffer_index: 0,
             damage: DamageRegion::new(),
             submission: test_submission(id4),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: Some(0),
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -2205,7 +2221,7 @@ mod tests {
                 buffer_index: 1,
                 damage: DamageRegion::new(),
                 submission: test_submission(id),
-                damage_blob: None,
+                damage_blobs: Vec::new(),
                 cursor_slot: None,
                 release_tokens: Vec::new(),
                 overlay_fbs: Vec::new(),
@@ -2232,7 +2248,7 @@ mod tests {
             buffer_index: 0,
             damage: DamageRegion::new(),
             submission: test_submission(id),
-            damage_blob: None,
+            damage_blobs: Vec::new(),
             cursor_slot: None,
             release_tokens: Vec::new(),
             overlay_fbs: Vec::new(),
@@ -2270,5 +2286,70 @@ mod tests {
         assert!(!core.primary_fb_valid());
         assert_eq!(core.presented_scene_gen(), None);
         assert_eq!(core.last_scanned_out_protected(), None);
+    }
+
+    #[test]
+    fn direct_scanout_and_composited_return_all_damage_blobs_on_flip_and_discard() {
+        let mut core = OutputPipelineCore::new();
+
+        // 1. Composited returns all damage blobs on flip completion.
+        assert!(core.begin_render());
+        let id1 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: test_submission(id1),
+            damage_blobs: vec![11, 22, 33],
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        let completed1 = core
+            .finish_page_flip(id1)
+            .expect("composited flip must complete");
+        assert_eq!(completed1.damage_blobs, vec![11, 22, 33]);
+
+        // 2. DirectScanout returns all damage blobs on flip completion.
+        assert!(core.begin_render());
+        let id2 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::DirectScanout {
+            submission: test_submission(id2),
+            scanout: ExternalScanoutFb::test_dummy(None),
+            damage_blobs: vec![44],
+            cursor_slot: None,
+            cursor_release_tokens: Vec::new(),
+        });
+        let completed2 = core
+            .finish_page_flip(id2)
+            .expect("direct scanout flip must complete");
+        assert_eq!(completed2.damage_blobs, vec![44]);
+
+        // 3. Composited returns all damage blobs on discard.
+        assert!(core.begin_render());
+        let id3 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::new(),
+            submission: test_submission(id3),
+            damage_blobs: vec![55, 66],
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        let (_, discarded_composited) = core.take_in_flight_presentation_feedbacks_for_discard();
+        assert_eq!(discarded_composited, vec![55, 66]);
+
+        // 4. DirectScanout returns all damage blobs on quiesce.
+        assert!(core.begin_render());
+        let id4 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::DirectScanout {
+            submission: test_submission(id4),
+            scanout: ExternalScanoutFb::test_dummy(None),
+            damage_blobs: vec![77, 88],
+            cursor_slot: None,
+            cursor_release_tokens: Vec::new(),
+        });
+        let (_, quiesced_scanout) = core.quiesce();
+        assert_eq!(quiesced_scanout, vec![77, 88]);
     }
 }
