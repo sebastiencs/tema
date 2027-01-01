@@ -272,8 +272,8 @@ pub(super) fn build_frame_plan_with_core(
     }
 
     let scanout_blocked = super::direct_scanout_blocked(pending_modeset, protected);
-    // Item bounds are already framebuffer pixels. Direct scanout programs both
-    // CRTC and SRC from that size, so the client buffer has to be the mode size.
+    // Uncropped fullscreen surfaces (`items[0].state.bounds == output_bounds`) scale
+    // `SRC` (client buffer dimensions) to `CRTC` (`direct_scanout_bounds`, physical CRTC size).
     let sole_fullscreen = current_effects.is_empty()
         && items.len() == 1
         && items[0].state.bounds == output_bounds
@@ -2967,5 +2967,56 @@ mod tests {
                 assert!(collected[0].opaque_region.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn fullscreen_scaled_direct_scanout_emits_crtc_bounds_when_gpu_supersample_active() {
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        let output_bounds = RectI::new(0, 0, 2880, 1800).unwrap();
+        let direct_scanout_bounds = RectI::new(0, 0, 1920, 1200).unwrap();
+
+        let fd = std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let dmabuf = crate::dmabuf::DmaBuf {
+            id: crate::dmabuf::DmaBufId::next(),
+            width: 1280,
+            height: 800,
+            format: super::super::XRGB8888,
+            modifier: super::super::Modifier::LINEAR,
+            planes: Box::new([crate::dmabuf::DmaBufPlane { offset: 0, stride: 1280 * 4, fd }]),
+            sampling_device: None,
+        };
+        let mut fullscreen =
+            item(1, output_bounds, u8::MAX, super::super::SceneItemMask::None, output_bounds);
+        fullscreen.opaque = true;
+        fullscreen.opaque_region = DamageRegion::from_rect(output_bounds);
+        fullscreen.scanout_candidate = true;
+        fullscreen.scanout_buffer =
+            Some(crate::buffer_content::BufferContent::new_dmabuf(dmabuf, false, false));
+
+        let elements = vec![super::super::RecordedFrameElement::Texture {
+            phase: crate::render::FramePhase::Content,
+            item_index: 0,
+        }];
+
+        let plan = build_frame_plan_with_core(
+            output_bounds,
+            direct_scanout_bounds,
+            false,
+            &mut core,
+            vec![fullscreen],
+            Vec::new(),
+            elements,
+            None,
+            false,
+            false,
+            true,
+        );
+
+        assert_eq!(plan.scanout_candidate, Some(surface_key(1)));
+        let pending = plan
+            .direct_scanout
+            .expect("gpu_supersample_active must still emit fullscreen scaled direct scanout");
+        assert_eq!(pending.bounds, direct_scanout_bounds);
+        assert!(plan.supersample_damage.is_some());
     }
 }

@@ -73,6 +73,23 @@ pub(super) fn primary_plane_geometry_scaled(
     }
 }
 
+/// Primary-plane geometry to stage for a composited `RenderBuffer` commit:
+/// uses any pending modeset geometry, or restages `requested_geometry` when the
+/// last committed geometry differs (for example, exiting scaled direct scanout).
+pub(super) fn composited_primary_geometry_to_stage(
+    pending_modeset: Option<PrimaryPlaneGeometry>,
+    committed_geometry: Option<PrimaryPlaneGeometry>,
+    requested_geometry: PrimaryPlaneGeometry,
+) -> Option<PrimaryPlaneGeometry> {
+    if let Some(modeset_geom) = pending_modeset {
+        Some(modeset_geom)
+    } else if committed_geometry != Some(requested_geometry) {
+        Some(requested_geometry)
+    } else {
+        None
+    }
+}
+
 /// Copyable primary-plane property handles used during atomic commit construction,
 /// avoiding cloning `Plane.formats` and `Plane.size_hints` on every frame.
 #[derive(Clone, Copy, Debug)]
@@ -201,7 +218,10 @@ pub(super) fn async_flip_block_reason(gate: &AsyncFlipGate) -> Option<AsyncFlipB
     if gate.pending_modeset || gate.drr_switch_pending {
         return Some(AsyncFlipBlock::Modeset);
     }
-    if gate.committed_geometry != Some(gate.geometry) {
+    if gate.committed_geometry != Some(gate.geometry)
+        || gate.geometry.src_width != (gate.geometry.crtc_width << 16)
+        || gate.geometry.src_height != (gate.geometry.crtc_height << 16)
+    {
         return Some(AsyncFlipBlock::Geometry);
     }
     if gate.cursor_newly_uploaded || gate.committed_cursor != Some(gate.cursor) {
@@ -1093,11 +1113,14 @@ impl Drm {
             )
         };
         let desired_blend = primary_plane.pixel_blend_mode_premultiplied;
+        let requested_geometry = self.requested_render_geometry(drm_crtc_id);
+        let committed_primary_geometry = self
+            .output(drm_crtc_id)
+            .and_then(|o| o.committed_primary_geometry);
         if async_flip {
-            let geometry = self.requested_render_geometry(drm_crtc_id);
             if self.async_flip_allowed(
                 drm_crtc_id,
-                geometry,
+                requested_geometry,
                 cursor_plane.as_ref(),
                 !overlays.is_empty(),
                 false,
@@ -1131,7 +1154,7 @@ impl Drm {
                     Ok(damage_blob) => {
                         self.note_successful_commit(
                             drm_crtc_id,
-                            Some(geometry),
+                            Some(requested_geometry),
                             cursor_plane.as_ref(),
                             CommittedFramebufferKind::RenderBuffer,
                         );
@@ -1281,7 +1304,11 @@ impl Drm {
                     props: primary_plane,
                     crtc: Some(crtc),
                     fb: Some(fb),
-                    geometry: pending_modeset.map(|pending| pending.geometry),
+                    geometry: composited_primary_geometry_to_stage(
+                        pending_modeset.map(|p| p.geometry),
+                        committed_primary_geometry,
+                        requested_geometry,
+                    ),
                     in_fence_fd,
                     damage_clips,
                     hotspot: None,
@@ -1534,7 +1561,11 @@ impl Drm {
                     }
                     self.note_successful_commit(
                         drm_crtc_id,
-                        pending_modeset.map(|pending| pending.geometry),
+                        Some(
+                            pending_modeset
+                                .map(|p| p.geometry)
+                                .unwrap_or(requested_geometry),
+                        ),
                         cursor_plane.as_ref(),
                         CommittedFramebufferKind::RenderBuffer,
                     );
@@ -1689,8 +1720,12 @@ impl Drm {
             && self
                 .output(drm_crtc_id)
                 .is_some_and(|output| output.allow_in_fence_fd);
-        let scanout_geometry =
-            primary_plane_geometry(candidate.bounds.width as u64, candidate.bounds.height as u64);
+        let scanout_geometry = primary_plane_geometry_scaled(
+            u64::from(candidate.buffer_size.0),
+            u64::from(candidate.buffer_size.1),
+            candidate.bounds.width as u64,
+            candidate.bounds.height as u64,
+        );
         let acquire_fence =
             resolve_scanout_acquire_fence(&candidate.sync.acquire, primary_allows_in_fence_fd)
                 .map_err(DirectScanoutSubmitError::ExportFence)?;
@@ -3225,5 +3260,107 @@ mod tests {
             overlay_geom,
             true,
         ));
+    }
+
+    #[test]
+    fn composited_submit_restages_primary_geometry_after_scaled_direct_scanout() {
+        let crtc = CrtcId::new(40).unwrap();
+        let fb = FbId::new(50).unwrap();
+        let primary_props = test_plane_props(100, true, false);
+        let requested_geom = primary_plane_geometry_scaled(2880, 1800, 2880, 1800);
+        let scaled_scanout_geom = primary_plane_geometry_scaled(1920, 1080, 2880, 1800);
+        let modeset_geom = primary_plane_geometry_scaled(3840, 2160, 3840, 2160);
+
+        // Exiting scaled direct scanout with pending_modeset == None must restage requested_geom.
+        let restage =
+            composited_primary_geometry_to_stage(None, Some(scaled_scanout_geom), requested_geom);
+        assert_eq!(restage, Some(requested_geom));
+        assert_eq!(
+            composited_primary_geometry_to_stage(None, None, requested_geom),
+            Some(requested_geom)
+        );
+        assert_eq!(
+            composited_primary_geometry_to_stage(None, Some(requested_geom), requested_geom),
+            None
+        );
+        assert_eq!(
+            composited_primary_geometry_to_stage(
+                Some(modeset_geom),
+                Some(requested_geom),
+                requested_geom,
+            ),
+            Some(modeset_geom)
+        );
+
+        let mut staged = AtomicReq::new();
+        stage_plane_commit(
+            &mut staged,
+            &PlaneCommit::Attach {
+                props: primary_props,
+                crtc: Some(crtc),
+                fb: Some(fb),
+                geometry: restage,
+                in_fence_fd: Some(-1),
+                damage_clips: Some(0),
+                hotspot: None,
+                color_encoding: None,
+                color_range: None,
+                pixel_blend_mode: None,
+            },
+        );
+        let mut expected = AtomicReq::new();
+        expected.set(primary_props.handle, primary_props.fb_id, Some(fb));
+        expected.set(primary_props.handle, primary_props.crtc_id, Some(crtc));
+        append_primary_plane_geometry(&mut expected, primary_props, requested_geom);
+        expected.set(primary_props.handle, primary_props.in_fence_fd.unwrap(), -1i64);
+        expected.set(primary_props.handle, primary_props.fb_damage_clips.unwrap(), 0u64);
+        assert_reqs_equal(&staged, &expected);
+    }
+
+    #[test]
+    fn async_flip_gate_blocks_scaled_primary_geometry() {
+        let cursor = RecordedCursor::Shown(CommittedCursor {
+            slot: 0,
+            x: 10,
+            y: 20,
+            hotspot_x: 0,
+            hotspot_y: 0,
+        });
+        let unscaled = primary_plane_geometry(2880, 1800);
+        let scaled_both = primary_plane_geometry_scaled(1920, 1080, 2880, 1800);
+        let scaled_width = primary_plane_geometry_scaled(1920, 1800, 2880, 1800);
+        let scaled_height = primary_plane_geometry_scaled(2880, 1080, 2880, 1800);
+
+        let make_gate = |geometry| AsyncFlipGate {
+            supports_async_flip: true,
+            pending_modeset: false,
+            committed_geometry: Some(geometry),
+            geometry,
+            committed_cursor: Some(cursor),
+            cursor,
+            cursor_newly_uploaded: false,
+            gamma_dirty: false,
+            degamma_dirty: false,
+            ctm_dirty: false,
+            hdr_dirty: false,
+            content_type_dirty: false,
+            plane_color_pipeline_active_or_changing: false,
+            primary_yuv_active_or_changing: false,
+            committed_primary_blend_mode: None,
+            primary_blend_mode: None,
+            committed_vrr_enabled: Some(false),
+            vrr_enabled: false,
+            overlays_active_or_detaching: false,
+            drr_switch_pending: false,
+        };
+
+        assert_eq!(async_flip_block_reason(&make_gate(unscaled)), None);
+        assert!(async_flip_is_allowed(&make_gate(unscaled)));
+
+        for scaled in [scaled_both, scaled_width, scaled_height] {
+            let gate = make_gate(scaled);
+            assert_eq!(async_flip_block_reason(&gate), Some(AsyncFlipBlock::Geometry));
+            assert!(!async_flip_is_allowed(&gate));
+        }
     }
 }

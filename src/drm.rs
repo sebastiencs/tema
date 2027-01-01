@@ -11334,11 +11334,20 @@ impl DrmOutputModel {
                         pending.representation,
                     )
                 });
+                let buffer_size = pending.buffer.dmabuf().and_then(|dmabuf| {
+                    let (Ok(buf_w), Ok(buf_h)) =
+                        (u32::try_from(dmabuf.width), u32::try_from(dmabuf.height))
+                    else {
+                        return None;
+                    };
+                    (buf_w > 0 && buf_h > 0).then_some((buf_w, buf_h))
+                });
                 if let (
                     Some(color_pipeline),
                     Some(dmabuf),
                     Some((resolved, color_encoding, color_range)),
-                ) = (color_pipeline, pending.buffer.dmabuf(), resolved)
+                    Some(buffer_size),
+                ) = (color_pipeline, pending.buffer.dmabuf(), resolved, buffer_size)
                 {
                     let dmabuf_id = dmabuf.id;
                     if drm
@@ -11371,10 +11380,7 @@ impl DrmOutputModel {
                                 let candidate = DirectScanoutCandidate {
                                     surface_key: pending.surface_key,
                                     bounds: pending.bounds,
-                                    buffer_size: (
-                                        dmabuf.width.max(0) as u32,
-                                        dmabuf.height.max(0) as u32,
-                                    ),
+                                    buffer_size,
                                     sync: pending.sync,
                                     framebuffer,
                                     release_token: pending.release_token,
@@ -11389,7 +11395,9 @@ impl DrmOutputModel {
                                     .iter()
                                     .filter_map(|item| item.release_token.clone())
                                     .collect();
-                                let scanout_geometry = primary_plane_geometry(
+                                let scanout_geometry = primary_plane_geometry_scaled(
+                                    u64::from(candidate.buffer_size.0),
+                                    u64::from(candidate.buffer_size.1),
                                     candidate.bounds.width as u64,
                                     candidate.bounds.height as u64,
                                 );
@@ -14765,7 +14773,7 @@ fn push_scene_items_from_snapshots_with(
     root_clip_under_border: bool,
     alpha: u8,
     content_mapping: Option<crate::render::RectMapping>,
-    output_scale: crate::state::FractionalScale,
+    _output_scale: crate::state::FractionalScale,
     render_scale: crate::state::FractionalScale,
     output_color: Option<&ImageDescription>,
     consume_for_output: bool,
@@ -14846,9 +14854,6 @@ fn push_scene_items_from_snapshots_with(
         let fully_opaque_surface = !buffer.format().has_alpha || opaque_region.covers_rect(bounds);
         let tex_transform = buffer.base_tex_transform().mul(surface_state.tex_transform);
         let (buffer_width, buffer_height) = buffer.dimensions();
-        let destination_matches_buffer =
-            scaled_destination_size(bounds, output_bounds, output_scale)
-                == Some((buffer_width, buffer_height));
         let sample_damage_padding = sample_damage_padding_for(
             surface_state.tex_transform,
             content_mapping.map_or(bounds, |m| m.map_rect(bounds)),
@@ -14887,10 +14892,12 @@ fn push_scene_items_from_snapshots_with(
                 .allows_direct_scanout(!fully_opaque_surface)
             && surface_allows_direct_scanout(root_clip, alpha, surface_state.alpha_multiplier)
             && allow_direct_scanout
-            && buffer.dmabuf().is_some()
+            && content_mapping.is_none()
+            && buffer
+                .dmabuf()
+                .is_some_and(|dmabuf| dmabuf.width > 0 && dmabuf.height > 0)
             && !buffer.y_inverted()
             && bounds == output_bounds
-            && destination_matches_buffer
             && tex_transform == transform::Mat3::identity()
             && scanout_sync_ok;
         let scanout_buffer = if scanout_candidate
@@ -28742,5 +28749,147 @@ mod tests {
             opaque_primary_scanout_pairs_for_plane(&incomplete_yuv_plane, &sample_formats),
             vec![(DrmFourcc::Xrgb8888 as u32, Modifier::LINEAR.0)]
         );
+    }
+
+    #[test]
+    fn direct_scanout_accepts_uncropped_fullscreen_scaled_buffer_and_rejects_subrect() {
+        use {
+            super::{DrmFourcc, Modifier},
+            crate::{
+                dmabuf::{DmaBuf, DmaBufId, DmaBufPlane},
+                region::{DamageRegion, RectI},
+                render::RectMapping,
+                state::{FractionalScale, ObjectId},
+                test_support::state_for_tests,
+                transform,
+            },
+            std::os::fd::OwnedFd,
+        };
+
+        let mut state = state_for_tests();
+        let object_id = crate::test_support::insert_root_surface(&mut state, 10);
+        let surface_key = crate::test_support::resolved_wl_surface(&state, object_id);
+        let buf_id = crate::protocol_generated::WlBufferId::from(100);
+        let buf_resolved = crate::clients::Resolved::new(
+            crate::clients::ClientId::from_raw(1),
+            buf_id,
+            ObjectId::from(100usize),
+        );
+        let output_bounds = RectI::new(0, 0, 2880, 1800).unwrap();
+        let output_color = state.color_manager.srgb_gamma22();
+
+        let make_snapshot = |width: i32,
+                             height: i32,
+                             dmabuf_w: i32,
+                             dmabuf_h: i32,
+                             y_inverted: bool,
+                             tex_transform: transform::Mat3| {
+            let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+            let dmabuf = DmaBuf {
+                id: DmaBufId::next(),
+                width: dmabuf_w,
+                height: dmabuf_h,
+                format: super::known_format(DrmFourcc::Xrgb8888).unwrap(),
+                modifier: Modifier::LINEAR,
+                planes: Box::new([DmaBufPlane { offset: 0, stride: 1920 * 4, fd }]),
+                sampling_device: None,
+            };
+            let attached = crate::buffer_content::AttachedBuffer {
+                object: buf_resolved,
+                content: crate::buffer_content::BufferContent::new_dmabuf(
+                    dmabuf, y_inverted, false,
+                ),
+            };
+            let bounds = RectI::new(0, 0, width, height).unwrap();
+            crate::wayland_objects::wl_surface::SurfaceRenderState {
+                surface: Some(surface_key),
+                content_revision: 1,
+                buffer: attached,
+                x: 0,
+                y: 0,
+                width,
+                height,
+                tex_transform,
+                damage: DamageRegion::from_rect(bounds),
+                opaque_region: DamageRegion::from_rect(bounds),
+                sync: crate::sync::SurfaceSyncState::default(),
+                presentation_feedbacks: Vec::new(),
+                inherit_root_clip: false,
+                alpha_multiplier: u32::MAX,
+                color_description: output_color.clone(),
+                render_intent: crate::color::RenderIntent::Perceptual,
+                representation: crate::color::ColorRepresentation::default(),
+                release_token: None,
+            }
+        };
+
+        let mut run = |snapshot, content_mapping| {
+            let mut items = Vec::new();
+            super::push_scene_items_from_snapshots_with(
+                &mut items,
+                &mut state.objects,
+                output_bounds,
+                vec![snapshot],
+                true,
+                None,
+                false,
+                u8::MAX,
+                content_mapping,
+                FractionalScale::from_v120(180),
+                FractionalScale::TWO,
+                Some(&output_color),
+                false,
+                None,
+                false,
+                false,
+                |_| None,
+                |_, _| Some(crate::render::inert_texture()),
+                |_, _| true,
+                |_| false,
+                false,
+            );
+            assert_eq!(items.len(), 1);
+            items.pop().unwrap()
+        };
+
+        // 1. Uncropped fullscreen 1920x1080 buffer on 2880x1800 output is accepted.
+        let accepted =
+            run(make_snapshot(2880, 1800, 1920, 1080, false, transform::Mat3::identity()), None);
+        assert!(accepted.scanout_candidate);
+        assert!(accepted.scanout_buffer.is_some());
+
+        // 2. Subrect (bounds != output_bounds) is rejected.
+        let subrect =
+            run(make_snapshot(1920, 1080, 1920, 1080, false, transform::Mat3::identity()), None);
+        assert!(!subrect.scanout_candidate);
+        assert!(subrect.scanout_buffer.is_none());
+
+        // 3. Cropped tex_transform != Mat3::identity() is rejected.
+        let cropped = run(
+            make_snapshot(2880, 1800, 1920, 1080, false, transform::Mat3::translation(0.1, 0.0)),
+            None,
+        );
+        assert!(!cropped.scanout_candidate);
+        assert!(cropped.scanout_buffer.is_none());
+
+        // 4. y_inverted buffer is rejected.
+        let inverted =
+            run(make_snapshot(2880, 1800, 1920, 1080, true, transform::Mat3::identity()), None);
+        assert!(!inverted.scanout_candidate);
+        assert!(inverted.scanout_buffer.is_none());
+
+        // 5. content_mapping.is_some() is rejected.
+        let mapped = run(
+            make_snapshot(2880, 1800, 1920, 1080, false, transform::Mat3::identity()),
+            RectMapping::between(output_bounds, RectI::new(0, 0, 1440, 900).unwrap()),
+        );
+        assert!(!mapped.scanout_candidate);
+        assert!(mapped.scanout_buffer.is_none());
+
+        // 6. Non-positive dmabuf.width is rejected.
+        let zero_width =
+            run(make_snapshot(2880, 1800, 0, 1080, false, transform::Mat3::identity()), None);
+        assert!(!zero_width.scanout_candidate);
+        assert!(zero_width.scanout_buffer.is_none());
     }
 }
