@@ -450,6 +450,61 @@ fn init_wallpaper_gpu(
     Some(WallpaperGpu { gbm, drm_device: dev, wallpaper, renderer, text_rendering })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BarRenderKey {
+    phys_w: u32,
+    phys_h: u32,
+    scale_bits: u32,
+    layout_hash: u64,
+    overlays_hash: u64,
+}
+
+fn hash_bar_overlays(
+    tray_rects: &[(RectF, String)],
+    tray_icon_hashes: &HashMap<String, u64>,
+    tray_icon_dims: impl Fn(&str) -> Option<(u32, u32)>,
+    media_art_rect: Option<RectF>,
+    media_art_url: Option<&str>,
+    media_art_dims: Option<(u32, u32)>,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    tray_rects.len().hash(&mut hasher);
+    for (rect, service) in tray_rects {
+        rect.x.to_bits().hash(&mut hasher);
+        rect.y.to_bits().hash(&mut hasher);
+        rect.width.to_bits().hash(&mut hasher);
+        rect.height.to_bits().hash(&mut hasher);
+        service.hash(&mut hasher);
+        tray_icon_hashes.get(service).copied().hash(&mut hasher);
+        tray_icon_dims(service).hash(&mut hasher);
+    }
+    media_art_rect
+        .map(|r| (r.x.to_bits(), r.y.to_bits(), r.width.to_bits(), r.height.to_bits()))
+        .hash(&mut hasher);
+    media_art_url.hash(&mut hasher);
+    media_art_dims.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn compute_bar_overlays_hash(
+    bar: &BarSurface,
+    tray_icon_textures: &HashMap<String, GlesTexture>,
+    tray_icon_hashes: &HashMap<String, u64>,
+    media_art_tex: &MediaArtTextureCache,
+) -> u64 {
+    hash_bar_overlays(
+        bar.view.tray_icon_rects(),
+        tray_icon_hashes,
+        |id| tray_icon_textures.get(id).map(|t| (t.width(), t.height())),
+        bar.view.media_art_rect(),
+        media_art_tex.url.as_deref(),
+        media_art_tex
+            .texture
+            .as_ref()
+            .map(|t| (t.width(), t.height())),
+    )
+}
+
 struct BarSurface {
     output_id: u32,
     output_name: Option<String>,
@@ -464,6 +519,7 @@ struct BarSurface {
     pointer_enter_serial: Option<u32>,
     last_cursor_shape: Option<u32>,
     frame_pending: bool,
+    last_render_key: Option<BarRenderKey>,
 }
 
 struct WallpaperSurface {
@@ -7409,6 +7465,7 @@ fn map_bar_for_output(
         pointer_enter_serial: None,
         last_cursor_shape: None,
         frame_pending: false,
+        last_render_key: None,
     })
 }
 
@@ -7461,6 +7518,7 @@ fn present_bar(
     config: &ShellConfig,
     tema: &TemaState,
     tray_icon_textures: &HashMap<String, GlesTexture>,
+    tray_icon_hashes: Option<&HashMap<String, u64>>,
     media_art_tex: &MediaArtTextureCache,
     serial: Option<u32>,
     logical_w: u32,
@@ -7473,6 +7531,40 @@ fn present_bar(
     if let Some(gpu) = gpu {
         let (scale, phys_w, phys_h) =
             compute_surface_size(&bar.ids, bar.scale_120, logical_w, logical_h);
+
+        let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
+        let output_label = bar.output_name.as_deref().unwrap_or("");
+        bar.view.layout(
+            config,
+            &bar_cfg,
+            output_label,
+            tema,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.text,
+        );
+
+        let render_key = tray_icon_hashes.map(|tray_hashes| BarRenderKey {
+            phys_w,
+            phys_h,
+            scale_bits: scale.to_bits(),
+            layout_hash: bar.view.last_layout().render_hash(),
+            overlays_hash: compute_bar_overlays_hash(
+                bar,
+                tray_icon_textures,
+                tray_hashes,
+                media_art_tex,
+            ),
+        });
+
+        if serial.is_none()
+            && !request_frame
+            && render_key.is_some()
+            && bar.last_render_key == render_key
+        {
+            return Ok(());
+        }
 
         let Some(slot_idx) = acquire_gpu_slot(
             client,
@@ -7493,21 +7585,10 @@ fn present_bar(
             .as_ref()
             .expect("render target initialized");
 
-        let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
-        let output_label = bar.output_name.as_deref().unwrap_or("");
-
         gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
-        bar.view.build_and_render(
-            config,
-            &bar_cfg,
-            output_label,
-            tema,
-            phys_w as f32,
-            phys_h as f32,
-            scale,
-            &mut gpu.renderer,
-            &mut gpu.text,
-        );
+        bar.view
+            .last_layout()
+            .paint(&mut gpu.renderer, &mut gpu.text);
         for (rect, service) in bar.view.tray_icon_rects() {
             if let Some(tex) = tray_icon_textures.get(service) {
                 let fitted = fit_icon_rect(*rect, tex.width(), tex.height());
@@ -7529,6 +7610,7 @@ fn present_bar(
 
         let wl_buffer_id = bar.swapchain.slot(slot_idx).wl_buffer_id;
         client.present_buffer(&bar.ids, serial, wl_buffer_id, logical_w, logical_h, phys_w, phys_h);
+        bar.last_render_key = render_key;
     } else {
         if request_frame && !bar.frame_pending {
             client.request_frame(bar.ids.surface_id);
@@ -14643,6 +14725,7 @@ fn reload_config(
                         config,
                         tema,
                         tray_icon_textures,
+                        None,
                         media_art_tex,
                         None,
                         w,
@@ -19796,6 +19879,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                     if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
                         bar.configured = Some((width, height));
+                        bar.last_render_key = None;
                         present_bar(
                             &mut client,
                             gpu.as_mut(),
@@ -19803,6 +19887,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &config,
                             tema_ipc.state(),
                             &tray_icon_textures,
+                            Some(&tray_icon_hashes),
                             &media_art_tex,
                             Some(serial),
                             width,
@@ -20975,6 +21060,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     );
                     if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
                         bar.scale_120 = scale_120;
+                        bar.last_render_key = None;
                         if let Some((w, h)) = bar.configured {
                             present_bar(
                                 &mut client,
@@ -20983,6 +21069,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &config,
                                 tema_ipc.state(),
                                 &tray_icon_textures,
+                                Some(&tray_icon_hashes),
                                 &media_art_tex,
                                 None,
                                 w,
@@ -21909,6 +21996,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &config,
                                         tema_ipc.state(),
                                         &tray_icon_textures,
+                                        Some(&tray_icon_hashes),
                                         &media_art_tex,
                                         None,
                                         w,
@@ -22707,6 +22795,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &config,
                                     tema_ipc.state(),
                                     &tray_icon_textures,
+                                    Some(&tray_icon_hashes),
                                     &media_art_tex,
                                     None,
                                     w,
@@ -23426,6 +23515,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &config,
                                     tema_ipc.state(),
                                     &tray_icon_textures,
+                                    Some(&tray_icon_hashes),
                                     &media_art_tex,
                                     None,
                                     w,
@@ -23879,6 +23969,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &config,
                                     tema_ipc.state(),
                                     &tray_icon_textures,
+                                    Some(&tray_icon_hashes),
                                     &media_art_tex,
                                     None,
                                     w,
@@ -29082,6 +29173,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &config,
                                     tema_ipc.state(),
                                     &tray_icon_textures,
+                                    Some(&tray_icon_hashes),
                                     &media_art_tex,
                                     None,
                                     w,
@@ -30891,22 +30983,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             }
             for bar in &mut bars {
                 bar.view.set_audio_state(state.clone());
-                if let Some((w, h)) = bar.configured {
-                    present_bar(
-                        &mut client,
-                        gpu.as_mut(),
-                        bar,
-                        &config,
-                        tema_ipc.state(),
-                        &tray_icon_textures,
-                        &media_art_tex,
-                        None,
-                        w,
-                        h,
-                        bar.view.has_active_animations(),
-                    )?;
-                }
             }
+            bars_dirty = true;
             if let Some(cc) = control_center.as_mut() {
                 sync_control_center_height(cc, &state, &dbus_snap, &ddc_snap, &mut client);
                 if let Some((w, h)) = cc.host.configured {
@@ -31140,22 +31218,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             for bar in &mut bars {
                 bar.view.set_has_media_art(media_art_tex.texture.is_some());
                 bar.view.set_dbus_snapshot(dbus_snap.clone());
-                if let Some((w, h)) = bar.configured {
-                    present_bar(
-                        &mut client,
-                        gpu.as_mut(),
-                        bar,
-                        &config,
-                        tema_ipc.state(),
-                        &tray_icon_textures,
-                        &media_art_tex,
-                        None,
-                        w,
-                        h,
-                        bar.view.has_active_animations(),
-                    )?;
-                }
             }
+            bars_dirty = true;
             sync_notification_surface(
                 &mut notif_surface,
                 &dbus_snap.notifications,
@@ -32991,6 +33055,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &config,
                         tema_ipc.state(),
                         &tray_icon_textures,
+                        Some(&tray_icon_hashes),
                         &media_art_tex,
                         None,
                         w,
@@ -35637,5 +35702,97 @@ mod tests {
             "exactly12chs (198% CPU)"
         );
         assert_eq!(format_resource_alert_offender(None, ProcessSort::Cpu), "—");
+    }
+
+    #[test]
+    fn bar_render_key_equality_and_overlay_hash() {
+        let tray_rects = vec![(
+            RectF { x: 100.0, y: 8.0, width: 18.0, height: 18.0 },
+            "org.kde.StatusNotifierItem-1".to_string(),
+        )];
+        let mut tray_hashes = HashMap::new();
+        tray_hashes.insert("org.kde.StatusNotifierItem-1".to_string(), 0xDEAD_BEEF_u64);
+        let tray_dims = |id: &str| {
+            if id == "org.kde.StatusNotifierItem-1" {
+                Some((24, 24))
+            } else {
+                None
+            }
+        };
+        let art_rect = Some(RectF { x: 200.0, y: 6.0, width: 18.0, height: 18.0 });
+
+        let base_overlays = hash_bar_overlays(
+            &tray_rects,
+            &tray_hashes,
+            tray_dims,
+            art_rect,
+            Some("https://example.com/art1.png"),
+            Some((64, 64)),
+        );
+        let base_key = BarRenderKey {
+            phys_w: 1920,
+            phys_h: 40,
+            scale_bits: 1.0_f32.to_bits(),
+            layout_hash: 0x1234_5678,
+            overlays_hash: base_overlays,
+        };
+
+        // Identical inputs yield identical key.
+        let same_overlays = hash_bar_overlays(
+            &tray_rects,
+            &tray_hashes,
+            tray_dims,
+            art_rect,
+            Some("https://example.com/art1.png"),
+            Some((64, 64)),
+        );
+        assert_eq!(base_key, BarRenderKey { overlays_hash: same_overlays, ..base_key });
+
+        // Tray icon hash change changes overlays hash & key.
+        let mut changed_tray_hashes = tray_hashes.clone();
+        changed_tray_hashes.insert("org.kde.StatusNotifierItem-1".to_string(), 0xCAFE_BABE_u64);
+        let diff_tray_hash = hash_bar_overlays(
+            &tray_rects,
+            &changed_tray_hashes,
+            tray_dims,
+            art_rect,
+            Some("https://example.com/art1.png"),
+            Some((64, 64)),
+        );
+        assert_ne!(base_overlays, diff_tray_hash);
+        assert_ne!(base_key, BarRenderKey { overlays_hash: diff_tray_hash, ..base_key });
+
+        // Media art URL change changes overlays hash & key.
+        let diff_art_url = hash_bar_overlays(
+            &tray_rects,
+            &tray_hashes,
+            tray_dims,
+            art_rect,
+            Some("https://example.com/art2.png"),
+            Some((64, 64)),
+        );
+        assert_ne!(base_overlays, diff_art_url);
+
+        // Media art rect change changes overlays hash & key.
+        let diff_art_rect = hash_bar_overlays(
+            &tray_rects,
+            &tray_hashes,
+            tray_dims,
+            Some(RectF { x: 204.0, y: 6.0, width: 18.0, height: 18.0 }),
+            Some("https://example.com/art1.png"),
+            Some((64, 64)),
+        );
+        assert_ne!(base_overlays, diff_art_rect);
+
+        // Tray icon texture availability / dimension change changes overlays hash.
+        let diff_tray_dims = hash_bar_overlays(
+            &tray_rects,
+            &tray_hashes,
+            |_| None,
+            art_rect,
+            Some("https://example.com/art1.png"),
+            Some((64, 64)),
+        );
+        assert_ne!(base_overlays, diff_tray_dims);
     }
 }

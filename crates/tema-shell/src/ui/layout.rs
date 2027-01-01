@@ -175,6 +175,127 @@ impl LayoutOutput {
             }
         }
     }
+
+    /// Deterministic 64-bit hash of all visual `draw_ops` (geometry, styles,
+    /// gradients, shaped glyph quads, SVG icon identity & color).
+    pub fn render_hash(&self) -> u64 {
+        let mut h = Fnv1a64::new();
+        h.write_usize(self.draw_ops.len());
+        for op in &self.draw_ops {
+            match op {
+                DrawOp::RoundedRect { rect, style } => {
+                    h.write_u8(0);
+                    h.write_rect(*rect);
+                    h.write_rgba(style.fill);
+                    h.write_f32(style.radius);
+                    h.write_f32(style.border_width);
+                    h.write_rgba(style.border_color);
+                    h.write_f32(style.shadow_radius);
+                    h.write_f32(style.shadow_offset_y);
+                    h.write_rgba(style.shadow_color);
+                }
+                DrawOp::Gradient { rect, radius, gradient } => {
+                    h.write_u8(1);
+                    h.write_rect(*rect);
+                    h.write_f32(*radius);
+                    match gradient {
+                        GradientKind::Linear { angle_deg, start, end } => {
+                            h.write_u8(0);
+                            h.write_f32(*angle_deg);
+                            h.write_rgba(*start);
+                            h.write_rgba(*end);
+                        }
+                        GradientKind::Radial { center_x, center_y, inner, outer } => {
+                            h.write_u8(1);
+                            h.write_f32(*center_x);
+                            h.write_f32(*center_y);
+                            h.write_rgba(*inner);
+                            h.write_rgba(*outer);
+                        }
+                    }
+                }
+                DrawOp::Text { x, y, shaped, color } => {
+                    h.write_u8(2);
+                    h.write_f32(*x);
+                    h.write_f32(*y);
+                    h.write_rgba(*color);
+                    h.write_usize(shaped.quads.len());
+                    for quad in &shaped.quads {
+                        h.write_f32(quad.x);
+                        h.write_f32(quad.y);
+                        h.write_f32(quad.width);
+                        h.write_f32(quad.height);
+                        h.write_f32(quad.u0);
+                        h.write_f32(quad.v0);
+                        h.write_f32(quad.u1);
+                        h.write_f32(quad.v1);
+                        h.write_u8(u8::from(quad.is_color));
+                    }
+                }
+                DrawOp::SvgIcon { rect, svg, color } => {
+                    h.write_u8(3);
+                    h.write_rect(*rect);
+                    h.write_usize(svg.as_ptr() as usize);
+                    h.write_usize(svg.len());
+                    h.write_rgba(*color);
+                }
+            }
+        }
+        h.finish()
+    }
+}
+
+struct Fnv1a64(u64);
+
+impl Fnv1a64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+
+    fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    fn write_u8(&mut self, v: u8) {
+        self.write_bytes(&[v]);
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+
+    fn write_f32(&mut self, v: f32) {
+        self.write_u32(v.to_bits());
+    }
+
+    fn write_rgba(&mut self, c: Rgba) {
+        self.write_bytes(&[c.r, c.g, c.b, c.a]);
+    }
+
+    fn write_rect(&mut self, r: RectF) {
+        self.write_f32(r.x);
+        self.write_f32(r.y);
+        self.write_f32(r.width);
+        self.write_f32(r.height);
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
 }
 
 /// Formats a compact label for a `wp_security_context_v1` sandboxed window.
@@ -824,5 +945,106 @@ mod tests {
         assert_eq!(layout.hit_rects[0].rect.y, 25.0);
         assert_eq!(layout.hit_rects[0].rect.width, 80.0);
         assert_eq!(layout.hit_rects[0].rect.height, 40.0);
+    }
+
+    #[test]
+    fn render_hash_is_deterministic_and_sensitive_to_visual_changes() {
+        use crate::render::GlyphQuad;
+
+        static SVG_A: &[u8] = b"<svg id='a'/>";
+        static SVG_B: &[u8] = b"<svg id='b'/>";
+
+        let base_layout = || LayoutOutput {
+            draw_ops: vec![
+                DrawOp::RoundedRect {
+                    rect: RectF { x: 10.0, y: 20.0, width: 100.0, height: 30.0 },
+                    style: RoundedRectStyle {
+                        fill: Rgba::new(10, 20, 30, 255),
+                        radius: 6.0,
+                        border_width: 1.0,
+                        border_color: Rgba::new(40, 50, 60, 255),
+                        shadow_radius: 2.0,
+                        shadow_offset_y: 1.0,
+                        shadow_color: Rgba::new(0, 0, 0, 80),
+                    },
+                },
+                DrawOp::Gradient {
+                    rect: RectF { x: 12.0, y: 22.0, width: 50.0, height: 10.0 },
+                    radius: 4.0,
+                    gradient: GradientKind::Linear {
+                        angle_deg: 90.0,
+                        start: Rgba::new(255, 0, 0, 255),
+                        end: Rgba::new(0, 0, 255, 255),
+                    },
+                },
+                DrawOp::Text {
+                    x: 15.0,
+                    y: 25.0,
+                    shaped: ShapedText {
+                        width: 20.0,
+                        height: 12.0,
+                        quads: vec![GlyphQuad {
+                            x: 0.0,
+                            y: 1.0,
+                            width: 8.0,
+                            height: 10.0,
+                            u0: 0.1,
+                            v0: 0.2,
+                            u1: 0.3,
+                            v1: 0.4,
+                            is_color: false,
+                        }],
+                    },
+                    color: Rgba::new(240, 240, 240, 255),
+                },
+                DrawOp::SvgIcon {
+                    rect: RectF { x: 80.0, y: 24.0, width: 16.0, height: 16.0 },
+                    svg: SVG_A,
+                    color: Rgba::new(200, 210, 220, 255),
+                },
+            ],
+            hit_rects: Vec::new(),
+        };
+
+        let base = base_layout();
+        let baseline_hash = base.render_hash();
+        assert_eq!(baseline_hash, base_layout().render_hash());
+
+        let mut rect_changed = base_layout();
+        if let DrawOp::RoundedRect { rect, .. } = &mut rect_changed.draw_ops[0] {
+            rect.x += 1.0;
+        }
+        assert_ne!(baseline_hash, rect_changed.render_hash());
+
+        let mut color_changed = base_layout();
+        if let DrawOp::RoundedRect { style, .. } = &mut color_changed.draw_ops[0] {
+            style.fill.r = 11;
+        }
+        assert_ne!(baseline_hash, color_changed.render_hash());
+
+        let mut gradient_changed = base_layout();
+        gradient_changed.draw_ops[1] = DrawOp::Gradient {
+            rect: RectF { x: 12.0, y: 22.0, width: 50.0, height: 10.0 },
+            radius: 4.0,
+            gradient: GradientKind::Radial {
+                center_x: 0.5,
+                center_y: 0.5,
+                inner: Rgba::new(255, 0, 0, 255),
+                outer: Rgba::new(0, 0, 255, 255),
+            },
+        };
+        assert_ne!(baseline_hash, gradient_changed.render_hash());
+
+        let mut glyph_changed = base_layout();
+        if let DrawOp::Text { shaped, .. } = &mut glyph_changed.draw_ops[2] {
+            shaped.quads[0].u0 = 0.15;
+        }
+        assert_ne!(baseline_hash, glyph_changed.render_hash());
+
+        let mut svg_changed = base_layout();
+        if let DrawOp::SvgIcon { svg, .. } = &mut svg_changed.draw_ops[3] {
+            *svg = SVG_B;
+        }
+        assert_ne!(baseline_hash, svg_changed.render_hash());
     }
 }
