@@ -256,14 +256,24 @@ pub(super) fn build_dmabuf_copy_regions(
     build_buffer_copy_regions(width, height, base_offset, src_stride, bpp, rects)
 }
 
+const MAX_SHM_STAGING_POOL_ENTRIES: usize = 8;
+const MIN_SHM_STAGING_BUCKET_BYTES: u64 = 4096;
+
+/// Round `min_bytes` up to a power-of-two staging bucket (at least 4 KiB).
+fn staging_bucket_size(min_bytes: u64) -> u64 {
+    min_bytes
+        .max(MIN_SHM_STAGING_BUCKET_BYTES)
+        .checked_next_power_of_two()
+        .unwrap_or(min_bytes)
+}
+
 pub(super) struct VulkanSurfaceShm<T = VulkanTexture> {
     pub slots: VulkanDoubleBufferedShm<Rc<T>>,
-    pub staging: Option<Rc<AllocatedBuffer>>,
 }
 
 impl<T> Default for VulkanSurfaceShm<T> {
     fn default() -> Self {
-        Self { slots: VulkanDoubleBufferedShm::default(), staging: None }
+        Self { slots: VulkanDoubleBufferedShm::default() }
     }
 }
 
@@ -422,6 +432,7 @@ pub(super) struct VulkanAsyncShmState {
     pub surfaces: BoundedLruCache<ShmTextureKey, VulkanSurfaceShm>,
     pub pending_zero_copy: BTreeMap<ShmTextureKey, (Rc<VulkanTexture>, i32, i32, DrmFourcc)>,
     pub transfers: BTreeMap<AsyncShmTransferId, VulkanAsyncTransfer>,
+    pub staging_pool: Vec<Rc<AllocatedBuffer>>,
 }
 
 fn device_or_upload_error(device: &VulkanDevice) -> AsyncShmError {
@@ -446,6 +457,7 @@ impl VulkanAsyncShmState {
             surfaces: BoundedLruCache::new(MAX_SHM_CACHE_ENTRIES),
             pending_zero_copy: BTreeMap::new(),
             transfers: BTreeMap::new(),
+            staging_pool: Vec::new(),
         }
     }
 
@@ -607,16 +619,22 @@ impl VulkanAsyncShmState {
             return AsyncShmStep::Failed(AsyncShmError::UploadFailed);
         }
 
-        let (source, regions, cpu_job) =
-            match prepare_transfer_source(device, entry, request, width, height, bpp, upload_rects)
-            {
-                Ok(Some(prepared)) => prepared,
-                Ok(None) => return AsyncShmStep::Ready,
-                Err(err) => {
-                    entry.slots.invalidate_back();
-                    return AsyncShmStep::Failed(err);
-                }
-            };
+        let (source, regions, cpu_job) = match prepare_transfer_source(
+            device,
+            &mut self.staging_pool,
+            request,
+            width,
+            height,
+            bpp,
+            upload_rects,
+        ) {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return AsyncShmStep::Ready,
+            Err(err) => {
+                entry.slots.invalidate_back();
+                return AsyncShmStep::Failed(err);
+            }
+        };
 
         let (sync_file, gfx_ready, needs_transfer_acquire) = if let Some(tf) =
             device.distinct_transfer_queue_family
@@ -1014,6 +1032,7 @@ impl VulkanAsyncShmState {
     pub(super) fn on_device_lost(&mut self) {
         self.surfaces.clear();
         self.pending_zero_copy.clear();
+        self.staging_pool.clear();
         self.transfers.retain(|_, transfer| match transfer.stage {
             VulkanTransferStage::Staging { cpu_ready: false, .. }
             | VulkanTransferStage::CancelledInFlight => {
@@ -1051,16 +1070,60 @@ impl VulkanAsyncShmState {
         );
     }
 
+    pub(super) fn trim_staging_pool(&mut self) {
+        self.staging_pool.retain(|buf| Rc::strong_count(buf) > 1);
+    }
+
     pub(super) fn cancel_all(&mut self) {
         self.transfers.clear();
         self.surfaces.clear();
         self.pending_zero_copy.clear();
+        self.staging_pool.clear();
     }
+}
+
+fn acquire_staging(
+    staging_pool: &mut Vec<Rc<AllocatedBuffer>>,
+    device: &Rc<VulkanDevice>,
+    min_size: u64,
+) -> Result<Rc<AllocatedBuffer>, AsyncShmError> {
+    let bucket = staging_bucket_size(min_size);
+    if let Some(buf) = staging_pool
+        .iter()
+        .filter(|buf| {
+            Rc::strong_count(buf) == 1
+                && buf.size() >= bucket
+                && buf.size() <= bucket.saturating_mul(2)
+        })
+        .min_by_key(|buf| buf.size())
+    {
+        return Ok(Rc::clone(buf));
+    }
+
+    let raw_buf = match AllocatedBuffer::create_persistently_mapped(
+        device,
+        bucket,
+        vk::BufferUsageFlags::TRANSFER_SRC,
+    ) {
+        Ok(buf) => buf,
+        Err(err) => {
+            log::error!("vulkan async shm staging alloc failed: {err}");
+            return Err(device_or_upload_error(device));
+        }
+    };
+    let buf = Rc::new(raw_buf);
+    if staging_pool.len() < MAX_SHM_STAGING_POOL_ENTRIES {
+        staging_pool.push(Rc::clone(&buf));
+    } else if let Some(idle_idx) = staging_pool.iter().position(|b| Rc::strong_count(b) == 1) {
+        staging_pool.remove(idle_idx);
+        staging_pool.push(Rc::clone(&buf));
+    }
+    Ok(buf)
 }
 
 fn prepare_transfer_source(
     device: &Rc<VulkanDevice>,
-    entry: &mut VulkanSurfaceShm,
+    staging_pool: &mut Vec<Rc<AllocatedBuffer>>,
     request: AsyncShmUploadRequest,
     width: i32,
     height: i32,
@@ -1126,26 +1189,7 @@ fn prepare_transfer_source(
         return Ok(None);
     }
 
-    let staging = match entry.staging.as_ref() {
-        Some(existing) if existing.size() >= staging_size && Rc::strong_count(existing) == 1 => {
-            Rc::clone(existing)
-        }
-        _ => {
-            let buf = match AllocatedBuffer::create_persistently_mapped(
-                device,
-                staging_size,
-                vk::BufferUsageFlags::TRANSFER_SRC,
-            ) {
-                Ok(buf) => Rc::new(buf),
-                Err(err) => {
-                    log::error!("vulkan async shm staging alloc failed: {err}");
-                    return Err(device_or_upload_error(device));
-                }
-            };
-            entry.staging = Some(Rc::clone(&buf));
-            buf
-        }
-    };
+    let staging = acquire_staging(staging_pool, device, staging_size)?;
 
     let Some(dst_ptr) = staging.mapped_ptr() else {
         return Err(AsyncShmError::UploadFailed);
@@ -1220,8 +1264,8 @@ mod tests {
 
     use super::{
         build_dmabuf_copy_regions, build_staging_copy_regions, commit_front_with,
-        udmabuf_vkbuffer_aligned, StageFailure, StageTransition, VulkanDoubleBufferedShm,
-        VulkanSurfaceShm, VulkanTransferStage,
+        staging_bucket_size, udmabuf_vkbuffer_aligned, StageFailure, StageTransition,
+        VulkanDoubleBufferedShm, VulkanSurfaceShm, VulkanTransferStage,
     };
 
     #[test]
@@ -1562,5 +1606,14 @@ mod tests {
         let cached = shm_textures.peek(&key).unwrap();
         assert_eq!(*cached.0, "zero_copy_udmabuf");
         assert_eq!(cached.1, 2);
+    }
+
+    #[test]
+    fn staging_bucket_size_rounds_to_power_of_two_with_4k_floor() {
+        assert_eq!(staging_bucket_size(0), 4096);
+        assert_eq!(staging_bucket_size(1), 4096);
+        assert_eq!(staging_bucket_size(4096), 4096);
+        assert_eq!(staging_bucket_size(4097), 8192);
+        assert_eq!(staging_bucket_size(8_294_400), 8_388_608);
     }
 }

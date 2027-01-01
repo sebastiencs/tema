@@ -596,6 +596,7 @@ impl Renderer for VulkanRenderer {
             return;
         }
         self.reap();
+        self.async_shm.trim_staging_pool();
         self.draw.trim_pools();
         self.device.trim_allocator();
     }
