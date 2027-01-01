@@ -430,7 +430,6 @@ impl OutputPipeline {
         self.underlay_overlay.take()
     }
 
-    #[allow(dead_code)] // removed in Phase 3
     pub(super) fn displayed_external_fb_id(&self) -> Option<FbId> {
         self.core.displayed_external_fb_id()
     }
@@ -580,7 +579,6 @@ impl OutputPipelineCore {
         self.overlay_last_underlay = None;
     }
 
-    #[allow(dead_code)] // removed in Phase 3
     pub(super) fn displayed_external_fb_id(&self) -> Option<FbId> {
         self.displayed_external_fb
             .as_ref()

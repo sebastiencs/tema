@@ -801,7 +801,6 @@ pub struct DrmOutput {
     /// Render buffer or client buffer. Logged when it changes; not an async gate.
     committed_fb_kind: Option<CommittedFramebufferKind>,
     committed_direct_scanout_surface: Option<SurfaceKey>,
-    #[allow(dead_code)] // removed in Phase 3
     committed_underlay_test_key: Option<kms_submit::UnderlayTestKey>,
     committed_overlay_planes: Vec<PlaneId>,
     last_overlay_surface_keys: Vec<SurfaceKey>,
@@ -1971,6 +1970,17 @@ pub(super) fn output_allows_underlay(
         && !live_workspace_transition
         && !supersample_active
         && has_argb8888_overlay_plane
+}
+
+fn underlay_activation_allows(_output: &DrmOutput, _pending: &PendingUnderlay) -> bool {
+    true
+}
+
+fn should_force_composited_exit_redraw(
+    was_underlay_active: bool,
+    overlay_keys_changed: bool,
+) -> bool {
+    was_underlay_active || overlay_keys_changed
 }
 
 fn scanout_sync_is_supported(
@@ -6396,7 +6406,6 @@ impl Drm {
         }
     }
 
-    #[allow(dead_code)] // removed in Phase 3
     fn render_underlay_overlay(
         &mut self,
         drm_crtc_id: u32,
@@ -11526,7 +11535,6 @@ impl DrmOutputModel {
                 underlay = None;
                 scanout_candidate = None;
             }
-            let _ = underlay; // Consumed by U3b
             let drm_ids: Vec<_> = state.drm.iter().map(|(drm_id, _)| drm_id).collect();
             let mut formats_changed = false;
             for drm_id in drm_ids {
@@ -11572,6 +11580,10 @@ impl DrmOutputModel {
             drm.output_mut(drm_crtc_id)
                 .unwrap()
                 .scanout_backoff
+                .advance_frame();
+            drm.output_mut(drm_crtc_id)
+                .unwrap()
+                .underlay_backoff
                 .advance_frame();
             if let Some(pending) = direct_scanout {
                 let color_pipeline = match pending.color {
@@ -11849,11 +11861,504 @@ impl DrmOutputModel {
                 }
             }
 
-            let (pending_modeset, output_bounds, primary_fb, has_overlay_planes) = {
+            let output_bounds = drm.output(drm_crtc_id).unwrap().output_bounds();
+            if let Some(pending) = underlay {
+                'underlay: {
+                    if !underlay_activation_allows(drm.output(drm_crtc_id).unwrap(), &pending) {
+                        break 'underlay;
+                    }
+                    let PendingUnderlay {
+                        surface_key: ul_surface_key,
+                        bounds: ul_bounds,
+                        sync: ul_sync,
+                        buffer: ul_buffer,
+                        release_token: mut ul_release_token,
+                        color: ul_color,
+                        buffer_damage: ul_buffer_damage,
+                        fully_opaque_buffer: ul_fully_opaque,
+                        representation: ul_representation,
+                        content_changed: ul_content_changed,
+                        overlay:
+                            UnderlayOverlayPlan {
+                                items: ul_overlay_items,
+                                frame_elements: ul_overlay_frame_elements,
+                                scene: ul_overlay_scene,
+                                effects: ul_overlay_effects,
+                                history_damage: ul_overlay_history_damage,
+                                render_damage: ul_overlay_render_damage,
+                            },
+                    } = pending;
+                    let was_underlay_active = drm
+                        .output(drm_crtc_id)
+                        .unwrap()
+                        .pipeline
+                        .is_underlay_active();
+                    let need_overlay_redraw =
+                        !ul_overlay_render_damage.is_empty() || !was_underlay_active;
+                    let now = Instant::now();
+                    let target_cursor = kms_submit::recorded_cursor(cursor_plane.as_ref());
+                    let cursor_newly_uploaded = cursor_plane
+                        .as_ref()
+                        .is_some_and(|c| !c.completion.used_blocking_fallback);
+                    let kms_state_changed = {
+                        let output = drm.output(drm_crtc_id).unwrap();
+                        let cursor_changed =
+                            cursor_newly_uploaded || output.committed_cursor != Some(target_cursor);
+                        output.color_state.gamma_dirty
+                            || output.color_state.degamma_dirty
+                            || output.color_state.ctm_dirty
+                            || output.hdr_update().is_some()
+                            || output.content_type_update(now).is_some()
+                            || output.committed_vrr_enabled != Some(output.in_use.crtc.vrr_enabled)
+                            || output.drr.pending_step_down.is_some()
+                            || cursor_changed
+                            || !presentation_feedbacks.is_empty()
+                    };
+                    if was_underlay_active
+                        && !ul_content_changed
+                        && !need_overlay_redraw
+                        && !kms_state_changed
+                    {
+                        drm.output_mut(drm_crtc_id).unwrap().mark_frame_idle();
+                        drm.output_mut(drm_crtc_id)
+                            .unwrap()
+                            .pipeline
+                            .commit_noop_scene_gen(current_scene_gen);
+                        dispatch_submission_frame_callbacks(
+                            &captured_frame_callbacks,
+                            frame_time_msec,
+                            dispatcher,
+                        );
+                        crate::commit_gate::note_latched(
+                            &state.commit_gate,
+                            self.output_id,
+                            &in_frame_surfaces,
+                            crate::commit_gate::LatchKind::Soft,
+                            dispatcher,
+                        );
+                        if !presentation_feedbacks.is_empty() {
+                            PresentationSubsystem::dispatch_discarded(
+                                dispatcher,
+                                &[crate::scheduler::presentation::DiscardedFeedback {
+                                    feedbacks: presentation_feedbacks,
+                                }],
+                            );
+                        }
+                        dispatcher.dispatch_to(
+                            output_scheduler_id(self.output_id),
+                            OutputSchedulerAction::FrameCompleted(
+                                FrameCompletionOutcome::NoPresent,
+                            ),
+                        );
+                        if cursor_animation_delay_msec.is_some() {
+                            dispatcher.dispatch_to(
+                                output_scheduler_id(self.output_id),
+                                OutputSchedulerAction::ScheduleAnimation {
+                                    delay_msec: cursor_animation_delay_msec,
+                                },
+                            );
+                        }
+                        sample_pending_toplevel_captures(
+                            state,
+                            self.drm_id,
+                            drm_crtc_id,
+                            self.output_id,
+                            frame_time_msec,
+                            dispatcher,
+                        );
+                        crate::capture::start_capture_fence_waiters(state, dispatcher);
+                        crate::capture::publish_screencopy(state, dispatcher);
+                        crate::capture::publish_ext_frames(state, dispatcher);
+                        if !crate::capture::dmabuf_jobs_pending(&state.capture, self.drm_id) {
+                            state.drm.get_mut(self.drm_id).prune_capture_targets();
+                        }
+                        drop(cursor_plane);
+                        drop(ul_release_token);
+                        drop(ul_overlay_items);
+                        drop(ul_buffer);
+                        drop(items);
+                        drop(software_cursor_items);
+                        state.drm.get_mut(self.drm_id).prune_scanout_fb_cache();
+                        state.drain_pending_buffer_releases(dispatcher);
+                        return;
+                    }
+                    let need_primary_flip = ul_content_changed
+                        || !was_underlay_active
+                        || (!need_overlay_redraw && kms_state_changed);
+                    let color_pipeline = match ul_color {
+                        Some(ref transform) => {
+                            let matched = drm
+                                .output(drm_crtc_id)
+                                .unwrap()
+                                .in_use
+                                .primary_plane()
+                                .0
+                                .color_pipelines
+                                .match_transform(transform);
+                            if matched.is_none() {
+                                log::debug!(
+                                    "skipping underlay on {:?}: no matching primary plane color pipeline",
+                                    self.output_id
+                                );
+                            }
+                            matched.map(Some)
+                        }
+                        None => Some(None),
+                    };
+                    let resolved = ul_buffer.dmabuf().and_then(|dmabuf| {
+                        resolve_primary_plane_scanout(
+                            drm.output(drm_crtc_id).unwrap().in_use.primary_plane().0,
+                            dmabuf,
+                            ul_fully_opaque,
+                            ul_representation,
+                        )
+                    });
+                    let buffer_size = ul_buffer.dmabuf().and_then(|dmabuf| {
+                        let (Ok(buf_w), Ok(buf_h)) =
+                            (u32::try_from(dmabuf.width), u32::try_from(dmabuf.height))
+                        else {
+                            return None;
+                        };
+                        (buf_w > 0 && buf_h > 0).then_some((buf_w, buf_h))
+                    });
+                    let (
+                        Some(color_pipeline),
+                        Some(dmabuf),
+                        Some((resolved, color_encoding, color_range)),
+                        Some(buffer_size),
+                    ) = (color_pipeline, ul_buffer.dmabuf(), resolved, buffer_size)
+                    else {
+                        break 'underlay;
+                    };
+                    let dmabuf_id = dmabuf.id;
+                    let dmabuf_modifier = dmabuf.modifier;
+                    let overlay_plane_id = match drm.ensure_underlay_overlay_swapchain(drm_crtc_id)
+                    {
+                        Ok(Some(id)) => id,
+                        Ok(None) => {
+                            log::debug!(
+                                "skipping underlay on {:?}: no ARGB8888 overlay plane swapchain",
+                                self.output_id
+                            );
+                            break 'underlay;
+                        }
+                        Err(error) => {
+                            log::debug!(
+                                "skipping underlay on {:?}: failed to create overlay swapchain: {error}",
+                                self.output_id
+                            );
+                            break 'underlay;
+                        }
+                    };
+                    let underlay_geometry =
+                        kms_submit::underlay_primary_geometry(ul_bounds, buffer_size);
+                    let test_key = kms_submit::UnderlayTestKey {
+                        overlay_plane_id,
+                        primary_geometry: underlay_geometry,
+                        primary_fourcc: resolved.fourcc,
+                        primary_modifier: dmabuf_modifier,
+                        primary_blend_mode: resolved.pixel_blend_mode,
+                        primary_color_encoding: color_encoding,
+                        primary_color_range: color_range,
+                        primary_color_pipeline_head: color_pipeline.as_ref().map(|p| p.head),
+                        cursor_active: cursor_plane.is_some(),
+                    };
+                    let needs_test_only = kms_submit::underlay_needs_test_only(
+                        was_underlay_active,
+                        drm.output(drm_crtc_id).unwrap().committed_underlay_test_key,
+                        test_key,
+                    );
+                    if (need_primary_flip || needs_test_only)
+                        && drm
+                            .output(drm_crtc_id)
+                            .unwrap()
+                            .underlay_backoff
+                            .is_backed_off(dmabuf_id)
+                    {
+                        log::debug!(
+                            "skipping underlay on {:?}: dma-buf {:?} is in rejection backoff",
+                            self.output_id,
+                            dmabuf_id
+                        );
+                        break 'underlay;
+                    }
+                    let primary_framebuffer = if need_primary_flip || needs_test_only {
+                        match drm.get_or_create_scanout_fb(dmabuf, resolved.fourcc, &ul_buffer) {
+                            Ok(fb) => Some(fb),
+                            Err(error) => {
+                                log::debug!(
+                                    "underlay add_framebuffer failed on {:?}: {error:?}",
+                                    self.output_id
+                                );
+                                if !is_transient_scanout_error(&error) {
+                                    drm.output_mut(drm_crtc_id)
+                                        .unwrap()
+                                        .underlay_backoff
+                                        .record_rejection(dmabuf_id, &ul_buffer);
+                                }
+                                break 'underlay;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if needs_test_only {
+                        let test_primary_fb_id = primary_framebuffer
+                            .as_ref()
+                            .expect("primary framebuffer prepared for TEST_ONLY")
+                            .id();
+                        let test_overlay_fb = drm
+                            .output(drm_crtc_id)
+                            .unwrap()
+                            .pipeline
+                            .underlay_overlay_render_buffer()
+                            .unwrap()
+                            .drm_fb
+                            .id();
+                        if !kms_submit::test_underlay_commit(
+                            drm,
+                            drm_crtc_id,
+                            overlay_plane_id,
+                            test_primary_fb_id,
+                            underlay_geometry,
+                            resolved.pixel_blend_mode,
+                            color_encoding,
+                            color_range,
+                            color_pipeline.as_ref(),
+                            test_overlay_fb,
+                            cursor_plane.as_ref(),
+                        ) {
+                            log::debug!(
+                                "underlay TEST_ONLY rejected on {:?}, backing off dma-buf {:?}",
+                                self.output_id,
+                                dmabuf_id
+                            );
+                            drm.output_mut(drm_crtc_id)
+                                .unwrap()
+                                .underlay_backoff
+                                .record_rejection(dmabuf_id, &ul_buffer);
+                            break 'underlay;
+                        }
+                    }
+                    let overlay_submit = if need_overlay_redraw {
+                        wait_scene_acquires(drm, &ul_overlay_items, &[]);
+                        let overlay_recipe = build_output_frame_recipe(
+                            &ul_overlay_items,
+                            &ul_overlay_frame_elements,
+                            effect_color,
+                            &[],
+                        );
+                        let overlay_preserve =
+                            ENABLE_DAMAGE && !ul_overlay_render_damage.covers_rect(output_bounds);
+                        let render_started_at = Instant::now();
+                        let overlay_buffer_index = drm
+                            .output(drm_crtc_id)
+                            .unwrap()
+                            .pipeline
+                            .overlay_render_buffer_index();
+                        match drm.render_underlay_overlay(
+                            drm_crtc_id,
+                            &overlay_recipe,
+                            &ul_overlay_render_damage,
+                            overlay_preserve,
+                            output_clear_color(effect_color),
+                        ) {
+                            Ok(render_completion) => Some(kms_submit::UnderlayOverlaySubmit {
+                                buffer_index: overlay_buffer_index,
+                                history_damage: ul_overlay_history_damage,
+                                render_damage: ul_overlay_render_damage,
+                                scene: ul_overlay_scene,
+                                effects: ul_overlay_effects,
+                                render_completion,
+                                render_started_at,
+                            }),
+                            Err(error) => match render_output_failure_decision(&error) {
+                                RenderFailureAction::DeviceLostRemoveBackend => {
+                                    drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
+                                    drop(cursor_plane);
+                                    if !presentation_feedbacks.is_empty() {
+                                        PresentationSubsystem::dispatch_discarded(
+                                            dispatcher,
+                                            &[crate::scheduler::presentation::DiscardedFeedback {
+                                                feedbacks: presentation_feedbacks,
+                                            }],
+                                        );
+                                    }
+                                    restore_plan_frame_callbacks(state, captured_frame_callbacks);
+                                    self.handle_device_lost(state, dispatcher);
+                                    return;
+                                }
+                                RenderFailureAction::DiscardAndRetry => {
+                                    log::warn!(
+                                        "underlay overlay render failed on {:?}, falling back to composited: {error}",
+                                        self.output_id
+                                    );
+                                    break 'underlay;
+                                }
+                            },
+                        }
+                    } else {
+                        None
+                    };
+                    let submitted_cursor = cursor_plane.is_some();
+                    let primary_submit = if need_primary_flip {
+                        Some(kms_submit::UnderlayPrimarySubmit {
+                            surface_key: ul_surface_key,
+                            bounds: ul_bounds,
+                            buffer_size,
+                            sync: ul_sync,
+                            framebuffer: primary_framebuffer
+                                .expect("primary framebuffer prepared for primary flip"),
+                            release_token: ul_release_token.take(),
+                            color_pipeline,
+                            buffer_damage: ul_buffer_damage,
+                            color_encoding,
+                            color_range,
+                            pixel_blend_mode: resolved.pixel_blend_mode,
+                        })
+                    } else {
+                        None
+                    };
+                    let underlay_release_tokens = if need_overlay_redraw {
+                        ul_overlay_items
+                            .iter()
+                            .chain(software_cursor_items.iter())
+                            .filter_map(|item| item.release_token.clone())
+                            .collect()
+                    } else {
+                        software_cursor_items
+                            .iter()
+                            .filter_map(|item| item.release_token.clone())
+                            .collect()
+                    };
+                    match kms_submit::submit_underlay(
+                        drm,
+                        drm_crtc_id,
+                        overlay_plane_id,
+                        (ul_surface_key, ul_bounds),
+                        test_key,
+                        primary_submit,
+                        overlay_submit,
+                        output_id,
+                        scene.clone(),
+                        effects.clone(),
+                        in_frame_surfaces.clone(),
+                        surface_revisions.clone(),
+                        presentation_feedbacks.clone(),
+                        &mut cursor_plane,
+                        underlay_release_tokens,
+                        scene_build_duration,
+                    ) {
+                        Ok(registration) => {
+                            drm.output_mut(drm_crtc_id)
+                                .unwrap()
+                                .underlay_backoff
+                                .record_success(dmabuf_id);
+                            let _ = record_submitted_frame(
+                                &mut state.outputs,
+                                &mut state.presentation,
+                                &state.commit_gate,
+                                drm,
+                                drm_crtc_id,
+                                self.output_id,
+                                registration,
+                                tearing_decision,
+                                Some(kms_submit::AsyncFlipBlock::Overlay),
+                                submitted_cursor,
+                                &captured_frame_callbacks,
+                                frame_time_msec,
+                                dispatcher,
+                            );
+                            drm.output_mut(drm_crtc_id)
+                                .unwrap()
+                                .pipeline
+                                .invalidate_swapchain_buffers();
+                            sample_pending_toplevel_captures(
+                                state,
+                                self.drm_id,
+                                drm_crtc_id,
+                                self.output_id,
+                                frame_time_msec,
+                                dispatcher,
+                            );
+                            crate::capture::start_capture_fence_waiters(state, dispatcher);
+                            crate::capture::publish_screencopy(state, dispatcher);
+                            crate::capture::publish_ext_frames(state, dispatcher);
+                            if !crate::capture::dmabuf_jobs_pending(&state.capture, self.drm_id) {
+                                state.drm.get_mut(self.drm_id).prune_capture_targets();
+                            }
+                            drop(ul_release_token);
+                            drop(ul_overlay_items);
+                            drop(ul_buffer);
+                            drop(items);
+                            drop(software_cursor_items);
+                            state.drm.get_mut(self.drm_id).prune_scanout_fb_cache();
+                            state.drain_pending_buffer_releases(dispatcher);
+                            return;
+                        }
+                        Err(kms_submit::UnderlaySubmitError::ExportFence(error)) => {
+                            log::debug!(
+                                "underlay fence export failed on {:?}, falling back to compositing: {error:?}",
+                                self.output_id
+                            );
+                        }
+                        Err(kms_submit::UnderlaySubmitError::Commit(error)) => {
+                            if !is_transient_scanout_error(&error) {
+                                drm.output_mut(drm_crtc_id)
+                                    .unwrap()
+                                    .underlay_backoff
+                                    .record_rejection(dmabuf_id, &ul_buffer);
+                            }
+                            if submitted_cursor {
+                                log::warn!(
+                                    "Hardware cursor failed (underlay atomic submission failed: {error:?}); backing off to software cursor"
+                                );
+                                drm.output_mut(drm_crtc_id)
+                                    .unwrap()
+                                    .note_cursor_plane_failure();
+                            }
+                            if !software_cursor_items.is_empty() || submitted_cursor {
+                                let fallback_plan = render_planner::build_frame_plan(
+                                    drm.output_mut(drm_crtc_id).unwrap(),
+                                    items,
+                                    software_cursor_items,
+                                    frame_elements.clone(),
+                                    None,
+                                    protected,
+                                    live_workspace_transition,
+                                    false,
+                                );
+                                if !fallback_plan.culled_presentation_feedbacks.is_empty() {
+                                    PresentationSubsystem::dispatch_discarded(
+                                        dispatcher,
+                                        &[crate::scheduler::presentation::DiscardedFeedback {
+                                            feedbacks: fallback_plan.culled_presentation_feedbacks,
+                                        }],
+                                    );
+                                }
+                                items = fallback_plan.items;
+                                software_cursor_items = fallback_plan.software_cursor_items;
+                                frame_elements = fallback_plan.frame_elements;
+                                scene = fallback_plan.scene;
+                                in_frame_surfaces = fallback_plan.in_frame_surfaces;
+                                surface_revisions = fallback_plan.surface_revisions;
+                                presentation_feedbacks = fallback_plan.presentation_feedbacks;
+                                damage = fallback_plan.damage;
+                                supersample_damage = fallback_plan.supersample_damage;
+                                history_damage = fallback_plan.history_damage;
+                                effects = fallback_plan.effects;
+                                preserve_contents = fallback_plan.preserve_contents;
+                                cursor_plane = None;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let (pending_modeset, primary_fb, has_overlay_planes) = {
                 let output = drm.output(drm_crtc_id).unwrap();
                 (
                     output.pending_modeset.is_some(),
-                    output.output_bounds(),
                     output.render_buffer().drm_fb.id(),
                     output.in_use.overlay_planes().next().is_some(),
                 )
@@ -11888,7 +12393,15 @@ impl DrmOutputModel {
             };
             let new_overlay_keys: Vec<SurfaceKey> =
                 overlays.iter().map(|overlay| overlay.surface_key).collect();
-            if new_overlay_keys != drm.output(drm_crtc_id).unwrap().last_overlay_surface_keys {
+            let was_underlay_active = drm
+                .output(drm_crtc_id)
+                .unwrap()
+                .pipeline
+                .is_underlay_active();
+            if should_force_composited_exit_redraw(
+                was_underlay_active,
+                new_overlay_keys != drm.output(drm_crtc_id).unwrap().last_overlay_surface_keys,
+            ) {
                 damage = DamageRegion::from_rect(output_bounds);
                 supersample_damage = None;
                 history_damage = DamageRegion::from_rect(output_bounds);
@@ -11901,10 +12414,12 @@ impl DrmOutputModel {
                         .map(DamageRegion::from_rect)
                         .unwrap_or_default();
                 }
-                drm.output_mut(drm_crtc_id)
-                    .unwrap()
-                    .pipeline
-                    .invalidate_swapchain_buffers();
+                if !was_underlay_active {
+                    drm.output_mut(drm_crtc_id)
+                        .unwrap()
+                        .pipeline
+                        .invalidate_swapchain_buffers();
+                }
             }
 
             let now = Instant::now();
@@ -29576,5 +30091,14 @@ mod tests {
         assert!(!super::output_allows_underlay(false, false, false, true, false, true));
         assert!(!super::output_allows_underlay(false, false, false, false, true, true));
         assert!(!super::output_allows_underlay(false, false, false, false, false, false));
+    }
+
+    #[test]
+    fn should_force_composited_exit_redraw_triggers_on_underlay_exit_even_with_empty_overlay_keys()
+    {
+        assert!(!super::should_force_composited_exit_redraw(false, false));
+        assert!(super::should_force_composited_exit_redraw(false, true));
+        assert!(super::should_force_composited_exit_redraw(true, false));
+        assert!(super::should_force_composited_exit_redraw(true, true));
     }
 }

@@ -80,7 +80,6 @@ pub(super) fn primary_plane_geometry_scaled(
     }
 }
 
-#[allow(dead_code)] // removed in Phase 3
 pub(super) fn underlay_primary_geometry(
     bounds: RectI,
     buffer_size: (u32, u32),
@@ -141,7 +140,6 @@ pub(super) enum DirectScanoutSubmitError {
     Commit(std::io::Error),
 }
 
-#[allow(dead_code)] // removed in Phase 3
 #[derive(Debug)]
 pub(super) enum UnderlaySubmitError {
     /// Failed to export a sync file from a timeline acquire point.
@@ -150,7 +148,6 @@ pub(super) enum UnderlaySubmitError {
     Commit(std::io::Error),
 }
 
-#[allow(dead_code)] // removed in Phase 3
 pub(super) struct UnderlayPrimarySubmit {
     pub(super) surface_key: SurfaceKey,
     pub(super) bounds: RectI,
@@ -165,7 +162,6 @@ pub(super) struct UnderlayPrimarySubmit {
     pub(super) pixel_blend_mode: Option<u64>,
 }
 
-#[allow(dead_code)] // removed in Phase 3
 pub(super) struct UnderlayOverlaySubmit {
     pub(super) buffer_index: usize,
     pub(super) history_damage: DamageRegion,
@@ -223,7 +219,6 @@ pub(super) enum RecordedCursor {
 pub(super) enum CommittedFramebufferKind {
     RenderBuffer,
     DirectScanout,
-    #[allow(dead_code)] // removed in Phase 3
     Underlay,
 }
 
@@ -237,7 +232,6 @@ impl CommittedFramebufferKind {
     }
 }
 
-#[allow(dead_code)] // removed in Phase 3
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct UnderlayTestKey {
     pub(super) overlay_plane_id: PlaneId,
@@ -251,7 +245,6 @@ pub(super) struct UnderlayTestKey {
     pub(super) cursor_active: bool,
 }
 
-#[allow(dead_code)] // removed in Phase 3
 pub(super) fn underlay_needs_test_only(
     underlay_active: bool,
     committed_key: Option<UnderlayTestKey>,
@@ -706,7 +699,6 @@ pub(super) fn overlay_can_send_damage_clips(
 /// Whether a steady-state underlay primary plane commit may send partial `FB_DAMAGE_CLIPS`
 /// instead of forcing `FB_DAMAGE_CLIPS = 0`.
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)] // removed in Phase 3
 pub(super) fn underlay_can_send_damage_clips(
     allow_fb_damage_clips: bool,
     plane_has_prop: bool,
@@ -729,7 +721,6 @@ pub(super) fn underlay_can_send_damage_clips(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)] // removed in Phase 3
 pub(super) fn test_underlay_commit(
     drm: &Drm,
     drm_crtc_id: u32,
@@ -2276,7 +2267,6 @@ impl Drm {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(dead_code)] // removed in Phase 3
     fn submit_underlay(
         &mut self,
         drm_crtc_id: u32,
@@ -3106,7 +3096,6 @@ pub(super) fn submit_direct_scanout(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)] // removed in Phase 3
 pub(super) fn submit_underlay(
     drm: &mut Drm,
     drm_crtc_id: u32,
