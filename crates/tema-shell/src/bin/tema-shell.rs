@@ -105,7 +105,8 @@ use tema_shell::{
     tray::{MenuItem, OpenTrayMenu, TrayCommand, TrayItem, MAX_DBUSMENU_DEPTH},
     ui::{
         badge_placement_for_anr, bento_logical_height, calendar_popup_logical_height,
-        calendar_popup_logical_width_with_agenda, fade_rgba, launcher_logical_size, layout::HitId,
+        calendar_popup_logical_width_with_agenda, fade_rgba, launcher_logical_size,
+        layout::{diff_damage_items, DamageItem, DamageRectI32, HitId},
         switcher_logical_size_for_cards, AnrBadgeView, AnrModalAction, AnrModalView,
         AudioPopupAction, AudioPopupSlider, AudioPopupTab, AudioPopupView, BarAction, BarView,
         BentoMonitorView, CalendarPopupAction, CalendarPopupView, CaptureHudKeyOutcome,
@@ -520,6 +521,82 @@ fn compute_bar_overlays_hash(
     )
 }
 
+fn fnv1a_write(hash: &mut u64, bytes: &[u8]) {
+    const PRIME: u64 = 0x0100_0000_01b3;
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(PRIME);
+    }
+}
+
+fn build_bar_damage_items(
+    bar: &BarSurface,
+    phys_w: u32,
+    phys_h: u32,
+    tray_icon_textures: &HashMap<String, GlesTexture>,
+    tray_icon_hashes: &HashMap<String, u64>,
+    media_art_tex: &MediaArtTextureCache,
+) -> Vec<DamageItem> {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut items = bar.view.last_layout().damage_items(phys_w, phys_h);
+
+    for (rect, service) in bar.view.tray_icon_rects() {
+        let Some(tex) = tray_icon_textures.get(service) else {
+            continue;
+        };
+        let fitted = fit_icon_rect(*rect, tex.width(), tex.height());
+        let Some(clamped) = DamageRectI32::from_f32_bounds(
+            fitted.x - 1.0,
+            fitted.y - 1.0,
+            fitted.x + fitted.width + 1.0,
+            fitted.y + fitted.height + 1.0,
+            phys_w,
+            phys_h,
+        ) else {
+            continue;
+        };
+        let mut h = FNV_OFFSET_BASIS;
+        fnv1a_write(&mut h, &[0x54u8]);
+        fnv1a_write(&mut h, &(service.len() as u64).to_le_bytes());
+        fnv1a_write(&mut h, service.as_bytes());
+        if let Some(icon_hash) = tray_icon_hashes.get(service) {
+            fnv1a_write(&mut h, &[1u8]);
+            fnv1a_write(&mut h, &icon_hash.to_le_bytes());
+        } else {
+            fnv1a_write(&mut h, &[0u8]);
+        }
+        fnv1a_write(&mut h, &tex.width().to_le_bytes());
+        fnv1a_write(&mut h, &tex.height().to_le_bytes());
+        items.push(DamageItem { rect: clamped, hash: h });
+    }
+
+    if let (Some(rect), Some(tex)) = (bar.view.media_art_rect(), media_art_tex.texture.as_ref()) {
+        if let Some(clamped) = DamageRectI32::from_f32_bounds(
+            rect.x - 1.0,
+            rect.y - 1.0,
+            rect.x + rect.width + 1.0,
+            rect.y + rect.height + 1.0,
+            phys_w,
+            phys_h,
+        ) {
+            let mut h = FNV_OFFSET_BASIS;
+            fnv1a_write(&mut h, &[0x4du8]);
+            if let Some(url) = media_art_tex.url.as_deref() {
+                fnv1a_write(&mut h, &[1u8]);
+                fnv1a_write(&mut h, &(url.len() as u64).to_le_bytes());
+                fnv1a_write(&mut h, url.as_bytes());
+            } else {
+                fnv1a_write(&mut h, &[0u8]);
+            }
+            fnv1a_write(&mut h, &tex.width().to_le_bytes());
+            fnv1a_write(&mut h, &tex.height().to_le_bytes());
+            items.push(DamageItem { rect: clamped, hash: h });
+        }
+    }
+
+    items
+}
+
 struct BarSurface {
     output_id: u32,
     output_name: Option<String>,
@@ -535,6 +612,7 @@ struct BarSurface {
     last_cursor_shape: Option<u32>,
     frame_pending: bool,
     last_render_key: Option<BarRenderKey>,
+    last_damage_items: Option<(u32, u32, Vec<DamageItem>)>,
 }
 
 struct WallpaperSurface {
@@ -7503,6 +7581,7 @@ fn map_bar_for_output(
         last_cursor_shape: None,
         frame_pending: false,
         last_render_key: None,
+        last_damage_items: None,
     })
 }
 
@@ -7640,14 +7719,45 @@ fn present_bar(
         }
         gpu.renderer.end_frame();
 
+        let curr_damage_items = tray_icon_hashes.map(|tray_hashes| {
+            build_bar_damage_items(
+                bar,
+                phys_w,
+                phys_h,
+                tray_icon_textures,
+                tray_hashes,
+                media_art_tex,
+            )
+        });
+        let damage_tuples: Vec<(i32, i32, i32, i32)> =
+            match (serial, curr_damage_items.as_deref(), bar.last_damage_items.as_ref()) {
+                (None, Some(curr), Some((pw, ph, prev))) if (*pw, *ph) == (phys_w, phys_h) => {
+                    diff_damage_items(prev, curr, phys_w, phys_h, 16)
+                        .into_iter()
+                        .map(|r| (r.x, r.y, r.width, r.height))
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+
         if request_frame && !bar.frame_pending {
             client.request_frame(bar.ids.surface_id);
             bar.frame_pending = true;
         }
 
         let wl_buffer_id = bar.swapchain.slot(slot_idx).wl_buffer_id;
-        client.present_buffer(&bar.ids, serial, wl_buffer_id, logical_w, logical_h, phys_w, phys_h);
+        client.present_buffer_damaged(
+            &bar.ids,
+            serial,
+            wl_buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+            &damage_tuples,
+        );
         bar.last_render_key = render_key;
+        bar.last_damage_items = curr_damage_items.map(|items| (phys_w, phys_h, items));
     } else {
         if request_frame && !bar.frame_pending {
             client.request_frame(bar.ids.surface_id);
@@ -7664,6 +7774,7 @@ fn present_bar(
             )
             .map_err(|e| format!("present solid bar: {e}"))?;
         bar.shm_buffers.push(buf);
+        bar.last_damage_items = None;
     }
 
     Ok(())
@@ -14755,6 +14866,7 @@ fn reload_config(
                     bar_cfg.height,
                     bar_cfg.height as i32,
                 );
+                bar.last_damage_items = None;
                 if let Some((w, _)) = bar.configured {
                     let new_h = bar_cfg.height.max(1);
                     bar.configured = Some((w, new_h));
@@ -19956,6 +20068,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
                         bar.configured = Some((width, height));
                         bar.last_render_key = None;
+                        bar.last_damage_items = None;
                         present_bar(
                             &mut client,
                             gpu.as_mut(),
@@ -21137,6 +21250,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
                         bar.scale_120 = scale_120;
                         bar.last_render_key = None;
+                        bar.last_damage_items = None;
                         if let Some((w, h)) = bar.configured {
                             present_bar(
                                 &mut client,

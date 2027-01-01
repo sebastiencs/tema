@@ -24,8 +24,9 @@ use crate::{
     ui::{
         anim::{lerp_rgba, MotionFloat},
         layout::{
-            compute_layout, fade_rgba, sandbox_badge_label, sandbox_badge_node, x11_badge_node,
-            HitId, LayoutOutput, TextSpec, UiBackground, UiContent, UiNode,
+            compute_layout_with_scratch, fade_rgba, sandbox_badge_label, sandbox_badge_node,
+            x11_badge_node, HitId, LayoutOutput, LayoutScratch, TextSpec, UiBackground, UiContent,
+            UiNode,
         },
     },
     weather::{format_temp, wmo_icon_and_label, WeatherSnapshot},
@@ -68,6 +69,7 @@ pub struct BarView {
     last_focused_window: Option<CachedFocusedWindow>,
     stats: TelemetrySnapshot,
     resource_health: ResourceHealthSnapshot,
+    layout_scratch: LayoutScratch,
     last_layout: LayoutOutput,
     audio: AudioState,
     audio_hit_steps: HashMap<HitId, u8>,
@@ -98,6 +100,7 @@ impl BarView {
             last_focused_window: None,
             stats: TelemetrySnapshot::default(),
             resource_health: ResourceHealthSnapshot::default(),
+            layout_scratch: LayoutScratch::new(),
             last_layout: LayoutOutput::default(),
             audio: AudioState::default(),
             audio_hit_steps: HashMap::new(),
@@ -451,7 +454,13 @@ impl BarView {
             content: UiContent::Container(vec![left, center, right]),
         };
 
-        self.last_layout = compute_layout(&root, phys_w.max(1.0), phys_h.max(1.0), text);
+        self.last_layout = compute_layout_with_scratch(
+            &mut self.layout_scratch,
+            &root,
+            phys_w.max(1.0),
+            phys_h.max(1.0),
+            text,
+        );
 
         if !tray_icon_sentinels.is_empty() || self.has_media_art {
             self.last_layout.hit_rects.retain(|hr| {

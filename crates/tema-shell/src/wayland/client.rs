@@ -1369,6 +1369,7 @@ impl WaylandClient {
         logical_h: u32,
         phys_w: u32,
         phys_h: u32,
+        damage: Option<&[(i32, i32, i32, i32)]>,
     ) {
         if let Some(viewport_id) = viewport_id {
             self.socket.send(wp_viewport::set_destination(
@@ -1379,8 +1380,20 @@ impl WaylandClient {
         }
         self.socket
             .send(wl_surface::attach(surface_id, Some(buffer_id), 0, 0));
-        self.socket
-            .send(wl_surface::damage_buffer(surface_id, 0, 0, phys_w as i32, phys_h as i32));
+        if let Some(rects) = damage.filter(|r| !r.is_empty()) {
+            for &(x, y, w, h) in rects {
+                self.socket
+                    .send(wl_surface::damage_buffer(surface_id, x, y, w, h));
+            }
+        } else {
+            self.socket.send(wl_surface::damage_buffer(
+                surface_id,
+                0,
+                0,
+                phys_w as i32,
+                phys_h as i32,
+            ));
+        }
         self.socket.send(wl_surface::commit(surface_id));
     }
 
@@ -1407,6 +1420,37 @@ impl WaylandClient {
             logical_h,
             phys_w,
             phys_h,
+            None,
+        );
+    }
+
+    /// Like `present_buffer`, but emits `damage` rects (or full surface when
+    /// `damage` is empty) via `wl_surface::damage_buffer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_buffer_damaged(
+        &mut self,
+        ids: &LayerSurfaceIds,
+        serial: Option<u32>,
+        buffer_id: u32,
+        logical_w: u32,
+        logical_h: u32,
+        phys_w: u32,
+        phys_h: u32,
+        damage: &[(i32, i32, i32, i32)],
+    ) {
+        if let Some(serial) = serial {
+            self.socket
+                .send(zwlr_layer_surface_v1::ack_configure(ids.layer_surface_id, serial));
+        }
+        self.present_surface_buffer(
+            ids.surface_id,
+            ids.viewport_id,
+            buffer_id,
+            logical_w,
+            logical_h,
+            phys_w,
+            phys_h,
+            Some(damage),
         );
     }
 
@@ -1433,6 +1477,7 @@ impl WaylandClient {
             logical_h,
             phys_w,
             phys_h,
+            None,
         );
     }
 
@@ -1459,6 +1504,7 @@ impl WaylandClient {
             logical_h,
             phys_w,
             phys_h,
+            None,
         );
     }
 

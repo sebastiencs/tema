@@ -182,66 +182,306 @@ impl LayoutOutput {
         let mut h = Fnv1a64::new();
         h.write_usize(self.draw_ops.len());
         for op in &self.draw_ops {
-            match op {
+            hash_draw_op(&mut h, op);
+        }
+        h.finish()
+    }
+
+    /// Visual bounding boxes (including shadow/AA padding, clamped to
+    /// `[0, phys_w] x [0, phys_h]`) paired with per-op content hashes.
+    pub fn damage_items(&self, phys_w: u32, phys_h: u32) -> Vec<DamageItem> {
+        let mut items = Vec::with_capacity(self.draw_ops.len());
+        for op in &self.draw_ops {
+            let bounds = match op {
                 DrawOp::RoundedRect { rect, style } => {
-                    h.write_u8(0);
-                    h.write_rect(*rect);
-                    h.write_rgba(style.fill);
-                    h.write_f32(style.radius);
-                    h.write_f32(style.border_width);
-                    h.write_rgba(style.border_color);
-                    h.write_f32(style.shadow_radius);
-                    h.write_f32(style.shadow_offset_y);
-                    h.write_rgba(style.shadow_color);
-                }
-                DrawOp::Gradient { rect, radius, gradient } => {
-                    h.write_u8(1);
-                    h.write_rect(*rect);
-                    h.write_f32(*radius);
-                    match gradient {
-                        GradientKind::Linear { angle_deg, start, end } => {
-                            h.write_u8(0);
-                            h.write_f32(*angle_deg);
-                            h.write_rgba(*start);
-                            h.write_rgba(*end);
-                        }
-                        GradientKind::Radial { center_x, center_y, inner, outer } => {
-                            h.write_u8(1);
-                            h.write_f32(*center_x);
-                            h.write_f32(*center_y);
-                            h.write_rgba(*inner);
-                            h.write_rgba(*outer);
-                        }
+                    if rect.width <= 0.0 || rect.height <= 0.0 {
+                        continue;
                     }
+                    let has_fill = style.fill.a > 0;
+                    let has_border = style.border_width > 0.0 && style.border_color.a > 0;
+                    let has_shadow = style.shadow_radius > 0.0 && style.shadow_color.a > 0;
+                    if !has_fill && !has_border && !has_shadow {
+                        continue;
+                    }
+                    let pad = style.shadow_radius.max(0.0) + 1.5;
+                    DamageRectI32::from_f32_bounds(
+                        rect.x - pad,
+                        rect.y + style.shadow_offset_y.min(0.0) - pad,
+                        rect.x + rect.width + pad,
+                        rect.y + rect.height + style.shadow_offset_y.max(0.0) + pad,
+                        phys_w,
+                        phys_h,
+                    )
                 }
-                DrawOp::Text { x, y, shaped, color } => {
-                    h.write_u8(2);
-                    h.write_f32(*x);
-                    h.write_f32(*y);
-                    h.write_rgba(*color);
-                    h.write_usize(shaped.quads.len());
+                DrawOp::Gradient { rect, .. } => {
+                    if rect.width <= 0.0 || rect.height <= 0.0 {
+                        continue;
+                    }
+                    let pad = 1.5;
+                    DamageRectI32::from_f32_bounds(
+                        rect.x - pad,
+                        rect.y - pad,
+                        rect.x + rect.width + pad,
+                        rect.y + rect.height + pad,
+                        phys_w,
+                        phys_h,
+                    )
+                }
+                DrawOp::Text { x, y, shaped, .. } => {
+                    if shaped.quads.is_empty() {
+                        continue;
+                    }
+                    let mut min_x = f32::INFINITY;
+                    let mut min_y = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
                     for quad in &shaped.quads {
-                        h.write_f32(quad.x);
-                        h.write_f32(quad.y);
-                        h.write_f32(quad.width);
-                        h.write_f32(quad.height);
-                        h.write_f32(quad.u0);
-                        h.write_f32(quad.v0);
-                        h.write_f32(quad.u1);
-                        h.write_f32(quad.v1);
-                        h.write_u8(u8::from(quad.is_color));
+                        if quad.width <= 0.0 || quad.height <= 0.0 {
+                            continue;
+                        }
+                        let qx0 = *x + quad.x;
+                        let qy0 = *y + quad.y;
+                        min_x = min_x.min(qx0);
+                        min_y = min_y.min(qy0);
+                        max_x = max_x.max(qx0 + quad.width);
+                        max_y = max_y.max(qy0 + quad.height);
                     }
+                    DamageRectI32::from_f32_bounds(
+                        min_x - 1.0,
+                        min_y - 1.0,
+                        max_x + 1.0,
+                        max_y + 1.0,
+                        phys_w,
+                        phys_h,
+                    )
                 }
-                DrawOp::SvgIcon { rect, svg, color } => {
-                    h.write_u8(3);
-                    h.write_rect(*rect);
-                    h.write_usize(svg.as_ptr() as usize);
-                    h.write_usize(svg.len());
-                    h.write_rgba(*color);
+                DrawOp::SvgIcon { rect, .. } => {
+                    if rect.width <= 0.0 || rect.height <= 0.0 {
+                        continue;
+                    }
+                    DamageRectI32::from_f32_bounds(
+                        rect.x - 1.0,
+                        rect.y - 1.0,
+                        rect.x + rect.width + 1.0,
+                        rect.y + rect.height + 1.0,
+                        phys_w,
+                        phys_h,
+                    )
+                }
+            };
+            if let Some(rect) = bounds {
+                let mut h = Fnv1a64::new();
+                hash_draw_op(&mut h, op);
+                items.push(DamageItem { rect, hash: h.finish() });
+            }
+        }
+        items
+    }
+}
+
+/// Physical pixel rectangle for partial `wl_surface::damage_buffer` reporting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DamageRectI32 {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl DamageRectI32 {
+    /// Convert floating-point bounds `[x0, x1] x [y0, y1]` to integer pixel bounds
+    /// using `[floor, ceil]`, clamped to `[0, phys_w] x [0, phys_h]`. Returns `None`
+    /// for empty or non-finite bounds.
+    pub fn from_f32_bounds(
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        phys_w: u32,
+        phys_h: u32,
+    ) -> Option<Self> {
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            return None;
+        }
+        let max_w = i32::try_from(phys_w).unwrap_or(i32::MAX);
+        let max_h = i32::try_from(phys_h).unwrap_or(i32::MAX);
+        let ix0 = (x0.floor() as i64).clamp(0, i64::from(max_w)) as i32;
+        let iy0 = (y0.floor() as i64).clamp(0, i64::from(max_h)) as i32;
+        let ix1 = (x1.ceil() as i64).clamp(0, i64::from(max_w)) as i32;
+        let iy1 = (y1.ceil() as i64).clamp(0, i64::from(max_h)) as i32;
+        let width = ix1 - ix0;
+        let height = iy1 - iy0;
+        (width > 0 && height > 0).then_some(Self { x: ix0, y: iy0, width, height })
+    }
+}
+
+/// Visual primitive bounding box paired with its content hash for frame diffing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DamageItem {
+    pub rect: DamageRectI32,
+    pub hash: u64,
+}
+
+fn clamp_damage_rect_i32(r: DamageRectI32, phys_w: u32, phys_h: u32) -> Option<DamageRectI32> {
+    if r.width <= 0 || r.height <= 0 {
+        return None;
+    }
+    let max_w = i64::from(i32::try_from(phys_w).unwrap_or(i32::MAX));
+    let max_h = i64::from(i32::try_from(phys_h).unwrap_or(i32::MAX));
+    let x0 = i64::from(r.x).clamp(0, max_w) as i32;
+    let y0 = i64::from(r.y).clamp(0, max_h) as i32;
+    let x1 = (i64::from(r.x) + i64::from(r.width)).clamp(0, max_w) as i32;
+    let y1 = (i64::from(r.y) + i64::from(r.height)).clamp(0, max_h) as i32;
+    let width = x1 - x0;
+    let height = y1 - y0;
+    (width > 0 && height > 0).then_some(DamageRectI32 { x: x0, y: y0, width, height })
+}
+
+fn rects_overlap_or_touch(a: DamageRectI32, b: DamageRectI32) -> bool {
+    let ax1 = i64::from(a.x) + i64::from(a.width);
+    let ay1 = i64::from(a.y) + i64::from(a.height);
+    let bx1 = i64::from(b.x) + i64::from(b.width);
+    let by1 = i64::from(b.y) + i64::from(b.height);
+    i64::from(a.x) <= bx1 && i64::from(b.x) <= ax1 && i64::from(a.y) <= by1 && i64::from(b.y) <= ay1
+}
+
+fn union_damage_rect(a: DamageRectI32, b: DamageRectI32) -> DamageRectI32 {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (i64::from(a.x) + i64::from(a.width)).max(i64::from(b.x) + i64::from(b.width));
+    let y1 = (i64::from(a.y) + i64::from(a.height)).max(i64::from(b.y) + i64::from(b.height));
+    DamageRectI32 {
+        x: x0,
+        y: y0,
+        width: (x1 - i64::from(x0)) as i32,
+        height: (y1 - i64::from(y0)) as i32,
+    }
+}
+
+/// Compute changed physical rects between `prev` and `curr` (union of removed,
+/// added, and modified items, clamped to `[0, phys_w] x [0, phys_h]`, coalesced
+/// to at most `max_rects` by merging into bounding box if exceeded).
+pub fn diff_damage_items(
+    prev: &[DamageItem],
+    curr: &[DamageItem],
+    phys_w: u32,
+    phys_h: u32,
+    max_rects: usize,
+) -> Vec<DamageRectI32> {
+    let mut counts: std::collections::HashMap<DamageItem, isize> =
+        std::collections::HashMap::with_capacity(prev.len().max(curr.len()));
+    for &item in prev {
+        *counts.entry(item).or_insert(0) += 1;
+    }
+    for &item in curr {
+        *counts.entry(item).or_insert(0) -= 1;
+    }
+
+    let mut rects: Vec<DamageRectI32> = counts
+        .into_iter()
+        .filter_map(|(item, delta)| {
+            (delta != 0)
+                .then(|| clamp_damage_rect_i32(item.rect, phys_w, phys_h))
+                .flatten()
+        })
+        .collect();
+
+    loop {
+        let mut changed = false;
+        let mut i = 0;
+        while i < rects.len() {
+            let mut j = i + 1;
+            while j < rects.len() {
+                if rects_overlap_or_touch(rects[i], rects[j]) {
+                    rects[i] = union_damage_rect(rects[i], rects[j]);
+                    rects.swap_remove(j);
+                    changed = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    if rects.len() > max_rects {
+        if max_rects == 0 {
+            rects.clear();
+        } else if let Some(first) = rects.first().copied() {
+            let combined = rects
+                .iter()
+                .skip(1)
+                .fold(first, |acc, &r| union_damage_rect(acc, r));
+            rects.clear();
+            rects.push(combined);
+        }
+    }
+
+    rects.sort_unstable_by_key(|r| (r.y, r.x, r.width, r.height));
+    rects
+}
+
+fn hash_draw_op(h: &mut Fnv1a64, op: &DrawOp) {
+    match op {
+        DrawOp::RoundedRect { rect, style } => {
+            h.write_u8(0);
+            h.write_rect(*rect);
+            h.write_rgba(style.fill);
+            h.write_f32(style.radius);
+            h.write_f32(style.border_width);
+            h.write_rgba(style.border_color);
+            h.write_f32(style.shadow_radius);
+            h.write_f32(style.shadow_offset_y);
+            h.write_rgba(style.shadow_color);
+        }
+        DrawOp::Gradient { rect, radius, gradient } => {
+            h.write_u8(1);
+            h.write_rect(*rect);
+            h.write_f32(*radius);
+            match gradient {
+                GradientKind::Linear { angle_deg, start, end } => {
+                    h.write_u8(0);
+                    h.write_f32(*angle_deg);
+                    h.write_rgba(*start);
+                    h.write_rgba(*end);
+                }
+                GradientKind::Radial { center_x, center_y, inner, outer } => {
+                    h.write_u8(1);
+                    h.write_f32(*center_x);
+                    h.write_f32(*center_y);
+                    h.write_rgba(*inner);
+                    h.write_rgba(*outer);
                 }
             }
         }
-        h.finish()
+        DrawOp::Text { x, y, shaped, color } => {
+            h.write_u8(2);
+            h.write_f32(*x);
+            h.write_f32(*y);
+            h.write_rgba(*color);
+            h.write_usize(shaped.quads.len());
+            for quad in &shaped.quads {
+                h.write_f32(quad.x);
+                h.write_f32(quad.y);
+                h.write_f32(quad.width);
+                h.write_f32(quad.height);
+                h.write_f32(quad.u0);
+                h.write_f32(quad.v0);
+                h.write_f32(quad.u1);
+                h.write_f32(quad.v1);
+                h.write_u8(u8::from(quad.is_color));
+            }
+        }
+        DrawOp::SvgIcon { rect, svg, color } => {
+            h.write_u8(3);
+            h.write_rect(*rect);
+            h.write_usize(svg.as_ptr() as usize);
+            h.write_usize(svg.len());
+            h.write_rgba(*color);
+        }
     }
 }
 
@@ -625,6 +865,50 @@ fn collect_output(
     }
 }
 
+/// Persistent `taffy` node storage reused across layout passes to avoid
+/// per-frame `TaffyTree` heap allocations.
+#[derive(Default)]
+pub struct LayoutScratch {
+    tree: TaffyTree<()>,
+}
+
+impl LayoutScratch {
+    /// Create an empty [`LayoutScratch`].
+    pub fn new() -> Self {
+        Self { tree: TaffyTree::new() }
+    }
+}
+
+/// Compute `taffy` layout for `root` inside `(viewport_w, viewport_h)`, reusing
+/// `scratch` node buffers and emitting paint-ordered [`DrawOp`]s and [`HitRect`]s.
+pub fn compute_layout_with_scratch(
+    scratch: &mut LayoutScratch,
+    root: &UiNode,
+    viewport_w: f32,
+    viewport_h: f32,
+    text: &mut TextEngine,
+) -> LayoutOutput {
+    scratch.tree.clear();
+    let Some(built_root) = build_taffy_tree(&mut scratch.tree, root, text) else {
+        return LayoutOutput::default();
+    };
+    let available = Size {
+        width: AvailableSpace::Definite(viewport_w),
+        height: AvailableSpace::Definite(viewport_h),
+    };
+    if scratch
+        .tree
+        .compute_layout(built_root.node_id, available)
+        .is_err()
+    {
+        return LayoutOutput::default();
+    }
+
+    let mut output = LayoutOutput::default();
+    collect_output(&scratch.tree, built_root, 0.0, 0.0, &mut output);
+    output
+}
+
 /// Compute `taffy` layout for `root` inside `(viewport_w, viewport_h)`, measuring text leaves
 /// once and emitting paint-ordered [`DrawOp`]s and [`HitRect`]s.
 pub fn compute_layout(
@@ -633,21 +917,7 @@ pub fn compute_layout(
     viewport_h: f32,
     text: &mut TextEngine,
 ) -> LayoutOutput {
-    let mut tree: TaffyTree<()> = TaffyTree::new();
-    let Some(built_root) = build_taffy_tree(&mut tree, root, text) else {
-        return LayoutOutput::default();
-    };
-    let available = Size {
-        width: AvailableSpace::Definite(viewport_w),
-        height: AvailableSpace::Definite(viewport_h),
-    };
-    if tree.compute_layout(built_root.node_id, available).is_err() {
-        return LayoutOutput::default();
-    }
-
-    let mut output = LayoutOutput::default();
-    collect_output(&tree, built_root, 0.0, 0.0, &mut output);
-    output
+    compute_layout_with_scratch(&mut LayoutScratch::new(), root, viewport_w, viewport_h, text)
 }
 
 #[cfg(test)]
@@ -1046,5 +1316,127 @@ mod tests {
             *svg = SVG_B;
         }
         assert_ne!(baseline_hash, svg_changed.render_hash());
+    }
+
+    #[test]
+    fn compute_layout_with_scratch_matches_fresh_tree_across_calls() {
+        let mut text = TextEngine::new();
+        let mut scratch = LayoutScratch::new();
+
+        let tree_a = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                gap: Size {
+                    width: LengthPercentage::length(8.0),
+                    height: LengthPercentage::ZERO,
+                },
+                size: Size {
+                    width: Dimension::length(320.0),
+                    height: Dimension::length(40.0),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: Some(HitId(1)),
+            content: UiContent::Container(vec![
+                box_node(50.0, 28.0, Some(HitId(2)), vec![]),
+                UiNode {
+                    style: Style::default(),
+                    background: UiBackground::None,
+                    hit_id: Some(HitId(3)),
+                    content: UiContent::Text(TextSpec {
+                        text: "hello scratch".to_string(),
+                        font_family: String::new(),
+                        font_size_px: 13.0,
+                        bold: false,
+                        color: Rgba::rgb(255, 255, 255),
+                    }),
+                },
+            ]),
+        };
+
+        let tree_b = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::length(120.0),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: Some(HitId(10)),
+            content: UiContent::Container(vec![
+                box_node(120.0, 32.0, Some(HitId(11)), vec![]),
+                box_node(90.0, 44.0, Some(HitId(12)), vec![]),
+            ]),
+        };
+
+        let scratch_a = compute_layout_with_scratch(&mut scratch, &tree_a, 320.0, 40.0, &mut text);
+        let fresh_a = compute_layout(&tree_a, 320.0, 40.0, &mut text);
+        assert_eq!(scratch_a.render_hash(), fresh_a.render_hash());
+        assert_eq!(scratch_a.hit_rects.len(), fresh_a.hit_rects.len());
+        for (s, f) in scratch_a.hit_rects.iter().zip(&fresh_a.hit_rects) {
+            assert_eq!(s.id, f.id);
+            assert_eq!(
+                (s.rect.x, s.rect.y, s.rect.width, s.rect.height),
+                (f.rect.x, f.rect.y, f.rect.width, f.rect.height)
+            );
+        }
+
+        let scratch_b = compute_layout_with_scratch(&mut scratch, &tree_b, 200.0, 120.0, &mut text);
+        let fresh_b = compute_layout(&tree_b, 200.0, 120.0, &mut text);
+        assert_eq!(scratch_b.render_hash(), fresh_b.render_hash());
+        assert_eq!(scratch_b.hit_rects.len(), fresh_b.hit_rects.len());
+        for (s, f) in scratch_b.hit_rects.iter().zip(&fresh_b.hit_rects) {
+            assert_eq!(s.id, f.id);
+            assert_eq!(
+                (s.rect.x, s.rect.y, s.rect.width, s.rect.height),
+                (f.rect.x, f.rect.y, f.rect.width, f.rect.height)
+            );
+        }
+    }
+
+    #[test]
+    fn diff_damage_items_returns_only_changed_rects_and_coalesces() {
+        let item = |x, y, w, h, hash| DamageItem {
+            rect: DamageRectI32 { x, y, width: w, height: h },
+            hash,
+        };
+
+        let prev =
+            vec![item(10, 4, 80, 30, 100), item(100, 4, 60, 30, 200), item(200, 4, 90, 30, 300)];
+
+        // Identical frame produces zero damage rects.
+        assert!(diff_damage_items(&prev, &prev, 1920, 40, 16).is_empty());
+
+        // Modifying one pill's content emits only that pill's rect.
+        let mut modified = prev.clone();
+        modified[1].hash = 201;
+        assert_eq!(
+            diff_damage_items(&prev, &modified, 1920, 40, 16),
+            vec![DamageRectI32 { x: 100, y: 4, width: 60, height: 30 }]
+        );
+
+        // Moving one pill overlaps old+new rect and merges into their union.
+        let mut moved = prev.clone();
+        moved[1] = item(110, 4, 70, 30, 201);
+        assert_eq!(
+            diff_damage_items(&prev, &moved, 1920, 40, 16),
+            vec![DamageRectI32 { x: 100, y: 4, width: 80, height: 30 }]
+        );
+
+        // Exceeding max_rects coalesces into the overall union bounding box.
+        let many_prev: Vec<DamageItem> =
+            (0..6).map(|i| item(i * 40, 4, 20, 30, i as u64)).collect();
+        let many_curr: Vec<DamageItem> = (0..6)
+            .map(|i| item(i * 40, 4, 20, 30, (i + 100) as u64))
+            .collect();
+        assert_eq!(
+            diff_damage_items(&many_prev, &many_curr, 1920, 40, 4),
+            vec![DamageRectI32 { x: 0, y: 4, width: 220, height: 30 }]
+        );
     }
 }
