@@ -396,6 +396,14 @@ impl CaptureTargetCache {
         });
     }
 
+    /// Release transient per-target scratch caches on all live capture targets.
+    pub(crate) fn trim_targets(&mut self) {
+        self.prune();
+        for entry in &mut self.entries {
+            entry.target.trim_caches();
+        }
+    }
+
     /// Wait for every render still on the GPU, then drop every target. The device
     /// context must be current.
     pub(crate) fn clear_blocking(&mut self) {

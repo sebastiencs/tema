@@ -7,8 +7,10 @@ use crate::{
     runner::Dispatcher,
     scheduler::idle_scheduler::{IdleDeadlineId, IdleSchedulerAction},
     seats::SeatId,
-    state::State,
+    state::{DrmId, State},
 };
+
+pub(crate) const IDLE_CACHE_TRIM_DELAY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct IdlePolicyState {
@@ -17,6 +19,23 @@ pub(crate) struct IdlePolicyState {
     /// `on_activity` auto-undims even without an explicit `on_resume`, without
     /// breaking manual `dim` keybindings on key release).
     dimmed_by_idle: bool,
+    cache_trim_deadline: Option<Instant>,
+    #[cfg(test)]
+    pub(crate) cache_trim_count: usize,
+}
+
+fn sync_cache_trim_deadline(state: &mut State, dispatcher: &mut Dispatcher, now: Instant) {
+    if state.session_active {
+        let deadline = now + IDLE_CACHE_TRIM_DELAY;
+        state.idle_policy.cache_trim_deadline = Some(deadline);
+        dispatcher.dispatch(IdleSchedulerAction::SetDeadline {
+            id: IdleDeadlineId::CacheTrim,
+            at: deadline,
+        });
+    } else {
+        state.idle_policy.cache_trim_deadline = None;
+        dispatcher.dispatch(IdleSchedulerAction::ClearDeadline { id: IdleDeadlineId::CacheTrim });
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +76,7 @@ pub(crate) fn sync_config(state: &mut State, dispatcher: &mut Dispatcher, now: I
         entries.push(IdleTimeoutEntry { config, deadline, fired: false });
     }
     state.idle_policy.entries = entries;
+    sync_cache_trim_deadline(state, dispatcher, now);
 }
 
 /// Called on real user activity: runs `on_resume` for every fired entry (in order),
@@ -98,6 +118,7 @@ pub(crate) fn on_activity(state: &mut State, dispatcher: &mut Dispatcher, now: I
             state.set_dim_brightness(None, dispatcher);
         }
     }
+    sync_cache_trim_deadline(state, dispatcher, now);
 }
 
 /// Called when `state.session_active` changes (e.g. VT switch):
@@ -119,6 +140,7 @@ pub(crate) fn on_session_active_changed(
                 id: IdleDeadlineId::PolicyTimeout(i),
             });
         }
+        sync_cache_trim_deadline(state, dispatcher, now);
     }
 }
 
@@ -181,6 +203,25 @@ pub(crate) fn evaluate(state: &mut State, dispatcher: &mut Dispatcher, now: Inst
             state.idle_policy.dimmed_by_idle = true;
         } else if is_undim {
             state.idle_policy.dimmed_by_idle = false;
+        }
+    }
+
+    if state
+        .idle_policy
+        .cache_trim_deadline
+        .is_some_and(|d| d <= now)
+    {
+        state.idle_policy.cache_trim_deadline = None;
+        dispatcher.dispatch(IdleSchedulerAction::ClearDeadline { id: IdleDeadlineId::CacheTrim });
+        #[cfg(test)]
+        {
+            state.idle_policy.cache_trim_count += 1;
+        }
+        let drm_ids: Vec<DrmId> = state.drm.iter().map(|(id, _)| id).collect();
+        for drm_id in drm_ids {
+            if let Some(drm) = state.drm.try_get_mut(drm_id) {
+                drm.trim_caches();
+            }
         }
     }
 }
@@ -599,5 +640,76 @@ mod tests {
             scheduler.deadline(IdleDeadlineId::PolicyTimeout(0)),
             Some(t_return2 + Duration::from_secs(180))
         );
+    }
+
+    #[test]
+    fn cache_trim_deadline_arms_on_activity_fires_once_and_does_not_rearm() {
+        let mut state = state_for_tests();
+        let mut scheduler = IdleScheduler::new();
+        let mut dispatcher = Dispatcher::default();
+        let t0 = Instant::now();
+
+        super::on_activity(&mut state, &mut dispatcher, t0);
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        assert_eq!(
+            scheduler.deadline(IdleDeadlineId::CacheTrim),
+            Some(t0 + super::IDLE_CACHE_TRIM_DELAY)
+        );
+        assert_eq!(state.idle_policy.cache_trim_count, 0);
+
+        // Before 60s, evaluate does not fire.
+        scheduler
+            .process(
+                &mut state,
+                IdleSchedulerAction::Evaluate { now: t0 + Duration::from_secs(59) },
+                &mut dispatcher,
+            )
+            .unwrap();
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        assert_eq!(state.idle_policy.cache_trim_count, 0);
+        assert_eq!(
+            scheduler.deadline(IdleDeadlineId::CacheTrim),
+            Some(t0 + super::IDLE_CACHE_TRIM_DELAY)
+        );
+
+        // At 60s, evaluate fires once and clears the deadline.
+        let t_fire = t0 + super::IDLE_CACHE_TRIM_DELAY;
+        scheduler
+            .process(&mut state, IdleSchedulerAction::Evaluate { now: t_fire }, &mut dispatcher)
+            .unwrap();
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        assert_eq!(state.idle_policy.cache_trim_count, 1);
+        assert_eq!(scheduler.deadline(IdleDeadlineId::CacheTrim), None);
+
+        // Subsequent evaluate while still idle does not re-arm or fire again.
+        scheduler
+            .process(
+                &mut state,
+                IdleSchedulerAction::Evaluate { now: t_fire + Duration::from_secs(120) },
+                &mut dispatcher,
+            )
+            .unwrap();
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        assert_eq!(state.idle_policy.cache_trim_count, 1);
+        assert_eq!(scheduler.deadline(IdleDeadlineId::CacheTrim), None);
+
+        // Re-arm on activity, then disarm on session pause.
+        let t_active = t_fire + Duration::from_secs(130);
+        super::on_activity(&mut state, &mut dispatcher, t_active);
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        assert_eq!(
+            scheduler.deadline(IdleDeadlineId::CacheTrim),
+            Some(t_active + super::IDLE_CACHE_TRIM_DELAY)
+        );
+
+        state.session_active = false;
+        super::on_session_active_changed(
+            &mut state,
+            &mut dispatcher,
+            t_active + Duration::from_secs(10),
+        );
+        drain_scheduler(&mut state, &mut scheduler, &mut dispatcher);
+        assert_eq!(scheduler.deadline(IdleDeadlineId::CacheTrim), None);
+        assert_eq!(state.idle_policy.cache_trim_count, 1);
     }
 }

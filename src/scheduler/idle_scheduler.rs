@@ -34,6 +34,7 @@ pub enum IdleDeadlineId {
     ExtNotification(u64),
     PolicyTimeout(usize),
     SleepDelayCap,
+    CacheTrim,
 }
 
 impl IdleDeadlineId {
@@ -46,6 +47,7 @@ impl IdleDeadlineId {
             Self::ExtNotification(raw) => raw,
             Self::PolicyTimeout(idx) => idx as u64,
             Self::SleepDelayCap => u64::MAX,
+            Self::CacheTrim => u64::MAX - 1,
         }
     }
 }

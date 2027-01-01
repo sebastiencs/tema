@@ -4875,6 +4875,24 @@ impl Drm {
         Ok(())
     }
 
+    pub(crate) fn all_outputs_powered_off(&self) -> bool {
+        self.outputs.values().all(|o| !o.crtc_powered)
+    }
+
+    pub(crate) fn trim_caches(&mut self) {
+        self.renderer.make_current();
+        for output in self.outputs.values_mut() {
+            output.pipeline.trim_render_targets();
+            if let Some(retiring) = output.retiring_mode_buffers.as_mut() {
+                for buf in retiring {
+                    buf.target_mut().trim_caches();
+                }
+            }
+        }
+        self.capture_targets.trim_targets();
+        self.renderer.trim_caches();
+    }
+
     /// A client disabled the output: full KMS disable (CRTC, connector, planes).
     /// Blocking; the kernel waits for a flip still in flight.
     fn deactivate_output_crtc(&mut self, drm_crtc_id: u32) -> Result<(), String> {
@@ -12163,6 +12181,10 @@ impl DrmOutputModel {
                 let result = state.drm.get_mut(self.drm_id).power_off_output(drm_crtc_id);
                 match result {
                     Ok(()) => {
+                        let drm = state.drm.get_mut(self.drm_id);
+                        if drm.all_outputs_powered_off() {
+                            drm.trim_caches();
+                        }
                         if let Some(out) = state.outputs.try_get_mut(self.output_id) {
                             out.drr_refresh_millihz = None;
                         }
@@ -12281,6 +12303,7 @@ pub(crate) fn quiesce_backend(state: &mut State, dispatcher: &mut Dispatcher, dr
     }
     if let Some(drm) = state.drm.try_get_mut(drm_id) {
         drm.best_effort_reset_outputs_for_pause();
+        drm.trim_caches();
     }
 }
 

@@ -273,6 +273,12 @@ impl OutputPipeline {
     pub(super) fn resume_commits(&mut self) {
         self.core.commits_stopped = false;
     }
+
+    pub(super) fn trim_render_targets(&mut self) {
+        for buf in &mut self.buffers {
+            buf.target_mut().trim_caches();
+        }
+    }
 }
 
 impl OutputPipelineCore {
