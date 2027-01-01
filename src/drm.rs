@@ -2306,6 +2306,18 @@ enum SubmittedFrame {
         cursor_slot: Option<usize>,
         cursor_release_tokens: Vec<BufferReleaseToken>,
     },
+    Underlay {
+        submission: OutputSubmission,
+        /// `Some(fb)` when Primary flips to a new client underlay buffer;
+        /// `None` on overlay-only flips reusing the already-displayed underlay FB.
+        underlay_scanout: Option<ExternalScanoutFb>,
+        /// `Some((overlay_buffer_index, overlay_damage))` when the upper `ARGB8888`
+        /// overlay swapchain was redrawn and flipped; `None` on 0-GPU underlay-only flips.
+        overlay_redraw: Option<(usize, DamageRegion)>,
+        damage_blobs: Vec<u64>,
+        cursor_slot: Option<usize>,
+        release_tokens: Vec<BufferReleaseToken>,
+    },
     CursorOnly {
         submission: OutputSubmission,
         cursor_slot: Option<usize>,

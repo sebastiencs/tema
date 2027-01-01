@@ -75,6 +75,13 @@ pub(super) struct OutputPipelineCore {
     planned_has_software_cursor: bool,
     submitted_has_software_cursor: bool,
     last_presented_has_software_cursor: bool,
+    underlay_active: bool,
+    displayed_overlay_index: usize,
+    render_overlay_index: usize,
+    overlay_present_count: u64,
+    rendered_overlay_present_id: [Option<u64>; 2],
+    overlay_damage_history: VecDeque<DamageRegion>,
+    overlay_force_full_redraw: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -332,6 +339,38 @@ impl OutputPipeline {
             buf.target_mut().trim_caches();
         }
     }
+
+    pub(super) fn is_underlay_active(&self) -> bool {
+        self.core.is_underlay_active()
+    }
+
+    pub(super) fn is_underlay_active_or_in_flight(&self) -> bool {
+        self.core.is_underlay_active_or_in_flight()
+    }
+
+    pub(super) fn overlay_displayed_buffer_index(&self) -> usize {
+        self.core.overlay_displayed_buffer_index()
+    }
+
+    pub(super) fn overlay_render_buffer_index(&self) -> usize {
+        self.core.overlay_render_buffer_index()
+    }
+
+    pub(super) fn overlay_buffer_age(&self) -> Option<usize> {
+        self.core.overlay_buffer_age()
+    }
+
+    pub(super) fn overlay_damage_history(&self) -> &VecDeque<DamageRegion> {
+        self.core.overlay_damage_history()
+    }
+
+    pub(super) fn overlay_force_full_redraw(&self) -> bool {
+        self.core.overlay_force_full_redraw()
+    }
+
+    pub(super) fn reset_underlay_overlay_state(&mut self) {
+        self.core.reset_underlay_overlay_state();
+    }
 }
 
 impl OutputPipelineCore {
@@ -376,7 +415,61 @@ impl OutputPipelineCore {
             planned_has_software_cursor: false,
             submitted_has_software_cursor: false,
             last_presented_has_software_cursor: false,
+            underlay_active: false,
+            displayed_overlay_index: 0,
+            render_overlay_index: 1,
+            overlay_present_count: 0,
+            rendered_overlay_present_id: [None, None],
+            overlay_damage_history: VecDeque::new(),
+            overlay_force_full_redraw: true,
         }
+    }
+
+    pub(super) fn is_underlay_active(&self) -> bool {
+        self.underlay_active
+    }
+
+    pub(super) fn is_underlay_active_or_in_flight(&self) -> bool {
+        self.underlay_active
+            || matches!(self.in_flight_frame, Some(SubmittedFrame::Underlay { .. }))
+    }
+
+    pub(super) fn overlay_displayed_buffer_index(&self) -> usize {
+        self.displayed_overlay_index
+    }
+
+    pub(super) fn overlay_render_buffer_index(&self) -> usize {
+        self.render_overlay_index
+    }
+
+    pub(super) fn overlay_buffer_age(&self) -> Option<usize> {
+        if self.overlay_force_full_redraw {
+            return None;
+        }
+        let last_presented = self.rendered_overlay_present_id[self.render_overlay_index]?;
+        let age = self
+            .overlay_present_count
+            .checked_sub(last_presented)?
+            .saturating_add(1);
+        usize::try_from(age).ok()
+    }
+
+    pub(super) fn overlay_damage_history(&self) -> &VecDeque<DamageRegion> {
+        &self.overlay_damage_history
+    }
+
+    pub(super) fn overlay_force_full_redraw(&self) -> bool {
+        self.overlay_force_full_redraw
+    }
+
+    pub(super) fn reset_underlay_overlay_state(&mut self) {
+        self.underlay_active = false;
+        self.displayed_overlay_index = 0;
+        self.render_overlay_index = 1;
+        self.overlay_present_count = 0;
+        self.rendered_overlay_present_id = [None, None];
+        self.overlay_damage_history.clear();
+        self.overlay_force_full_redraw = true;
     }
 
     pub(super) fn render_buffer_index(&self) -> usize {
@@ -408,6 +501,7 @@ impl OutputPipelineCore {
         self.submitted_full_redraw_generation = None;
         self.last_presented_protected = None;
         self.clear_primary_fb_tracking();
+        self.reset_underlay_overlay_state();
     }
 
     pub(super) fn last_effects(&self) -> &[RecordedEffectState] {
@@ -452,6 +546,18 @@ impl OutputPipelineCore {
                         cursor_slot.or_else(|| self.retiring_cursor_slot.take());
                 }
             }
+            Some(SubmittedFrame::Underlay { underlay_scanout, cursor_slot, .. }) => {
+                if let Some(scanout) = underlay_scanout {
+                    self.displayed_external_fb = Some(scanout);
+                }
+                if self.displayed_overlay_fbs.is_empty() {
+                    self.displayed_overlay_fbs = std::mem::take(&mut self.retiring_overlay_fbs);
+                }
+                if self.displayed_cursor_slot.is_none() {
+                    self.displayed_cursor_slot =
+                        cursor_slot.or_else(|| self.retiring_cursor_slot.take());
+                }
+            }
             Some(SubmittedFrame::CursorOnly { cursor_slot, .. }) => {
                 if self.displayed_cursor_slot.is_none() {
                     self.displayed_cursor_slot =
@@ -478,6 +584,7 @@ impl OutputPipelineCore {
         self.waiting_for_flip_since = None;
         self.submitted_damage_through = None;
         self.clear_primary_fb_tracking();
+        self.reset_underlay_overlay_state();
     }
 
     fn queue_pending_damage(&mut self, rect: RectI) {
@@ -584,6 +691,7 @@ impl OutputPipelineCore {
                 .primary_invalidation_generation
                 .saturating_add(1)
                 .max(self.completed_primary_generation.saturating_add(1));
+            self.overlay_force_full_redraw = true;
         } else {
             self.completed_full_redraw_generation = self.force_full_redraw_generation;
             self.completed_primary_generation = self.primary_invalidation_generation;
@@ -657,6 +765,7 @@ impl OutputPipelineCore {
             .saturating_add(1)
             .max(self.completed_primary_generation.saturating_add(1));
         self.clear_primary_fb_tracking();
+        self.reset_underlay_overlay_state();
     }
 
     fn quiesce(&mut self) -> (Vec<SubmissionPresentationFeedback>, Vec<u64>) {
@@ -687,6 +796,7 @@ impl OutputPipelineCore {
         self.in_flight_frame.as_ref().map(|frame| match frame {
             SubmittedFrame::Composited { submission, .. }
             | SubmittedFrame::DirectScanout { submission, .. }
+            | SubmittedFrame::Underlay { submission, .. }
             | SubmittedFrame::CursorOnly { submission, .. }
             | SubmittedFrame::ModeFastset { submission } => submission.id,
         })
@@ -705,7 +815,10 @@ impl OutputPipelineCore {
             return;
         }
         self.submitted_has_software_cursor =
-            matches!(frame, SubmittedFrame::Composited { .. }) && self.planned_has_software_cursor;
+            matches!(frame, SubmittedFrame::Composited { .. } | SubmittedFrame::Underlay { .. })
+                && self.planned_has_software_cursor;
+        let retire_external_fb =
+            !matches!(&frame, SubmittedFrame::Underlay { underlay_scanout: None, .. });
         self.in_flight_frame = Some(frame);
         self.submitted_damage_through = self.planned_damage_through;
         self.submitted_full_redraw_generation = Some(
@@ -717,7 +830,11 @@ impl OutputPipelineCore {
                 .unwrap_or(self.primary_invalidation_generation),
         );
         self.submitted_scene_gen = self.planned_scene_gen;
-        self.retiring_external_fb = self.displayed_external_fb.take();
+        if retire_external_fb {
+            self.retiring_external_fb = self.displayed_external_fb.take();
+        } else {
+            self.retiring_external_fb = None;
+        }
         self.retiring_overlay_fbs = std::mem::take(&mut self.displayed_overlay_fbs);
         self.retiring_cursor_slot = self.displayed_cursor_slot.take();
     }
@@ -784,6 +901,7 @@ impl OutputPipelineCore {
                 self.presented_scene_gen = self.submitted_scene_gen.take();
                 self.last_presented_has_software_cursor = self.submitted_has_software_cursor;
                 self.submitted_has_software_cursor = false;
+                self.reset_underlay_overlay_state();
                 Some(CompletedSubmission { submission, damage_blobs, mode_fastset: false })
             }
             Some(SubmittedFrame::DirectScanout {
@@ -822,6 +940,60 @@ impl OutputPipelineCore {
                 self.displayed_cursor_slot = cursor_slot;
                 self.rendered_buffer_present_id = [None, None];
                 self.damage_history.clear();
+                self.reset_underlay_overlay_state();
+                Some(CompletedSubmission { submission, damage_blobs, mode_fastset: false })
+            }
+            Some(SubmittedFrame::Underlay {
+                submission,
+                underlay_scanout,
+                overlay_redraw,
+                damage_blobs,
+                cursor_slot,
+                release_tokens: _,
+            }) => {
+                self.present_count = self.present_count.saturating_add(1);
+                self.submitted_full_redraw_generation = None;
+                self.planned_full_redraw_generation = None;
+                self.invalidate_swapchain_buffers();
+                if let Some(generation) = self.submitted_primary_generation.take() {
+                    self.completed_primary_generation =
+                        self.completed_primary_generation.max(generation);
+                    if self
+                        .planned_primary_generation
+                        .is_some_and(|planned| planned <= generation)
+                    {
+                        self.planned_primary_generation = None;
+                    }
+                }
+                self.retire_submitted_pending_damage();
+                self.last_presented_protected = None;
+                self.last_scanned_out_protected = Some(submission.protected);
+                self.presented_scene_gen = self.submitted_scene_gen.take();
+                self.last_presented_has_software_cursor = self.submitted_has_software_cursor;
+                self.submitted_has_software_cursor = false;
+                self.last_scene = submission.scene.clone();
+                self.last_surface_revisions =
+                    submission.surface_revisions.iter().copied().collect();
+                self.last_effects = submission.effects.clone();
+                if let Some(scanout) = underlay_scanout {
+                    self.displayed_external_fb = Some(scanout);
+                }
+                self.displayed_overlay_fbs.clear();
+                self.displayed_cursor_slot = cursor_slot;
+                self.rendered_buffer_present_id = [None, None];
+                self.damage_history.clear();
+                self.underlay_active = true;
+                if let Some((idx, damage)) = overlay_redraw {
+                    self.overlay_present_count = self.overlay_present_count.saturating_add(1);
+                    self.displayed_overlay_index = idx;
+                    self.render_overlay_index = 1 - idx;
+                    self.rendered_overlay_present_id[idx] = Some(self.overlay_present_count);
+                    self.overlay_damage_history.push_front(damage);
+                    while self.overlay_damage_history.len() > 4 {
+                        self.overlay_damage_history.pop_back();
+                    }
+                    self.overlay_force_full_redraw = false;
+                }
                 Some(CompletedSubmission { submission, damage_blobs, mode_fastset: false })
             }
             Some(SubmittedFrame::CursorOnly {
@@ -912,6 +1084,26 @@ impl OutputPipelineCore {
                     self.displayed_cursor_slot =
                         cursor_slot.or_else(|| self.retiring_cursor_slot.take());
                 }
+                (submission.presentation_feedbacks, damage_blobs)
+            }
+            SubmittedFrame::Underlay {
+                submission,
+                underlay_scanout,
+                damage_blobs,
+                cursor_slot,
+                ..
+            } => {
+                if let Some(scanout) = underlay_scanout {
+                    self.displayed_external_fb = Some(scanout);
+                }
+                if self.displayed_overlay_fbs.is_empty() {
+                    self.displayed_overlay_fbs = std::mem::take(&mut self.retiring_overlay_fbs);
+                }
+                if self.displayed_cursor_slot.is_none() {
+                    self.displayed_cursor_slot =
+                        cursor_slot.or_else(|| self.retiring_cursor_slot.take());
+                }
+                self.reset_underlay_overlay_state();
                 (submission.presentation_feedbacks, damage_blobs)
             }
             SubmittedFrame::CursorOnly { submission, cursor_slot, .. } => {
@@ -2351,5 +2543,463 @@ mod tests {
         });
         let (_, quiesced_scanout) = core.quiesce();
         assert_eq!(quiesced_scanout, vec![77, 88]);
+    }
+
+    #[test]
+    fn underlay_only_and_overlay_only_flips_preserve_untouched_plane_tokens_and_overlay_age() {
+        let queue = crate::sync::BufferReleaseQueue::default();
+        let make_token = |buffer_id: u32| {
+            let buffer = crate::clients::Resolved::new(
+                crate::clients::ClientId::from_raw(1),
+                crate::protocol_generated::WlBufferId::from(buffer_id),
+                crate::state::ObjectId::from(buffer_id as usize),
+            );
+            (
+                buffer,
+                crate::sync::BufferReleaseToken::new(
+                    buffer,
+                    crate::sync::ReleasePoint::None,
+                    Vec::new(),
+                    queue.clone(),
+                ),
+            )
+        };
+
+        let mut core = OutputPipelineCore::new();
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        assert!(!core.is_underlay_active());
+        assert!(!core.is_underlay_active_or_in_flight());
+        assert_eq!(core.overlay_displayed_buffer_index(), 0);
+        assert_eq!(core.overlay_render_buffer_index(), 1);
+        assert_eq!(core.overlay_buffer_age(), None);
+        assert!(core.overlay_force_full_redraw());
+        assert!(core.overlay_damage_history().is_empty());
+
+        // 1. Combined Underlay flip: sets Primary underlay FB + draws overlay index 1.
+        let (ul_buf1, ul_token1) = make_token(70);
+        let (transient_buf1, transient_token1) = make_token(71);
+        let dmg1 = DamageRegion::from_rect(rect(0, 0, 10, 10));
+        assert!(core.begin_render());
+        core.begin_scene_plan(10);
+        core.set_planned_software_cursor(true);
+        let _ = core.snapshot_pending_damage();
+        let id1 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: test_submission(id1),
+            underlay_scanout: Some(ExternalScanoutFb::test_dummy(Some(ul_token1))),
+            overlay_redraw: Some((1, dmg1.clone())),
+            damage_blobs: vec![101],
+            cursor_slot: Some(0),
+            release_tokens: vec![transient_token1],
+        });
+        assert!(!core.is_underlay_active());
+        assert!(core.is_underlay_active_or_in_flight());
+        assert!(core.submitted_has_software_cursor);
+        assert!(!core.last_presented_has_software_cursor());
+        assert!(queue.is_empty());
+
+        let completed1 = core
+            .finish_page_flip(id1)
+            .expect("combined underlay flip must complete");
+        assert_eq!(completed1.damage_blobs, vec![101]);
+        assert!(!completed1.mode_fastset);
+        assert!(core.is_underlay_active());
+        assert!(core.is_underlay_active_or_in_flight());
+        assert!(core.primary_fb_valid());
+        assert!(core.force_full_redraw());
+        assert_eq!(core.presented_scene_gen(), Some(10));
+        assert!(core.last_presented_has_software_cursor());
+        assert!(!core.submitted_has_software_cursor);
+        assert_eq!(core.displayed_cursor_slot, Some(0));
+        assert_eq!(core.overlay_displayed_buffer_index(), 1);
+        assert_eq!(core.overlay_render_buffer_index(), 0);
+        assert_eq!(core.overlay_present_count, 1);
+        assert_eq!(core.overlay_buffer_age(), None);
+        assert!(!core.overlay_force_full_redraw());
+        assert_eq!(core.overlay_damage_history().len(), 1);
+        assert!(core.overlay_damage_history()[0].intersects_rect(rect(0, 0, 10, 10)));
+
+        // Transient token released; underlay FB token remains pinned.
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::clients::ClientAction::ReleaseBuffer { buffer }] if *buffer == transient_buf1
+        ));
+        assert!(queue.is_empty());
+
+        // 2. Underlay-only flip: replaces Primary FB, leaves overlay index/age/history untouched.
+        let (ul_buf2, ul_token2) = make_token(72);
+        assert!(core.begin_render());
+        core.begin_scene_plan(11);
+        core.set_planned_software_cursor(false);
+        let _ = core.snapshot_pending_damage();
+        let id2 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: test_submission(id2),
+            underlay_scanout: Some(ExternalScanoutFb::test_dummy(Some(ul_token2))),
+            overlay_redraw: None,
+            damage_blobs: vec![102],
+            cursor_slot: Some(0),
+            release_tokens: Vec::new(),
+        });
+        assert!(core.displayed_external_fb.is_none());
+        assert!(core.retiring_external_fb.is_some());
+        assert!(queue.is_empty());
+
+        let completed2 = core
+            .finish_page_flip(id2)
+            .expect("underlay-only flip must complete");
+        assert_eq!(completed2.damage_blobs, vec![102]);
+        assert!(core.displayed_external_fb.is_some());
+        assert!(core.retiring_external_fb.is_none());
+        assert!(!core.last_presented_has_software_cursor());
+        assert_eq!(core.overlay_displayed_buffer_index(), 1);
+        assert_eq!(core.overlay_render_buffer_index(), 0);
+        assert_eq!(core.overlay_present_count, 1);
+        assert_eq!(core.overlay_buffer_age(), None);
+        assert_eq!(core.overlay_damage_history().len(), 1);
+
+        // Old Primary underlay token released; new one stays pinned.
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::clients::ClientAction::ReleaseBuffer { buffer }] if *buffer == ul_buf1
+        ));
+        assert!(queue.is_empty());
+
+        // 3. Overlay-only flip (and hiding cursor with None): must NOT retire Primary FB!
+        let dmg2 = DamageRegion::from_rect(rect(20, 0, 10, 10));
+        assert!(core.begin_render());
+        core.begin_scene_plan(12);
+        let _ = core.snapshot_pending_damage();
+        let id3 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: test_submission(id3),
+            underlay_scanout: None,
+            overlay_redraw: Some((0, dmg2)),
+            damage_blobs: vec![103],
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert!(core.displayed_external_fb.is_some());
+        assert!(core.retiring_external_fb.is_none());
+        assert_eq!(core.displayed_cursor_slot, None);
+        assert_eq!(core.retiring_cursor_slot, Some(0));
+        assert!(queue.is_empty());
+
+        let completed3 = core
+            .finish_page_flip(id3)
+            .expect("overlay-only flip must complete");
+        assert_eq!(completed3.damage_blobs, vec![103]);
+        assert!(queue.is_empty());
+        assert!(core.displayed_external_fb.is_some());
+        assert_eq!(core.displayed_cursor_slot, None);
+        assert_eq!(core.retiring_cursor_slot, None);
+        assert_eq!(core.overlay_displayed_buffer_index(), 0);
+        assert_eq!(core.overlay_render_buffer_index(), 1);
+        assert_eq!(core.overlay_present_count, 2);
+        assert_eq!(core.overlay_buffer_age(), Some(2));
+        assert_eq!(core.overlay_damage_history().len(), 2);
+        assert!(core.overlay_damage_history()[0].intersects_rect(rect(20, 0, 10, 10)));
+        assert!(core.overlay_damage_history()[1].intersects_rect(rect(0, 0, 10, 10)));
+
+        // 4. Subsequent overlay flips keep history newest-first and capped at 4.
+        for (step, (idx, x)) in [(1, 30), (0, 40), (1, 50)].into_iter().enumerate() {
+            assert!(core.begin_render());
+            let id = core.allocate_submission_id();
+            core.mark_frame_submitted(SubmittedFrame::Underlay {
+                submission: test_submission(id),
+                underlay_scanout: None,
+                overlay_redraw: Some((idx, DamageRegion::from_rect(rect(x, 0, 10, 10)))),
+                damage_blobs: Vec::new(),
+                cursor_slot: None,
+                release_tokens: Vec::new(),
+            });
+            assert!(core.finish_page_flip(id).is_some());
+            assert_eq!(core.overlay_present_count, 3 + step as u64);
+            assert_eq!(core.overlay_buffer_age(), Some(2));
+        }
+        assert_eq!(core.overlay_damage_history().len(), 4);
+        assert!(core
+            .overlay_damage_history()
+            .front()
+            .unwrap()
+            .intersects_rect(rect(50, 0, 10, 10)));
+        assert!(core
+            .overlay_damage_history()
+            .back()
+            .unwrap()
+            .intersects_rect(rect(20, 0, 10, 10)));
+        assert!(!core
+            .overlay_damage_history()
+            .iter()
+            .any(|r| r.intersects_rect(rect(0, 0, 10, 10))));
+
+        // External force_full_redraw invalidates overlay age.
+        core.set_force_full_redraw(true);
+        assert!(core.overlay_force_full_redraw());
+        assert_eq!(core.overlay_buffer_age(), None);
+
+        // Cleaning up releases ul_buf2.
+        core.clear_external_scanout_fbs();
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::clients::ClientAction::ReleaseBuffer { buffer }] if *buffer == ul_buf2
+        ));
+    }
+
+    #[test]
+    fn underlay_preserves_state_across_mode_fastset_and_cursor_only_and_resets_on_composited_exit()
+    {
+        let queue = crate::sync::BufferReleaseQueue::default();
+        let make_token = |buffer_id: u32| {
+            let buffer = crate::clients::Resolved::new(
+                crate::clients::ClientId::from_raw(1),
+                crate::protocol_generated::WlBufferId::from(buffer_id),
+                crate::state::ObjectId::from(buffer_id as usize),
+            );
+            (
+                buffer,
+                crate::sync::BufferReleaseToken::new(
+                    buffer,
+                    crate::sync::ReleasePoint::None,
+                    Vec::new(),
+                    queue.clone(),
+                ),
+            )
+        };
+
+        let mut core = OutputPipelineCore::new();
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        // Establish active Underlay with 2 overlay presents so overlay_buffer_age() == Some(2).
+        let (ul_buf, ul_token) = make_token(80);
+        assert!(core.begin_render());
+        core.begin_scene_plan(42);
+        core.set_planned_software_cursor(true);
+        let _ = core.snapshot_pending_damage();
+        let id1 = core.allocate_submission_id();
+        let mut sub1 = test_submission(id1);
+        sub1.protected = true;
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: sub1,
+            underlay_scanout: Some(ExternalScanoutFb::test_dummy(Some(ul_token))),
+            overlay_redraw: Some((1, DamageRegion::from_rect(rect(0, 0, 10, 10)))),
+            damage_blobs: Vec::new(),
+            cursor_slot: Some(0),
+            release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id1).is_some());
+
+        assert!(core.begin_render());
+        core.begin_scene_plan(43);
+        core.set_planned_software_cursor(true);
+        let _ = core.snapshot_pending_damage();
+        let id2 = core.allocate_submission_id();
+        let mut sub2 = test_submission(id2);
+        sub2.protected = true;
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: sub2,
+            underlay_scanout: None,
+            overlay_redraw: Some((0, DamageRegion::from_rect(rect(10, 0, 10, 10)))),
+            damage_blobs: Vec::new(),
+            cursor_slot: Some(0),
+            release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id2).is_some());
+        assert!(core.is_underlay_active());
+        assert_eq!(core.overlay_buffer_age(), Some(2));
+        assert!(core.last_presented_has_software_cursor());
+        assert_eq!(core.last_scanned_out_protected(), Some(true));
+        assert_eq!(core.presented_scene_gen(), Some(43));
+
+        // 1. ModeFastset preserves all underlay + overlay state and pins underlay FB token.
+        let id3 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::ModeFastset { submission: test_submission(id3) });
+        assert!(core.is_underlay_active_or_in_flight());
+        let completed3 = core
+            .finish_page_flip(id3)
+            .expect("ModeFastset over Underlay must complete");
+        assert!(completed3.mode_fastset);
+        assert!(queue.is_empty());
+        assert!(core.is_underlay_active());
+        assert!(core.displayed_external_fb.is_some());
+        assert_eq!(core.overlay_displayed_buffer_index(), 0);
+        assert_eq!(core.overlay_render_buffer_index(), 1);
+        assert_eq!(core.overlay_buffer_age(), Some(2));
+        assert_eq!(core.overlay_damage_history().len(), 2);
+        assert_eq!(core.displayed_cursor_slot, Some(0));
+        assert!(core.last_presented_has_software_cursor());
+        assert_eq!(core.last_scanned_out_protected(), Some(true));
+        assert_eq!(core.presented_scene_gen(), Some(43));
+        assert!(core.primary_fb_valid());
+
+        // 2. CursorOnly preserves all underlay + overlay state and updates cursor slot.
+        let (cursor_buf, cursor_token) = make_token(81);
+        let id4 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::CursorOnly {
+            submission: test_submission(id4),
+            cursor_slot: Some(1),
+            cursor_release_tokens: vec![cursor_token],
+        });
+        assert!(core.finish_page_flip(id4).is_some());
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::clients::ClientAction::ReleaseBuffer { buffer }] if *buffer == cursor_buf
+        ));
+        assert!(queue.is_empty());
+        assert!(core.is_underlay_active());
+        assert!(core.displayed_external_fb.is_some());
+        assert_eq!(core.displayed_cursor_slot, Some(1));
+        assert_eq!(core.overlay_buffer_age(), Some(2));
+        assert_eq!(core.overlay_damage_history().len(), 2);
+        assert!(core.last_presented_has_software_cursor());
+        assert_eq!(core.last_scanned_out_protected(), Some(true));
+        assert_eq!(core.presented_scene_gen(), Some(43));
+        assert!(core.force_full_redraw());
+
+        // 3. Exit to Composited retires the underlay token and resets overlay state.
+        assert!(core.begin_render());
+        core.begin_scene_plan(44);
+        core.set_planned_software_cursor(false);
+        let _ = core.snapshot_pending_damage();
+        let id5 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: test_submission(id5),
+            damage_blobs: Vec::new(),
+            cursor_slot: Some(1),
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(queue.is_empty());
+        assert!(core.finish_page_flip(id5).is_some());
+        assert!(core.displayed_external_fb.is_none());
+        assert!(!core.is_underlay_active());
+        assert!(!core.is_underlay_active_or_in_flight());
+        assert_eq!(core.overlay_displayed_buffer_index(), 0);
+        assert_eq!(core.overlay_render_buffer_index(), 1);
+        assert_eq!(core.overlay_buffer_age(), None);
+        assert!(core.overlay_damage_history().is_empty());
+        assert!(core.overlay_force_full_redraw());
+        assert!(!core.last_presented_has_software_cursor());
+
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::clients::ClientAction::ReleaseBuffer { buffer }] if *buffer == ul_buf
+        ));
+    }
+
+    #[test]
+    fn underlay_discard_and_render_failure_return_damage_blobs_and_keep_displayed_fb() {
+        let queue = crate::sync::BufferReleaseQueue::default();
+        let make_token = |buffer_id: u32| {
+            let buffer = crate::clients::Resolved::new(
+                crate::clients::ClientId::from_raw(1),
+                crate::protocol_generated::WlBufferId::from(buffer_id),
+                crate::state::ObjectId::from(buffer_id as usize),
+            );
+            (
+                buffer,
+                crate::sync::BufferReleaseToken::new(
+                    buffer,
+                    crate::sync::ReleasePoint::None,
+                    Vec::new(),
+                    queue.clone(),
+                ),
+            )
+        };
+
+        let mut core = OutputPipelineCore::new();
+        core.displayed_cursor_slot = Some(0);
+
+        // 1. Discard of in-flight Underlay with new scanout parks FB, returns blobs, resets overlay state.
+        let (ul_buf1, ul_token1) = make_token(90);
+        assert!(core.begin_render());
+        let id1 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: test_submission(id1),
+            underlay_scanout: Some(ExternalScanoutFb::test_dummy(Some(ul_token1))),
+            overlay_redraw: Some((1, DamageRegion::from_rect(rect(0, 0, 10, 10)))),
+            damage_blobs: vec![11, 22],
+            cursor_slot: Some(1),
+            release_tokens: Vec::new(),
+        });
+        assert!(core.is_underlay_active_or_in_flight());
+        let (_, blobs1) = core.take_in_flight_presentation_feedbacks_for_discard();
+        assert_eq!(blobs1, vec![11, 22]);
+        assert!(queue.is_empty());
+        assert!(core.displayed_external_fb.is_some());
+        assert_eq!(core.displayed_cursor_slot, Some(1));
+        assert!(!core.is_underlay_active());
+        assert!(!core.is_underlay_active_or_in_flight());
+        assert!(core.overlay_force_full_redraw());
+
+        // 2. Render failure on overlay-only Underlay keeps displayed_external_fb intact and restores cursor slot.
+        assert!(core.begin_render());
+        let id2 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: test_submission(id2),
+            underlay_scanout: None,
+            overlay_redraw: Some((0, DamageRegion::from_rect(rect(5, 5, 10, 10)))),
+            damage_blobs: vec![33],
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert!(core.displayed_external_fb.is_some());
+        assert_eq!(core.displayed_cursor_slot, None);
+        assert_eq!(core.retiring_cursor_slot, Some(1));
+        core.mark_render_failed();
+        assert!(queue.is_empty());
+        assert!(core.displayed_external_fb.is_some());
+        assert_eq!(core.displayed_cursor_slot, Some(1));
+        assert_eq!(core.retiring_cursor_slot, None);
+        assert!(core.force_full_redraw());
+        assert!(core.overlay_force_full_redraw());
+        assert!(!core.is_underlay_active());
+
+        // 3. Quiesce on in-flight Underlay returns damage blobs and parks scanout FB until cleared.
+        let (ul_buf2, ul_token2) = make_token(91);
+        assert!(core.begin_render());
+        let id3 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: test_submission(id3),
+            underlay_scanout: Some(ExternalScanoutFb::test_dummy(Some(ul_token2))),
+            overlay_redraw: None,
+            damage_blobs: vec![44, 55],
+            cursor_slot: Some(2),
+            release_tokens: Vec::new(),
+        });
+        let (_, blobs3) = core.quiesce();
+        assert_eq!(blobs3, vec![44, 55]);
+        assert!(core.displayed_external_fb.is_some());
+        assert_eq!(core.displayed_cursor_slot, Some(2));
+        assert!(!core.primary_fb_valid());
+        assert!(!core.is_underlay_active_or_in_flight());
+
+        // Clearing external FBs releases ul_buf1 (moved to retiring on id3 submit) and ul_buf2.
+        core.clear_external_scanout_fbs();
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            crate::clients::ClientAction::ReleaseBuffer { buffer } if *buffer == ul_buf2
+        )));
+        // ul_buf1 was moved to retiring_external_fb on id3 submit, so clear_external_scanout_fbs releases both.
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            crate::clients::ClientAction::ReleaseBuffer { buffer } if *buffer == ul_buf1
+        )));
     }
 }
