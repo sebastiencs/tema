@@ -418,6 +418,17 @@ pub(crate) fn note_seat_activity(
         );
     }
     crate::idle_policy::on_activity(state, dispatcher, now);
+    for (output_id, output) in state.outputs.iter() {
+        if matches!(output.backend, crate::state::OutputBackend::Drm { .. })
+            && output.enabled
+            && output.powered
+        {
+            dispatcher.dispatch_to(
+                crate::scheduler::output_scheduler_id(output_id),
+                crate::scheduler::OutputSchedulerAction::NoteActivity,
+            );
+        }
+    }
 }
 
 /// A pointer device of `seat` went away. When it was the last pointer of the seat,

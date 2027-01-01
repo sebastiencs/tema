@@ -538,7 +538,18 @@ impl Udev {
         use udev::EventType::*;
 
         if event.device().subsystem() == Some(std::ffi::OsStr::new("power_supply")) {
-            state.on_battery = is_on_battery_at(Path::new("/sys/class/power_supply"));
+            let on_battery = is_on_battery_at(Path::new("/sys/class/power_supply"));
+            if state.on_battery != on_battery {
+                state.on_battery = on_battery;
+                for (output_id, output) in state.outputs.iter() {
+                    if matches!(output.backend, crate::state::OutputBackend::Drm { .. }) {
+                        dispatcher.dispatch_to(
+                            crate::scheduler::output_scheduler_id(output_id),
+                            crate::scheduler::OutputSchedulerAction::DrrPolicyChanged,
+                        );
+                    }
+                }
+            }
             return Ok(());
         }
 
@@ -678,6 +689,11 @@ impl Udev {
                 return Vec::new();
             }
         };
+        for output_id in state.output_ids_for_backend(BackendOutputRef::new(drm_id)) {
+            if let Some(output) = state.outputs.try_get_mut(output_id) {
+                output.drr_refresh_millihz = None;
+            }
+        }
         if outcome.unplugged_crtcs.is_empty() {
             return outcome.retrain_crtcs;
         }

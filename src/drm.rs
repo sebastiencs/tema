@@ -5393,13 +5393,13 @@ impl Drm {
 
     /// Swap in staged buffers and arm the modeset. Only while the pipeline is idle: right
     /// after `begin_render`, or from a restore (pipeline quiesced).
-    fn install_staged_mode(&mut self, drm_crtc_id: u32) {
+    fn install_staged_mode(&mut self, drm_crtc_id: u32) -> bool {
         let (to_drop, previous_blob) = {
             let Some(output) = self.outputs.get_mut(&drm_crtc_id) else {
-                return;
+                return false;
             };
             let Some(staged) = output.staged_mode.take() else {
-                return;
+                return false;
             };
             let PreparedOutputMode {
                 buffers,
@@ -5443,6 +5443,7 @@ impl Drm {
         if let Some(blob) = previous_blob {
             self.fd.destroy_blob_u64(blob);
         }
+        true
     }
 
     fn rollback_failed_modeset(&mut self, drm_crtc_id: u32) -> bool {
@@ -8440,6 +8441,8 @@ pub enum DrmAction {
     RenderFrame {
         decision: ClockDecision,
     },
+    DrrStepDown,
+    DrrStepUp,
     FlipComplete {
         sequence: u32,
         tv_sec: u32,
@@ -8460,7 +8463,9 @@ pub enum DrmAction {
 impl ModelAction for DrmAction {
     fn phase(&self) -> usize {
         match self {
-            Self::RenderFrame { .. } => Phase::Present as usize,
+            Self::RenderFrame { .. } | Self::DrrStepDown | Self::DrrStepUp => {
+                Phase::Present as usize
+            }
             Self::Start
             | Self::FlipComplete { .. }
             | Self::FlipWatchdog
@@ -8610,6 +8615,32 @@ pub(crate) fn dispatch_output_sync_power(
             );
         }
         None => {}
+    }
+}
+
+pub(crate) fn dispatch_output_drr_step_down(
+    state: &State,
+    output_id: OutputId,
+    dispatcher: &mut Dispatcher,
+) {
+    if matches!(
+        state.outputs.try_get(output_id).map(|o| o.backend),
+        Some(OutputBackend::Drm { .. })
+    ) {
+        dispatcher.dispatch_to(output_id, DrmAction::DrrStepDown);
+    }
+}
+
+pub(crate) fn dispatch_output_drr_step_up(
+    state: &State,
+    output_id: OutputId,
+    dispatcher: &mut Dispatcher,
+) {
+    if matches!(
+        state.outputs.try_get(output_id).map(|o| o.backend),
+        Some(OutputBackend::Drm { .. })
+    ) {
+        dispatcher.dispatch_to(output_id, DrmAction::DrrStepUp);
     }
 }
 
@@ -9050,6 +9081,12 @@ impl Model for DrmOutputModel {
             DrmAction::RenderFrame { decision } => {
                 self.render_frame(state, dispatcher, decision);
             }
+            DrmAction::DrrStepDown => {
+                self.handle_drr_step_down(state, dispatcher);
+            }
+            DrmAction::DrrStepUp => {
+                self.handle_drr_step_up(state, dispatcher);
+            }
             DrmAction::FlipComplete {
                 sequence,
                 tv_sec,
@@ -9258,7 +9295,7 @@ fn reconcile_output_supersample(
         )
     };
 
-    let actual = {
+    let (actual, installed_staged_mode) = {
         let drm = state.drm.get_mut(drm_id);
         let drm_max = drm.max_fb_size();
         // Only Apple Silicon's DCP (`apple` KMS driver) reliably supports >4K -> 4K primary-plane
@@ -9318,6 +9355,7 @@ fn reconcile_output_supersample(
         }
 
         let mut hw_kms_deferred = false;
+        let mut installed_staged_mode = false;
         let target = desired.unwrap_or(crtc_size);
         if target != cur_size && !rejected_matches {
             match drm.prepare_output_mode_with_fourcc(
@@ -9332,7 +9370,7 @@ fn reconcile_output_supersample(
                         output.hw_kms_rejected_probe = None;
                     }
                     drm.stage_output_mode(drm_crtc_id, prepared);
-                    drm.install_staged_mode(drm_crtc_id);
+                    installed_staged_mode |= drm.install_staged_mode(drm_crtc_id);
                 }
                 Err(PrepareModeError::PermissionDenied(err)) => {
                     if desired.is_some() {
@@ -9375,7 +9413,7 @@ fn reconcile_output_supersample(
                             ) {
                                 Ok(native_prepared) => {
                                     drm.stage_output_mode(drm_crtc_id, native_prepared);
-                                    drm.install_staged_mode(drm_crtc_id);
+                                    installed_staged_mode |= drm.install_staged_mode(drm_crtc_id);
                                 }
                                 Err(native_err) => {
                                     log::warn!(
@@ -9422,7 +9460,7 @@ fn reconcile_output_supersample(
         if new_gpu_supersample_size != prev_gpu_supersample_size {
             output.pipeline.set_force_full_redraw(true);
         }
-        if hw_kms_active {
+        let actual = if hw_kms_active {
             Some(crate::state::ActiveSupersample {
                 mode: crate::state::ActiveSupersampleMode::HwKms,
                 render_width: cur_buf_w as i32,
@@ -9436,8 +9474,14 @@ fn reconcile_output_supersample(
                     render_height,
                 }
             })
-        }
+        };
+        (actual, installed_staged_mode)
     };
+    if installed_staged_mode {
+        if let Some(out) = state.outputs.try_get_mut(output_id) {
+            out.drr_refresh_millihz = None;
+        }
+    }
     if state.set_output_active_supersample(output_id, actual) {
         dispatcher.dispatch(ClientManagerAction::OutputStateChanged { output_id });
     }
@@ -10505,16 +10549,19 @@ impl DrmOutputModel {
             return;
         };
         let frame_time_msec = crate::utils::monotonic_time_msec();
-        let ready = {
+        let (ready, installed_staged_mode) = {
             let drm = state.drm.get_mut(self.drm_id);
             let ready = drm
                 .output_mut(drm_crtc_id)
                 .is_some_and(|output| output.begin_render());
-            if ready {
-                drm.install_staged_mode(drm_crtc_id);
-            }
-            ready
+            let installed = if ready { drm.install_staged_mode(drm_crtc_id) } else { false };
+            (ready, installed)
         };
+        if installed_staged_mode {
+            if let Some(out) = state.outputs.try_get_mut(self.output_id) {
+                out.drr_refresh_millihz = None;
+            }
+        }
         let (rolled_back, hdr_rejected) = {
             if !ready {
                 let waiting_for_flip = state
@@ -11638,6 +11685,9 @@ impl DrmOutputModel {
         };
 
         if rolled_back {
+            if let Some(out) = state.outputs.try_get_mut(self.output_id) {
+                out.drr_refresh_millihz = None;
+            }
             log::warn!("rolled back failed modeset on output {:?}", self.output_id);
             let changed_outputs = sync_output_nodes_for_backend(state, self.drm_id);
             for output_id in &changed_outputs {
@@ -11713,8 +11763,23 @@ impl DrmOutputModel {
         let nominal_refresh_millihz = state
             .outputs
             .try_get(self.output_id)
-            .map(|output| output.current_mode.refresh_millihz)
+            .map(|output| output.effective_refresh_millihz())
             .unwrap_or(0);
+        let completed = state
+            .drm
+            .get_mut(self.drm_id)
+            .output_mut(drm_crtc_id)
+            .unwrap()
+            .finish_page_flip(submission_token);
+        if completed.as_ref().is_some_and(|c| c.mode_fastset) {
+            dispatcher.dispatch_to(
+                output_scheduler_id(self.output_id),
+                OutputSchedulerAction::FrameCompleted(FrameCompletionOutcome::NoPresent),
+            );
+            resync_power_after_flip(state, dispatcher, self.drm_id, self.output_id);
+            state.drain_pending_buffer_releases(dispatcher);
+            return;
+        }
         let drm_fd = state.drm.get(self.drm_id).fd.clone();
         let mut presentation = std::mem::take(&mut state.presentation);
         let mut protected_presented = false;
@@ -11730,27 +11795,21 @@ impl DrmOutputModel {
                 sequence,
             },
             || {
-                let drm = state.drm.get_mut(self.drm_id);
-                drm.output_mut(drm_crtc_id)
-                    .unwrap()
-                    .finish_page_flip(submission_token)
-                    .map(|completed_submission| {
-                        protected_presented = completed_submission.submission.protected;
-                        crate::scheduler::completion::TimelineCompletedSubmission {
-                            submission_id: completed_submission.submission.id,
-                            output_id: completed_submission.submission.output_id,
-                            zero_copy: completed_submission.submission.zero_copy,
-                            damage_blob: completed_submission.damage_blob,
-                            scene_build_duration: completed_submission
-                                .submission
-                                .scene_build_duration,
-                            render_submit_duration: completed_submission
-                                .submission
-                                .render_submit_duration,
-                            commit_duration: completed_submission.submission.commit_duration,
-                            submitted_at: completed_submission.submission.submitted_at,
-                        }
-                    })
+                completed.map(|completed_submission| {
+                    protected_presented = completed_submission.submission.protected;
+                    crate::scheduler::completion::TimelineCompletedSubmission {
+                        submission_id: completed_submission.submission.id,
+                        output_id: completed_submission.submission.output_id,
+                        zero_copy: completed_submission.submission.zero_copy,
+                        damage_blob: completed_submission.damage_blob,
+                        scene_build_duration: completed_submission.submission.scene_build_duration,
+                        render_submit_duration: completed_submission
+                            .submission
+                            .render_submit_duration,
+                        commit_duration: completed_submission.submission.commit_duration,
+                        submitted_at: completed_submission.submission.submitted_at,
+                    }
+                })
             },
             |blob| {
                 drm_fd.destroy_blob_u64(blob);
@@ -11826,6 +11885,188 @@ impl DrmOutputModel {
         );
     }
 
+    fn handle_drr_step_down(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
+        if state
+            .drm
+            .try_get(self.drm_id)
+            .is_none_or(|drm| drm.device_lost)
+        {
+            return;
+        }
+        if !state.session_active
+            || state
+                .drm
+                .try_get(self.drm_id)
+                .is_some_and(|drm| drm.vt_switch_pending)
+        {
+            return;
+        }
+        if !output_lit(state, self.drm_id, self.output_id)
+            || !state.output_drr_eligible(self.output_id)
+        {
+            return;
+        }
+        let Some(drm_crtc_id) = state.output_crtc_id(self.output_id) else {
+            return;
+        };
+        if !state
+            .drm
+            .get_mut(self.drm_id)
+            .probe_drr_fastset(drm_crtc_id)
+        {
+            return;
+        }
+        let (already_stepped_down, low_refresh_mhz, idle_acquired) = {
+            let drm = state.drm.get_mut(self.drm_id);
+            let Some(output) = drm.output_mut(drm_crtc_id) else {
+                return;
+            };
+            let low_refresh_mhz = output.drr.low_mode.map(|(_, mhz)| mhz);
+            if output.drr.stepped_down {
+                output.drr.pending_step_down = None;
+                (true, low_refresh_mhz, false)
+            } else if output.pending_modeset.is_none() && output.begin_render() {
+                (false, low_refresh_mhz, true)
+            } else {
+                (false, low_refresh_mhz, false)
+            }
+        };
+        if already_stepped_down {
+            if let Some(low_refresh_mhz) = low_refresh_mhz {
+                if let Some(out) = state.outputs.try_get_mut(self.output_id) {
+                    out.drr_refresh_millihz = Some(low_refresh_mhz);
+                }
+                dispatcher.dispatch_to(
+                    output_scheduler_id(self.output_id),
+                    OutputSchedulerAction::ModeUpdated,
+                );
+            }
+            return;
+        }
+        if !idle_acquired {
+            return;
+        }
+        let Some(low_refresh_mhz) = low_refresh_mhz else {
+            if let Some(output) = state.drm.get_mut(self.drm_id).output_mut(drm_crtc_id) {
+                output.mark_frame_idle();
+            }
+            return;
+        };
+        let result = kms_submit::submit_drr_mode_fastset(
+            state.drm.get_mut(self.drm_id),
+            drm_crtc_id,
+            Some(self.output_id),
+            true,
+        );
+        match result {
+            Ok(_) => {
+                if let Some(out) = state.outputs.try_get_mut(self.output_id) {
+                    out.drr_refresh_millihz = Some(low_refresh_mhz);
+                }
+                let watchdog_deadline =
+                    flip_watchdog_deadline_for_output(&state.outputs, self.output_id, false);
+                dispatcher.dispatch_to(
+                    output_scheduler_id(self.output_id),
+                    OutputSchedulerAction::PipelineBlocked { watchdog_deadline },
+                );
+                dispatcher.dispatch_to(
+                    output_scheduler_id(self.output_id),
+                    OutputSchedulerAction::ModeUpdated,
+                );
+            }
+            Err(error) => {
+                log::debug!("DRR fastset step-down failed on {:?}: {error}", self.output_id);
+                if let Some(output) = state.drm.get_mut(self.drm_id).output_mut(drm_crtc_id) {
+                    output.mark_frame_idle();
+                }
+            }
+        }
+    }
+
+    fn handle_drr_step_up(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
+        if state
+            .drm
+            .try_get(self.drm_id)
+            .is_none_or(|drm| drm.device_lost)
+        {
+            return;
+        }
+        let Some(drm_crtc_id) = state.output_crtc_id(self.output_id) else {
+            if let Some(out) = state.outputs.try_get_mut(self.output_id) {
+                if out.drr_refresh_millihz.take().is_some() {
+                    dispatcher.dispatch_to(
+                        output_scheduler_id(self.output_id),
+                        OutputSchedulerAction::ModeUpdated,
+                    );
+                }
+            }
+            return;
+        };
+        let state_has_drr_refresh = state
+            .outputs
+            .try_get(self.output_id)
+            .is_some_and(|o| o.drr_refresh_millihz.is_some());
+        let drm_stepped_down = state
+            .drm
+            .try_get(self.drm_id)
+            .and_then(|drm| drm.output(drm_crtc_id))
+            .is_some_and(|output| output.drr.stepped_down);
+        if !drm_stepped_down && !state_has_drr_refresh {
+            return;
+        }
+        if drm_stepped_down
+            && state.session_active
+            && !state
+                .drm
+                .try_get(self.drm_id)
+                .is_some_and(|drm| drm.vt_switch_pending)
+            && output_lit(state, self.drm_id, self.output_id)
+        {
+            let idle_acquired = {
+                let drm = state.drm.get_mut(self.drm_id);
+                if let Some(output) = drm.output_mut(drm_crtc_id) {
+                    output.drr.pending_step_down = Some(false);
+                    output.pending_modeset.is_none() && output.begin_render()
+                } else {
+                    false
+                }
+            };
+            if idle_acquired {
+                let result = kms_submit::submit_drr_mode_fastset(
+                    state.drm.get_mut(self.drm_id),
+                    drm_crtc_id,
+                    Some(self.output_id),
+                    false,
+                );
+                match result {
+                    Ok(_) => {
+                        let watchdog_deadline = flip_watchdog_deadline_for_output(
+                            &state.outputs,
+                            self.output_id,
+                            false,
+                        );
+                        dispatcher.dispatch_to(
+                            output_scheduler_id(self.output_id),
+                            OutputSchedulerAction::PipelineBlocked { watchdog_deadline },
+                        );
+                    }
+                    Err(error) => {
+                        log::debug!("DRR fastset step-up failed on {:?}: {error}", self.output_id);
+                        if let Some(output) = state.drm.get_mut(self.drm_id).output_mut(drm_crtc_id)
+                        {
+                            output.mark_frame_idle();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(out) = state.outputs.try_get_mut(self.output_id) {
+            out.drr_refresh_millihz = None;
+        }
+        dispatcher
+            .dispatch_to(output_scheduler_id(self.output_id), OutputSchedulerAction::ModeUpdated);
+    }
+
     /// Make the CRTC match `Output::powered`. See `output_power::power_step`.
     fn sync_power(&mut self, state: &mut crate::state::State, dispatcher: &mut Dispatcher) {
         let Some(drm_crtc_id) = state.output_crtc_id(self.output_id) else {
@@ -11886,6 +12127,9 @@ impl DrmOutputModel {
                 let result = state.drm.get_mut(self.drm_id).power_off_output(drm_crtc_id);
                 match result {
                     Ok(()) => {
+                        if let Some(out) = state.outputs.try_get_mut(self.output_id) {
+                            out.drr_refresh_millihz = None;
+                        }
                         state.drain_pending_buffer_releases(dispatcher);
                         log::info!("output {:?}: CRTC powered off", self.output_id);
                     }
@@ -11974,6 +12218,7 @@ pub(crate) fn resume_drm_backend(
                 // sends Restored once it is.
                 if let Some(output) = state.outputs.try_get_mut(output_id) {
                     output.powered = true;
+                    output.drr_refresh_millihz = None;
                 }
                 restored_outputs.push(output_id);
             }
@@ -12044,6 +12289,9 @@ pub(crate) fn quiesce_output(
         output.drr = DrrOutputState::default();
         output.pipeline.quiesce()
     };
+    if let Some(out) = state.outputs.try_get_mut(output_id) {
+        out.drr_refresh_millihz = None;
+    }
     settle_pipeline_reset(state, dispatcher, drm_id, output_id, feedbacks, damage_blob);
 }
 
@@ -12094,12 +12342,16 @@ pub(crate) fn test_output_reactivation(
     output_id: OutputId,
 ) -> Result<u64, String> {
     let (drm_id, drm_crtc_id) = output_drm(state, output_id)?;
-    state
+    let blob = state
         .drm
         .try_get_mut(drm_id)
         .ok_or_else(|| "backend disappeared".to_string())?
         .test_crtc_restore(drm_crtc_id)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    if let Some(out) = state.outputs.try_get_mut(output_id) {
+        out.drr_refresh_millihz = None;
+    }
+    Ok(blob)
 }
 
 pub(crate) fn discard_reactivation(state: &State, output_id: OutputId, mode_blob_id: u64) {
@@ -12594,6 +12846,12 @@ fn record_submitted_frame(
     dispatcher: &mut Dispatcher,
 ) -> (bool, bool) {
     if let Some(output) = outputs.try_get_mut(output_id) {
+        if !drm
+            .output(drm_crtc_id)
+            .is_some_and(|drm_output| drm_output.drr.stepped_down)
+        {
+            output.drr_refresh_millihz = None;
+        }
         note_tearing_submission(
             output,
             registration.async_flip,
@@ -12643,7 +12901,7 @@ fn flip_watchdog_deadline_for_output(
 ) -> Instant {
     let refresh_millihz = outputs
         .try_get(output_id)
-        .map(|output| output.current_mode.refresh_millihz.max(0) as u64)
+        .map(|output| output.effective_refresh_millihz().max(0) as u64)
         .unwrap_or(60_000);
     Instant::now() + flip_watchdog_duration(refresh_millihz, is_modeset)
 }

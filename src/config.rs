@@ -3566,6 +3566,15 @@ pub fn reload_from_disk(
             .collect();
         for output_id in output_ids {
             state.force_output_redraw(output_id);
+            if matches!(
+                state.outputs.try_get(output_id).map(|o| o.backend),
+                Some(crate::state::OutputBackend::Drm { .. })
+            ) {
+                dispatcher.dispatch_to(
+                    crate::scheduler::output_scheduler_id(output_id),
+                    crate::scheduler::OutputSchedulerAction::DrrPolicyChanged,
+                );
+            }
         }
     }
     if changed {
@@ -7141,6 +7150,14 @@ mod tests {
         assert_eq!(state.config.general.drr_idle_ms, 2000);
         assert_eq!(state.config.output_drr("eDP-1"), DrrMode::Auto);
         assert!(output_frame_requested(&dispatcher, output_id));
+        assert!(dispatcher
+            .test_has_queued_action_for::<crate::scheduler::OutputSchedulerAction, _>(
+                crate::scheduler::output_scheduler_id(output_id),
+                |action| matches!(
+                    action,
+                    crate::scheduler::OutputSchedulerAction::DrrPolicyChanged
+                ),
+            ));
     }
 
     #[test]
