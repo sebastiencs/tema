@@ -4,7 +4,10 @@ use std::{
 };
 
 use crate::{
-    kms::{AtomicCommitFlags, AtomicReq, ConnectorId, CrtcId, FbId, ModeRect, PlaneId, PropId},
+    kms::{
+        AtomicCommitFlags, AtomicReq, ColoropId, ConnectorId, CrtcId, DrmFourcc, FbId, ModeRect,
+        PlaneId, PropId,
+    },
     region::{DamageRegion, RectI},
     state::OutputId,
     sync::BufferReleaseToken,
@@ -12,8 +15,10 @@ use crate::{
 };
 
 use super::{
-    color_pipeline::stage_color_pipeline, cursor_in_fence_value, cursor_plane_commit_dimensions,
-    dropped_in_fence_wait, einval_counts_as_content_type_rejection, overlay_alloc::PlannedOverlay,
+    color_pipeline::{stage_color_pipeline, PlannedColorPipeline},
+    cursor_in_fence_value, cursor_plane_commit_dimensions, dropped_in_fence_wait,
+    einval_counts_as_content_type_rejection,
+    overlay_alloc::PlannedOverlay,
     pending_modeset_scope, rejected_explicit_kms_sync, render_commit_attempts, retired_mode_blob,
     stale_non_primary_planes, CursorPlaneCandidate, DirectScanoutCandidate, Drm, DrmOutput,
     ExternalScanoutFb, OptionalColorEinval, PendingModesetScope, Plane, ProgrammedHdr,
@@ -70,6 +75,23 @@ pub(super) fn primary_plane_geometry_scaled(
         src_y: 0,
         src_width: src_width << 16,
         src_height: src_height << 16,
+    }
+}
+
+#[allow(dead_code)] // removed in Phase 3
+pub(super) fn underlay_primary_geometry(
+    bounds: RectI,
+    buffer_size: (u32, u32),
+) -> PrimaryPlaneGeometry {
+    PrimaryPlaneGeometry {
+        crtc_x: bounds.x as u64,
+        crtc_y: bounds.y as u64,
+        crtc_width: bounds.width as u64,
+        crtc_height: bounds.height as u64,
+        src_x: 0,
+        src_y: 0,
+        src_width: u64::from(buffer_size.0) << 16,
+        src_height: u64::from(buffer_size.1) << 16,
     }
 }
 
@@ -164,6 +186,8 @@ pub(super) enum RecordedCursor {
 pub(super) enum CommittedFramebufferKind {
     RenderBuffer,
     DirectScanout,
+    #[allow(dead_code)] // removed in Phase 3
+    Underlay,
 }
 
 impl CommittedFramebufferKind {
@@ -171,8 +195,32 @@ impl CommittedFramebufferKind {
         match self {
             Self::RenderBuffer => "a composited buffer",
             Self::DirectScanout => "a client buffer",
+            Self::Underlay => "an underlay buffer",
         }
     }
+}
+
+#[allow(dead_code)] // removed in Phase 3
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct UnderlayTestKey {
+    pub(super) overlay_plane_id: PlaneId,
+    pub(super) primary_geometry: PrimaryPlaneGeometry,
+    pub(super) primary_fourcc: DrmFourcc,
+    pub(super) primary_modifier: super::Modifier,
+    pub(super) primary_blend_mode: Option<u64>,
+    pub(super) primary_color_encoding: Option<u64>,
+    pub(super) primary_color_range: Option<u64>,
+    pub(super) primary_color_pipeline_head: Option<ColoropId>,
+    pub(super) cursor_active: bool,
+}
+
+#[allow(dead_code)] // removed in Phase 3
+pub(super) fn underlay_needs_test_only(
+    underlay_active: bool,
+    committed_key: Option<UnderlayTestKey>,
+    target_key: UnderlayTestKey,
+) -> bool {
+    !underlay_active || committed_key != Some(target_key)
 }
 
 /// Inputs for [`async_flip_is_allowed`]. Comparisons live here so tests can
@@ -616,6 +664,118 @@ pub(super) fn overlay_can_send_damage_clips(
         && committed_overlay_states
             .iter()
             .any(|&(p, s, g)| p == plane_id && s == surface_key && g == geometry)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // removed in Phase 3
+pub(super) fn test_underlay_commit(
+    drm: &Drm,
+    drm_crtc_id: u32,
+    overlay_plane_id: PlaneId,
+    underlay_fb: FbId,
+    underlay_geometry: PrimaryPlaneGeometry,
+    underlay_blend_mode: Option<u64>,
+    underlay_color_encoding: Option<u64>,
+    underlay_color_range: Option<u64>,
+    underlay_color_pipeline: Option<&PlannedColorPipeline>,
+    overlay_fb: FbId,
+    cursor: Option<&CursorPlaneCandidate>,
+) -> bool {
+    let Some(output) = drm.output(drm_crtc_id) else {
+        return false;
+    };
+    let primary_props = output.in_use.primary_plane().0.commit_props();
+    let Some(overlay_plane) = output
+        .in_use
+        .overlay_planes()
+        .find(|p| p.handle == overlay_plane_id)
+    else {
+        return false;
+    };
+    let overlay_props = overlay_plane.commit_props();
+    let crtc = output.in_use.crtc.handle;
+    let (mode_w, mode_h) = output.drm_mode.size();
+    let overlay_geometry = primary_plane_geometry(u64::from(mode_w), u64::from(mode_h));
+
+    let mut req = AtomicReq::new();
+    let mut color_blob_guards = Vec::new();
+
+    stage_plane_commit(
+        &mut req,
+        &PlaneCommit::Attach {
+            props: primary_props,
+            crtc: Some(crtc),
+            fb: Some(underlay_fb),
+            geometry: Some(underlay_geometry),
+            in_fence_fd: None,
+            damage_clips: Some(0),
+            hotspot: None,
+            color_encoding: underlay_color_encoding,
+            color_range: underlay_color_range,
+            pixel_blend_mode: underlay_blend_mode,
+        },
+    );
+    match stage_color_pipeline(
+        &drm.fd,
+        &mut req,
+        primary_props.handle,
+        primary_props.color_pipeline,
+        underlay_color_pipeline,
+    ) {
+        Ok(guards) => color_blob_guards.extend(guards),
+        Err(_) => return false,
+    }
+
+    stage_plane_commit(
+        &mut req,
+        &PlaneCommit::Attach {
+            props: overlay_props,
+            crtc: Some(crtc),
+            fb: Some(overlay_fb),
+            geometry: Some(overlay_geometry),
+            in_fence_fd: None,
+            damage_clips: Some(0),
+            hotspot: None,
+            color_encoding: None,
+            color_range: None,
+            pixel_blend_mode: overlay_props.pixel_blend_mode_premultiplied,
+        },
+    );
+    match stage_color_pipeline(
+        &drm.fd,
+        &mut req,
+        overlay_props.handle,
+        overlay_props.color_pipeline,
+        None,
+    ) {
+        Ok(guards) => color_blob_guards.extend(guards),
+        Err(_) => return false,
+    }
+
+    for plane in output
+        .in_use
+        .overlay_planes()
+        .filter(|plane| plane.handle != overlay_plane_id)
+    {
+        stage_plane_commit(
+            &mut req,
+            &PlaneCommit::Detach {
+                handle: plane.handle,
+                fb_id: plane.fb_id,
+                crtc_id: plane.crtc_id,
+            },
+        );
+    }
+
+    drm.append_cursor_plane_changes_for_test(drm_crtc_id, &mut req, cursor);
+
+    let ok = drm
+        .fd
+        .kms()
+        .atomic_commit(&req, AtomicCommitFlags::TEST_ONLY, 0)
+        .is_ok();
+    drop(color_blob_guards);
+    ok
 }
 
 impl Drm {
@@ -1160,6 +1320,7 @@ impl Drm {
                         );
                         if let Some(output) = self.output_mut(drm_crtc_id) {
                             output.committed_direct_scanout_surface = None;
+                            output.committed_underlay_test_key = None;
                             output.committed_overlay_states.clear();
                             output.committed_primary_blend_mode = desired_blend;
                         }
@@ -1541,6 +1702,7 @@ impl Drm {
                             let output = self.output_mut(drm_crtc_id).unwrap();
                             output.pending_modeset = None;
                             output.scanout_backoff.clear();
+                            output.underlay_backoff.clear();
                             output.committed_drm_mode = output.drm_mode;
                             output.committed_configured_mode = output.configured_mode.clone();
                             output.committed_scanout_max_bpc = output.scanout_max_bpc;
@@ -1606,6 +1768,7 @@ impl Drm {
                             output.committed_overlay_blend_modes.insert(handle, blend);
                         }
                         output.committed_direct_scanout_surface = None;
+                        output.committed_underlay_test_key = None;
                         output.committed_primary_color_pipeline = false;
                         output.committed_primary_is_yuv = false;
                         output.committed_primary_blend_mode = desired_blend;
@@ -1770,6 +1933,7 @@ impl Drm {
                     );
                     if let Some(output) = self.output_mut(drm_crtc_id) {
                         output.committed_direct_scanout_surface = Some(candidate.surface_key);
+                        output.committed_underlay_test_key = None;
                         output.committed_overlay_states.clear();
                         output.committed_primary_blend_mode = desired_blend;
                     }
@@ -2000,6 +2164,7 @@ impl Drm {
             output.last_overlay_surface_keys.clear();
             output.committed_overlay_states.clear();
             output.committed_direct_scanout_surface = Some(candidate.surface_key);
+            output.committed_underlay_test_key = None;
             output.committed_primary_color_pipeline = has_primary_color_pipeline;
             output.committed_primary_is_yuv = candidate.color_encoding.is_some();
             output.committed_primary_blend_mode = desired_blend;
@@ -3362,5 +3527,111 @@ mod tests {
             assert_eq!(async_flip_block_reason(&gate), Some(AsyncFlipBlock::Geometry));
             assert!(!async_flip_is_allowed(&gate));
         }
+    }
+
+    #[test]
+    fn underlay_primary_geometry_preserves_window_origin_and_scaled_src() {
+        let bounds = RectI::new(120, 48, 1280, 720).unwrap();
+        let geom = underlay_primary_geometry(bounds, (1920, 1080));
+        assert_eq!(
+            geom,
+            PrimaryPlaneGeometry {
+                crtc_x: 120,
+                crtc_y: 48,
+                crtc_width: 1280,
+                crtc_height: 720,
+                src_x: 0,
+                src_y: 0,
+                src_width: 1920 << 16,
+                src_height: 1080 << 16,
+            }
+        );
+    }
+
+    #[test]
+    fn underlay_needs_test_only_skips_steady_state_and_retests_on_change() {
+        let overlay_a = PlaneId::new(100).unwrap();
+        let overlay_b = PlaneId::new(101).unwrap();
+        let geom_a = underlay_primary_geometry(RectI::new(10, 20, 800, 600).unwrap(), (800, 600));
+        let geom_b = underlay_primary_geometry(RectI::new(12, 20, 800, 600).unwrap(), (800, 600));
+        let color_a = ColoropId::new(500).unwrap();
+
+        let key_a = UnderlayTestKey {
+            overlay_plane_id: overlay_a,
+            primary_geometry: geom_a,
+            primary_fourcc: DrmFourcc::Nv12,
+            primary_modifier: super::super::Modifier::LINEAR,
+            primary_blend_mode: Some(0),
+            primary_color_encoding: Some(1),
+            primary_color_range: Some(1),
+            primary_color_pipeline_head: Some(color_a),
+            cursor_active: false,
+        };
+
+        assert!(underlay_needs_test_only(false, Some(key_a), key_a));
+        assert!(underlay_needs_test_only(true, None, key_a));
+        assert!(!underlay_needs_test_only(true, Some(key_a), key_a));
+
+        let mut changed_plane = key_a;
+        changed_plane.overlay_plane_id = overlay_b;
+        assert!(underlay_needs_test_only(true, Some(key_a), changed_plane));
+
+        let mut changed_geom = key_a;
+        changed_geom.primary_geometry = geom_b;
+        assert!(underlay_needs_test_only(true, Some(key_a), changed_geom));
+
+        let mut changed_fourcc = key_a;
+        changed_fourcc.primary_fourcc = DrmFourcc::Xrgb8888;
+        assert!(underlay_needs_test_only(true, Some(key_a), changed_fourcc));
+
+        let mut changed_modifier = key_a;
+        changed_modifier.primary_modifier = super::super::Modifier(42);
+        assert!(underlay_needs_test_only(true, Some(key_a), changed_modifier));
+
+        let mut changed_blend = key_a;
+        changed_blend.primary_blend_mode = Some(1);
+        assert!(underlay_needs_test_only(true, Some(key_a), changed_blend));
+
+        let mut changed_encoding = key_a;
+        changed_encoding.primary_color_encoding = Some(2);
+        assert!(underlay_needs_test_only(true, Some(key_a), changed_encoding));
+
+        let mut changed_range = key_a;
+        changed_range.primary_color_range = Some(0);
+        assert!(underlay_needs_test_only(true, Some(key_a), changed_range));
+
+        let mut changed_pipeline = key_a;
+        changed_pipeline.primary_color_pipeline_head = None;
+        assert!(underlay_needs_test_only(true, Some(key_a), changed_pipeline));
+
+        let mut changed_cursor = key_a;
+        changed_cursor.cursor_active = true;
+        assert!(underlay_needs_test_only(true, Some(key_a), changed_cursor));
+    }
+
+    #[test]
+    fn direct_scanout_damage_clips_rejects_underlay_fb_kind() {
+        use crate::{
+            clients::{ClientId, Resolved},
+            protocol_generated::WlSurfaceId,
+            state::ObjectId,
+        };
+
+        let surf =
+            Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(1), ObjectId::from(1usize));
+        let geom = primary_plane_geometry(1920, 1080);
+
+        assert!(!direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            false,
+            false,
+            Some(CommittedFramebufferKind::Underlay),
+            Some(surf),
+            Some(geom),
+            surf,
+            geom,
+            true,
+        ));
     }
 }

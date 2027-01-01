@@ -801,11 +801,14 @@ pub struct DrmOutput {
     /// Render buffer or client buffer. Logged when it changes; not an async gate.
     committed_fb_kind: Option<CommittedFramebufferKind>,
     committed_direct_scanout_surface: Option<SurfaceKey>,
+    #[allow(dead_code)] // removed in Phase 3
+    committed_underlay_test_key: Option<kms_submit::UnderlayTestKey>,
     committed_overlay_planes: Vec<PlaneId>,
     last_overlay_surface_keys: Vec<SurfaceKey>,
     committed_overlay_states: Vec<(PlaneId, SurfaceKey, PrimaryPlaneGeometry)>,
     async_flip_rejections: u64,
     scanout_backoff: ScanoutRejectionBackoff,
+    underlay_backoff: ScanoutRejectionBackoff,
     /// Programmed with the modeset when the scanout buffer is 10-bit.
     scanout_max_bpc: Option<ScanoutMaxBpc>,
     /// `max bpc` most recently committed to KMS (rollback target if a staged modeset fails).
@@ -2457,6 +2460,7 @@ impl DrmOutput {
     }
 
     fn mark_render_failed(&mut self) {
+        self.committed_underlay_test_key = None;
         self.pipeline.mark_render_failed();
     }
 
@@ -5176,6 +5180,7 @@ impl Drm {
             output.committed_primary_blend_mode = None;
             output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
+            output.committed_underlay_test_key = None;
             output.committed_overlay_states.clear();
             output
                 .color_state
@@ -5241,6 +5246,7 @@ impl Drm {
             output.committed_primary_blend_mode = None;
             output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
+            output.committed_underlay_test_key = None;
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
             output.committed_overlay_states.clear();
@@ -5307,6 +5313,7 @@ impl Drm {
             output.committed_primary_blend_mode = None;
             output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
+            output.committed_underlay_test_key = None;
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
             output.committed_overlay_states.clear();
@@ -5847,6 +5854,7 @@ impl Drm {
             output.scanout_max_bpc = staged_scanout_max_bpc;
             output.gpu_supersample_size = None;
             output.drr = DrrOutputState::default();
+            output.committed_underlay_test_key = None;
             let stale_underlay = output.pipeline.take_underlay_overlay_swapchain();
             (to_drop, stale_underlay, previous_blob)
         };
@@ -5898,11 +5906,13 @@ impl Drm {
             output.committed_primary_blend_mode = None;
             output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
+            output.committed_underlay_test_key = None;
             output.committed_overlay_states.clear();
             output.scanout_max_bpc = retired.scanout_max_bpc;
             output.gpu_supersample_size = None;
             output.drr = DrrOutputState::default();
             output.scanout_backoff.clear();
+            output.underlay_backoff.clear();
             let pending_blob = output
                 .pending_modeset
                 .take()
@@ -6028,10 +6038,12 @@ impl Drm {
             output.committed_primary_blend_mode = None;
             output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
+            output.committed_underlay_test_key = None;
             output.committed_overlay_planes.clear();
             output.last_overlay_surface_keys.clear();
             output.committed_overlay_states.clear();
             output.scanout_backoff.clear();
+            output.underlay_backoff.clear();
             output.drr = DrrOutputState::default();
             let bounds = output.output_bounds();
             let reset = output.pipeline.reset_after_session_resume();
@@ -6379,6 +6391,49 @@ impl Drm {
             Ok(completion) => Ok(completion),
             Err(error) => {
                 log::error!("output render failed: {error}");
+                Err(error)
+            }
+        }
+    }
+
+    #[allow(dead_code)] // removed in Phase 3
+    fn render_underlay_overlay(
+        &mut self,
+        drm_crtc_id: u32,
+        recipe: &OutputFrameRecipe,
+        damage: &DamageRegion,
+        preserve_contents: bool,
+        clear_color: [f32; 4],
+    ) -> Result<crate::render::RenderCompletion, crate::render::RendererError> {
+        let Drm { renderer, outputs, .. } = self;
+        let output = outputs
+            .get_mut(&drm_crtc_id)
+            .expect("missing DRM output pipeline for underlay overlay render");
+        let presentation_transform = output.presentation_transform;
+        let sync_mode = output.render_sync_mode;
+        let target = output
+            .pipeline
+            .underlay_overlay_render_buffer_mut()
+            .expect("missing underlay overlay swapchain for render")
+            .target_mut();
+        match renderer.render(
+            target,
+            RenderFrame {
+                recipe,
+                damage,
+                preserve_contents,
+                presentation_transform,
+                sync_mode,
+                blur_reference: None,
+                clear_color: Some(clear_color),
+                linear_blend: None,
+                supersample: None,
+                supersample_damage: None,
+            },
+        ) {
+            Ok(completion) => Ok(completion),
+            Err(error) => {
+                log::error!("underlay overlay render failed: {error}");
                 Err(error)
             }
         }
@@ -7315,11 +7370,13 @@ impl Drm {
             committed_vrr_enabled: None,
             committed_fb_kind: None,
             committed_direct_scanout_surface: None,
+            committed_underlay_test_key: None,
             committed_overlay_planes: Vec::new(),
             last_overlay_surface_keys: Vec::new(),
             committed_overlay_states: Vec::new(),
             async_flip_rejections: 0,
             scanout_backoff: ScanoutRejectionBackoff::default(),
+            underlay_backoff: ScanoutRejectionBackoff::default(),
             scanout_max_bpc: max_bpc,
             committed_scanout_max_bpc: max_bpc,
             desired_hdr: programmed_metadata,

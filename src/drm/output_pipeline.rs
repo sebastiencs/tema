@@ -4,7 +4,7 @@ use std::{
 };
 
 use super::{
-    CompletedSubmission, DamageRegion, ExternalScanoutFb, OutputSubmission, PlaneId,
+    CompletedSubmission, DamageRegion, ExternalScanoutFb, FbId, OutputSubmission, PlaneId,
     RecordedEffectState, RectI, RenderBuffer, SceneItemState, SubmissionPresentationFeedback,
     SubmittedFrame, SurfaceKey, UnderlayOverlayRedraw, UnderlayOverlaySwapchain,
 };
@@ -429,6 +429,11 @@ impl OutputPipeline {
         self.core.reset_underlay_overlay_state();
         self.underlay_overlay.take()
     }
+
+    #[allow(dead_code)] // removed in Phase 3
+    pub(super) fn displayed_external_fb_id(&self) -> Option<FbId> {
+        self.core.displayed_external_fb_id()
+    }
 }
 
 impl OutputPipelineCore {
@@ -573,6 +578,13 @@ impl OutputPipelineCore {
         self.overlay_last_scene.clear();
         self.overlay_last_effects.clear();
         self.overlay_last_underlay = None;
+    }
+
+    #[allow(dead_code)] // removed in Phase 3
+    pub(super) fn displayed_external_fb_id(&self) -> Option<FbId> {
+        self.displayed_external_fb
+            .as_ref()
+            .map(|fb| fb.framebuffer.id())
     }
 
     pub(super) fn render_buffer_index(&self) -> usize {
@@ -3306,5 +3318,63 @@ mod tests {
         assert_eq!(core.overlay_last_underlay(), None);
         assert!(core.overlay_last_scene().is_empty());
         assert!(core.overlay_last_effects().is_empty());
+    }
+
+    #[test]
+    fn displayed_external_fb_id_tracks_displayed_scanout() {
+        let mut core = OutputPipelineCore::new();
+        assert_eq!(core.displayed_external_fb_id(), None);
+
+        let fb = ExternalScanoutFb::test_dummy(None);
+        let expected_id = fb.framebuffer.id();
+        let identity = (test_surface_key(1), rect(0, 0, 100, 100));
+
+        assert!(core.begin_render());
+        let id1 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: test_submission(id1),
+            underlay_identity: identity,
+            underlay_scanout: Some(fb),
+            overlay_redraw: Some(test_overlay_redraw(
+                1,
+                DamageRegion::from_rect(rect(0, 0, 10, 10)),
+            )),
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert_eq!(core.displayed_external_fb_id(), None);
+        assert!(core.finish_page_flip(id1).is_some());
+        assert_eq!(core.displayed_external_fb_id(), Some(expected_id));
+
+        assert!(core.begin_render());
+        let id2 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: test_submission(id2),
+            underlay_identity: identity,
+            underlay_scanout: None,
+            overlay_redraw: Some(test_overlay_redraw(0, DamageRegion::from_rect(rect(0, 0, 5, 5)))),
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert_eq!(core.displayed_external_fb_id(), Some(expected_id));
+        assert!(core.finish_page_flip(id2).is_some());
+        assert_eq!(core.displayed_external_fb_id(), Some(expected_id));
+
+        assert!(core.begin_render());
+        let id3 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: test_submission(id3),
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert_eq!(core.displayed_external_fb_id(), None);
+        assert!(core.finish_page_flip(id3).is_some());
+        assert_eq!(core.displayed_external_fb_id(), None);
     }
 }
