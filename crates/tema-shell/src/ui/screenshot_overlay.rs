@@ -1825,14 +1825,21 @@ fn render_recording_toolbar(
         (rects.record, "Record", record_colors),
     ];
 
-    let shaped_buttons: Vec<_> = buttons
-        .into_iter()
-        .map(|(mut rect, label, (fill, border, fg, bold, ease))| {
-            rect.y -= 1.5 * s * ease;
-            let shaped = text.shape_line(label, &theme.font, 12.0 * s, bold, None);
-            (rect, shaped, fill, border, fg)
-        })
-        .collect();
+    let mut shaped_buttons = Vec::new();
+    for _attempt in 0..4 {
+        let gen_before = text.atlas().generation();
+        shaped_buttons = buttons
+            .iter()
+            .map(|&(mut rect, label, (fill, border, fg, bold, ease))| {
+                rect.y -= 1.5 * s * ease;
+                let shaped = text.shape_line(label, &theme.font, 12.0 * s, bold, None);
+                (rect, shaped, fill, border, fg)
+            })
+            .collect();
+        if text.atlas().generation() == gen_before {
+            break;
+        }
+    }
 
     renderer.sync_text_atlas(text);
     renderer.draw_rounded_rect(
@@ -1988,14 +1995,22 @@ fn render_capture_hud_toolbar(
     buttons.push((rects.primary, primary_label.to_string(), primary_colors));
     buttons.push((rects.close, "✕".to_string(), close_colors));
 
-    let shaped_buttons: Vec<_> = buttons
-        .into_iter()
-        .map(|(mut rect, label, (fill, border, fg, bold, ease))| {
-            rect.y -= 1.5 * s * ease;
-            let shaped = text.shape_line(&label, &theme.font, 12.0 * s, bold, None);
-            (rect, shaped, fill, border, fg)
-        })
-        .collect();
+    let mut shaped_buttons = Vec::new();
+    for _attempt in 0..4 {
+        let gen_before = text.atlas().generation();
+        shaped_buttons = buttons
+            .iter()
+            .map(|(rect, label, (fill, border, fg, bold, ease))| {
+                let mut rect = *rect;
+                rect.y -= 1.5 * s * *ease;
+                let shaped = text.shape_line(label, &theme.font, 12.0 * s, *bold, None);
+                (rect, shaped, *fill, *border, *fg)
+            })
+            .collect();
+        if text.atlas().generation() == gen_before {
+            break;
+        }
+    }
 
     renderer.sync_text_atlas(text);
     renderer.draw_rounded_rect(

@@ -690,245 +690,266 @@ impl MonitorAppView {
         let h = (phys_h as f32).max(1.0);
         let border_w = (1.0 * s).max(1.0);
 
-        self.chrome_hits.clear();
-        self.table_hits.clear();
-        self.modal_hits.clear();
-        self.table_layout = LayoutOutput::default();
-        self.resources_layout = LayoutOutput::default();
-        self.modal_layout = LayoutOutput::default();
-        self.table_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
-        self.resources_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
-        self.resource_graphs.clear();
-        self.resources_content_height = 0.0;
-        self.virtualized_row_count = 0;
+        for _attempt in 0..4 {
+            let gen_before = text.atlas().generation();
+            self.chrome_hits.clear();
+            self.table_hits.clear();
+            self.modal_hits.clear();
+            self.table_layout = LayoutOutput::default();
+            self.resources_layout = LayoutOutput::default();
+            self.modal_layout = LayoutOutput::default();
+            self.table_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+            self.resources_rect = RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+            self.resource_graphs.clear();
+            self.resources_content_height = 0.0;
+            self.virtualized_row_count = 0;
 
-        let rows = if self.tab == MonitorTab::Processes {
-            let rows = self.build_display_rows(snapshot);
-            self.visible_pids = rows.iter().map(|e| e.pid).collect();
-            rows
-        } else {
-            Vec::new()
-        };
-
-        let total_rows = snapshot.processes.len();
-        let visible_count_total = rows.len();
-
-        // Pass 1: Chrome + Headers + Toolbar + Status Banner + Details Drawer + Table Slot.
-        let chrome_root = self.build_chrome_root(
-            theme,
-            snapshot,
-            visible_count_total,
-            total_rows,
-            w,
-            h,
-            s,
-            border_w,
-        );
-        self.chrome_layout = compute_layout(&chrome_root, w, h, text);
-
-        if let Some(pos) = self
-            .chrome_layout
-            .hit_rects
-            .iter()
-            .position(|hr| hr.id == HIT_TABLE_SLOT)
-        {
-            self.table_rect = self.chrome_layout.hit_rects.remove(pos).rect;
-        }
-        if let Some(pos) = self
-            .chrome_layout
-            .hit_rects
-            .iter()
-            .position(|hr| hr.id == HIT_RESOURCES_SLOT)
-        {
-            self.resources_rect = self.chrome_layout.hit_rects.remove(pos).rect;
-        }
-
-        // Pass 2: Viewport-virtualized Processes rows.
-        if self.tab == MonitorTab::Processes
-            && self.table_rect.width > 1.0
-            && self.table_rect.height > 1.0
-        {
-            let row_h = ROW_HEIGHT_LOGICAL * s;
-            self.max_scroll_y = ((rows.len() as f32 * row_h) - self.table_rect.height).max(0.0);
-            self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
-
-            if rows.is_empty() {
-                let empty_node = UiNode {
-                    style: Style {
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Row,
-                        align_items: AlignItems::CENTER,
-                        justify_content: JustifyContent::CENTER,
-                        size: Size {
-                            width: Dimension::length(self.table_rect.width),
-                            height: Dimension::length(64.0 * s),
-                        },
-                        ..Default::default()
-                    },
-                    background: UiBackground::None,
-                    hit_id: None,
-                    content: UiContent::Container(vec![text_node(
-                        "No processes match the current filter",
-                        12.5 * s,
-                        false,
-                        theme.muted,
-                    )]),
-                };
-                let mut empty_layout =
-                    compute_layout(&empty_node, self.table_rect.width, 64.0 * s, text);
-                offset_layout(&mut empty_layout, self.table_rect.x, self.table_rect.y);
-                self.table_layout = empty_layout;
+            let rows = if self.tab == MonitorTab::Processes {
+                let rows = self.build_display_rows(snapshot);
+                self.visible_pids = rows.iter().map(|e| e.pid).collect();
+                rows
             } else {
-                let first_row = ((self.scroll_y / row_h).floor().max(0.0) as usize).min(rows.len());
-                let visible_count = (self.table_rect.height / row_h).ceil().max(0.0) as usize + 2;
-                let end_row = (first_row + visible_count).min(rows.len());
-                let slice = &rows[first_row..end_row];
-                self.virtualized_row_count = slice.len();
+                Vec::new()
+            };
 
-                let mut next_hit_id = FIRST_TABLE_HIT_ID;
-                let show_tree_indent = self.tree_view && self.search.text().trim().is_empty();
-                let fixed_w = self.fixed_columns_width(s);
-                let slice_h = slice.len() as f32 * row_h;
+            let total_rows = snapshot.processes.len();
+            let visible_count_total = rows.len();
 
-                let row_nodes: Vec<UiNode> = slice
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, entry)| {
-                        self.build_process_row_node(
-                            entry,
-                            first_row + offset,
-                            row_h,
-                            self.table_rect.width,
-                            fixed_w,
-                            show_tree_indent,
-                            theme,
-                            s,
-                            border_w,
-                            &mut next_hit_id,
-                        )
-                    })
-                    .collect();
+            // Pass 1: Chrome + Headers + Toolbar + Status Banner + Details Drawer + Table Slot.
+            let chrome_root = self.build_chrome_root(
+                theme,
+                snapshot,
+                visible_count_total,
+                total_rows,
+                w,
+                h,
+                s,
+                border_w,
+            );
+            self.chrome_layout = compute_layout(&chrome_root, w, h, text);
 
-                let table_root = UiNode {
-                    style: Style {
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Column,
-                        size: Size {
-                            width: Dimension::length(self.table_rect.width),
-                            height: Dimension::length(slice_h),
+            if let Some(pos) = self
+                .chrome_layout
+                .hit_rects
+                .iter()
+                .position(|hr| hr.id == HIT_TABLE_SLOT)
+            {
+                self.table_rect = self.chrome_layout.hit_rects.remove(pos).rect;
+            }
+            if let Some(pos) = self
+                .chrome_layout
+                .hit_rects
+                .iter()
+                .position(|hr| hr.id == HIT_RESOURCES_SLOT)
+            {
+                self.resources_rect = self.chrome_layout.hit_rects.remove(pos).rect;
+            }
+
+            // Pass 2: Viewport-virtualized Processes rows.
+            if self.tab == MonitorTab::Processes
+                && self.table_rect.width > 1.0
+                && self.table_rect.height > 1.0
+            {
+                let row_h = ROW_HEIGHT_LOGICAL * s;
+                self.max_scroll_y = ((rows.len() as f32 * row_h) - self.table_rect.height).max(0.0);
+                self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+
+                if rows.is_empty() {
+                    let empty_node = UiNode {
+                        style: Style {
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::CENTER,
+                            justify_content: JustifyContent::CENTER,
+                            size: Size {
+                                width: Dimension::length(self.table_rect.width),
+                                height: Dimension::length(64.0 * s),
+                            },
+                            ..Default::default()
                         },
-                        ..Default::default()
-                    },
-                    background: UiBackground::None,
-                    hit_id: None,
-                    content: UiContent::Container(row_nodes),
-                };
+                        background: UiBackground::None,
+                        hit_id: None,
+                        content: UiContent::Container(vec![text_node(
+                            "No processes match the current filter",
+                            12.5 * s,
+                            false,
+                            theme.muted,
+                        )]),
+                    };
+                    let mut empty_layout =
+                        compute_layout(&empty_node, self.table_rect.width, 64.0 * s, text);
+                    offset_layout(&mut empty_layout, self.table_rect.x, self.table_rect.y);
+                    self.table_layout = empty_layout;
+                } else {
+                    let first_row =
+                        ((self.scroll_y / row_h).floor().max(0.0) as usize).min(rows.len());
+                    let visible_count =
+                        (self.table_rect.height / row_h).ceil().max(0.0) as usize + 2;
+                    let end_row = (first_row + visible_count).min(rows.len());
+                    let slice = &rows[first_row..end_row];
+                    self.virtualized_row_count = slice.len();
 
+                    let mut next_hit_id = FIRST_TABLE_HIT_ID;
+                    let show_tree_indent = self.tree_view && self.search.text().trim().is_empty();
+                    let fixed_w = self.fixed_columns_width(s);
+                    let slice_h = slice.len() as f32 * row_h;
+
+                    let row_nodes: Vec<UiNode> = slice
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, entry)| {
+                            self.build_process_row_node(
+                                entry,
+                                first_row + offset,
+                                row_h,
+                                self.table_rect.width,
+                                fixed_w,
+                                show_tree_indent,
+                                theme,
+                                s,
+                                border_w,
+                                &mut next_hit_id,
+                            )
+                        })
+                        .collect();
+
+                    let table_root = UiNode {
+                        style: Style {
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                            size: Size {
+                                width: Dimension::length(self.table_rect.width),
+                                height: Dimension::length(slice_h),
+                            },
+                            ..Default::default()
+                        },
+                        background: UiBackground::None,
+                        hit_id: None,
+                        content: UiContent::Container(row_nodes),
+                    };
+
+                    let mut table_layout =
+                        compute_layout(&table_root, self.table_rect.width, slice_h, text);
+                    let sub_row_offset = self.scroll_y - first_row as f32 * row_h;
+                    offset_layout(
+                        &mut table_layout,
+                        self.table_rect.x,
+                        self.table_rect.y - sub_row_offset,
+                    );
+                    self.table_layout = table_layout;
+                }
+            } else if self.tab == MonitorTab::Resources
+                && self.resources_rect.width > 1.0
+                && self.resources_rect.height > 1.0
+            {
+                let mut graph_kinds = HashMap::new();
+                let body_root =
+                    build_resources_body(snapshot, theme, s, border_w, &mut graph_kinds);
+                let content_w = (self.resources_rect.width - 10.0 * s).max(200.0 * s);
+                let mut resources_layout =
+                    compute_layout(&body_root, content_w, 16_384.0 * s, text);
+
+                if let Some(pos) = resources_layout
+                    .hit_rects
+                    .iter()
+                    .position(|hr| hr.id == HIT_RESOURCES_CONTENT)
+                {
+                    self.resources_content_height =
+                        resources_layout.hit_rects.remove(pos).rect.height;
+                }
+
+                self.max_scroll_y =
+                    (self.resources_content_height - self.resources_rect.height).max(0.0);
+                self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+
+                offset_layout(
+                    &mut resources_layout,
+                    self.resources_rect.x,
+                    self.resources_rect.y - self.scroll_y,
+                );
+
+                resources_layout.hit_rects.retain(|hr| {
+                    if let Some(&kind) = graph_kinds.get(&hr.id) {
+                        self.resource_graphs.push((hr.rect, kind));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.resources_layout = resources_layout;
+            } else if self.tab == MonitorTab::FileSystems
+                && self.table_rect.width > 1.0
+                && self.table_rect.height > 1.0
+            {
+                let mut next_hit_id = FIRST_TABLE_HIT_ID;
+                let (root, content_h) = build_filesystems_rows(
+                    &snapshot.mounts,
+                    self.table_rect.width,
+                    self.hovered_action.as_ref(),
+                    theme,
+                    s,
+                    border_w,
+                    &mut next_hit_id,
+                    &mut self.table_hits,
+                );
+                self.max_scroll_y = (content_h - self.table_rect.height).max(0.0);
+                self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
                 let mut table_layout =
-                    compute_layout(&table_root, self.table_rect.width, slice_h, text);
-                let sub_row_offset = self.scroll_y - first_row as f32 * row_h;
+                    compute_layout(&root, self.table_rect.width, content_h, text);
                 offset_layout(
                     &mut table_layout,
                     self.table_rect.x,
-                    self.table_rect.y - sub_row_offset,
+                    self.table_rect.y - self.scroll_y,
                 );
                 self.table_layout = table_layout;
-            }
-        } else if self.tab == MonitorTab::Resources
-            && self.resources_rect.width > 1.0
-            && self.resources_rect.height > 1.0
-        {
-            let mut graph_kinds = HashMap::new();
-            let body_root = build_resources_body(snapshot, theme, s, border_w, &mut graph_kinds);
-            let content_w = (self.resources_rect.width - 10.0 * s).max(200.0 * s);
-            let mut resources_layout = compute_layout(&body_root, content_w, 16_384.0 * s, text);
-
-            if let Some(pos) = resources_layout
-                .hit_rects
-                .iter()
-                .position(|hr| hr.id == HIT_RESOURCES_CONTENT)
+            } else if self.tab == MonitorTab::Services
+                && self.table_rect.width > 1.0
+                && self.table_rect.height > 1.0
             {
-                self.resources_content_height = resources_layout.hit_rects.remove(pos).rect.height;
+                let filtered_indices = filter_service_units(
+                    &self.services.units,
+                    self.services.scope_filter.as_scope(),
+                    self.services.state_filter.as_str(),
+                    self.search.text(),
+                );
+                let mut next_hit_id = FIRST_TABLE_HIT_ID;
+                let (root, content_h) = build_services_virtual_rows(
+                    &self.services,
+                    &filtered_indices,
+                    self.table_rect.width,
+                    self.table_rect.height,
+                    self.scroll_y,
+                    self.hovered_action.as_ref(),
+                    theme,
+                    s,
+                    border_w,
+                    &mut next_hit_id,
+                    &mut self.table_hits,
+                );
+                self.virtualized_row_count = self.table_hits.len();
+                self.max_scroll_y = (content_h - self.table_rect.height).max(0.0);
+                self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+                let mut table_layout =
+                    compute_layout(&root, self.table_rect.width, content_h, text);
+                offset_layout(
+                    &mut table_layout,
+                    self.table_rect.x,
+                    self.table_rect.y - self.scroll_y,
+                );
+                self.table_layout = table_layout;
+            } else {
+                self.max_scroll_y = 0.0;
+                self.scroll_y = 0.0;
             }
 
-            self.max_scroll_y =
-                (self.resources_content_height - self.resources_rect.height).max(0.0);
-            self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
-
-            offset_layout(
-                &mut resources_layout,
-                self.resources_rect.x,
-                self.resources_rect.y - self.scroll_y,
-            );
-
-            resources_layout.hit_rects.retain(|hr| {
-                if let Some(&kind) = graph_kinds.get(&hr.id) {
-                    self.resource_graphs.push((hr.rect, kind));
-                    false
-                } else {
-                    true
-                }
-            });
-            self.resources_layout = resources_layout;
-        } else if self.tab == MonitorTab::FileSystems
-            && self.table_rect.width > 1.0
-            && self.table_rect.height > 1.0
-        {
-            let mut next_hit_id = FIRST_TABLE_HIT_ID;
-            let (root, content_h) = build_filesystems_rows(
-                &snapshot.mounts,
-                self.table_rect.width,
-                self.hovered_action.as_ref(),
-                theme,
-                s,
-                border_w,
-                &mut next_hit_id,
-                &mut self.table_hits,
-            );
-            self.max_scroll_y = (content_h - self.table_rect.height).max(0.0);
-            self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
-            let mut table_layout = compute_layout(&root, self.table_rect.width, content_h, text);
-            offset_layout(&mut table_layout, self.table_rect.x, self.table_rect.y - self.scroll_y);
-            self.table_layout = table_layout;
-        } else if self.tab == MonitorTab::Services
-            && self.table_rect.width > 1.0
-            && self.table_rect.height > 1.0
-        {
-            let filtered_indices = filter_service_units(
-                &self.services.units,
-                self.services.scope_filter.as_scope(),
-                self.services.state_filter.as_str(),
-                self.search.text(),
-            );
-            let mut next_hit_id = FIRST_TABLE_HIT_ID;
-            let (root, content_h) = build_services_virtual_rows(
-                &self.services,
-                &filtered_indices,
-                self.table_rect.width,
-                self.table_rect.height,
-                self.scroll_y,
-                self.hovered_action.as_ref(),
-                theme,
-                s,
-                border_w,
-                &mut next_hit_id,
-                &mut self.table_hits,
-            );
-            self.virtualized_row_count = self.table_hits.len();
-            self.max_scroll_y = (content_h - self.table_rect.height).max(0.0);
-            self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
-            let mut table_layout = compute_layout(&root, self.table_rect.width, content_h, text);
-            offset_layout(&mut table_layout, self.table_rect.x, self.table_rect.y - self.scroll_y);
-            self.table_layout = table_layout;
-        } else {
-            self.max_scroll_y = 0.0;
-            self.scroll_y = 0.0;
-        }
-
-        // Pass 3: Modal overlay if open.
-        if let Some(modal) = self.modal.clone() {
-            let modal_root = self.build_modal_node(&modal, theme, w, h, s, border_w);
-            self.modal_layout = compute_layout(&modal_root, w, h, text);
+            // Pass 3: Modal overlay if open.
+            if let Some(modal) = self.modal.clone() {
+                let modal_root = self.build_modal_node(&modal, theme, w, h, s, border_w);
+                self.modal_layout = compute_layout(&modal_root, w, h, text);
+            }
+            if text.atlas().generation() == gen_before {
+                break;
+            }
         }
     }
 

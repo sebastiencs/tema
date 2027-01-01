@@ -37,7 +37,7 @@ use {
         config::{Rgba, ShellConfig},
         render::{
             DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GbmBo, GlesRenderer,
-            GlesTexture, SwapchainError, TextEngine,
+            GlesTexture, SwapchainError, TextEngine, COMPACT_ATLAS_SIZE,
         },
         screenshot::{self, CropRect},
         ui::{
@@ -302,12 +302,17 @@ impl PortalGpuState {
     fn init(
         client: &WaylandClient,
         gbm_cache: &mut Option<Rc<GbmAllocator>>,
+        primary_font: &str,
     ) -> Result<Self, String> {
         let gbm = ensure_gbm_allocator(gbm_cache, client, None)?;
         let egl = EglContext::new(Rc::clone(&gbm)).map_err(|e| format!("EGL init failed: {e}"))?;
         let renderer =
             GlesRenderer::new(egl).map_err(|e| format!("GLES3 renderer init failed: {e}"))?;
-        Ok(Self { text: TextEngine::new(), renderer, gbm })
+        Ok(Self {
+            text: TextEngine::with_config(primary_font, COMPACT_ATLAS_SIZE),
+            renderer,
+            gbm,
+        })
     }
 }
 
@@ -668,6 +673,7 @@ fn handle_capture_frame_ready(
     gbm_cache: &mut Option<Rc<GbmAllocator>>,
     active: &mut Option<ActiveRequest>,
     frame_id: u32,
+    primary_font: &str,
 ) {
     if !active.as_ref().is_some_and(
         |req| matches!(req.phase, RequestPhase::WaitingFrame { frame_id: f, .. } if f == frame_id),
@@ -708,7 +714,7 @@ fn handle_capture_frame_ready(
         }
         ScreenshotKind::Interactive | ScreenshotKind::PickColor => {
             if gpu.is_none() {
-                match PortalGpuState::init(client, gbm_cache) {
+                match PortalGpuState::init(client, gbm_cache, primary_font) {
                     Ok(state) => *gpu = Some(state),
                     Err(err) => {
                         client.destroy_buffer(shm_buf.buffer_id);
@@ -3045,7 +3051,9 @@ fn open_screencast_picker(
     }
 
     if gpu.is_none() {
-        if let Err(err) = PortalGpuState::init(client, gbm_cache).map(|s| *gpu = Some(s)) {
+        if let Err(err) =
+            PortalGpuState::init(client, gbm_cache, &config.theme.font).map(|s| *gpu = Some(s))
+        {
             on_reply(ScreenCastStartReply::Error(format!(
                 "failed to initialize portal GPU renderer: {err}"
             )));
@@ -3113,7 +3121,9 @@ fn open_consent_modal(
     on_reply: ConsentReplyFn,
 ) -> Option<ActiveModal> {
     if gpu.is_none() {
-        if let Err(err) = PortalGpuState::init(client, gbm_cache).map(|s| *gpu = Some(s)) {
+        if let Err(err) =
+            PortalGpuState::init(client, gbm_cache, &config.theme.font).map(|s| *gpu = Some(s))
+        {
             log::warn!("failed to initialize portal GPU renderer for consent modal: {err}");
             on_reply(ConsentReply::Error);
             return None;
@@ -3563,7 +3573,14 @@ fn handle_shell_event(
             if active.as_ref().is_some_and(|req| {
                 matches!(req.phase, RequestPhase::WaitingFrame { frame_id: f, .. } if f == frame_id)
             }) {
-                handle_capture_frame_ready(client, gpu, gbm_cache, active, frame_id);
+                handle_capture_frame_ready(
+                    client,
+                    gpu,
+                    gbm_cache,
+                    active,
+                    frame_id,
+                    &config.theme.font,
+                );
             } else if active_modal
                 .as_ref()
                 .is_some_and(|m| matches!(m, ActiveModal::ScreenCastPicker(p) if p.thumbs.owns_frame(frame_id)))
@@ -4390,6 +4407,9 @@ fn run_worker_loop(
                 config_updated = true;
             }
             if config_updated {
+                if let Some(gpu_state) = gpu.as_mut() {
+                    gpu_state.text.ensure_font_family(&config.theme.font);
+                }
                 if let (Some(req), Some(gpu_state)) = (active.as_mut(), gpu.as_mut()) {
                     if let RequestPhase::ShowingOverlay { overlay, .. } = &mut req.phase {
                         overlay.dirty = true;

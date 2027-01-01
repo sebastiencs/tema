@@ -2561,660 +2561,697 @@ impl SettingsView {
         phys_h: u32,
         scale: f32,
     ) {
-        self.chrome_hits.clear();
-        self.content_hits.clear();
-        self.slider_rects.clear();
-        self.sidebar_nav_rect = None;
-        self.sidebar_nav_layout = LayoutOutput::default();
-        self.sidebar_nav_hits.clear();
-        self.sidebar_max_scroll = 0.0;
-        self.modal_hits.clear();
-        self.modal_input_rects.clear();
-        self.modal_layout = LayoutOutput::default();
-        self.modal_body_rect = None;
-        self.modal_body_layout = LayoutOutput::default();
-        self.modal_body_hits.clear();
-        self.modal_max_scroll = 0.0;
-        self.dropdown_layout = LayoutOutput::default();
-        self.dropdown_hits.clear();
-        self.dropdown_list_rect = None;
-        self.dropdown_list_layout = LayoutOutput::default();
-        self.dropdown_list_hits.clear();
-        self.dropdown_max_scroll = 0.0;
-        self.content_icon_slots.clear();
-        self.dropdown_icon_slots.clear();
-        self.autostart_info_rect = None;
-        self.tooltip_layout = LayoutOutput::default();
-        self.wifi_list_rect = None;
-        self.wifi_list_max_scroll = 0.0;
-        self.wifi_list_content_height = 0.0;
-        self.wifi_list_layout = LayoutOutput::default();
-        self.wifi_list_hits.clear();
+        for _attempt in 0..4 {
+            let gen_before = text.atlas().generation();
+            self.chrome_hits.clear();
+            self.content_hits.clear();
+            self.slider_rects.clear();
+            self.sidebar_nav_rect = None;
+            self.sidebar_nav_layout = LayoutOutput::default();
+            self.sidebar_nav_hits.clear();
+            self.sidebar_max_scroll = 0.0;
+            self.modal_hits.clear();
+            self.modal_input_rects.clear();
+            self.modal_layout = LayoutOutput::default();
+            self.modal_body_rect = None;
+            self.modal_body_layout = LayoutOutput::default();
+            self.modal_body_hits.clear();
+            self.modal_max_scroll = 0.0;
+            self.dropdown_layout = LayoutOutput::default();
+            self.dropdown_hits.clear();
+            self.dropdown_list_rect = None;
+            self.dropdown_list_layout = LayoutOutput::default();
+            self.dropdown_list_hits.clear();
+            self.dropdown_max_scroll = 0.0;
+            self.content_icon_slots.clear();
+            self.dropdown_icon_slots.clear();
+            self.autostart_info_rect = None;
+            self.tooltip_layout = LayoutOutput::default();
+            self.wifi_list_rect = None;
+            self.wifi_list_max_scroll = 0.0;
+            self.wifi_list_content_height = 0.0;
+            self.wifi_list_layout = LayoutOutput::default();
+            self.wifi_list_hits.clear();
 
-        let s = if scale.is_finite() { scale.max(0.5) } else { 1.0 };
-        let w = (phys_w as f32).max(1.0);
-        let h = (phys_h as f32).max(1.0);
-        let sidebar_w = (SIDEBAR_WIDTH_LOGICAL * s).round();
-        let header_h = (HEADER_HEIGHT_LOGICAL * s).round();
-        let content_rect = RectF {
-            x: sidebar_w,
-            y: header_h,
-            width: (w - sidebar_w).max(1.0),
-            height: (h - header_h).max(1.0),
-        };
-        self.content_rect = content_rect;
+            let s = if scale.is_finite() { scale.max(0.5) } else { 1.0 };
+            let w = (phys_w as f32).max(1.0);
+            let h = (phys_h as f32).max(1.0);
+            let sidebar_w = (SIDEBAR_WIDTH_LOGICAL * s).round();
+            let header_h = (HEADER_HEIGHT_LOGICAL * s).round();
+            let content_rect = RectF {
+                x: sidebar_w,
+                y: header_h,
+                width: (w - sidebar_w).max(1.0),
+                height: (h - header_h).max(1.0),
+            };
+            self.content_rect = content_rect;
 
-        let border_w = (1.0 * s).max(1.0);
-        let chrome_root = chrome::build_chrome_tree(
-            config,
-            status,
-            self.active_page,
-            self.hovered.as_ref(),
-            sidebar_w,
-            header_h,
-            w,
-            h,
-            s,
-            border_w,
-            &mut self.chrome_hits,
-        );
-        self.chrome_layout = compute_layout(&chrome_root, w, h, text);
-        if let Some(pos) = self
-            .chrome_layout
-            .hit_rects
-            .iter()
-            .position(|hr| hr.id == HIT_SIDEBAR_NAV_SLOT)
-        {
-            let slot = self.chrome_layout.hit_rects.remove(pos).rect;
-            let nav_tree = chrome::build_sidebar_nav_tree(
-                &config.theme,
+            let border_w = (1.0 * s).max(1.0);
+            let chrome_root = chrome::build_chrome_tree(
+                config,
+                status,
                 self.active_page,
                 self.hovered.as_ref(),
                 sidebar_w,
+                header_h,
+                w,
+                h,
                 s,
                 border_w,
-                &mut self.sidebar_nav_hits,
+                &mut self.chrome_hits,
             );
-            let mut nav_layout = compute_layout(
-                &nav_tree,
-                slot.width.max(1.0),
-                CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s,
-                text,
-            );
-            let natural_h = measure_layout_bottom(&nav_layout) + 8.0 * s;
-            self.sidebar_max_scroll = (natural_h - slot.height).max(0.0);
-            self.sidebar_scroll = self.sidebar_scroll.clamp(0.0, self.sidebar_max_scroll);
-            offset_layout(&mut nav_layout, slot.x, slot.y - self.sidebar_scroll);
-            self.sidebar_nav_rect = Some(slot);
-            self.sidebar_nav_layout = nav_layout;
-        }
-
-        let pad = CONTENT_PADDING_LOGICAL * s;
-        let mut pending_wifi_layout: Option<(LayoutOutput, f32)> = None;
-        let wifi_list_height_px = if self.active_page == SettingsPage::Wifi
-            && dbus.wifi.available
-            && dbus.wifi.enabled
-            && !dbus.wifi.hardware_blocked
-            && !dbus.wifi.access_points.is_empty()
-        {
-            let inner_w =
-                ((content_rect.width - 2.0 * pad).min(700.0 * s) - 2.0 * border_w).max(64.0 * s);
-            let mut next_wifi_hit = FIRST_WIFI_LIST_HIT_ID;
-            let wifi_list_node = wifi::build_wifi_ap_list_node(
-                &config.theme,
-                &dbus.wifi,
-                self.hovered.as_ref(),
-                self.spinner_frame,
-                s,
-                border_w,
-                &mut next_wifi_hit,
-                &mut self.wifi_list_hits,
-            );
-            let layout = compute_layout(
-                &wifi_list_node,
-                inner_w,
-                CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s,
-                text,
-            );
-            let natural_h = (measure_layout_bottom(&layout) + 11.0 * s).max(1.0);
-            let slot_h = natural_h.min(WIFI_LIST_MAX_HEIGHT_LOGICAL * s);
-            pending_wifi_layout = Some((layout, natural_h));
-            Some(slot_h)
-        } else {
-            None
-        };
-
-        let mut dropdown_registry: DropdownRegistry = HashMap::new();
-        let content_children = pages::build_page_content_with_options(
-            self.active_page,
-            config,
-            compositor,
-            dbus,
-            &self.ddc,
-            audio,
-            about,
-            desktop,
-            self.hovered.as_ref(),
-            s,
-            border_w,
-            wifi_list_height_px,
-            self.spinner_frame,
-            self.confirming_remove_printer.as_deref(),
-            self.confirm_remove_vpn.as_deref(),
-            self.tailscale_peers_expanded,
-            &self.selected_enroll_finger,
-            self.selected_firewall_zone.as_deref(),
-            self.open_dropdown,
-            &mut dropdown_registry,
-            &mut self.content_hits,
-        );
-        let content_column = UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-                max_size: Size {
-                    width: LengthPercentageAuto::length(700.0 * s),
-                    height: LengthPercentageAuto::auto(),
-                },
-                gap: Size {
-                    width: LengthPercentage::ZERO,
-                    height: LengthPercentage::length(14.0 * s),
-                },
-                ..Default::default()
-            },
-            background: UiBackground::None,
-            hit_id: None,
-            content: UiContent::Container(content_children),
-        };
-        let content_root = UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                align_items: AlignItems::CENTER,
-                box_sizing: BoxSizing::BorderBox,
-                size: Size {
-                    width: Dimension::length(content_rect.width),
-                    height: Dimension::auto(),
-                },
-                padding: uniform_padding(pad),
-                ..Default::default()
-            },
-            background: UiBackground::None,
-            hit_id: None,
-            content: UiContent::Container(vec![content_column]),
-        };
-
-        let mut content_layout = compute_layout(
-            &content_root,
-            content_rect.width,
-            CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s,
-            text,
-        );
-
-        let max_bottom = measure_layout_bottom(&content_layout);
-        let content_h = (max_bottom + pad).max(content_rect.height);
-        self.last_scale = s;
-        self.content_height = content_h;
-        self.max_scroll = (content_h - content_rect.height).max(0.0);
-        self.scroll_offset = self.scroll_offset.clamp(0.0, self.max_scroll);
-        self.scroll_target = self.scroll_target.clamp(0.0, self.max_scroll);
-        if self.max_scroll <= 0.0 {
-            self.scrollbar_drag_grab_y = None;
-        }
-
-        offset_layout(&mut content_layout, content_rect.x, content_rect.y - self.scroll_offset);
-        if let Some((mut wifi_layout, natural_h)) = pending_wifi_layout {
-            if let Some(pos) = content_layout
+            self.chrome_layout = compute_layout(&chrome_root, w, h, text);
+            if let Some(pos) = self
+                .chrome_layout
                 .hit_rects
                 .iter()
-                .position(|hr| hr.id == HIT_WIFI_LIST_SLOT)
+                .position(|hr| hr.id == HIT_SIDEBAR_NAV_SLOT)
             {
-                let slot_rect = content_layout.hit_rects.remove(pos).rect;
-                self.wifi_list_rect = Some(slot_rect);
-                self.wifi_list_content_height = natural_h;
-                self.wifi_list_max_scroll = (natural_h - slot_rect.height).max(0.0);
-                self.wifi_list_scroll = self.wifi_list_scroll.clamp(0.0, self.wifi_list_max_scroll);
-                offset_layout(&mut wifi_layout, slot_rect.x, slot_rect.y - self.wifi_list_scroll);
-                self.wifi_list_layout = wifi_layout;
+                let slot = self.chrome_layout.hit_rects.remove(pos).rect;
+                let nav_tree = chrome::build_sidebar_nav_tree(
+                    &config.theme,
+                    self.active_page,
+                    self.hovered.as_ref(),
+                    sidebar_w,
+                    s,
+                    border_w,
+                    &mut self.sidebar_nav_hits,
+                );
+                let mut nav_layout = compute_layout(
+                    &nav_tree,
+                    slot.width.max(1.0),
+                    CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s,
+                    text,
+                );
+                let natural_h = measure_layout_bottom(&nav_layout) + 8.0 * s;
+                self.sidebar_max_scroll = (natural_h - slot.height).max(0.0);
+                self.sidebar_scroll = self.sidebar_scroll.clamp(0.0, self.sidebar_max_scroll);
+                offset_layout(&mut nav_layout, slot.x, slot.y - self.sidebar_scroll);
+                self.sidebar_nav_rect = Some(slot);
+                self.sidebar_nav_layout = nav_layout;
             }
-        }
-        if self.active_page == SettingsPage::StartupApps {
-            let eligible: Vec<&AutostartEntry> = desktop
-                .autostart_entries
-                .iter()
-                .filter(|entry| entry.matches_desktop && entry.try_exec_ok)
-                .collect();
-            let mut extracted = Vec::new();
-            content_layout.hit_rects.retain(|hr| {
-                if hr.id == HIT_AUTOSTART_INFO {
-                    self.autostart_info_rect = Some(hr.rect);
-                    return false;
+
+            let pad = CONTENT_PADDING_LOGICAL * s;
+            let mut pending_wifi_layout: Option<(LayoutOutput, f32)> = None;
+            let wifi_list_height_px = if self.active_page == SettingsPage::Wifi
+                && dbus.wifi.available
+                && dbus.wifi.enabled
+                && !dbus.wifi.hardware_blocked
+                && !dbus.wifi.access_points.is_empty()
+            {
+                let inner_w = ((content_rect.width - 2.0 * pad).min(700.0 * s) - 2.0 * border_w)
+                    .max(64.0 * s);
+                let mut next_wifi_hit = FIRST_WIFI_LIST_HIT_ID;
+                let wifi_list_node = wifi::build_wifi_ap_list_node(
+                    &config.theme,
+                    &dbus.wifi,
+                    self.hovered.as_ref(),
+                    self.spinner_frame,
+                    s,
+                    border_w,
+                    &mut next_wifi_hit,
+                    &mut self.wifi_list_hits,
+                );
+                let layout = compute_layout(
+                    &wifi_list_node,
+                    inner_w,
+                    CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s,
+                    text,
+                );
+                let natural_h = (measure_layout_bottom(&layout) + 11.0 * s).max(1.0);
+                let slot_h = natural_h.min(WIFI_LIST_MAX_HEIGHT_LOGICAL * s);
+                pending_wifi_layout = Some((layout, natural_h));
+                Some(slot_h)
+            } else {
+                None
+            };
+
+            let mut dropdown_registry: DropdownRegistry = HashMap::new();
+            let content_children = pages::build_page_content_with_options(
+                self.active_page,
+                config,
+                compositor,
+                dbus,
+                &self.ddc,
+                audio,
+                about,
+                desktop,
+                self.hovered.as_ref(),
+                s,
+                border_w,
+                wifi_list_height_px,
+                self.spinner_frame,
+                self.confirming_remove_printer.as_deref(),
+                self.confirm_remove_vpn.as_deref(),
+                self.tailscale_peers_expanded,
+                &self.selected_enroll_finger,
+                self.selected_firewall_zone.as_deref(),
+                self.open_dropdown,
+                &mut dropdown_registry,
+                &mut self.content_hits,
+            );
+            let content_column = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                    max_size: Size {
+                        width: LengthPercentageAuto::length(700.0 * s),
+                        height: LengthPercentageAuto::auto(),
+                    },
+                    gap: Size {
+                        width: LengthPercentage::ZERO,
+                        height: LengthPercentage::length(14.0 * s),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(content_children),
+            };
+            let content_root = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::CENTER,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size {
+                        width: Dimension::length(content_rect.width),
+                        height: Dimension::auto(),
+                    },
+                    padding: uniform_padding(pad),
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: None,
+                content: UiContent::Container(vec![content_column]),
+            };
+
+            let mut content_layout = compute_layout(
+                &content_root,
+                content_rect.width,
+                CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s,
+                text,
+            );
+
+            let max_bottom = measure_layout_bottom(&content_layout);
+            let content_h = (max_bottom + pad).max(content_rect.height);
+            self.last_scale = s;
+            self.content_height = content_h;
+            self.max_scroll = (content_h - content_rect.height).max(0.0);
+            self.scroll_offset = self.scroll_offset.clamp(0.0, self.max_scroll);
+            self.scroll_target = self.scroll_target.clamp(0.0, self.max_scroll);
+            if self.max_scroll <= 0.0 {
+                self.scrollbar_drag_grab_y = None;
+            }
+
+            offset_layout(&mut content_layout, content_rect.x, content_rect.y - self.scroll_offset);
+            if let Some((mut wifi_layout, natural_h)) = pending_wifi_layout {
+                if let Some(pos) = content_layout
+                    .hit_rects
+                    .iter()
+                    .position(|hr| hr.id == HIT_WIFI_LIST_SLOT)
+                {
+                    let slot_rect = content_layout.hit_rects.remove(pos).rect;
+                    self.wifi_list_rect = Some(slot_rect);
+                    self.wifi_list_content_height = natural_h;
+                    self.wifi_list_max_scroll = (natural_h - slot_rect.height).max(0.0);
+                    self.wifi_list_scroll =
+                        self.wifi_list_scroll.clamp(0.0, self.wifi_list_max_scroll);
+                    offset_layout(
+                        &mut wifi_layout,
+                        slot_rect.x,
+                        slot_rect.y - self.wifi_list_scroll,
+                    );
+                    self.wifi_list_layout = wifi_layout;
                 }
-                if hr.id.0 >= FIRST_CONTENT_ICON_HIT_ID && hr.id.0 < FIRST_DROPDOWN_ICON_HIT_ID {
-                    let idx = (hr.id.0 - FIRST_CONTENT_ICON_HIT_ID) as usize;
-                    if let Some(entry) = eligible.get(idx) {
-                        let resolved_icon = entry.icon.clone().or_else(|| {
-                            let stem = entry.filename.trim_end_matches(".desktop");
-                            desktop
-                                .installed_apps
-                                .iter()
-                                .find(|app| {
-                                    app.id.eq_ignore_ascii_case(stem)
-                                        || app.name.eq_ignore_ascii_case(&entry.name)
-                                })
-                                .and_then(|app| app.icon.clone())
-                        });
-                        extracted.push((hr.rect, resolved_icon, entry.name.clone()));
+            }
+            if self.active_page == SettingsPage::StartupApps {
+                let eligible: Vec<&AutostartEntry> = desktop
+                    .autostart_entries
+                    .iter()
+                    .filter(|entry| entry.matches_desktop && entry.try_exec_ok)
+                    .collect();
+                let mut extracted = Vec::new();
+                content_layout.hit_rects.retain(|hr| {
+                    if hr.id == HIT_AUTOSTART_INFO {
+                        self.autostart_info_rect = Some(hr.rect);
+                        return false;
                     }
-                    return false;
-                }
-                true
-            });
-            self.content_icon_slots = extracted;
-        }
-        for hr in &content_layout.hit_rects {
-            if let Some(slider) = SettingsSlider::from_hit_id(hr.id) {
-                self.slider_rects.push((slider, hr.rect));
-            }
-        }
-        self.content_layout = content_layout;
-
-        if self.modal.is_none() {
-            if let Some(open_id) = self.open_dropdown {
-                let trigger_rect = self.content_layout.hit_rects.iter().find_map(|hr| {
-                    matches!(
-                        self.content_hits.get(&hr.id),
-                        Some(SettingsAction::ToggleDropdown(id)) if *id == open_id
-                    )
-                    .then_some(hr.rect)
+                    if hr.id.0 >= FIRST_CONTENT_ICON_HIT_ID && hr.id.0 < FIRST_DROPDOWN_ICON_HIT_ID
+                    {
+                        let idx = (hr.id.0 - FIRST_CONTENT_ICON_HIT_ID) as usize;
+                        if let Some(entry) = eligible.get(idx) {
+                            let resolved_icon = entry.icon.clone().or_else(|| {
+                                let stem = entry.filename.trim_end_matches(".desktop");
+                                desktop
+                                    .installed_apps
+                                    .iter()
+                                    .find(|app| {
+                                        app.id.eq_ignore_ascii_case(stem)
+                                            || app.name.eq_ignore_ascii_case(&entry.name)
+                                    })
+                                    .and_then(|app| app.icon.clone())
+                            });
+                            extracted.push((hr.rect, resolved_icon, entry.name.clone()));
+                        }
+                        return false;
+                    }
+                    true
                 });
-                let options = dropdown_registry.remove(&open_id);
-                match (trigger_rect, options) {
-                    (Some(trigger_rect), Some(options)) if !options.is_empty() => {
-                        let menu_w = trigger_rect
-                            .width
-                            .max(220.0 * s)
-                            .min(360.0 * s)
-                            .min((w - 24.0 * s).max(160.0 * s));
-                        let menu_x = (trigger_rect.x + trigger_rect.width - menu_w)
-                            .clamp(12.0 * s, (w - menu_w - 12.0 * s).max(12.0 * s));
-                        let desired_h = (options
-                            .iter()
-                            .map(|o| if o.subtitle.is_some() { 44.0 * s } else { 34.0 * s })
-                            .sum::<f32>()
-                            + 12.0 * s
-                            + 2.0 * border_w)
-                            .min(280.0 * s);
-                        let avail_below =
-                            (h - (trigger_rect.y + trigger_rect.height + 6.0 * s) - 12.0 * s)
-                                .max(0.0);
-                        let avail_above = (trigger_rect.y - 6.0 * s - 12.0 * s).max(0.0);
-                        let place_below =
-                            avail_below >= desired_h.min(160.0 * s) || avail_below >= avail_above;
-                        let (menu_y, menu_h) = if place_below {
-                            let mh = desired_h.min(avail_below).max(44.0 * s);
-                            let my = (trigger_rect.y + trigger_rect.height + 6.0 * s)
-                                .min((h - mh - 12.0 * s).max(12.0 * s));
-                            (my, mh)
-                        } else {
-                            let mh = desired_h.min(avail_above).max(44.0 * s);
-                            let my = (trigger_rect.y - 6.0 * s - mh).max(12.0 * s);
-                            (my, mh)
-                        };
+                self.content_icon_slots = extracted;
+            }
+            for hr in &content_layout.hit_rects {
+                if let Some(slider) = SettingsSlider::from_hit_id(hr.id) {
+                    self.slider_rects.push((slider, hr.rect));
+                }
+            }
+            self.content_layout = content_layout;
 
-                        let dropdown_root = widgets::build_dropdown_popover_shell(
+            if self.modal.is_none() {
+                if let Some(open_id) = self.open_dropdown {
+                    let trigger_rect = self.content_layout.hit_rects.iter().find_map(|hr| {
+                        matches!(
+                            self.content_hits.get(&hr.id),
+                            Some(SettingsAction::ToggleDropdown(id)) if *id == open_id
+                        )
+                        .then_some(hr.rect)
+                    });
+                    let options = dropdown_registry.remove(&open_id);
+                    match (trigger_rect, options) {
+                        (Some(trigger_rect), Some(options)) if !options.is_empty() => {
+                            let menu_w = trigger_rect
+                                .width
+                                .max(220.0 * s)
+                                .min(360.0 * s)
+                                .min((w - 24.0 * s).max(160.0 * s));
+                            let menu_x = (trigger_rect.x + trigger_rect.width - menu_w)
+                                .clamp(12.0 * s, (w - menu_w - 12.0 * s).max(12.0 * s));
+                            let desired_h = (options
+                                .iter()
+                                .map(|o| if o.subtitle.is_some() { 44.0 * s } else { 34.0 * s })
+                                .sum::<f32>()
+                                + 12.0 * s
+                                + 2.0 * border_w)
+                                .min(280.0 * s);
+                            let avail_below =
+                                (h - (trigger_rect.y + trigger_rect.height + 6.0 * s) - 12.0 * s)
+                                    .max(0.0);
+                            let avail_above = (trigger_rect.y - 6.0 * s - 12.0 * s).max(0.0);
+                            let place_below = avail_below >= desired_h.min(160.0 * s)
+                                || avail_below >= avail_above;
+                            let (menu_y, menu_h) = if place_below {
+                                let mh = desired_h.min(avail_below).max(44.0 * s);
+                                let my = (trigger_rect.y + trigger_rect.height + 6.0 * s)
+                                    .min((h - mh - 12.0 * s).max(12.0 * s));
+                                (my, mh)
+                            } else {
+                                let mh = desired_h.min(avail_above).max(44.0 * s);
+                                let my = (trigger_rect.y - 6.0 * s - mh).max(12.0 * s);
+                                (my, mh)
+                            };
+
+                            let dropdown_root = widgets::build_dropdown_popover_shell(
+                                &config.theme,
+                                menu_x,
+                                menu_y,
+                                menu_w,
+                                menu_h,
+                                w,
+                                h,
+                                s,
+                                border_w,
+                                &mut self.dropdown_hits,
+                            );
+                            self.dropdown_layout = compute_layout(&dropdown_root, w, h, text);
+                            if let Some(pos) = self
+                                .dropdown_layout
+                                .hit_rects
+                                .iter()
+                                .position(|hr| hr.id == HIT_DROPDOWN_LIST_SLOT)
+                            {
+                                let list_rect = self.dropdown_layout.hit_rects.remove(pos).rect;
+                                let list_node = widgets::build_dropdown_option_rows(
+                                    &config.theme,
+                                    &options,
+                                    list_rect.width.max(1.0),
+                                    self.hovered.as_ref(),
+                                    s,
+                                    border_w,
+                                    &mut self.dropdown_list_hits,
+                                );
+                                let mut list_layout = compute_layout(
+                                    &list_node,
+                                    list_rect.width.max(1.0),
+                                    CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s,
+                                    text,
+                                );
+                                let natural_h = measure_layout_bottom(&list_layout);
+                                self.dropdown_max_scroll = (natural_h - list_rect.height).max(0.0);
+                                self.dropdown_scroll =
+                                    self.dropdown_scroll.clamp(0.0, self.dropdown_max_scroll);
+                                offset_layout(
+                                    &mut list_layout,
+                                    list_rect.x,
+                                    list_rect.y - self.dropdown_scroll,
+                                );
+                                let mut dd_icons = Vec::new();
+                                list_layout.hit_rects.retain(|hr| {
+                                    if hr.id.0 >= FIRST_DROPDOWN_ICON_HIT_ID {
+                                        let idx = (hr.id.0 - FIRST_DROPDOWN_ICON_HIT_ID) as usize;
+                                        if let Some(opt) = options.get(idx) {
+                                            if let SettingsAction::AddAutostartFromApp {
+                                                icon,
+                                                name,
+                                                ..
+                                            } = &opt.action
+                                            {
+                                                dd_icons.push((
+                                                    hr.rect,
+                                                    icon.clone(),
+                                                    name.clone(),
+                                                ));
+                                            }
+                                        }
+                                        return false;
+                                    }
+                                    true
+                                });
+                                self.dropdown_icon_slots = dd_icons;
+                                self.dropdown_list_rect = Some(list_rect);
+                                self.dropdown_list_layout = list_layout;
+                            }
+                        }
+                        _ => {
+                            self.open_dropdown = None;
+                            self.dropdown_scroll = 0.0;
+                        }
+                    }
+                }
+            }
+
+            if let Some(modal) = &self.modal {
+                let (modal_root, pending_modal_body): (UiNode, Option<UiNode>) = match modal {
+                    SettingsModal::WifiPassword { ssid, input, show_password, error } => (
+                        widgets::build_wifi_password_modal(
                             &config.theme,
-                            menu_x,
-                            menu_y,
-                            menu_w,
-                            menu_h,
+                            ssid,
+                            input,
+                            *show_password,
+                            error.as_deref(),
+                            self.hovered.as_ref(),
                             w,
                             h,
                             s,
                             border_w,
-                            &mut self.dropdown_hits,
-                        );
-                        self.dropdown_layout = compute_layout(&dropdown_root, w, h, text);
-                        if let Some(pos) = self
-                            .dropdown_layout
-                            .hit_rects
-                            .iter()
-                            .position(|hr| hr.id == HIT_DROPDOWN_LIST_SLOT)
-                        {
-                            let list_rect = self.dropdown_layout.hit_rects.remove(pos).rect;
-                            let list_node = widgets::build_dropdown_option_rows(
+                            &mut self.modal_hits,
+                        ),
+                        None,
+                    ),
+                    SettingsModal::BluetoothPairing { prompt, input, error } => (
+                        widgets::build_bluetooth_pairing_modal(
+                            &config.theme,
+                            prompt,
+                            input,
+                            error.as_deref(),
+                            self.hovered.as_ref(),
+                            w,
+                            h,
+                            s,
+                            border_w,
+                            &mut self.modal_hits,
+                        ),
+                        None,
+                    ),
+                    SettingsModal::ShortcutCapture { old_combo, action_label, captured, error } => {
+                        (
+                            widgets::build_shortcut_capture_modal(
                                 &config.theme,
-                                &options,
-                                list_rect.width.max(1.0),
+                                old_combo,
+                                action_label,
+                                captured.as_deref(),
+                                error.as_deref(),
                                 self.hovered.as_ref(),
+                                w,
+                                h,
                                 s,
                                 border_w,
-                                &mut self.dropdown_list_hits,
-                            );
-                            let mut list_layout = compute_layout(
-                                &list_node,
-                                list_rect.width.max(1.0),
-                                CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s,
-                                text,
-                            );
-                            let natural_h = measure_layout_bottom(&list_layout);
-                            self.dropdown_max_scroll = (natural_h - list_rect.height).max(0.0);
-                            self.dropdown_scroll =
-                                self.dropdown_scroll.clamp(0.0, self.dropdown_max_scroll);
-                            offset_layout(
-                                &mut list_layout,
-                                list_rect.x,
-                                list_rect.y - self.dropdown_scroll,
-                            );
-                            let mut dd_icons = Vec::new();
-                            list_layout.hit_rects.retain(|hr| {
-                                if hr.id.0 >= FIRST_DROPDOWN_ICON_HIT_ID {
-                                    let idx = (hr.id.0 - FIRST_DROPDOWN_ICON_HIT_ID) as usize;
-                                    if let Some(opt) = options.get(idx) {
-                                        if let SettingsAction::AddAutostartFromApp {
-                                            icon,
-                                            name,
-                                            ..
-                                        } = &opt.action
-                                        {
-                                            dd_icons.push((hr.rect, icon.clone(), name.clone()));
-                                        }
-                                    }
-                                    return false;
-                                }
-                                true
-                            });
-                            self.dropdown_icon_slots = dd_icons;
-                            self.dropdown_list_rect = Some(list_rect);
-                            self.dropdown_list_layout = list_layout;
-                        }
+                                &mut self.modal_hits,
+                            ),
+                            None,
+                        )
                     }
-                    _ => {
-                        self.open_dropdown = None;
-                        self.dropdown_scroll = 0.0;
-                    }
-                }
-            }
-        }
-
-        if let Some(modal) = &self.modal {
-            let (modal_root, pending_modal_body): (UiNode, Option<UiNode>) = match modal {
-                SettingsModal::WifiPassword { ssid, input, show_password, error } => (
-                    widgets::build_wifi_password_modal(
-                        &config.theme,
-                        ssid,
-                        input,
-                        *show_password,
-                        error.as_deref(),
-                        self.hovered.as_ref(),
-                        w,
-                        h,
-                        s,
-                        border_w,
-                        &mut self.modal_hits,
-                    ),
-                    None,
-                ),
-                SettingsModal::BluetoothPairing { prompt, input, error } => (
-                    widgets::build_bluetooth_pairing_modal(
-                        &config.theme,
-                        prompt,
-                        input,
-                        error.as_deref(),
-                        self.hovered.as_ref(),
-                        w,
-                        h,
-                        s,
-                        border_w,
-                        &mut self.modal_hits,
-                    ),
-                    None,
-                ),
-                SettingsModal::ShortcutCapture { old_combo, action_label, captured, error } => (
-                    widgets::build_shortcut_capture_modal(
-                        &config.theme,
-                        old_combo,
-                        action_label,
-                        captured.as_deref(),
-                        error.as_deref(),
-                        self.hovered.as_ref(),
-                        w,
-                        h,
-                        s,
-                        border_w,
-                        &mut self.modal_hits,
-                    ),
-                    None,
-                ),
-                SettingsModal::AddPrinter {
-                    uri,
-                    name,
-                    location,
-                    ppd_search,
-                    selected_ppd,
-                    focused,
-                    error,
-                    ..
-                } => {
-                    let (shell, body) = printers::build_add_printer_modal(
-                        &config.theme,
-                        &dbus.printers,
+                    SettingsModal::AddPrinter {
                         uri,
                         name,
                         location,
                         ppd_search,
-                        selected_ppd.as_deref(),
-                        *focused,
-                        error.as_deref(),
-                        self.hovered.as_ref(),
-                        w,
-                        h,
-                        s,
-                        border_w,
-                        self.spinner_frame,
-                        &mut self.modal_hits,
-                        &mut self.modal_body_hits,
-                    );
-                    (shell, Some(body))
-                }
-                SettingsModal::PrinterOptions { printer_name, pending, error } => {
-                    let (shell, body) = printers::build_printer_options_modal(
-                        &config.theme,
-                        printer_name,
-                        pending,
-                        error.as_deref(),
-                        &dbus.printers,
-                        self.hovered.as_ref(),
-                        w,
-                        h,
-                        s,
-                        border_w,
-                        self.spinner_frame,
-                        &mut self.modal_hits,
-                        &mut self.modal_body_hits,
-                    );
-                    (shell, Some(body))
-                }
-                SettingsModal::PrinterDetails {
-                    printer_name,
-                    info,
-                    location,
-                    device_uri,
-                    shared,
-                    ppd_search,
-                    selected_ppd,
-                    focused,
-                    error,
-                } => {
-                    let (shell, body) = printers::build_printer_details_modal(
-                        &config.theme,
-                        &dbus.printers,
+                        selected_ppd,
+                        focused,
+                        error,
+                        ..
+                    } => {
+                        let (shell, body) = printers::build_add_printer_modal(
+                            &config.theme,
+                            &dbus.printers,
+                            uri,
+                            name,
+                            location,
+                            ppd_search,
+                            selected_ppd.as_deref(),
+                            *focused,
+                            error.as_deref(),
+                            self.hovered.as_ref(),
+                            w,
+                            h,
+                            s,
+                            border_w,
+                            self.spinner_frame,
+                            &mut self.modal_hits,
+                            &mut self.modal_body_hits,
+                        );
+                        (shell, Some(body))
+                    }
+                    SettingsModal::PrinterOptions { printer_name, pending, error } => {
+                        let (shell, body) = printers::build_printer_options_modal(
+                            &config.theme,
+                            printer_name,
+                            pending,
+                            error.as_deref(),
+                            &dbus.printers,
+                            self.hovered.as_ref(),
+                            w,
+                            h,
+                            s,
+                            border_w,
+                            self.spinner_frame,
+                            &mut self.modal_hits,
+                            &mut self.modal_body_hits,
+                        );
+                        (shell, Some(body))
+                    }
+                    SettingsModal::PrinterDetails {
                         printer_name,
                         info,
                         location,
                         device_uri,
-                        *shared,
+                        shared,
                         ppd_search,
-                        selected_ppd.as_deref(),
-                        *focused,
-                        error.as_deref(),
-                        self.hovered.as_ref(),
-                        w,
-                        h,
-                        s,
-                        border_w,
-                        self.spinner_frame,
-                        &mut self.modal_hits,
-                        &mut self.modal_body_hits,
-                    );
-                    (shell, Some(body))
+                        selected_ppd,
+                        focused,
+                        error,
+                    } => {
+                        let (shell, body) = printers::build_printer_details_modal(
+                            &config.theme,
+                            &dbus.printers,
+                            printer_name,
+                            info,
+                            location,
+                            device_uri,
+                            *shared,
+                            ppd_search,
+                            selected_ppd.as_deref(),
+                            *focused,
+                            error.as_deref(),
+                            self.hovered.as_ref(),
+                            w,
+                            h,
+                            s,
+                            border_w,
+                            self.spinner_frame,
+                            &mut self.modal_hits,
+                            &mut self.modal_body_hits,
+                        );
+                        (shell, Some(body))
+                    }
+                    SettingsModal::AddNotificationApp { input, error } => (
+                        widgets::build_add_notification_app_modal(
+                            &config.theme,
+                            input,
+                            error.as_deref(),
+                            self.hovered.as_ref(),
+                            w,
+                            h,
+                            s,
+                            border_w,
+                            &mut self.modal_hits,
+                        ),
+                        None,
+                    ),
+                    SettingsModal::SetNotificationSoundFile { input, error } => (
+                        widgets::build_notification_sound_file_modal(
+                            &config.theme,
+                            input,
+                            error.as_deref(),
+                            self.hovered.as_ref(),
+                            w,
+                            h,
+                            s,
+                            border_w,
+                            &mut self.modal_hits,
+                        ),
+                        None,
+                    ),
+                    SettingsModal::ImportVpn { input, kind, error } => (
+                        widgets::build_import_vpn_modal(
+                            &config.theme,
+                            input,
+                            *kind,
+                            error.as_deref(),
+                            self.hovered.as_ref(),
+                            w,
+                            h,
+                            s,
+                            border_w,
+                            &mut self.modal_hits,
+                        ),
+                        None,
+                    ),
+                    SettingsModal::AddAutostart { name, command, active_field, error } => (
+                        autostart::build_add_autostart_modal(
+                            &config.theme,
+                            name,
+                            command,
+                            *active_field,
+                            error.as_deref(),
+                            self.hovered.as_ref(),
+                            w,
+                            h,
+                            s,
+                            border_w,
+                            &mut self.modal_hits,
+                        ),
+                        None,
+                    ),
+                    SettingsModal::AddFirewallPort { zone, port, protocol, error } => (
+                        firewall::build_add_firewall_port_modal(
+                            zone,
+                            port,
+                            *protocol,
+                            error.as_deref(),
+                            w,
+                            h,
+                            &config.theme,
+                            self.hovered.as_ref(),
+                            s,
+                            border_w,
+                            &mut self.modal_hits,
+                        ),
+                        None,
+                    ),
+                    SettingsModal::WeatherLocation { query, results, searching, error } => (
+                        datetime::build_weather_location_modal(
+                            &config.theme,
+                            query,
+                            results,
+                            *searching,
+                            error.as_deref(),
+                            self.hovered.as_ref(),
+                            w,
+                            h,
+                            s,
+                            border_w,
+                            &mut self.modal_hits,
+                        ),
+                        None,
+                    ),
+                };
+                self.modal_layout = compute_layout(&modal_root, w, h, text);
+                self.modal_layout.hit_rects.retain(|hr| {
+                    if hr.id == HIT_MODAL_TEXT_INPUT {
+                        self.modal_input_rects.push(hr.rect);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if let Some(pos) = self
+                    .modal_layout
+                    .hit_rects
+                    .iter()
+                    .position(|hr| hr.id == HIT_MODAL_BODY_SLOT)
+                {
+                    let slot = self.modal_layout.hit_rects.remove(pos).rect;
+                    if let Some(body_node) = pending_modal_body {
+                        let mut body_layout = compute_layout(
+                            &body_node,
+                            slot.width.max(1.0),
+                            CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s,
+                            text,
+                        );
+                        let natural_h = measure_layout_bottom(&body_layout) + 8.0 * s;
+                        self.modal_max_scroll = (natural_h - slot.height).max(0.0);
+                        self.modal_scroll = self.modal_scroll.clamp(0.0, self.modal_max_scroll);
+                        offset_layout(&mut body_layout, slot.x, slot.y - self.modal_scroll);
+                        self.modal_body_rect = Some(slot);
+                        self.modal_body_layout = body_layout;
+                    }
                 }
-                SettingsModal::AddNotificationApp { input, error } => (
-                    widgets::build_add_notification_app_modal(
-                        &config.theme,
-                        input,
-                        error.as_deref(),
-                        self.hovered.as_ref(),
-                        w,
-                        h,
-                        s,
-                        border_w,
-                        &mut self.modal_hits,
-                    ),
-                    None,
-                ),
-                SettingsModal::SetNotificationSoundFile { input, error } => (
-                    widgets::build_notification_sound_file_modal(
-                        &config.theme,
-                        input,
-                        error.as_deref(),
-                        self.hovered.as_ref(),
-                        w,
-                        h,
-                        s,
-                        border_w,
-                        &mut self.modal_hits,
-                    ),
-                    None,
-                ),
-                SettingsModal::ImportVpn { input, kind, error } => (
-                    widgets::build_import_vpn_modal(
-                        &config.theme,
-                        input,
-                        *kind,
-                        error.as_deref(),
-                        self.hovered.as_ref(),
-                        w,
-                        h,
-                        s,
-                        border_w,
-                        &mut self.modal_hits,
-                    ),
-                    None,
-                ),
-                SettingsModal::AddAutostart { name, command, active_field, error } => (
-                    autostart::build_add_autostart_modal(
-                        &config.theme,
-                        name,
-                        command,
-                        *active_field,
-                        error.as_deref(),
-                        self.hovered.as_ref(),
-                        w,
-                        h,
-                        s,
-                        border_w,
-                        &mut self.modal_hits,
-                    ),
-                    None,
-                ),
-                SettingsModal::AddFirewallPort { zone, port, protocol, error } => (
-                    firewall::build_add_firewall_port_modal(
-                        zone,
-                        port,
-                        *protocol,
-                        error.as_deref(),
-                        w,
-                        h,
-                        &config.theme,
-                        self.hovered.as_ref(),
-                        s,
-                        border_w,
-                        &mut self.modal_hits,
-                    ),
-                    None,
-                ),
-                SettingsModal::WeatherLocation { query, results, searching, error } => (
-                    datetime::build_weather_location_modal(
-                        &config.theme,
-                        query,
-                        results,
-                        *searching,
-                        error.as_deref(),
-                        self.hovered.as_ref(),
-                        w,
-                        h,
-                        s,
-                        border_w,
-                        &mut self.modal_hits,
-                    ),
-                    None,
-                ),
-            };
-            self.modal_layout = compute_layout(&modal_root, w, h, text);
-            self.modal_layout.hit_rects.retain(|hr| {
-                if hr.id == HIT_MODAL_TEXT_INPUT {
-                    self.modal_input_rects.push(hr.rect);
-                    false
-                } else {
-                    true
-                }
-            });
-            if let Some(pos) = self
-                .modal_layout
-                .hit_rects
-                .iter()
-                .position(|hr| hr.id == HIT_MODAL_BODY_SLOT)
+            }
+
+            if self.modal.is_none()
+                && self.open_dropdown.is_none()
+                && matches!(self.hovered, Some(HoverTarget::AutostartInfo))
             {
-                let slot = self.modal_layout.hit_rects.remove(pos).rect;
-                if let Some(body_node) = pending_modal_body {
-                    let mut body_layout = compute_layout(
-                        &body_node,
-                        slot.width.max(1.0),
+                if let Some(anchor) = self.autostart_info_rect {
+                    let tip_w = (330.0 * s).min((w - 24.0 * s).max(160.0 * s));
+                    let tip_node = build_autostart_info_tooltip(&config.theme, tip_w, s, border_w);
+                    let mut tip_layout = compute_layout(
+                        &tip_node,
+                        tip_w,
                         CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s,
                         text,
                     );
-                    let natural_h = measure_layout_bottom(&body_layout) + 8.0 * s;
-                    self.modal_max_scroll = (natural_h - slot.height).max(0.0);
-                    self.modal_scroll = self.modal_scroll.clamp(0.0, self.modal_max_scroll);
-                    offset_layout(&mut body_layout, slot.x, slot.y - self.modal_scroll);
-                    self.modal_body_rect = Some(slot);
-                    self.modal_body_layout = body_layout;
+                    let tip_h = measure_layout_bottom(&tip_layout);
+                    let tip_x =
+                        (anchor.x - 12.0 * s).clamp(12.0 * s, (w - tip_w - 12.0 * s).max(12.0 * s));
+                    let below_y = anchor.y + anchor.height + 6.0 * s;
+                    let tip_y = if below_y + tip_h + 12.0 * s <= h {
+                        below_y
+                    } else {
+                        (anchor.y - tip_h - 6.0 * s).max(12.0 * s)
+                    };
+                    offset_layout(&mut tip_layout, tip_x, tip_y);
+                    self.tooltip_layout = tip_layout;
                 }
             }
-        }
 
-        if self.modal.is_none()
-            && self.open_dropdown.is_none()
-            && matches!(self.hovered, Some(HoverTarget::AutostartInfo))
-        {
-            if let Some(anchor) = self.autostart_info_rect {
-                let tip_w = (330.0 * s).min((w - 24.0 * s).max(160.0 * s));
-                let tip_node = build_autostart_info_tooltip(&config.theme, tip_w, s, border_w);
-                let mut tip_layout =
-                    compute_layout(&tip_node, tip_w, CONTENT_UNBOUNDED_HEIGHT_LOGICAL * s, text);
-                let tip_h = measure_layout_bottom(&tip_layout);
-                let tip_x =
-                    (anchor.x - 12.0 * s).clamp(12.0 * s, (w - tip_w - 12.0 * s).max(12.0 * s));
-                let below_y = anchor.y + anchor.height + 6.0 * s;
-                let tip_y = if below_y + tip_h + 12.0 * s <= h {
-                    below_y
-                } else {
-                    (anchor.y - tip_h - 6.0 * s).max(12.0 * s)
-                };
-                offset_layout(&mut tip_layout, tip_x, tip_y);
-                self.tooltip_layout = tip_layout;
+            for (rect, _, app_name) in self
+                .content_icon_slots
+                .iter()
+                .chain(self.dropdown_icon_slots.iter())
+            {
+                let initial: String = app_name
+                    .trim()
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                let font_px = (rect.height * 0.48).max(10.0 * s);
+                let _ = text.shape_line(&initial, widgets::UI_FONT_FAMILY, font_px, true, None);
+            }
+            if text.atlas().generation() == gen_before {
+                break;
             }
         }
 
@@ -3790,6 +3827,7 @@ fn paint_app_icon_slots(
         let shaped = text.shape_line(&initial, widgets::UI_FONT_FAMILY, font_px, true, None);
         let tx = rect.x + (rect.width - shaped.width) * 0.5;
         let ty = rect.y + (rect.height - shaped.height) * 0.5;
+        renderer.sync_text_atlas(text);
         renderer.draw_text(tx, ty, &shaped, theme.text);
     }
 }

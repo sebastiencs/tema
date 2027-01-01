@@ -355,7 +355,7 @@ impl ControlCenterView {
         let w = phys_w.max(1.0);
         let h = phys_h.max(1.0);
 
-        let key = ControlCenterLayoutCacheKey {
+        let mut key = ControlCenterLayoutCacheKey {
             theme: config.theme.clone(),
             audio: audio.clone(),
             dbus: dbus.clone(),
@@ -494,6 +494,7 @@ impl ControlCenterView {
             };
 
             self.base_layout = compute_layout(&root, w, h, text);
+            key.atlas_generation = text.atlas().generation();
             self.cache_key = Some(key);
             #[cfg(test)]
             {

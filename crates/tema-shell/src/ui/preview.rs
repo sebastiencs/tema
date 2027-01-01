@@ -66,6 +66,7 @@ pub enum PreviewAction {
 struct PreviewLayoutCacheKey(u64);
 
 impl PreviewLayoutCacheKey {
+    #[allow(clippy::too_many_arguments)]
     fn compute(
         config: &ShellConfig,
         workspace_index: u32,
@@ -74,8 +75,10 @@ impl PreviewLayoutCacheKey {
         phys_w: f32,
         phys_h: f32,
         scale: f32,
+        atlas_generation: u64,
     ) -> Self {
         let mut hasher = DefaultHasher::new();
+        atlas_generation.hash(&mut hasher);
         workspace_index.hash(&mut hasher);
         card_width.hash(&mut hasher);
         phys_w.to_bits().hash(&mut hasher);
@@ -417,6 +420,7 @@ impl WorkspacePreviewView {
             phys_w,
             phys_h,
             scale,
+            text.atlas().generation(),
         );
 
         self.last_animation = config.switcher.animation;
@@ -523,7 +527,17 @@ impl WorkspacePreviewView {
                 }
             });
 
-            self.cache_key = Some(cache_key);
+            let post_key = PreviewLayoutCacheKey::compute(
+                config,
+                workspace_index,
+                cards,
+                card_width,
+                phys_w,
+                phys_h,
+                scale,
+                text.atlas().generation(),
+            );
+            self.cache_key = Some(post_key);
             #[cfg(test)]
             {
                 self.layout_recompute_count += 1;
@@ -1770,5 +1784,25 @@ mod tests {
             assert!(!view.has_active_animations());
             assert!(!view.ring_initialized);
         }
+    }
+
+    #[test]
+    fn preview_layout_cache_invalidates_on_atlas_generation_change() {
+        let cards = sample_cards();
+        let (log_w, log_h) = WorkspacePreviewView::preferred_size_for_cards(&cards, 248);
+        let mut text = TextEngine::new();
+        let config = ShellConfig::default();
+        let mut view = WorkspacePreviewView::new();
+
+        view.layout(&config, 1, &cards, 248, log_w as f32, log_h as f32, 1.0, &mut text);
+        assert_eq!(view.layout_recompute_count, 1);
+
+        view.layout(&config, 1, &cards, 248, log_w as f32, log_h as f32, 1.0, &mut text);
+        assert_eq!(view.layout_recompute_count, 1);
+
+        text.atlas_mut().reset_for_test();
+
+        view.layout(&config, 1, &cards, 248, log_w as f32, log_h as f32, 1.0, &mut text);
+        assert_eq!(view.layout_recompute_count, 2);
     }
 }

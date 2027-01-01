@@ -22,7 +22,7 @@ use tema_shell::{
     process_ctl::{send_process_signal, set_process_nice, ProcessSignal, ProcessTarget},
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, SwapchainError,
-        TextEngine,
+        TextEngine, INITIAL_ATLAS_SIZE,
     },
     telemetry::{read_process_details, MonitorSnapshot, TelemetryCollector},
     ui::{
@@ -174,7 +174,7 @@ impl GpuState {
     }
 }
 
-fn init_gpu(client: &WaylandClient) -> Option<GpuState> {
+fn init_gpu(client: &WaylandClient, primary_font: &str) -> Option<GpuState> {
     let Some(feedback) = client.dmabuf_feedback() else {
         log::warn!(
             "compositor did not advertise zwp_linux_dmabuf_v1 feedback; falling back to wl_shm"
@@ -211,7 +211,11 @@ fn init_gpu(client: &WaylandClient) -> Option<GpuState> {
     };
 
     log::info!("initialized GLES3 GPU renderer via GBM + zwp_linux_dmabuf_v1");
-    Some(GpuState { _gbm: gbm, renderer, text: TextEngine::new() })
+    Some(GpuState {
+        _gbm: gbm,
+        renderer,
+        text: TextEngine::with_config(primary_font, INITIAL_ATLAS_SIZE),
+    })
 }
 
 struct WindowState {
@@ -822,7 +826,7 @@ fn run_monitor(opts: CliOptions) -> Result<(), String> {
         .map_err(|e| format!("create_xdg_toplevel: {e}"))?;
 
     // Declare `gpu` before `window` so local reverse drop order drops `window` before `gpu`.
-    let mut gpu = init_gpu(&client);
+    let mut gpu = init_gpu(&client, &config.theme.font);
     let mut window = WindowState::new();
     window.view.set_tab(opts.initial_tab);
     if let Some(col) = opts.initial_sort {
@@ -918,6 +922,9 @@ fn run_monitor(opts: CliOptions) -> Result<(), String> {
                             let theme_changed = new_cfg.theme != config.theme;
                             config = new_cfg;
                             if theme_changed {
+                                if let Some(gpu) = gpu.as_mut() {
+                                    gpu.text.ensure_font_family(&config.theme.font);
+                                }
                                 window.dirty = true;
                                 window.layout_dirty = true;
                             }

@@ -345,7 +345,18 @@ impl BentoMonitorView {
             };
 
             self.base_layout = compute_layout(&root, w, h, text);
-            self.cache_key = Some(key);
+            let post_key = MonitorLayoutCacheKey::compute(
+                config,
+                snap,
+                &self.resource_health,
+                sort,
+                self.pinned,
+                w,
+                h,
+                s,
+                text.atlas().generation(),
+            );
+            self.cache_key = Some(post_key);
             #[cfg(test)]
             {
                 self.layout_recompute_count += 1;

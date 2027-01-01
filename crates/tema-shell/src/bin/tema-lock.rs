@@ -34,7 +34,7 @@ use tema_shell::{
     pam,
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, RoundedRectStyle,
-        SwapchainError, TextEngine,
+        SwapchainError, TextEngine, COMPACT_ATLAS_SIZE,
     },
     ui::{
         compute_layout, PasswordInput, TextSpec, UiBackground, UiContent, UiNode, WallpaperRenderer,
@@ -427,6 +427,7 @@ impl GpuState {
 fn init_gpu(
     client: &WaylandClient,
     wallpaper_mode: &WallpaperMode,
+    primary_font: &str,
     text_rendering: TextRenderingMode,
 ) -> Option<GpuState> {
     let Some(feedback) = client.dmabuf_feedback() else {
@@ -466,7 +467,7 @@ fn init_gpu(
     renderer.set_text_rendering(text_rendering);
 
     let wallpaper = WallpaperRenderer::from_config(wallpaper_mode, &mut renderer);
-    let mut text = TextEngine::new();
+    let mut text = TextEngine::with_config(primary_font, COMPACT_ATLAS_SIZE);
     text.set_text_rendering(text_rendering);
 
     log::info!("initialized GLES3 GPU renderer via GBM + zwp_linux_dmabuf_v1");
@@ -1252,7 +1253,8 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
         .lock_session()
         .map_err(|e| format!("ext-session-lock-v1 lock_session: {e}"))?;
 
-    let mut gpu = init_gpu(&client, &config.wallpaper, config.theme.text_rendering);
+    let mut gpu =
+        init_gpu(&client, &config.wallpaper, &config.theme.font, config.theme.text_rendering);
     let mut surfaces: Vec<LockSurface> = Vec::new();
 
     let initial_outputs = client.outputs().to_vec();

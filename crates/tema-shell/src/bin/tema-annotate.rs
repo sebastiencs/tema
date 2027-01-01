@@ -40,7 +40,7 @@ use tema_shell::{
     config::{self, ConfigWatcher, Rgba, ShellConfig, ThemeConfig},
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, GlesTexture,
-        RectF, RoundedRectStyle, SwapchainError, TextEngine,
+        RectF, RoundedRectStyle, SwapchainError, TextEngine, INITIAL_ATLAS_SIZE,
     },
     screenshot::{self, CropRect},
     ui::layout::fade_rgba,
@@ -239,7 +239,7 @@ impl GpuState {
     }
 }
 
-fn init_gpu(client: &WaylandClient) -> Result<GpuState, String> {
+fn init_gpu(client: &WaylandClient, primary_font: &str) -> Result<GpuState, String> {
     let feedback = client
         .dmabuf_feedback()
         .ok_or_else(|| "compositor did not advertise zwp_linux_dmabuf_v1 feedback".to_string())?;
@@ -255,7 +255,11 @@ fn init_gpu(client: &WaylandClient) -> Result<GpuState, String> {
     let renderer =
         GlesRenderer::new(egl).map_err(|e| format!("GPU init failed (GLES3 renderer): {e}"))?;
     log::info!("initialized GLES3 GPU renderer via GBM + zwp_linux_dmabuf_v1");
-    Ok(GpuState { _gbm: gbm, renderer, text: TextEngine::new() })
+    Ok(GpuState {
+        _gbm: gbm,
+        renderer,
+        text: TextEngine::with_config(primary_font, INITIAL_ATLAS_SIZE),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1806,7 +1810,7 @@ fn run_annotate(opts: CliOptions) -> Result<(), String> {
 
     // Strict drop order: `gpu` before `base_tex` before `window` (and inside `window`,
     // `targets` before `swapchain`) so GL/EGL objects drop before the GBM device.
-    let mut gpu = init_gpu(&client)?;
+    let mut gpu = init_gpu(&client, &config.theme.font)?;
     gpu.renderer.set_text_rendering(config.theme.text_rendering);
     gpu.text.set_text_rendering(config.theme.text_rendering);
 
@@ -1917,6 +1921,7 @@ fn run_annotate(opts: CliOptions) -> Result<(), String> {
                             if theme_changed {
                                 gpu.renderer.set_text_rendering(config.theme.text_rendering);
                                 gpu.text.set_text_rendering(config.theme.text_rendering);
+                                gpu.text.ensure_font_family(&config.theme.font);
                                 window.dirty = true;
                                 window.layout_dirty = true;
                             }

@@ -888,8 +888,19 @@ pub fn compute_layout_with_scratch(
     viewport_h: f32,
     text: &mut TextEngine,
 ) -> LayoutOutput {
-    scratch.tree.clear();
-    let Some(built_root) = build_taffy_tree(&mut scratch.tree, root, text) else {
+    let mut built_root = None;
+    for _attempt in 0..4 {
+        let gen_before = text.atlas().generation();
+        scratch.tree.clear();
+        let Some(built) = build_taffy_tree(&mut scratch.tree, root, text) else {
+            return LayoutOutput::default();
+        };
+        built_root = Some(built);
+        if text.atlas().generation() == gen_before {
+            break;
+        }
+    }
+    let Some(built_root) = built_root else {
         return LayoutOutput::default();
     };
     let available = Size {
@@ -1438,5 +1449,64 @@ mod tests {
             diff_damage_items(&many_prev, &many_curr, 1920, 40, 4),
             vec![DamageRectI32 { x: 0, y: 4, width: 220, height: 30 }]
         );
+    }
+
+    #[test]
+    fn compute_layout_retries_when_atlas_grows_mid_tree() {
+        use crate::render::{GlyphAtlas, MAX_ATLAS_SIZE};
+
+        let mut text = TextEngine::new();
+        text.set_atlas_for_test(GlyphAtlas::new_growable(32, 32, MAX_ATLAS_SIZE, MAX_ATLAS_SIZE));
+        let gen_before = text.atlas().generation();
+
+        let make_text_leaf = |s: &str| UiNode {
+            style: Style::default(),
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Text(TextSpec {
+                text: s.to_string(),
+                font_family: String::new(),
+                font_size_px: 20.0,
+                bold: false,
+                color: Rgba::rgb(255, 255, 255),
+            }),
+        };
+
+        let leaves =
+            ["ABCDEFGHIJKLM", "NOPQRSTUVWXYZ", "abcdefghijklm", "nopqrstuvwxyz", "0123456789!@#"];
+        let root = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                size: Size {
+                    width: Dimension::length(400.0),
+                    height: Dimension::length(400.0),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(leaves.iter().map(|s| make_text_leaf(s)).collect()),
+        };
+
+        let output = compute_layout(&root, 400.0, 400.0, &mut text);
+        assert!(text.atlas().generation() > gen_before);
+        assert!(text.atlas().dimensions().0 >= 128);
+
+        let text_ops: Vec<&ShapedText> = output
+            .draw_ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::Text { shaped, .. } => Some(shaped),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_ops.len(), leaves.len());
+
+        text.trim_caches();
+        let expected_first = text.shape_line(leaves[0], "", 20.0, false, None);
+        let expected_last = text.shape_line(leaves[leaves.len() - 1], "", 20.0, false, None);
+        assert_eq!(text_ops[0].quads, expected_first.quads);
+        assert_eq!(text_ops[text_ops.len() - 1].quads, expected_last.quads);
     }
 }

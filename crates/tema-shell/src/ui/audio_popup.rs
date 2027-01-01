@@ -331,207 +331,233 @@ impl AudioPopupView {
         scale: f32,
         text: &mut TextEngine,
     ) {
-        self.hit_actions.clear();
-        self.slider_hits.clear();
-        self.slider_tracks.clear();
-        self.body_layout = LayoutOutput::default();
-        self.body_rect = None;
-        self.max_scroll = 0.0;
+        for _attempt in 0..4 {
+            let gen_before = text.atlas().generation();
+            self.hit_actions.clear();
+            self.slider_hits.clear();
+            self.slider_tracks.clear();
+            self.body_layout = LayoutOutput::default();
+            self.body_rect = None;
+            self.max_scroll = 0.0;
 
-        let theme = &config.theme;
-        let s = scale.max(0.5);
-        self.last_scale = s;
-        let w = phys_w.max(1.0);
-        let h = phys_h.max(1.0);
-        let pad = 12.0 * s;
-        let gap = 9.0 * s;
-        let border_w = (1.0 * s).max(1.0);
-        let mut next_hit_id = 1_u64;
+            let theme = &config.theme;
+            let s = scale.max(0.5);
+            self.last_scale = s;
+            let w = phys_w.max(1.0);
+            let h = phys_h.max(1.0);
+            let pad = 12.0 * s;
+            let gap = 9.0 * s;
+            let border_w = (1.0 * s).max(1.0);
+            let mut next_hit_id = 1_u64;
 
-        let header = build_header(
-            theme,
-            self.active_tab,
-            audio,
-            &mut next_hit_id,
-            &mut self.hit_actions,
-            s,
-            border_w,
-        );
-        let tabs = build_tab_bar(
-            theme,
-            self.active_tab,
-            audio.streams.len(),
-            &mut next_hit_id,
-            &mut self.hit_actions,
-            s,
-            border_w,
-        );
-        let body_slot = UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                flex_grow: 1.0,
-                flex_basis: Dimension::length(0.0),
-                size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-                ..Default::default()
-            },
-            background: UiBackground::None,
-            hit_id: Some(HIT_BODY_SLOT),
-            content: UiContent::Container(Vec::new()),
-        };
-        let footer = build_footer(theme, &mut next_hit_id, &mut self.hit_actions, s, border_w);
-
-        let root = UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                box_sizing: BoxSizing::BorderBox,
-                size: Size { width: Dimension::length(w), height: Dimension::length(h) },
-                padding: uniform_padding(pad),
-                border: uniform_padding(border_w),
-                gap: Size {
-                    width: LengthPercentage::ZERO,
-                    height: LengthPercentage::length(gap),
-                },
-                ..Default::default()
-            },
-            background: UiBackground::RoundedRect(rounded_style(
-                theme.background,
-                16.0 * s,
+            let header = build_header(
+                theme,
+                self.active_tab,
+                audio,
+                &mut next_hit_id,
+                &mut self.hit_actions,
+                s,
                 border_w,
-                theme.accent,
-            )),
-            hit_id: None,
-            content: UiContent::Container(vec![header, tabs, body_slot, footer]),
-        };
-
-        self.last_layout = compute_layout(&root, w, h, text);
-        let extracted_body_rect = self
-            .last_layout
-            .hit_rects
-            .iter()
-            .position(|hr| hr.id == HIT_BODY_SLOT)
-            .map(|idx| self.last_layout.hit_rects.remove(idx).rect);
-
-        if let Some(mut rect) = extracted_body_rect {
-            let body = match self.active_tab {
-                AudioPopupTab::Output => {
-                    let default_sink = audio.default_sink();
-                    let pct = default_sink
-                        .map(|d| self.displayed_slider_pct(AudioPopupSlider::Output, d.volume_pct))
-                        .unwrap_or(0);
-                    build_device_tab_body(
-                        theme,
-                        "Output",
-                        AudioPopupSlider::Output,
-                        default_sink,
-                        pct,
-                        &audio.sinks,
-                        GLYPH_SPEAKER,
-                        GLYPH_SPEAKER_MUTED,
-                        "No output devices",
-                        AudioPopupAction::SelectSink,
-                        &mut next_hit_id,
-                        &mut self.hit_actions,
-                        &mut self.slider_hits,
-                        s,
-                        border_w,
-                    )
-                }
-                AudioPopupTab::Input => {
-                    let default_source = audio.default_source();
-                    let pct = default_source
-                        .map(|d| self.displayed_slider_pct(AudioPopupSlider::Input, d.volume_pct))
-                        .unwrap_or(0);
-                    build_device_tab_body(
-                        theme,
-                        "Input",
-                        AudioPopupSlider::Input,
-                        default_source,
-                        pct,
-                        &audio.sources,
-                        GLYPH_MIC,
-                        GLYPH_MIC_MUTED,
-                        "No input devices",
-                        AudioPopupAction::SelectSource,
-                        &mut next_hit_id,
-                        &mut self.hit_actions,
-                        &mut self.slider_hits,
-                        s,
-                        border_w,
-                    )
-                }
-                AudioPopupTab::Apps => {
-                    let slider_override = self.slider_override;
-                    build_apps_tab_body(
-                        theme,
-                        audio,
-                        rect.height,
-                        |id, actual| match slider_override {
-                            Some(ov) if ov.slider == AudioPopupSlider::Stream(id) => ov.pct,
-                            _ => actual.min(MAX_VOLUME_PCT),
-                        },
-                        &mut next_hit_id,
-                        &mut self.hit_actions,
-                        &mut self.slider_hits,
-                        s,
-                        border_w,
-                    )
-                }
-            };
-            let mut body_out =
-                compute_layout(&body, rect.width.max(1.0), BODY_UNBOUNDED_HEIGHT_LOGICAL * s, text);
-            let content_h = layout_content_bottom(&body_out);
-            self.max_scroll = (content_h - rect.height).max(0.0);
-            self.scroll_offset = self.scroll_offset.clamp(0.0, self.max_scroll);
-            body_out.apply_motion_transform(
-                0.0,
-                0.0,
-                rect.x,
-                rect.y - self.scroll_offset,
-                1.0,
-                1.0,
             );
-            self.body_layout = body_out;
+            let tabs = build_tab_bar(
+                theme,
+                self.active_tab,
+                audio.streams.len(),
+                &mut next_hit_id,
+                &mut self.hit_actions,
+                s,
+                border_w,
+            );
+            let body_slot = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    flex_grow: 1.0,
+                    flex_basis: Dimension::length(0.0),
+                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: Some(HIT_BODY_SLOT),
+                content: UiContent::Container(Vec::new()),
+            };
+            let footer = build_footer(theme, &mut next_hit_id, &mut self.hit_actions, s, border_w);
 
-            let p = self.open_anim.value();
-            if (p - 1.0).abs() > 1e-4 {
-                let dir = match bar_pos {
-                    BarPosition::Top => -1.0_f32,
-                    BarPosition::Bottom => 1.0_f32,
+            let root = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+                    padding: uniform_padding(pad),
+                    border: uniform_padding(border_w),
+                    gap: Size {
+                        width: LengthPercentage::ZERO,
+                        height: LengthPercentage::length(gap),
+                    },
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    theme.background,
+                    16.0 * s,
+                    border_w,
+                    theme.accent,
+                )),
+                hit_id: None,
+                content: UiContent::Container(vec![header, tabs, body_slot, footer]),
+            };
+
+            self.last_layout = compute_layout(&root, w, h, text);
+            let extracted_body_rect = self
+                .last_layout
+                .hit_rects
+                .iter()
+                .position(|hr| hr.id == HIT_BODY_SLOT)
+                .map(|idx| self.last_layout.hit_rects.remove(idx).rect);
+
+            if let Some(mut rect) = extracted_body_rect {
+                let body = match self.active_tab {
+                    AudioPopupTab::Output => {
+                        let default_sink = audio.default_sink();
+                        let pct = default_sink
+                            .map(|d| {
+                                self.displayed_slider_pct(AudioPopupSlider::Output, d.volume_pct)
+                            })
+                            .unwrap_or(0);
+                        build_device_tab_body(
+                            theme,
+                            "Output",
+                            AudioPopupSlider::Output,
+                            default_sink,
+                            pct,
+                            &audio.sinks,
+                            GLYPH_SPEAKER,
+                            GLYPH_SPEAKER_MUTED,
+                            "No output devices",
+                            AudioPopupAction::SelectSink,
+                            &mut next_hit_id,
+                            &mut self.hit_actions,
+                            &mut self.slider_hits,
+                            s,
+                            border_w,
+                        )
+                    }
+                    AudioPopupTab::Input => {
+                        let default_source = audio.default_source();
+                        let pct = default_source
+                            .map(|d| {
+                                self.displayed_slider_pct(AudioPopupSlider::Input, d.volume_pct)
+                            })
+                            .unwrap_or(0);
+                        build_device_tab_body(
+                            theme,
+                            "Input",
+                            AudioPopupSlider::Input,
+                            default_source,
+                            pct,
+                            &audio.sources,
+                            GLYPH_MIC,
+                            GLYPH_MIC_MUTED,
+                            "No input devices",
+                            AudioPopupAction::SelectSource,
+                            &mut next_hit_id,
+                            &mut self.hit_actions,
+                            &mut self.slider_hits,
+                            s,
+                            border_w,
+                        )
+                    }
+                    AudioPopupTab::Apps => {
+                        let slider_override = self.slider_override;
+                        build_apps_tab_body(
+                            theme,
+                            audio,
+                            rect.height,
+                            |id, actual| match slider_override {
+                                Some(ov) if ov.slider == AudioPopupSlider::Stream(id) => ov.pct,
+                                _ => actual.min(MAX_VOLUME_PCT),
+                            },
+                            &mut next_hit_id,
+                            &mut self.hit_actions,
+                            &mut self.slider_hits,
+                            s,
+                            border_w,
+                        )
+                    }
                 };
-                let offset_y = dir * 12.0 * s * (1.0 - p);
-                let scale_factor = 0.95 + 0.05 * p;
-                let opacity = p.clamp(0.0, 1.0);
-                self.last_layout
-                    .apply_motion_transform(w, h, 0.0, offset_y, scale_factor, opacity);
-                self.body_layout
-                    .apply_motion_transform(w, h, 0.0, offset_y, scale_factor, opacity);
-                let cx = w * 0.5;
-                let cy = h * 0.5;
-                rect.x = cx + (rect.x - cx) * scale_factor;
-                rect.y = cy + (rect.y - cy) * scale_factor + offset_y;
-                rect.width *= scale_factor;
-                rect.height *= scale_factor;
-            }
-            self.body_rect = Some(rect);
-        } else {
-            let p = self.open_anim.value();
-            if (p - 1.0).abs() > 1e-4 {
-                let dir = match bar_pos {
-                    BarPosition::Top => -1.0_f32,
-                    BarPosition::Bottom => 1.0_f32,
-                };
-                let offset_y = dir * 12.0 * s * (1.0 - p);
-                let scale_factor = 0.95 + 0.05 * p;
-                self.last_layout.apply_motion_transform(
-                    w,
-                    h,
-                    0.0,
-                    offset_y,
-                    scale_factor,
-                    p.clamp(0.0, 1.0),
+                let mut body_out = compute_layout(
+                    &body,
+                    rect.width.max(1.0),
+                    BODY_UNBOUNDED_HEIGHT_LOGICAL * s,
+                    text,
                 );
+                let content_h = layout_content_bottom(&body_out);
+                self.max_scroll = (content_h - rect.height).max(0.0);
+                self.scroll_offset = self.scroll_offset.clamp(0.0, self.max_scroll);
+                body_out.apply_motion_transform(
+                    0.0,
+                    0.0,
+                    rect.x,
+                    rect.y - self.scroll_offset,
+                    1.0,
+                    1.0,
+                );
+                self.body_layout = body_out;
+
+                let p = self.open_anim.value();
+                if (p - 1.0).abs() > 1e-4 {
+                    let dir = match bar_pos {
+                        BarPosition::Top => -1.0_f32,
+                        BarPosition::Bottom => 1.0_f32,
+                    };
+                    let offset_y = dir * 12.0 * s * (1.0 - p);
+                    let scale_factor = 0.95 + 0.05 * p;
+                    let opacity = p.clamp(0.0, 1.0);
+                    self.last_layout.apply_motion_transform(
+                        w,
+                        h,
+                        0.0,
+                        offset_y,
+                        scale_factor,
+                        opacity,
+                    );
+                    self.body_layout.apply_motion_transform(
+                        w,
+                        h,
+                        0.0,
+                        offset_y,
+                        scale_factor,
+                        opacity,
+                    );
+                    let cx = w * 0.5;
+                    let cy = h * 0.5;
+                    rect.x = cx + (rect.x - cx) * scale_factor;
+                    rect.y = cy + (rect.y - cy) * scale_factor + offset_y;
+                    rect.width *= scale_factor;
+                    rect.height *= scale_factor;
+                }
+                self.body_rect = Some(rect);
+            } else {
+                let p = self.open_anim.value();
+                if (p - 1.0).abs() > 1e-4 {
+                    let dir = match bar_pos {
+                        BarPosition::Top => -1.0_f32,
+                        BarPosition::Bottom => 1.0_f32,
+                    };
+                    let offset_y = dir * 12.0 * s * (1.0 - p);
+                    let scale_factor = 0.95 + 0.05 * p;
+                    self.last_layout.apply_motion_transform(
+                        w,
+                        h,
+                        0.0,
+                        offset_y,
+                        scale_factor,
+                        p.clamp(0.0, 1.0),
+                    );
+                }
+            }
+            if text.atlas().generation() == gen_before {
+                break;
             }
         }
 

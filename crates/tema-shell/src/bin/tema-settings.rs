@@ -50,7 +50,7 @@ use tema_shell::{
     printers::PrinterCommand,
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, SwapchainError,
-        TextEngine,
+        TextEngine, INITIAL_ATLAS_SIZE,
     },
     settings::{
         default_apps,
@@ -211,7 +211,11 @@ impl GpuState {
     }
 }
 
-fn init_gpu(client: &WaylandClient, text_rendering: TextRenderingMode) -> Option<GpuState> {
+fn init_gpu(
+    client: &WaylandClient,
+    primary_font: &str,
+    text_rendering: TextRenderingMode,
+) -> Option<GpuState> {
     let Some(feedback) = client.dmabuf_feedback() else {
         log::warn!(
             "compositor did not advertise zwp_linux_dmabuf_v1 feedback; falling back to wl_shm"
@@ -247,7 +251,7 @@ fn init_gpu(client: &WaylandClient, text_rendering: TextRenderingMode) -> Option
         }
     };
     renderer.set_text_rendering(text_rendering);
-    let mut text = TextEngine::new();
+    let mut text = TextEngine::with_config(primary_font, INITIAL_ATLAS_SIZE);
     text.set_text_rendering(text_rendering);
 
     log::info!("initialized GLES3 GPU renderer via GBM + zwp_linux_dmabuf_v1");
@@ -3275,7 +3279,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         .map_err(|e| format!("create_xdg_toplevel: {e}"))?;
 
     // Declare `gpu` before `window` so local reverse drop order drops `window` before `gpu`.
-    let mut gpu = init_gpu(&client, config.theme.text_rendering);
+    let mut gpu = init_gpu(&client, &config.theme.font, config.theme.text_rendering);
     let mut window = WindowState::new();
     if let Some(page) = opts.initial_page {
         window.view.set_active_page(page);
@@ -3576,6 +3580,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                             if let Some(gpu) = gpu.as_mut() {
                                 gpu.renderer.set_text_rendering(config.theme.text_rendering);
                                 gpu.text.set_text_rendering(config.theme.text_rendering);
+                                gpu.text.ensure_font_family(&config.theme.font);
                             }
                             window.dirty = true;
                             window.layout_dirty = true;
