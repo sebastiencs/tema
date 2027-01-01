@@ -216,8 +216,10 @@ pub fn spawn_rule_command(argv: Vec<String>, env: Vec<(&'static str, String)>) {
     if let Err(err) = std::thread::Builder::new()
         .name("tema-device-rule".into())
         .spawn(move || {
-            match Command::new(&argv[0])
-                .args(&argv[1..])
+            let mut cmd = Command::new(&argv[0]);
+            cmd.args(&argv[1..]);
+            crate::mem_hygiene::scrub_child_env(&mut cmd);
+            match cmd
                 .envs(env)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

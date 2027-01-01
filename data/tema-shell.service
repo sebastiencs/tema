@@ -9,6 +9,7 @@ ConditionEnvironment=TEMA_SOCK
 Type=simple
 Slice=session.slice
 SyslogIdentifier=tema-shell
+Environment=mesa_glthread=false
 ExecStart=/usr/local/bin/tema-shell
 KillMode=process
 Restart=on-failure

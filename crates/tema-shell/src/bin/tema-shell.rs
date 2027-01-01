@@ -1,3 +1,6 @@
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     collections::{hash_map::DefaultHasher, HashMap, HashSet},
     env,
@@ -17617,6 +17620,10 @@ fn sync_udev_hotplug_toasts(
 }
 
 fn run_daemon(config_path: PathBuf) -> Result<(), String> {
+    tema_shell::mem_hygiene::tune_glibc_arenas();
+    if std::env::var_os("mesa_glthread").is_none() {
+        std::env::set_var("mesa_glthread", "false");
+    }
     init_logger();
     install_signal_handlers()?;
 
@@ -17654,6 +17661,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
 
     let mut wallpaper_gpu =
         init_wallpaper_gpu(&client, &config.wallpaper, config.theme.text_rendering);
+    tema_shell::mem_hygiene::trim_glibc_heap();
 
     let deadline = Instant::now() + Duration::from_millis(500);
     let mut pending_startup_events: Vec<ShellEvent> = Vec::new();
@@ -17754,6 +17762,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     }
 
     let mut gpu = wallpaper_gpu.map(WallpaperGpu::into_gpu_state);
+    tema_shell::mem_hygiene::trim_glibc_heap();
 
     let mut watcher =
         ConfigWatcher::new(config_path.clone()).map_err(|e| format!("config watcher: {e}"))?;

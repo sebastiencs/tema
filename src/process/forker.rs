@@ -205,6 +205,8 @@ fn prepare_environment() {
     unsafe {
         env::remove_var("DISPLAY");
         env::remove_var("WAYLAND_DISPLAY");
+        env::remove_var("MALLOC_ARENA_MAX");
+        env::remove_var("mesa_glthread");
         env::set_var("XDG_SESSION_TYPE", "wayland");
     }
 }
@@ -740,5 +742,51 @@ mod tests {
             poll(&mut polls, 5_000u16).unwrap() > 0,
             "forker stayed alive under the wrong reaper"
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn prepare_environment_scrubs_allocator_and_mesa_env_subprocess() {
+        let _lock = FORK.lock().unwrap_or_else(|error| error.into_inner());
+        let forker = Guard::start();
+        let (read, write) = unistd::pipe().unwrap();
+        request(
+            forker.socket(),
+            &spawn_sh("printf '%s|%s' \"$MALLOC_ARENA_MAX\" \"$mesa_glthread\" >&5", vec![5]),
+            &[write.as_raw_fd()],
+        );
+        drop(write);
+        let (message, _) = response(forker.socket());
+        assert!(matches!(message, FromForker::Spawned { .. }), "{message:?}");
+        let output = read_pipe(&read);
+        let (message, _) = response(forker.socket());
+        assert!(
+            matches!(message, FromForker::Exited { exit: ChildExit::Code(0), .. }),
+            "{message:?}"
+        );
+        assert_eq!(output, b"|");
+    }
+
+    #[test]
+    fn prepare_environment_scrubs_allocator_and_mesa_env() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("MALLOC_ARENA_MAX", "2")
+            .env("mesa_glthread", "false")
+            .args([
+                "--exact",
+                "process::forker::tests::prepare_environment_scrubs_allocator_and_mesa_env_subprocess",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "subprocess failed: status={:?}, stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("1 passed"), "unexpected stdout: {stdout}");
     }
 }

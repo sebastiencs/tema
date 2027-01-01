@@ -20,6 +20,7 @@ input = { version = "0.9", features = ["log"] }
 kdl = "6.7.1"
 libc = "0.2"
 log = { version = "0.4", features = ["std"] }
+mimalloc = "3.7.3"
 rand = "0.8"
 reis = "0.7.1"
 resvg = { version = "0.51.0", default-features = false }
