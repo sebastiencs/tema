@@ -18,11 +18,26 @@ pub fn trim_glibc_heap() {
     }
 }
 
-/// Remove `tema-shell`'s allocator and Mesa overrides so launched user apps
-/// and commands never inherit them.
+/// Remove `tema-shell` / shell utility allocator and Mesa overrides so launched
+/// user apps, browsers, and helper commands (from `tema-shell`, `tema-settings`,
+/// `tema-monitor`, and helper modules) never inherit them.
 pub fn scrub_child_env(cmd: &mut Command) {
     cmd.env_remove("MALLOC_ARENA_MAX")
         .env_remove("mesa_glthread");
+}
+
+fn should_default_mesa_glthread(existing: Option<&std::ffi::OsStr>) -> bool {
+    existing.is_none()
+}
+
+/// Initialize allocator and Mesa thread hygiene for single-threaded startup of
+/// GPU-using `tema-shell` and portal binaries. Must be called at the start of
+/// `main()` before spawning threads or initializing EGL/GLES.
+pub fn init_gui_process() {
+    tune_glibc_arenas();
+    if should_default_mesa_glthread(std::env::var_os("mesa_glthread").as_deref()) {
+        std::env::set_var("mesa_glthread", "false");
+    }
 }
 
 #[cfg(test)]
@@ -41,5 +56,12 @@ mod tests {
         let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
         assert!(envs.contains(&(OsStr::new("MALLOC_ARENA_MAX"), None)));
         assert!(envs.contains(&(OsStr::new("mesa_glthread"), None)));
+    }
+
+    #[test]
+    fn should_default_mesa_glthread_respects_existing_value() {
+        assert!(should_default_mesa_glthread(None));
+        assert!(!should_default_mesa_glthread(Some(OsStr::new("true"))));
+        assert!(!should_default_mesa_glthread(Some(OsStr::new("false"))));
     }
 }

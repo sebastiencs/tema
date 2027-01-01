@@ -738,13 +738,13 @@ fn handle_monitor_action(
             }
         }
         MonitorAppAction::OpenMount(path) => {
-            match Command::new("xdg-open")
-                .arg(&path)
+            let mut cmd = Command::new("xdg-open");
+            cmd.arg(&path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
+                .stderr(Stdio::null());
+            tema_shell::mem_hygiene::scrub_child_env(&mut cmd);
+            match cmd.spawn() {
                 Ok(mut child) => {
                     if let Err(err) = std::thread::Builder::new()
                         .name("tema-mon-xdg-open-reaper".to_string())
@@ -1145,6 +1145,7 @@ fn run_monitor(opts: CliOptions) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    tema_shell::mem_hygiene::init_gui_process();
     init_logger();
     let opts = match parse_cli_args_from(env::args_os().skip(1)) {
         Ok(opts) => opts,
