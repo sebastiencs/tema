@@ -74,6 +74,28 @@ pub(super) fn collect_output_render_plan(
     let live_workspace_transition = state.output_has_live_workspace_transition(logical_output_id);
     let frame = {
         let drm = state.drm.get_mut(drm_id);
+        let underlay_allowed = drm.output(drm_crtc_id).is_some_and(|output| {
+            let hdr_or_ten_bit = output.desired_hdr.is_some()
+                || matches!(output.programmed_hdr, Some(super::ProgrammedHdr::On(_)))
+                || output
+                    .render_buffer()
+                    .bo
+                    .dmabuf()
+                    .is_some_and(|d| super::is_ten_bit_scanout_fourcc(d.format.drm));
+            let supersample_active = output.gpu_supersample_size.is_some()
+                || output.output_bounds() != output.crtc_bounds();
+            let has_argb8888_overlay_plane =
+                super::renderer_render_modifiers(drm.renderer.as_ref(), super::DrmFourcc::Argb8888)
+                    .is_some_and(|mods| output.in_use.underlay_overlay_plane(mods).is_some());
+            super::output_allows_underlay(
+                hdr_or_ten_bit,
+                output.pending_modeset.is_some(),
+                false,
+                live_workspace_transition,
+                supersample_active,
+                has_argb8888_overlay_plane,
+            )
+        });
         build_frame_plan(
             drm.output_mut(drm_crtc_id)
                 .expect("missing DRM output pipeline for frame plan"),
@@ -83,6 +105,7 @@ pub(super) fn collect_output_render_plan(
             cursor_plane,
             false,
             live_workspace_transition,
+            underlay_allowed,
         )
     };
     let captured_frame_callbacks =
@@ -107,6 +130,7 @@ pub(super) fn build_frame_plan(
     cursor_plane: Option<super::CursorPlaneCandidate>,
     protected: bool,
     live_workspace_transition: bool,
+    underlay_allowed: bool,
 ) -> super::FramePlan {
     build_frame_plan_with_core(
         output.output_bounds(),
@@ -120,6 +144,7 @@ pub(super) fn build_frame_plan(
         protected,
         live_workspace_transition,
         output.gpu_supersample_size.is_some(),
+        underlay_allowed,
     )
 }
 
@@ -135,6 +160,7 @@ pub(super) fn build_frame_plan_with_core(
     protected: bool,
     live_workspace_transition: bool,
     gpu_supersample_active: bool,
+    underlay_allowed: bool,
 ) -> super::FramePlan {
     let mut items = items;
     let mut software_cursor_items = software_cursor_items;
@@ -169,6 +195,9 @@ pub(super) fn build_frame_plan_with_core(
         })
         .collect();
 
+    // Animation invalidation is snapshotted before buffer-age accumulation so a later
+    // queue during this frame stays in the next generation.
+    let pending_damage_snapshot = core.snapshot_pending_damage();
     let mut history_damage = scene_change_damage(
         output_bounds,
         &items,
@@ -177,9 +206,7 @@ pub(super) fn build_frame_plan_with_core(
         core.last_effects(),
         core.force_full_redraw(),
     );
-    // Animation invalidation is snapshotted before buffer-age accumulation so a later
-    // queue during this frame stays in the next generation.
-    history_damage.add_region_capped(&core.snapshot_pending_damage(), MAX_DAMAGE_RECTS);
+    history_damage.add_region_capped(&pending_damage_snapshot, MAX_DAMAGE_RECTS);
     damage_live_workspace_transition(&mut history_damage, live_workspace_transition, output_bounds);
     history_damage.intersect_rect(output_bounds);
     expand_damage_for_padding_and_blurs(&mut history_damage, &items, &blurs, output_bounds, false);
@@ -243,8 +270,6 @@ pub(super) fn build_frame_plan_with_core(
         None
     };
 
-    compute_visible_item_damage(output_bounds, &render_damage, &mut items, &frame_elements);
-
     let scanout_blocked = super::direct_scanout_blocked(pending_modeset, protected);
     // Uncropped fullscreen surfaces (`items[0].state.bounds == output_bounds`) scale
     // `SRC` (client buffer dimensions) to `CRTC` (`direct_scanout_bounds`, physical CRTC size).
@@ -255,7 +280,7 @@ pub(super) fn build_frame_plan_with_core(
         && items[0].scanout_candidate;
     // A flip still in flight does not change who the candidate is. Clearing it
     // here would send feedback again on every frame.
-    let scanout_candidate =
+    let mut scanout_candidate =
         if !scanout_blocked && sole_fullscreen { items[0].state.surface_key } else { None };
     let direct_scanout =
         if let Some(surface_key) = scanout_candidate.filter(|_| !core.is_waiting_for_flip()) {
@@ -282,6 +307,79 @@ pub(super) fn build_frame_plan_with_core(
             None
         };
 
+    // Select and split underlay BEFORE `compute_visible_item_damage`, which overwrites
+    // unoccluded `item.damage` to full bounds whenever Primary swapchain is invalidated.
+    let mut underlay = None;
+    if underlay_allowed && !sole_fullscreen && direct_scanout.is_none() {
+        let underlay_feedback_candidate =
+            select_underlay_candidate_index(output_bounds, &items, &blurs, core, false)
+                .and_then(|idx| items[idx].state.surface_key);
+        scanout_candidate = scanout_candidate.or(underlay_feedback_candidate);
+        if !core.is_waiting_for_flip() {
+            if let Some(underlay_idx) =
+                select_underlay_candidate_index(output_bounds, &items, &blurs, core, true)
+            {
+                let surface_key = items[underlay_idx]
+                    .state
+                    .surface_key
+                    .expect("selected underlay candidate must have surface_key");
+                let (cutout_clip, grow_under_border) = underlay_cutout_for_item(
+                    items[underlay_idx].state.bounds,
+                    &items[underlay_idx].state.mask,
+                )
+                .expect("selected underlay candidate must have valid cutout");
+                let overlay = split_scene_for_underlay(
+                    output_bounds,
+                    &items,
+                    &frame_elements,
+                    underlay_idx,
+                    cutout_clip,
+                    grow_under_border,
+                    &blurs,
+                    &pending_damage_snapshot,
+                    core,
+                );
+                let underlay_state_changed = core
+                    .last_scene()
+                    .iter()
+                    .find(|s| s.surface_key == Some(surface_key))
+                    .is_none_or(|prev| {
+                        prev.content_key != items[underlay_idx].state.content_key
+                            || prev.anr_dim != items[underlay_idx].state.anr_dim
+                            || prev.color_description_id
+                                != items[underlay_idx].state.color_description_id
+                            || prev.render_intent != items[underlay_idx].state.render_intent
+                            || prev.representation != items[underlay_idx].state.representation
+                    });
+                let content_changed = !items[underlay_idx].damage.is_empty()
+                    || core.last_surface_revision(surface_key)
+                        != Some(items[underlay_idx].content_revision)
+                    || !core.is_underlay_active()
+                    || core.overlay_force_full_redraw()
+                    || core.overlay_last_underlay()
+                        != Some((surface_key, items[underlay_idx].state.bounds))
+                    || underlay_state_changed;
+                if let Some(buffer) = items[underlay_idx].underlay_buffer.take() {
+                    underlay = Some(super::PendingUnderlay {
+                        surface_key,
+                        bounds: items[underlay_idx].state.bounds,
+                        sync: items[underlay_idx].sync.clone(),
+                        buffer,
+                        release_token: items[underlay_idx].release_token.clone(),
+                        color: items[underlay_idx].color.as_deref().copied(),
+                        buffer_damage: items[underlay_idx].buffer_damage.clone(),
+                        fully_opaque_buffer: items[underlay_idx].fully_opaque_buffer,
+                        representation: items[underlay_idx].state.representation,
+                        content_changed,
+                        overlay,
+                    });
+                }
+            }
+        }
+    }
+
+    compute_visible_item_damage(output_bounds, &render_damage, &mut items, &frame_elements);
+
     super::FramePlan {
         items,
         software_cursor_items,
@@ -296,7 +394,7 @@ pub(super) fn build_frame_plan_with_core(
         history_damage,
         effects: current_effects,
         direct_scanout,
-        underlay: None,
+        underlay,
         scanout_candidate,
         cursor_plane,
         preserve_contents: crate::ENABLE_DAMAGE
@@ -522,6 +620,7 @@ fn collect_protected_output_render_plan(
             frame_elements,
             cursor_plane,
             true,
+            false,
             false,
         )
     };
@@ -1876,6 +1975,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert!(plan1.history_damage.covers_rect(bounds));
         assert!(plan1.damage.covers_rect(bounds));
@@ -1891,6 +1991,7 @@ mod tests {
             Vec::new(),
             elems2,
             None,
+            false,
             false,
             false,
             false,
@@ -1911,6 +2012,7 @@ mod tests {
             Vec::new(),
             elems3,
             None,
+            false,
             false,
             false,
             false,
@@ -1972,6 +2074,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert_eq!(plan1.scene.len(), 1);
         assert_eq!(plan1.scene[0].key, super::super::SceneItemKey::Surface(surface_key(1)));
@@ -1986,6 +2089,7 @@ mod tests {
             vec![make_surface_cursor(80, 50)],
             elems(),
             make_plane(80, 50),
+            false,
             false,
             false,
             false,
@@ -2004,6 +2108,7 @@ mod tests {
             vec![make_surface_cursor(120, 60)],
             elems(),
             make_plane(120, 60),
+            false,
             false,
             false,
             false,
@@ -2058,6 +2163,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         submit_composited_and_flip(&mut core, plan1);
         let plan2 = build_frame_plan_with_core(
@@ -2069,6 +2175,7 @@ mod tests {
             Vec::new(),
             base_elems(),
             None,
+            false,
             false,
             false,
             false,
@@ -2087,6 +2194,7 @@ mod tests {
             Vec::new(),
             elems3,
             None,
+            false,
             false,
             false,
             false,
@@ -2113,6 +2221,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert!(plan4.history_damage.covers_rect(border_rect));
         assert!(!covers_output(&plan4.history_damage));
@@ -2130,6 +2239,7 @@ mod tests {
             Vec::new(),
             base_elems(),
             None,
+            false,
             false,
             false,
             false,
@@ -2263,6 +2373,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         submit_composited_and_flip(&mut core, plan1);
         let (items2, elems2) = make_scene(None, None);
@@ -2275,6 +2386,7 @@ mod tests {
             Vec::new(),
             elems2,
             None,
+            false,
             false,
             false,
             false,
@@ -2293,6 +2405,7 @@ mod tests {
             Vec::new(),
             elems3,
             None,
+            false,
             false,
             false,
             false,
@@ -2328,6 +2441,7 @@ mod tests {
             Vec::new(),
             elems4,
             None,
+            false,
             false,
             false,
             false,
@@ -2370,6 +2484,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         submit_composited_and_flip(&mut core, plan1);
 
@@ -2383,6 +2498,7 @@ mod tests {
             Vec::new(),
             elems2,
             None,
+            false,
             false,
             false,
             false,
@@ -2400,6 +2516,7 @@ mod tests {
             Vec::new(),
             elems3,
             None,
+            false,
             false,
             false,
             false,
@@ -2482,6 +2599,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         submit_composited_and_flip(&mut core, plan1);
         let (items2, elems2) = make_scene(None, None);
@@ -2494,6 +2612,7 @@ mod tests {
             Vec::new(),
             elems2,
             None,
+            false,
             false,
             false,
             false,
@@ -2511,6 +2630,7 @@ mod tests {
             Vec::new(),
             elems3,
             None,
+            false,
             false,
             false,
             false,
@@ -2536,6 +2656,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert!(plan4.history_damage.covers_rect(blur_rect));
         assert!(plan4.damage.covers_rect(padded_rect));
@@ -2555,6 +2676,7 @@ mod tests {
             None,
             false,
             true,
+            false,
             false,
         );
         assert!(plan5.history_damage.covers_rect(bounds));
@@ -2624,6 +2746,7 @@ mod tests {
             Vec::new(),
             elements,
             None,
+            false,
             false,
             false,
             false,
@@ -2760,6 +2883,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
 
         assert_eq!(plan.items.len(), 2);
@@ -2845,6 +2969,7 @@ mod tests {
             false,
             false,
             true,
+            false,
         );
         assert!(!plan1.preserve_contents);
         submit_composited_and_flip(&mut core, plan1);
@@ -2864,6 +2989,7 @@ mod tests {
             false,
             false,
             true,
+            false,
         );
         assert!(!plan2.preserve_contents);
         submit_composited_and_flip(&mut core, plan2);
@@ -2883,6 +3009,7 @@ mod tests {
             false,
             false,
             true,
+            false,
         );
         assert!(plan3.preserve_contents);
         let ss = plan3
@@ -3031,6 +3158,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             );
 
             // Interior covered item is culled; wallpaper and rounded window remain.
@@ -3093,6 +3221,7 @@ mod tests {
             Vec::new(),
             elements,
             None,
+            false,
             false,
             false,
             false,
@@ -3208,6 +3337,7 @@ mod tests {
             false,
             false,
             true,
+            false,
         );
 
         assert_eq!(plan.scanout_candidate, Some(surface_key(1)));
@@ -3700,5 +3830,316 @@ mod tests {
             .intersects_rect(RectI::new(0, 900, 50, 50).unwrap()));
         assert!(plan3.items[1].damage.is_empty());
         assert!(!plan3.items[2].damage.is_empty());
+    }
+
+    #[test]
+    fn build_frame_plan_emits_pending_underlay_and_steady_scanout_candidate() {
+        let output_bounds = RectI::new(0, 0, 1920, 1080).unwrap();
+        let underlay_bounds = RectI::new(100, 80, 1280, 720).unwrap();
+        let cutout_clip = clip(100, 80, 1280, 720, 12);
+        let border_ring =
+            crate::render::RoundedRing { outer: clip(96, 76, 1288, 728, 14), inner: cutout_clip };
+        let border_element = crate::render::EffectElement::WindowBorder {
+            ring: border_ring,
+            gradient: crate::render::BorderGradient {
+                start_color: crate::config::RgbaColor::new(255, 255, 255, 255).into(),
+                end_color: crate::config::RgbaColor::new(128, 128, 128, 255).into(),
+                angle_degrees: 0,
+            },
+            alpha: u8::MAX,
+        };
+
+        let make_scene = |underlay_content_id: u32,
+                          underlay_rev: u64,
+                          underlay_damage: Option<RectI>,
+                          with_underlay_buffer: bool,
+                          cursor_pos: (i32, i32),
+                          cursor_damaged: bool| {
+            let mut wallpaper =
+                item(1, output_bounds, u8::MAX, super::super::SceneItemMask::None, output_bounds);
+            wallpaper.damage.clear();
+            wallpaper.opaque = true;
+            wallpaper.opaque_region = DamageRegion::from_rect(output_bounds);
+
+            let mut underlay_win = item(
+                2,
+                underlay_bounds,
+                u8::MAX,
+                super::super::SceneItemMask::RoundedClipUnderBorder { clip: cutout_clip },
+                underlay_bounds,
+            );
+            underlay_win.state.content_key =
+                super::super::SceneItemContentKey::Buffer(buffer_key(underlay_content_id));
+            underlay_win.content_revision = underlay_rev;
+            underlay_win.damage = underlay_damage
+                .map(DamageRegion::from_rect)
+                .unwrap_or_default();
+            underlay_win.underlay_candidate = true;
+            underlay_win.underlay_buffer = with_underlay_buffer.then(make_dmabuf_buffer);
+            underlay_win.opaque = true;
+            underlay_win.opaque_region = DamageRegion::from_rect(underlay_bounds);
+
+            let mut top_bar = item(
+                3,
+                RectI::new(0, 0, 1920, 32).unwrap(),
+                u8::MAX,
+                super::super::SceneItemMask::None,
+                RectI::new(0, 0, 1920, 32).unwrap(),
+            );
+            top_bar.damage.clear();
+
+            let cursor_rect = RectI::new(cursor_pos.0, cursor_pos.1, 24, 24).unwrap();
+            let mut sw_cursor = cursor_item(cursor_rect, 11);
+            if !cursor_damaged {
+                sw_cursor.damage.clear();
+            }
+
+            let elements = vec![
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::UnderWindow,
+                    item_index: 0,
+                },
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 1,
+                },
+                super::super::RecordedFrameElement::Effect {
+                    phase: crate::render::FramePhase::OverWindow,
+                    element: border_element.clone(),
+                },
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Overlay,
+                    item_index: 2,
+                },
+            ];
+            (vec![wallpaper, underlay_win, top_bar], vec![sw_cursor], elements)
+        };
+
+        let submit_plan_underlay =
+            |core: &mut super::super::output_pipeline::OutputPipelineCore,
+             plan: &super::super::FramePlan,
+             buffer_index: usize| {
+                let pending = plan.underlay.as_ref().expect("pending underlay");
+                let id = core.allocate_submission_id();
+                let submission = super::super::OutputSubmission {
+                    id,
+                    output_id: None,
+                    scene: plan.scene.clone(),
+                    in_frame_surfaces: plan.in_frame_surfaces.clone(),
+                    surface_revisions: plan.surface_revisions.clone(),
+                    presentation_feedbacks: Vec::new(),
+                    zero_copy: false,
+                    effects: plan.effects.clone(),
+                    scene_build_duration: std::time::Duration::ZERO,
+                    render_submit_duration: std::time::Duration::ZERO,
+                    commit_duration: std::time::Duration::ZERO,
+                    submitted_at: std::time::Instant::now(),
+                    protected: false,
+                    async_flip: false,
+                };
+                let overlay_redraw = (!pending.overlay.render_damage.is_empty()).then(|| {
+                    super::super::UnderlayOverlayRedraw {
+                        buffer_index,
+                        damage: pending.overlay.history_damage.clone(),
+                        scene: pending.overlay.scene.clone(),
+                        effects: pending.overlay.effects.clone(),
+                    }
+                });
+                core.mark_frame_submitted(super::super::SubmittedFrame::Underlay {
+                    submission,
+                    underlay_identity: (pending.surface_key, pending.bounds),
+                    underlay_scanout: None,
+                    overlay_redraw,
+                    damage_blobs: Vec::new(),
+                    cursor_slot: None,
+                    release_tokens: Vec::new(),
+                });
+                id
+            };
+
+        // 1. Disqualified when underlay_allowed == false.
+        {
+            let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+            let (items, sw_cursor, elements) =
+                make_scene(2, 1, Some(underlay_bounds), true, (1500, 400), false);
+            let plan = build_frame_plan_with_core(
+                output_bounds,
+                output_bounds,
+                false,
+                &mut core,
+                items,
+                sw_cursor,
+                elements,
+                None,
+                false,
+                false,
+                false,
+                false,
+            );
+            assert!(plan.underlay.is_none());
+            assert_eq!(plan.scanout_candidate, None);
+        }
+
+        // 2. Direct scanout takes precedence over underlay on sole fullscreen surfaces.
+        {
+            let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+            let mut fullscreen =
+                item(10, output_bounds, u8::MAX, super::super::SceneItemMask::None, output_bounds);
+            fullscreen.scanout_candidate = true;
+            fullscreen.scanout_buffer = Some(make_dmabuf_buffer());
+            fullscreen.underlay_candidate = true;
+            fullscreen.underlay_buffer = Some(make_dmabuf_buffer());
+            let elements = vec![super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 0,
+            }];
+            let plan = build_frame_plan_with_core(
+                output_bounds,
+                output_bounds,
+                false,
+                &mut core,
+                vec![fullscreen],
+                Vec::new(),
+                elements,
+                None,
+                false,
+                false,
+                false,
+                true,
+            );
+            assert!(plan.direct_scanout.is_some());
+            assert!(plan.underlay.is_none());
+            assert_eq!(plan.scanout_candidate, Some(surface_key(10)));
+        }
+
+        // 3. Steady scanout_candidate across in-flight flips, 0-GPU underlay-only commit, and
+        //    content_changed == false on overlay-only update even while core.force_full_redraw().
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        let (items1, sw1, elems1) =
+            make_scene(2, 1, Some(underlay_bounds), true, (1500, 400), false);
+        let plan1 = build_frame_plan_with_core(
+            output_bounds,
+            output_bounds,
+            false,
+            &mut core,
+            items1,
+            sw1,
+            elems1,
+            None,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(plan1.scanout_candidate, Some(surface_key(2)));
+        let pending1 = plan1.underlay.as_ref().expect("frame 1 pending underlay");
+        assert!(pending1.content_changed);
+        assert!(pending1.overlay.frame_elements.iter().any(|el| matches!(
+            el,
+            super::super::RecordedFrameElement::Effect {
+                element: crate::render::EffectElement::TransparentCutout {
+                    clip,
+                    grow_under_border: true,
+                },
+                ..
+            } if *clip == cutout_clip
+        )));
+
+        // Submit frame 1 without finishing flip: scanout_candidate remains steady even with no buffer.
+        let id1 = submit_plan_underlay(&mut core, &plan1, 1);
+        assert!(core.is_waiting_for_flip());
+        let (items_inflight, sw_inflight, elems_inflight) =
+            make_scene(2, 1, None, false, (1500, 400), false);
+        let plan_inflight = build_frame_plan_with_core(
+            output_bounds,
+            output_bounds,
+            false,
+            &mut core,
+            items_inflight,
+            sw_inflight,
+            elems_inflight,
+            None,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(plan_inflight.underlay.is_none());
+        assert_eq!(plan_inflight.scanout_candidate, Some(surface_key(2)));
+
+        // Complete frame 1 flip and warm second overlay buffer (buffer 0).
+        assert!(core.finish_page_flip(id1).is_some());
+        let (items2, sw2, elems2) = make_scene(2, 1, None, true, (1500, 400), false);
+        let plan2 = build_frame_plan_with_core(
+            output_bounds,
+            output_bounds,
+            false,
+            &mut core,
+            items2,
+            sw2,
+            elems2,
+            None,
+            false,
+            false,
+            false,
+            true,
+        );
+        let id2 = submit_plan_underlay(&mut core, &plan2, 0);
+        assert!(core.finish_page_flip(id2).is_some());
+        assert!(core.force_full_redraw());
+        assert!(core.is_underlay_active());
+        assert!(!core.overlay_force_full_redraw());
+
+        // Underlay-only content commit -> overlay.render_damage.is_empty() and content_changed == true.
+        let (items3, sw3, elems3) = make_scene(
+            99,
+            2,
+            Some(RectI::new(200, 150, 320, 240).unwrap()),
+            true,
+            (1500, 400),
+            false,
+        );
+        let plan3 = build_frame_plan_with_core(
+            output_bounds,
+            output_bounds,
+            false,
+            &mut core,
+            items3,
+            sw3,
+            elems3,
+            None,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(plan3.scanout_candidate, Some(surface_key(2)));
+        let pending3 = plan3.underlay.as_ref().expect("frame 3 pending underlay");
+        assert!(pending3.overlay.render_damage.is_empty());
+        assert!(pending3.content_changed);
+        let id3 = submit_plan_underlay(&mut core, &plan3, 1);
+        assert!(core.finish_page_flip(id3).is_some());
+
+        // Overlay-only update (unchanged underlay, software cursor moves) ->
+        // !overlay.render_damage.is_empty() and content_changed == false.
+        let (items4, sw4, elems4) = make_scene(99, 2, None, true, (1600, 500), true);
+        let plan4 = build_frame_plan_with_core(
+            output_bounds,
+            output_bounds,
+            false,
+            &mut core,
+            items4,
+            sw4,
+            elems4,
+            None,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(plan4.scanout_candidate, Some(surface_key(2)));
+        let pending4 = plan4.underlay.as_ref().expect("frame 4 pending underlay");
+        assert!(!pending4.overlay.render_damage.is_empty());
+        assert!(!pending4.content_changed);
     }
 }

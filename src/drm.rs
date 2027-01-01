@@ -1954,6 +1954,22 @@ fn direct_scanout_blocked(pending_modeset: bool, protected: bool) -> bool {
     pending_modeset || protected
 }
 
+pub(super) fn output_allows_underlay(
+    hdr_or_ten_bit: bool,
+    pending_modeset: bool,
+    protected: bool,
+    live_workspace_transition: bool,
+    supersample_active: bool,
+    has_argb8888_overlay_plane: bool,
+) -> bool {
+    !hdr_or_ten_bit
+        && !pending_modeset
+        && !protected
+        && !live_workspace_transition
+        && !supersample_active
+        && has_argb8888_overlay_plane
+}
+
 fn scanout_sync_is_supported(
     acquire: &crate::sync::AcquireSync,
     primary_allows_in_fence_fd: bool,
@@ -11431,7 +11447,7 @@ impl DrmOutputModel {
                 mut history_damage,
                 mut effects,
                 mut direct_scanout,
-                underlay: _,
+                mut underlay,
                 mut scanout_candidate,
                 mut cursor_plane,
                 mut preserve_contents,
@@ -11450,8 +11466,10 @@ impl DrmOutputModel {
             let has_active_mirrors = state.output_has_active_mirrors(self.output_id);
             if capture_pending || has_active_mirrors {
                 direct_scanout = None;
+                underlay = None;
                 scanout_candidate = None;
             }
+            let _ = underlay; // Consumed by U3b
             let drm_ids: Vec<_> = state.drm.iter().map(|(drm_id, _)| drm_id).collect();
             let mut formats_changed = false;
             for drm_id in drm_ids {
@@ -11736,6 +11754,7 @@ impl DrmOutputModel {
                                                 None,
                                                 protected,
                                                 live_workspace_transition,
+                                                false,
                                             );
                                             if !fallback_plan
                                                 .culled_presentation_feedbacks
@@ -12124,6 +12143,7 @@ impl DrmOutputModel {
                                 None,
                                 protected,
                                 live_workspace_transition,
+                                false,
                             );
                             if !fallback_plan.culled_presentation_feedbacks.is_empty() {
                                 PresentationSubsystem::dispatch_discarded(
@@ -28359,6 +28379,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert_eq!(plan.items.len(), 1);
         let sw_id = core.allocate_submission_id();
@@ -29487,5 +29508,16 @@ mod tests {
                 grow_under_border: true,
             }
         );
+    }
+
+    #[test]
+    fn output_allows_underlay_rejects_hdr_supersample_lock_and_missing_overlay_plane() {
+        assert!(super::output_allows_underlay(false, false, false, false, false, true));
+        assert!(!super::output_allows_underlay(true, false, false, false, false, true));
+        assert!(!super::output_allows_underlay(false, true, false, false, false, true));
+        assert!(!super::output_allows_underlay(false, false, true, false, false, true));
+        assert!(!super::output_allows_underlay(false, false, false, true, false, true));
+        assert!(!super::output_allows_underlay(false, false, false, false, true, true));
+        assert!(!super::output_allows_underlay(false, false, false, false, false, false));
     }
 }
