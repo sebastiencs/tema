@@ -226,18 +226,20 @@ pub struct Dispatcher<S: RunnerState> {
     sent_events: Vec<SentEvent>,
 }
 
+const INITIAL_PHASE_QUEUE_CAP: usize = 16;
+
 impl<S: RunnerState> Default for Dispatcher<S> {
     fn default() -> Self {
         assert!(S::PHASE_COUNT >= 1, "RunnerState::PHASE_COUNT must be at least 1");
         let queues = (0..S::PHASE_COUNT)
-            .map(|_| VecDeque::with_capacity(256))
+            .map(|_| VecDeque::with_capacity(INITIAL_PHASE_QUEUE_CAP))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
             queues,
             coalesced: BTreeSet::new(),
-            pending_add: VecDeque::with_capacity(1024),
-            pending_remove: VecDeque::with_capacity(1024),
+            pending_add: VecDeque::new(),
+            pending_remove: VecDeque::new(),
             shutdown: None,
             #[cfg(any(test, feature = "test-support"))]
             sent_events: Vec::new(),
@@ -1717,5 +1719,16 @@ mod phase_tests {
         .into_iter()
         .collect();
         assert_eq!(u128_tags.len(), 3);
+    }
+
+    #[test]
+    fn dispatcher_default_uses_small_initial_capacities() {
+        let dispatcher = Dispatcher::<MultiPhaseState>::default();
+        assert_eq!(dispatcher.pending_add.capacity(), 0);
+        assert_eq!(dispatcher.pending_remove.capacity(), 0);
+        assert_eq!(dispatcher.queues.len(), MultiPhaseState::PHASE_COUNT);
+        for queue in &dispatcher.queues {
+            assert!(queue.capacity() <= 32);
+        }
     }
 }

@@ -23,12 +23,13 @@ use super::{
     },
     types::{
         io_uring_files_update, io_uring_params, io_uring_probe, CompletionQueueEntry, EnterFlags,
-        FeaturesFlags, IoUringFd, SubmissionQueueEntry, IORING_ASYNC_CANCEL_ALL,
+        FeaturesFlags, IoUringFd, SqFlags, SubmissionQueueEntry, IORING_ASYNC_CANCEL_ALL,
         IORING_ASYNC_CANCEL_ANY, IORING_OFF_CQ_RING, IORING_OFF_SQES, IORING_OFF_SQ_RING,
         IORING_OP_ACCEPT, IORING_OP_ASYNC_CANCEL, IORING_OP_NOP, IORING_OP_POLL_ADD,
         IORING_OP_POLL_REMOVE, IORING_OP_READ, IORING_OP_SENDMSG, IORING_OP_WRITE,
         IORING_POLL_ADD_MULTI, IORING_REGISTER_FILES, IORING_REGISTER_FILES_UPDATE,
-        IORING_REGISTER_PROBE, IORING_UNREGISTER_FILES,
+        IORING_REGISTER_PROBE, IORING_SETUP_COOP_TASKRUN, IORING_SETUP_DEFER_TASKRUN,
+        IORING_SETUP_SINGLE_ISSUER, IORING_SETUP_TASKRUN_FLAG, IORING_UNREGISTER_FILES,
     },
 };
 
@@ -697,6 +698,28 @@ impl From<u32> for Submit {
     }
 }
 
+const SETUP_FLAG_ATTEMPTS: [u32; 3] = [
+    IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG,
+    IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG,
+    0,
+];
+
+fn setup_ring_with_fallback(len: u32) -> std::io::Result<(IoUringFd, io_uring_params)> {
+    let mut last_err = None;
+    for flags in SETUP_FLAG_ATTEMPTS {
+        let mut params = io_uring_params { flags, ..io_uring_params::default() };
+        match io_uring_setup(len, &mut params) {
+            Ok(fd) => return Ok((fd, params)),
+            Err(err) if err.raw_os_error() == Some(libc::EINVAL) && flags != 0 => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.expect("fallback attempt with flags=0 always runs"))
+}
+
 #[derive(Debug)]
 pub struct IoUring {
     fd: IoUringFd,
@@ -714,6 +737,7 @@ pub struct IoUring {
     sq_tail_local: u32,
     sq_head: NonNull<AtomicU32>,
     sq_tail: NonNull<AtomicU32>,
+    sq_flags: NonNull<AtomicU32>,
     sqes_ptr: NonNull<SubmissionQueueEntry>,
 
     pub(super) cq_entries: u32,
@@ -723,12 +747,9 @@ pub struct IoUring {
     cqes_ptr: NonNull<CompletionQueueEntry>,
 }
 
-unsafe impl Send for IoUring {}
-
 impl IoUring {
     pub fn new(len: u32) -> std::io::Result<Self> {
-        let mut params = io_uring_params::default();
-        let io_ring_fd = io_uring_setup(len, &mut params)?;
+        let (io_ring_fd, params) = setup_ring_with_fallback(len)?;
 
         display_io_uring_features(params.features);
 
@@ -793,15 +814,16 @@ impl IoUring {
             }
         };
 
-        let (sq_head, sq_tail, sq_entries, sq_mask, sq_tail_local) = unsafe {
+        let (sq_head, sq_tail, sq_flags, sq_entries, sq_mask, sq_tail_local) = unsafe {
             let sq_ptr = sq_ring_ptr.as_ptr() as *const u8;
             let head = sq_ptr.add(params.sq_off.head as usize) as *mut AtomicU32;
             let tail = sq_ptr.add(params.sq_off.tail as usize) as *mut AtomicU32;
+            let flags = sq_ptr.add(params.sq_off.flags as usize) as *mut AtomicU32;
             let entries = *(sq_ptr.add(params.sq_off.ring_entries as usize) as *const u32);
             let mask = *(sq_ptr.add(params.sq_off.ring_mask as usize) as *const u32);
             let tail_local = (*tail).load(Relaxed);
 
-            (head, tail, entries, mask, tail_local)
+            (head, tail, flags, entries, mask, tail_local)
         };
 
         let (cq_head, cq_tail, cq_entries, cq_mask, cqes_ptr) = unsafe {
@@ -829,6 +851,7 @@ impl IoUring {
             sq_tail_local,
             sq_tail: NonNull::new(sq_tail).unwrap(),
             sq_head: NonNull::new(sq_head).unwrap(),
+            sq_flags: NonNull::new(sq_flags).unwrap(),
             cq_entries,
             cq_mask,
             cq_tail: NonNull::new(cq_tail).unwrap(),
@@ -899,6 +922,11 @@ impl IoUring {
 
     fn cq_refs(&self) -> (&AtomicU32, &AtomicU32) {
         unsafe { (&*self.cq_head.as_ptr(), &*self.cq_tail.as_ptr()) }
+    }
+
+    pub(super) fn sq_has_taskrun(&self) -> bool {
+        let flags = unsafe { self.sq_flags.as_ref().load(Relaxed) };
+        (flags & SqFlags::IORING_SQ_TASKRUN.bits()) != 0
     }
 
     /// Number of entries pushed by us, waiting to be read by the kernel
@@ -991,10 +1019,15 @@ impl IoUring {
             Submit::N(n) => n.min(pending),
             Submit::None => 0,
         };
+        let taskrun = self.sq_has_taskrun();
 
         if to_submit > 0 {
             tail_ref.store(tail, Release);
-            io_uring_enter(&self.fd, to_submit, 0, EnterFlags::empty())?;
+        }
+        if to_submit > 0 || taskrun {
+            let flags =
+                if taskrun { EnterFlags::IORING_ENTER_GETEVENTS } else { EnterFlags::empty() };
+            io_uring_enter(&self.fd, to_submit, 0, flags)?;
         }
 
         Ok(())
@@ -1032,13 +1065,17 @@ impl IoUring {
         loop {
             let completed = self.pop();
             let nto_submit = self.sq_pending();
+            let taskrun = self.sq_has_taskrun();
 
-            if nto_submit == 0 && completed.is_some() {
+            if nto_submit == 0 && !taskrun && completed.is_some() {
                 return Ok(completed.unwrap());
             }
 
             let (min_complete, enter_flags) = match completed.is_some() {
-                true => (0, EnterFlags::empty()),
+                true => (
+                    0,
+                    if taskrun { EnterFlags::IORING_ENTER_GETEVENTS } else { EnterFlags::empty() },
+                ),
                 false => (1, EnterFlags::IORING_ENTER_GETEVENTS),
             };
 
@@ -1056,34 +1093,37 @@ impl IoUring {
     }
 
     /// Wait for a completion up to `timeout`, returning `Ok(None)` if the timeout expires.
-    #[allow(clippy::unnecessary_unwrap)]
     pub(super) fn wait_pop_timeout(
         &self,
         timeout: std::time::Duration,
     ) -> std::io::Result<Option<Completed>> {
         let completed = self.pop();
         let nto_submit = self.sq_pending();
+        let taskrun = self.sq_has_taskrun();
 
-        if nto_submit == 0 && completed.is_some() {
+        if nto_submit == 0 && !taskrun && completed.is_some() {
             return Ok(completed);
         }
-
-        let (min_complete, enter_flags) = match completed.is_some() {
-            true => (0, EnterFlags::empty()),
-            false => (1, EnterFlags::IORING_ENTER_GETEVENTS),
-        };
 
         if nto_submit > 0 {
             let (_head_ref, tail_ref) = self.sq_refs();
             tail_ref.store(self.sq_tail_local, Release);
         }
 
-        let got_event =
-            io_uring_enter_timeout(&self.fd, nto_submit, min_complete, enter_flags, timeout)?;
-
         if completed.is_some() {
+            let flags =
+                if taskrun { EnterFlags::IORING_ENTER_GETEVENTS } else { EnterFlags::empty() };
+            io_uring_enter(&self.fd, nto_submit, 0, flags)?;
             return Ok(completed);
         }
+
+        let got_event = io_uring_enter_timeout(
+            &self.fd,
+            nto_submit,
+            1,
+            EnterFlags::IORING_ENTER_GETEVENTS,
+            timeout,
+        )?;
         if !got_event {
             return Ok(self.pop());
         }
@@ -1112,7 +1152,15 @@ impl Drop for IoUring {
         // liburing's io_uring_queue_exit uses the same unmap-then-close order.
         // In-flight operations must already have been cancelled: waiting here
         // could block on a poll that will never fire.
-        let _ = io_uring_enter(&self.fd, self.sq_pending(), 0, EnterFlags::empty());
+        let pending = self.sq_pending();
+        let taskrun = self.sq_has_taskrun();
+        if pending > 0 {
+            let (_head_ref, tail_ref) = self.sq_refs();
+            tail_ref.store(self.sq_tail_local, Release);
+        }
+        if pending > 0 || taskrun {
+            let _ = io_uring_enter(&self.fd, pending, 0, EnterFlags::IORING_ENTER_GETEVENTS);
+        }
         while self.pop().is_some() {}
 
         let _ = munmap(self.sqes_ptr, self.sqes_size);
@@ -1125,11 +1173,84 @@ impl Drop for IoUring {
 
 #[cfg(test)]
 mod tests {
-    use std::iter::repeat_with;
+    use std::{io::Write, iter::repeat_with, os::fd::AsRawFd};
 
-    use crate::io_uring::types::timespec;
+    use crate::io_uring::types::{
+        timespec, IORING_SETUP_DEFER_TASKRUN, IORING_SETUP_SINGLE_ISSUER, IORING_SETUP_TASKRUN_FLAG,
+    };
 
-    use super::{IoUring, Operation, Submit};
+    use super::{IoUring, Operation, RingId, Submit, SETUP_FLAG_ATTEMPTS};
+
+    static_assertions::assert_not_impl_any!(IoUring: Send, Sync);
+
+    fn kernel_major_minor() -> Option<(u32, u32)> {
+        let mut uts = unsafe { std::mem::zeroed::<libc::utsname>() };
+        if unsafe { libc::uname(&mut uts) } != 0 {
+            return None;
+        }
+        let release = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) }
+            .to_str()
+            .ok()?;
+        let parse_leading = |s: &str| -> Option<u32> {
+            let digits_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len == 0 {
+                return None;
+            }
+            s[..digits_len].parse().ok()
+        };
+        let mut parts = release.split('.');
+        let major = parse_leading(parts.next()?)?;
+        let minor = parse_leading(parts.next()?)?;
+        Some((major, minor))
+    }
+
+    #[test]
+    fn io_uring_enables_defer_taskrun_on_supported_kernel() {
+        let Ok(mut ring) = IoUring::new(16) else {
+            return;
+        };
+        assert!(SETUP_FLAG_ATTEMPTS.contains(&ring.params.flags));
+        if let Some((major, minor)) = kernel_major_minor() {
+            if (major, minor) >= (6, 1) {
+                assert_eq!(
+                    ring.params.flags,
+                    IORING_SETUP_SINGLE_ISSUER
+                        | IORING_SETUP_DEFER_TASKRUN
+                        | IORING_SETUP_TASKRUN_FLAG
+                );
+            }
+        }
+        let _ = &mut ring;
+    }
+
+    #[test]
+    fn submit_flushes_sq_taskrun_completions_without_blocking() {
+        let Ok(mut ring) = IoUring::new(16) else {
+            return;
+        };
+        let (rx, mut tx) = std::os::unix::net::UnixStream::pair().unwrap();
+        let id = RingId::fresh();
+        ring.push_entry(Operation::Poll {
+            id,
+            fd: rx.as_raw_fd(),
+            dispatch_to: crate::runner::Redispatcher::None,
+        })
+        .unwrap();
+        ring.submit(Submit::All).unwrap();
+
+        tx.write_all(&[1]).unwrap();
+        if (ring.params.flags & IORING_SETUP_DEFER_TASKRUN) != 0 {
+            assert!(ring.sq_has_taskrun());
+            assert!(ring.pop().is_none());
+        }
+
+        ring.submit(Submit::All).unwrap();
+        let completed = ring
+            .pop()
+            .expect("submit must flush SQ_TASKRUN completion without blocking in wait_pop");
+        assert_eq!(completed.id, id);
+        id.release();
+    }
 
     #[test]
     fn simple() {
