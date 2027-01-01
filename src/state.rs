@@ -2079,6 +2079,7 @@ impl State {
             return;
         };
         workspace.layout.remove_window(id);
+        workspace.layout.release_rule_monocle_window(id);
     }
 
     pub fn take_window_floating_restore(
@@ -2849,6 +2850,9 @@ impl State {
                     {
                         previous_workspace.layout.set_maximized(None);
                     }
+                    previous_workspace
+                        .layout
+                        .release_rule_monocle_window(window);
                 }
             }
             tiling::mark_workspace_dirty(self, previous_workspace_id);
@@ -2898,6 +2902,7 @@ impl State {
             workspace.root_surfaces.remove(&surface);
             if let Some(window) = window {
                 workspace.layout.remove_window(window);
+                workspace.layout.release_rule_monocle_window(window);
             }
         }
         self.root_geometry_cache.remove(&surface);
@@ -2914,6 +2919,7 @@ impl State {
             workspace.root_surfaces.remove(&surface);
             if let Some(window) = window {
                 workspace.layout.remove_window(window);
+                workspace.layout.release_rule_monocle_window(window);
             }
         }
         Some(workspace_id)

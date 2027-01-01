@@ -189,7 +189,11 @@ pub(crate) fn apply_workspace_layout_rule(
         .workspaces
         .try_get_mut(workspace_id)
         .is_some_and(|ws| {
-            let mut changed = ws.layout.set_monocle(enabled);
+            let mut changed = if enabled {
+                ws.layout.apply_rule_monocle(window)
+            } else {
+                ws.layout.set_monocle(false)
+            };
             if is_tiled {
                 if let Some(root) = monocle_root {
                     changed |= ws.layout.set_monocle_window(Some(root));

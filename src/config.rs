@@ -4422,6 +4422,7 @@ pub(crate) fn toggle_monocle_workspace(
         None
     };
     if let Some(workspace) = state.workspaces.try_get_mut(workspace_id) {
+        workspace.layout.monocle_rule_windows.clear();
         workspace.layout.set_monocle(enabled);
         if enabled {
             workspace.layout.set_monocle_window(initial);
@@ -10447,5 +10448,57 @@ mod tests {
                 if vars.iter().any(|(k, v)| k == "XCURSOR_SIZE" && v == "24")
                     && vars.iter().any(|(k, v)| k == "XCURSOR_THEME" && v == "Bibata")
         )));
+    }
+
+    #[test]
+    fn manual_toggle_monocle_clears_rule_monocle_auto_revert() {
+        let mut state = state_for_tests();
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        state.insert_output(test_output_with_crtc_name(backend, 1, 0, 0, 100, 100));
+        let workspace_id = active_workspace_for_seat(&state, crate::seats::SeatId::SEAT0).unwrap();
+        let mut dispatcher = Dispatcher::default();
+
+        let s1 = add_root(&mut state, 41);
+        place_tiled(&mut state, s1);
+        state.managed_window_mut(s1).unwrap().mapped = true;
+        let w1 = state.window_for_root(s1).unwrap();
+
+        crate::window_rules::apply_workspace_layout_rule(
+            &mut state,
+            &mut dispatcher,
+            w1,
+            crate::window_rules::WorkspaceRuleLayout::Monocle,
+        );
+        {
+            let layout = &state.workspaces.try_get(workspace_id).unwrap().layout;
+            assert!(layout.monocle);
+            assert!(layout.monocle_rule_windows.contains(&w1));
+        }
+
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleMonocle,
+        );
+        {
+            let layout = &state.workspaces.try_get(workspace_id).unwrap().layout;
+            assert!(!layout.monocle);
+            assert!(layout.monocle_rule_windows.is_empty());
+        }
+
+        execute_action(
+            &mut state,
+            &mut dispatcher,
+            crate::seats::SeatId::SEAT0,
+            CompositorAction::ToggleMonocle,
+        );
+        {
+            let layout = &mut state.workspaces.try_get_mut(workspace_id).unwrap().layout;
+            assert!(layout.monocle);
+            assert!(layout.monocle_rule_windows.is_empty());
+            assert!(!layout.release_rule_monocle_window(w1));
+            assert!(layout.monocle);
+        }
     }
 }

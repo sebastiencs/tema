@@ -234,6 +234,7 @@ pub struct WorkspaceLayout {
     pub maximized: Option<MaximizedState>,
     pub monocle: bool,
     pub monocle_window: Option<WindowId>,
+    pub monocle_rule_windows: BTreeSet<WindowId>,
     pub focused_leaf: Option<LayoutNodeId>,
     pub dirty: bool,
     pub split_handles: Vec<SplitHandle>,
@@ -644,12 +645,34 @@ impl WorkspaceLayout {
     }
 
     pub fn set_monocle(&mut self, enabled: bool) -> bool {
+        if !enabled {
+            self.monocle_rule_windows.clear();
+        }
         if self.monocle == enabled {
             return false;
         }
         self.monocle = enabled;
         self.dirty = true;
         true
+    }
+
+    pub fn apply_rule_monocle(&mut self, window: WindowId) -> bool {
+        let was_monocle = self.monocle;
+        let changed = self.set_monocle(true);
+        if !was_monocle || !self.monocle_rule_windows.is_empty() {
+            self.monocle_rule_windows.insert(window);
+        }
+        changed
+    }
+
+    pub fn release_rule_monocle_window(&mut self, window: WindowId) -> bool {
+        if !self.monocle_rule_windows.remove(&window) {
+            return false;
+        }
+        if self.monocle_rule_windows.is_empty() && self.monocle {
+            return self.set_monocle(false);
+        }
+        false
     }
 
     pub fn set_monocle_window(&mut self, window: Option<WindowId>) -> bool {
@@ -1929,6 +1952,7 @@ fn sync_workspace_layout_candidates(
         .collect::<Vec<_>>()
     {
         layout.remove_window(removed);
+        layout.release_rule_monocle_window(removed);
     }
     for window in candidates.iter().copied() {
         let mode = candidate_modes
@@ -6091,5 +6115,66 @@ mod tests {
         assert!(layout.remove_window(second));
         assert_eq!(layout.monocle_window, None);
         assert!(layout.monocle);
+    }
+
+    #[test]
+    fn rule_monocle_reverts_to_tiled_when_last_rule_window_leaves() {
+        let mut layout = WorkspaceLayout::default();
+        let w1 = WindowId::for_tests(60);
+        let w2 = WindowId::for_tests(61);
+        assert!(layout.insert_tiled(w1));
+        assert!(layout.insert_tiled(w2));
+
+        assert!(layout.apply_rule_monocle(w1));
+        assert!(layout.monocle);
+        assert!(layout.monocle_rule_windows.contains(&w1));
+
+        assert!(!layout.apply_rule_monocle(w2));
+        assert!(layout.monocle);
+        assert!(layout.monocle_rule_windows.contains(&w2));
+
+        assert!(!layout.release_rule_monocle_window(w1));
+        assert!(layout.monocle);
+        assert!(!layout.monocle_rule_windows.contains(&w1));
+        assert!(layout.monocle_rule_windows.contains(&w2));
+
+        layout.dirty = false;
+        assert!(layout.release_rule_monocle_window(w2));
+        assert!(!layout.monocle);
+        assert!(layout.dirty);
+        assert!(layout.monocle_rule_windows.is_empty());
+    }
+
+    #[test]
+    fn rule_monocle_preserves_preexisting_manual_monocle() {
+        let mut layout = WorkspaceLayout::default();
+        let w1 = WindowId::for_tests(62);
+        assert!(layout.insert_tiled(w1));
+
+        assert!(layout.set_monocle(true));
+        assert!(!layout.apply_rule_monocle(w1));
+        assert!(layout.monocle_rule_windows.is_empty());
+
+        assert!(!layout.release_rule_monocle_window(w1));
+        assert!(layout.monocle);
+    }
+
+    #[test]
+    fn set_floating_does_not_revert_rule_monocle() {
+        let mut layout = WorkspaceLayout::default();
+        let w1 = WindowId::for_tests(63);
+        assert!(layout.insert_tiled(w1));
+
+        assert!(layout.apply_rule_monocle(w1));
+        assert!(layout.monocle);
+        assert!(layout.monocle_rule_windows.contains(&w1));
+
+        assert!(layout.set_floating(w1, true));
+        assert!(layout.monocle);
+        assert!(layout.monocle_rule_windows.contains(&w1));
+
+        assert!(layout.release_rule_monocle_window(w1));
+        assert!(!layout.monocle);
+        assert!(layout.monocle_rule_windows.is_empty());
     }
 }
