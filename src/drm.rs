@@ -2245,6 +2245,11 @@ enum SubmittedFrame {
         cursor_slot: Option<usize>,
         cursor_release_tokens: Vec<BufferReleaseToken>,
     },
+    CursorOnly {
+        submission: OutputSubmission,
+        cursor_slot: Option<usize>,
+        cursor_release_tokens: Vec<BufferReleaseToken>,
+    },
 }
 
 #[derive(Debug)]
