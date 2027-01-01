@@ -40,11 +40,13 @@ fn run_password_cmd_with_timeout(argv: &[String], timeout: Duration) -> Result<S
         return Err("password-cmd executable must not be empty".to_string());
     }
 
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    crate::mem_hygiene::scrub_child_env(&mut cmd);
+    let mut child = cmd
         .spawn()
         .map_err(|err| format!("failed to spawn password-cmd `{}`: {err}", argv[0]))?;
 

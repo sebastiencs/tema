@@ -2207,13 +2207,13 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
             dbus.send_vpn(VpnCommand::TailscaleLoginInteractive);
         }
         SettingsAction::OpenTailscaleAuthUrl(url) => {
-            match Command::new("xdg-open")
-                .arg(&url)
+            let mut cmd = Command::new("xdg-open");
+            cmd.arg(&url)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
+                .stderr(Stdio::null());
+            tema_shell::mem_hygiene::scrub_child_env(&mut cmd);
+            match cmd.spawn() {
                 Ok(mut child) => {
                     if let Err(err) = thread::Builder::new()
                         .name("tema-open-url".to_string())
@@ -3029,12 +3029,12 @@ fn handle_launch_ime_config(tool: &str, window: &mut WindowState) {
         };
         return;
     }
-    match Command::new(tool)
-        .stdin(Stdio::null())
+    let mut cmd = Command::new(tool);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+        .stderr(Stdio::null());
+    tema_shell::mem_hygiene::scrub_child_env(&mut cmd);
+    match cmd.spawn() {
         Ok(mut child) => {
             if let Err(err) = thread::Builder::new()
                 .name("tema-ime-config".to_string())
@@ -4549,6 +4549,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    tema_shell::mem_hygiene::init_gui_process();
     init_logger();
     let opts = match parse_cli_args_from(env::args_os().skip(1)) {
         Ok(opts) => opts,

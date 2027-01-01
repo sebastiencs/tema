@@ -7,6 +7,7 @@ ConditionEnvironment=WAYLAND_DISPLAY
 [Service]
 Type=dbus
 BusName=org.freedesktop.impl.portal.desktop.tema
+Environment=mesa_glthread=false
 ExecStart=/usr/libexec/xdg-desktop-portal-tema
 Restart=on-failure
 Slice=session.slice

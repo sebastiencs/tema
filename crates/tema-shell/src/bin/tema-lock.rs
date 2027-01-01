@@ -1613,6 +1613,7 @@ fn run_lock(opts: CliOptions, mut readiness_fd: Option<OwnedFd>) -> Result<(), S
 }
 
 fn main() -> ExitCode {
+    tema_shell::mem_hygiene::init_gui_process();
     init_logger();
     let opts = match parse_cli_args_from(env::args_os().skip(1)) {
         Ok(opts) => opts,
