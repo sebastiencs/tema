@@ -137,6 +137,10 @@ pub(crate) fn system_info(state: &State) -> proto::SystemInfo {
     crate::drm::build_system_info(state)
 }
 
+pub(crate) fn presentation_stats(state: &State) -> proto::PresentationStatsSnapshot {
+    crate::drm::build_presentation_stats(state)
+}
+
 pub(crate) fn config_errors(state: &State) -> Vec<String> {
     state.config_errors.clone()
 }

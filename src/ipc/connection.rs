@@ -415,8 +415,14 @@ impl IpcConnection {
         snapshot::update_topics(state, &mut initial, mask);
         let mut bytes = proto::encode_line(&Reply::Ok(Response::Subscribed));
         for topic in initial_topics(events) {
-            let Some(event) = snapshot::topic(&initial, topic) else {
-                continue;
+            let event = match topic {
+                proto::Topic::PresentationStats => {
+                    proto::Event::PresentationStats(snapshot::presentation_stats(state))
+                }
+                _ => match snapshot::topic(&initial, topic) {
+                    Some(event) => event,
+                    None => continue,
+                },
             };
             bytes.extend(proto::encode_line(&event));
         }
@@ -544,7 +550,9 @@ fn handle_request(state: &State, request: Request) -> Reply {
         Request::CycleMonocle { .. } => {
             Reply::Error("cycle_monocle needs a connection".to_string())
         }
-        Request::PresentationStats => Reply::Ok(Response::PresentationStats(Default::default())),
+        Request::PresentationStats => {
+            Reply::Ok(Response::PresentationStats(snapshot::presentation_stats(state)))
+        }
     }
 }
 
@@ -1749,5 +1757,29 @@ mod tests {
         connection.halt(&mut dispatcher);
         assert!(connection.out_queue.is_empty());
         assert_eq!(connection.out_queue.capacity(), 0);
+    }
+
+    #[test]
+    fn presentation_stats_pull_and_subscribe_preserve_request_order() {
+        let mut state = state_for_tests();
+        let expected_snap = snapshot::presentation_stats(&state);
+        assert_eq!(
+            handle_line(&state, r#"{"request":"presentation_stats"}"#),
+            proto::encode_line(&Reply::Ok(Response::PresentationStats(expected_snap.clone()))),
+        );
+
+        let mut connection = open_connection();
+        let mut dispatcher = Dispatcher::default();
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"subscribe\",\"events\":[\"outputs\",\"presentation_stats\",\"workspaces\"]}\n",
+            &mut dispatcher,
+        ));
+        let queued = connection.take_queued();
+        let mut expected = proto::encode_line(&Reply::Ok(Response::Subscribed));
+        expected.extend(proto::encode_line(&proto::Event::Outputs { outputs: vec![] }));
+        expected.extend(proto::encode_line(&proto::Event::PresentationStats(expected_snap)));
+        expected.extend(proto::encode_line(&proto::Event::Workspaces { workspaces: vec![] }));
+        assert_eq!(queued, expected);
     }
 }

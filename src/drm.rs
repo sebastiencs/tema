@@ -9390,7 +9390,6 @@ pub(crate) fn build_system_info(state: &State) -> tema_ipc::SystemInfo {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn build_presentation_stats(state: &State) -> tema_ipc::PresentationStatsSnapshot {
     let now_ns = monotonic_now_ns();
     let mut outputs: Vec<tema_ipc::OutputPresentationStats> = state

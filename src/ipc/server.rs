@@ -9,13 +9,15 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{fs::PermissionsExt, net::UnixListener},
     },
     path::PathBuf,
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+use nix::sys::timerfd::{ClockId, Expiration, TimerFd, TimerFlags, TimerSetTimeFlags};
 
 use crate::{
     io_uring::{
@@ -62,6 +64,8 @@ pub(crate) struct IpcServer {
     next_id: u64,
     /// Set while a run of accepts is being refused for [`MAX_CONNECTIONS`].
     limit_warned: bool,
+    stats_timer: Option<TimerFd>,
+    stats_timer_ring_id: Option<RingId>,
 }
 
 #[derive(Debug)]
@@ -135,6 +139,9 @@ pub(crate) enum IpcServerAction {
         output: Option<String>,
         reverse: bool,
     },
+    PresentationStatsTick {
+        id: RingId,
+    },
     Stop,
 }
 
@@ -171,6 +178,8 @@ impl IpcServer {
             last: IpcSnapshot::default(),
             next_id: 1,
             limit_warned: false,
+            stats_timer: None,
+            stats_timer_ring_id: None,
         })
     }
 
@@ -221,6 +230,8 @@ impl IpcServer {
             self.subscribers.remove(&id);
             dispatcher.stop_model(id);
         }
+        self.subscribers.clear();
+        self.sync_presentation_stats_timer(dispatcher);
         self.unlink_socket();
     }
 
@@ -286,6 +297,7 @@ impl Model for IpcServer {
                 if self.connections.len() < MAX_CONNECTIONS {
                     self.limit_warned = false;
                 }
+                self.sync_presentation_stats_timer(dispatcher);
             }
             IpcServerAction::Subscribed { id, topics } => {
                 if self.connections.contains(&id) {
@@ -296,6 +308,7 @@ impl Model for IpcServer {
                     // The connection just sent this snapshot. Initialize only newly
                     // subscribed topics so existing subscribers' pending diffs stay intact.
                     snapshot::update_topics(state, &mut self.last, newly_subscribed);
+                    self.sync_presentation_stats_timer(dispatcher);
                 }
             }
             IpcServerAction::Refresh => self.refresh(state, dispatcher),
@@ -379,6 +392,20 @@ impl Model for IpcServer {
                     );
                 }
             }
+            IpcServerAction::PresentationStatsTick { id } => {
+                if self.stats_timer_ring_id != Some(id) {
+                    return Ok(());
+                }
+                self.stats_timer_ring_id = None;
+                if self.has_presentation_stats_subscriber() {
+                    self.push_event(
+                        proto::Topic::PresentationStats,
+                        proto::Event::PresentationStats(snapshot::presentation_stats(state)),
+                        dispatcher,
+                    );
+                    self.sync_presentation_stats_timer(dispatcher);
+                }
+            }
             IpcServerAction::Stop => {
                 state.ipc_enabled = false;
                 self.stop(dispatcher);
@@ -447,6 +474,60 @@ impl IpcServer {
         }
     }
 
+    fn has_presentation_stats_subscriber(&self) -> bool {
+        self.subscribers
+            .values()
+            .any(|topics| topics.contains(&proto::Topic::PresentationStats))
+    }
+
+    fn sync_presentation_stats_timer(&mut self, dispatcher: &mut Dispatcher) {
+        if self.has_presentation_stats_subscriber() {
+            if self.stats_timer_ring_id.is_some() {
+                return;
+            }
+            if self.stats_timer.is_none() {
+                match TimerFd::new(
+                    ClockId::CLOCK_MONOTONIC,
+                    TimerFlags::TFD_CLOEXEC | TimerFlags::TFD_NONBLOCK,
+                ) {
+                    Ok(timer) => self.stats_timer = Some(timer),
+                    Err(error) => {
+                        log::warn!("failed to create presentation stats timerfd: {error}");
+                        return;
+                    }
+                }
+            }
+            let Some(timer) = self.stats_timer.as_ref() else {
+                return;
+            };
+            if let Err(error) = timer.set(
+                Expiration::OneShot(Duration::from_millis(500).into()),
+                TimerSetTimeFlags::empty(),
+            ) {
+                log::warn!("failed to arm presentation stats timerfd: {error}");
+                return;
+            }
+            let ring_id = RingId::fresh();
+            self.stats_timer_ring_id = Some(ring_id);
+            dispatcher.dispatch(IoUringAction::Read {
+                id: Some(ring_id),
+                fd: timer.as_fd().as_raw_fd(),
+                offset: 0,
+                length: std::mem::size_of::<u64>(),
+                dispatch_to: Redispatcher::to::<Self>(move |_| {
+                    IpcServerAction::PresentationStatsTick { id: ring_id }
+                }),
+            });
+        } else {
+            if let Some(timer) = self.stats_timer.as_ref() {
+                let _ = timer.unset();
+            }
+            if let Some(id) = self.stats_timer_ring_id.take() {
+                dispatcher.dispatch(IoUringAction::Cancel { target: id });
+            }
+        }
+    }
+
     fn push_event(&self, topic: proto::Topic, event: proto::Event, dispatcher: &mut Dispatcher) {
         if self.subscribers.is_empty() {
             return;
@@ -470,6 +551,7 @@ fn is_opt_in_topic(topic: proto::Topic) -> bool {
             | proto::Topic::SessionLock
             | proto::Topic::GlobalShortcuts
             | proto::Topic::KeyboardState
+            | proto::Topic::PresentationStats
     )
 }
 
@@ -1516,5 +1598,162 @@ mod tests {
         .unwrap();
         assert_eq!(sent_lines(&mut dispatcher, sub_a), vec![expected_line.clone()]);
         assert_eq!(sent_lines(&mut dispatcher, sub_b), vec![expected_line]);
+    }
+
+    #[test]
+    fn presentation_stats_topic_is_opt_in_and_timer_disarms_when_unsubscribed() {
+        let dir = TempDir::new();
+        let mut server = IpcServer::bind(dir.path.join("ipc")).unwrap();
+        let mut state = state_for_tests();
+        state.ipc_enabled = true;
+        let mut dispatcher = Dispatcher::default();
+
+        assert!(server.stats_timer.is_none());
+        assert!(server.stats_timer_ring_id.is_none());
+
+        // An all-topics (`events: []`) subscriber must NOT arm the timer or receive ticks.
+        let all_id = IpcConnectionId::from(1);
+        server.connections.insert(all_id);
+        server
+            .process(
+                &mut state,
+                IpcServerAction::Subscribed { id: all_id, topics: BTreeSet::new() },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(server.stats_timer.is_none());
+        assert!(server.stats_timer_ring_id.is_none());
+        assert!(dispatcher
+            .test_take_queued_actions::<IoUringAction>()
+            .is_empty());
+
+        // Subscribing explicitly to `PresentationStats` lazily creates and arms the TimerFd.
+        let stats_a = IpcConnectionId::from(2);
+        server.connections.insert(stats_a);
+        server
+            .process(
+                &mut state,
+                IpcServerAction::Subscribed {
+                    id: stats_a,
+                    topics: BTreeSet::from([proto::Topic::PresentationStats]),
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(server.stats_timer.is_some());
+        let first_ring_id = server.stats_timer_ring_id.expect("timer armed");
+        let actions = dispatcher.test_take_queued_actions::<IoUringAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [IoUringAction::Read { id: Some(id), .. }] if *id == first_ring_id
+        ));
+
+        // A second subscriber reuses the armed timer without submitting another Read.
+        let stats_b = IpcConnectionId::from(3);
+        server.connections.insert(stats_b);
+        server
+            .process(
+                &mut state,
+                IpcServerAction::Subscribed {
+                    id: stats_b,
+                    topics: BTreeSet::from([proto::Topic::PresentationStats]),
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(server.stats_timer_ring_id, Some(first_ring_id));
+        assert!(dispatcher
+            .test_take_queued_actions::<IoUringAction>()
+            .is_empty());
+
+        // Stale/cancelled RingId completion is ignored.
+        server
+            .process(
+                &mut state,
+                IpcServerAction::PresentationStatsTick {
+                    id: crate::io_uring::ring::RingId::fresh(),
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(server.stats_timer_ring_id, Some(first_ring_id));
+        assert!(sent_lines(&mut dispatcher, stats_a).is_empty());
+        assert!(sent_lines(&mut dispatcher, stats_b).is_empty());
+        assert!(dispatcher
+            .test_take_queued_actions::<IoUringAction>()
+            .is_empty());
+
+        // Matching tick pushes Event::PresentationStats only to explicit subscribers and re-arms.
+        server
+            .process(
+                &mut state,
+                IpcServerAction::PresentationStatsTick { id: first_ring_id },
+                &mut dispatcher,
+            )
+            .unwrap();
+        let expected_line = String::from_utf8(proto::encode_line(
+            &proto::Event::PresentationStats(snapshot::presentation_stats(&state)),
+        ))
+        .unwrap();
+        assert_eq!(sent_lines(&mut dispatcher, stats_a), vec![expected_line.clone()]);
+        assert_eq!(sent_lines(&mut dispatcher, stats_b), vec![expected_line]);
+        assert!(sent_lines(&mut dispatcher, all_id).is_empty());
+        let second_ring_id = server.stats_timer_ring_id.expect("timer re-armed");
+        assert_ne!(second_ring_id, first_ring_id);
+        let actions = dispatcher.test_take_queued_actions::<IoUringAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [IoUringAction::Read { id: Some(id), .. }] if *id == second_ring_id
+        ));
+
+        // Closing one subscriber while another remains keeps the timer armed.
+        server
+            .process(&mut state, IpcServerAction::ConnectionClosed { id: stats_a }, &mut dispatcher)
+            .unwrap();
+        assert_eq!(server.stats_timer_ring_id, Some(second_ring_id));
+        assert!(dispatcher
+            .test_take_queued_actions::<IoUringAction>()
+            .is_empty());
+
+        // Closing the last subscriber disarms and cancels the Read, keeping TimerFd alive.
+        server
+            .process(&mut state, IpcServerAction::ConnectionClosed { id: stats_b }, &mut dispatcher)
+            .unwrap();
+        assert!(server.stats_timer.is_some());
+        assert!(server.stats_timer_ring_id.is_none());
+        let actions = dispatcher.test_take_queued_actions::<IoUringAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [IoUringAction::Cancel { target }] if *target == second_ring_id
+        ));
+
+        // Re-subscribing reuses the kept TimerFd and arms a fresh Read, and Stop cancels it.
+        server.connections.insert(stats_a);
+        server
+            .process(
+                &mut state,
+                IpcServerAction::Subscribed {
+                    id: stats_a,
+                    topics: BTreeSet::from([proto::Topic::PresentationStats]),
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        let third_ring_id = server
+            .stats_timer_ring_id
+            .expect("timer re-armed on resubscribe");
+        let _ = dispatcher.test_take_queued_actions::<IoUringAction>();
+
+        server
+            .process(&mut state, IpcServerAction::Stop, &mut dispatcher)
+            .unwrap();
+        assert!(server.subscribers.is_empty());
+        assert!(server.stats_timer.is_some());
+        assert!(server.stats_timer_ring_id.is_none());
+        let actions = dispatcher.test_take_queued_actions::<IoUringAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [IoUringAction::Cancel { target }] if *target == third_ring_id
+        ));
     }
 }
