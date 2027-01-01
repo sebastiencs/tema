@@ -22,8 +22,12 @@ pub(super) const MATCH_BLUEZ_INTERFACES_ADDED: &str =
     "type='signal',sender='org.bluez',path='/',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesAdded'";
 pub(super) const MATCH_BLUEZ_INTERFACES_REMOVED: &str =
     "type='signal',sender='org.bluez',path='/',interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved'";
-pub(super) const MATCH_BLUEZ_PROPS_CHANGED: &str =
-    "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'";
+pub(super) const MATCH_BLUEZ_DEVICE_PROPS_CHANGED: &str =
+    "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.bluez.Device1'";
+pub(super) const MATCH_BLUEZ_BATTERY_PROPS_CHANGED: &str =
+    "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.bluez.Battery1'";
+pub(super) const MATCH_BLUEZ_ADAPTER_PROPS_CHANGED: &str =
+    "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.bluez.Adapter1'";
 pub(super) const MATCH_BLUEZ_NAME_OWNER: &str =
     "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'";
 

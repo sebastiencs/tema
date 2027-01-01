@@ -1142,7 +1142,7 @@ mod tests {
             )],
         };
 
-        while !(seen_matches.len() == 4
+        while !(seen_matches.len() == 6
             && saw_register_agent
             && saw_request_default_agent
             && saw_get_managed_objects)
@@ -1192,7 +1192,15 @@ mod tests {
         }
         assert!(seen_matches.contains(super::super::bluetooth_wire::MATCH_BLUEZ_INTERFACES_ADDED));
         assert!(seen_matches.contains(super::super::bluetooth_wire::MATCH_BLUEZ_INTERFACES_REMOVED));
-        assert!(seen_matches.contains(super::super::bluetooth_wire::MATCH_BLUEZ_PROPS_CHANGED));
+        assert!(
+            seen_matches.contains(super::super::bluetooth_wire::MATCH_BLUEZ_DEVICE_PROPS_CHANGED)
+        );
+        assert!(
+            seen_matches.contains(super::super::bluetooth_wire::MATCH_BLUEZ_BATTERY_PROPS_CHANGED)
+        );
+        assert!(
+            seen_matches.contains(super::super::bluetooth_wire::MATCH_BLUEZ_ADAPTER_PROPS_CHANGED)
+        );
         assert!(seen_matches.contains(super::super::bluetooth_wire::MATCH_BLUEZ_NAME_OWNER));
 
         // Inbound Agent1.RequestConfirmation is handled by exported BluezAgentHandler and defers reply.

@@ -326,6 +326,20 @@ fn stats_interval_ms(config: &ShellConfig) -> u64 {
     u64::from(raw.clamp(250, 60_000))
 }
 
+fn has_bar_stats_module(config: &ShellConfig) -> bool {
+    [&config.bar.left, &config.bar.center, &config.bar.right]
+        .into_iter()
+        .any(|mods| find_min_stats_interval(mods).is_some())
+}
+
+fn is_shell_display_paused(session_locked: bool, outputs: &[tema_ipc::Output]) -> bool {
+    session_locked || (!outputs.is_empty() && outputs.iter().all(|o| !o.powered))
+}
+
+fn min_timeout(acc: &mut Option<u64>, ms: u64) {
+    *acc = Some(acc.map_or(ms, |cur| cur.min(ms)));
+}
+
 fn find_workspaces_preview_settings(modules: &[BarModule]) -> Option<(bool, bool, u32)> {
     for module in modules {
         match module {
@@ -450,6 +464,61 @@ fn init_wallpaper_gpu(
     Some(WallpaperGpu { gbm, drm_device: dev, wallpaper, renderer, text_rendering })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BarRenderKey {
+    phys_w: u32,
+    phys_h: u32,
+    scale_bits: u32,
+    layout_hash: u64,
+    overlays_hash: u64,
+}
+
+fn hash_bar_overlays(
+    tray_rects: &[(RectF, String)],
+    tray_icon_hashes: &HashMap<String, u64>,
+    tray_icon_dims: impl Fn(&str) -> Option<(u32, u32)>,
+    media_art_rect: Option<RectF>,
+    media_art_url: Option<&str>,
+    media_art_dims: Option<(u32, u32)>,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    tray_rects.len().hash(&mut hasher);
+    for (rect, service) in tray_rects {
+        rect.x.to_bits().hash(&mut hasher);
+        rect.y.to_bits().hash(&mut hasher);
+        rect.width.to_bits().hash(&mut hasher);
+        rect.height.to_bits().hash(&mut hasher);
+        service.hash(&mut hasher);
+        tray_icon_hashes.get(service).copied().hash(&mut hasher);
+        tray_icon_dims(service).hash(&mut hasher);
+    }
+    media_art_rect
+        .map(|r| (r.x.to_bits(), r.y.to_bits(), r.width.to_bits(), r.height.to_bits()))
+        .hash(&mut hasher);
+    media_art_url.hash(&mut hasher);
+    media_art_dims.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn compute_bar_overlays_hash(
+    bar: &BarSurface,
+    tray_icon_textures: &HashMap<String, GlesTexture>,
+    tray_icon_hashes: &HashMap<String, u64>,
+    media_art_tex: &MediaArtTextureCache,
+) -> u64 {
+    hash_bar_overlays(
+        bar.view.tray_icon_rects(),
+        tray_icon_hashes,
+        |id| tray_icon_textures.get(id).map(|t| (t.width(), t.height())),
+        bar.view.media_art_rect(),
+        media_art_tex.url.as_deref(),
+        media_art_tex
+            .texture
+            .as_ref()
+            .map(|t| (t.width(), t.height())),
+    )
+}
+
 struct BarSurface {
     output_id: u32,
     output_name: Option<String>,
@@ -464,6 +533,7 @@ struct BarSurface {
     pointer_enter_serial: Option<u32>,
     last_cursor_shape: Option<u32>,
     frame_pending: bool,
+    last_render_key: Option<BarRenderKey>,
 }
 
 struct WallpaperSurface {
@@ -7409,6 +7479,7 @@ fn map_bar_for_output(
         pointer_enter_serial: None,
         last_cursor_shape: None,
         frame_pending: false,
+        last_render_key: None,
     })
 }
 
@@ -7461,6 +7532,7 @@ fn present_bar(
     config: &ShellConfig,
     tema: &TemaState,
     tray_icon_textures: &HashMap<String, GlesTexture>,
+    tray_icon_hashes: Option<&HashMap<String, u64>>,
     media_art_tex: &MediaArtTextureCache,
     serial: Option<u32>,
     logical_w: u32,
@@ -7473,6 +7545,40 @@ fn present_bar(
     if let Some(gpu) = gpu {
         let (scale, phys_w, phys_h) =
             compute_surface_size(&bar.ids, bar.scale_120, logical_w, logical_h);
+
+        let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
+        let output_label = bar.output_name.as_deref().unwrap_or("");
+        bar.view.layout(
+            config,
+            &bar_cfg,
+            output_label,
+            tema,
+            phys_w as f32,
+            phys_h as f32,
+            scale,
+            &mut gpu.text,
+        );
+
+        let render_key = tray_icon_hashes.map(|tray_hashes| BarRenderKey {
+            phys_w,
+            phys_h,
+            scale_bits: scale.to_bits(),
+            layout_hash: bar.view.last_layout().render_hash(),
+            overlays_hash: compute_bar_overlays_hash(
+                bar,
+                tray_icon_textures,
+                tray_hashes,
+                media_art_tex,
+            ),
+        });
+
+        if serial.is_none()
+            && !request_frame
+            && render_key.is_some()
+            && bar.last_render_key == render_key
+        {
+            return Ok(());
+        }
 
         let Some(slot_idx) = acquire_gpu_slot(
             client,
@@ -7493,21 +7599,10 @@ fn present_bar(
             .as_ref()
             .expect("render target initialized");
 
-        let bar_cfg = config.bar_for_output(bar.output_name.as_deref());
-        let output_label = bar.output_name.as_deref().unwrap_or("");
-
         gpu.renderer.begin_frame(target, Rgba::new(0, 0, 0, 0));
-        bar.view.build_and_render(
-            config,
-            &bar_cfg,
-            output_label,
-            tema,
-            phys_w as f32,
-            phys_h as f32,
-            scale,
-            &mut gpu.renderer,
-            &mut gpu.text,
-        );
+        bar.view
+            .last_layout()
+            .paint(&mut gpu.renderer, &mut gpu.text);
         for (rect, service) in bar.view.tray_icon_rects() {
             if let Some(tex) = tray_icon_textures.get(service) {
                 let fitted = fit_icon_rect(*rect, tex.width(), tex.height());
@@ -7529,6 +7624,7 @@ fn present_bar(
 
         let wl_buffer_id = bar.swapchain.slot(slot_idx).wl_buffer_id;
         client.present_buffer(&bar.ids, serial, wl_buffer_id, logical_w, logical_h, phys_w, phys_h);
+        bar.last_render_key = render_key;
     } else {
         if request_frame && !bar.frame_pending {
             client.request_frame(bar.ids.surface_id);
@@ -14643,6 +14739,7 @@ fn reload_config(
                         config,
                         tema,
                         tray_icon_textures,
+                        None,
                         media_art_tex,
                         None,
                         w,
@@ -17968,7 +18065,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut next_clock_tick =
         boot_now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
     let mut collector = TelemetryCollector::new();
-    collector.sample(boot_now);
+    if has_bar_stats_module(&config) {
+        collector.sample(boot_now);
+    }
     let mut resource_health = ResourceHealthEngine::new(config.resource_alerts);
     let mut next_sample_at = boot_now + Duration::from_millis(stats_interval_ms(&config));
     let mut next_media_progress_at: Option<Instant> = None;
@@ -18084,6 +18183,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
     let mut current_offer_id: Option<u32> = None;
     let mut pending_hint_offer: Option<(u32, Vec<String>)> = None;
     let mut prev_session_locked = tema_ipc.state().session_locked;
+    let mut prev_display_paused =
+        is_shell_display_paused(tema_ipc.state().session_locked, &tema_ipc.state().outputs);
     let mut battery_alert_toast_id: Option<u32> = None;
     let mut last_power_error_seq: u64 = 0;
     let mut power_policy = PowerPolicyEngine::new(config.power);
@@ -18254,49 +18355,56 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         });
 
         let now = Instant::now();
-        let clock_timeout_ms = ms_until_deadline(next_clock_tick, now);
-        let sample_timeout_ms = ms_until_deadline(next_sample_at, now);
-        let mut timeout_ms = clock_timeout_ms.min(sample_timeout_ms);
+        let display_paused_pre_poll =
+            is_shell_display_paused(tema_ipc.state().session_locked, &tema_ipc.state().outputs);
+        let telemetry_needed = has_bar_stats_module(&config) || monitor_popup.is_some();
+        let mut timeout_ms: Option<u64> = None;
+        if !display_paused_pre_poll {
+            min_timeout(&mut timeout_ms, ms_until_deadline(next_clock_tick, now));
+            if telemetry_needed {
+                min_timeout(&mut timeout_ms, ms_until_deadline(next_sample_at, now));
+            }
+        }
         if let Some(reconnect_ms) = tema_ipc.ms_until_reconnect(now) {
-            timeout_ms = timeout_ms.min(reconnect_ms);
+            min_timeout(&mut timeout_ms, reconnect_ms);
         }
         if let Some(close_at) = preview_popup.as_ref().and_then(|p| p.close_at) {
-            timeout_ms = timeout_ms.min(ms_until_deadline(close_at, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(close_at, now));
         }
         if let Some(capture_at) = preview_popup
             .as_ref()
             .and_then(|p| next_preview_capture_deadline(p.closing, &p.capture_jobs))
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(capture_at, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(capture_at, now));
         }
         if let Some(capture_at) = switcher_popup
             .as_ref()
             .and_then(|s| next_preview_capture_deadline(false, &s.capture_jobs))
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(capture_at, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(capture_at, now));
         }
         if let Some(deadline) = monitor_hover.grace {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(deadline) = media_hover.grace {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some((_, deadline)) = tray_menu_popup
             .as_ref()
             .and_then(|m| m.pending_flyout_close)
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if media_popup.as_ref().is_some_and(|m| !m.closing)
             && dbus_snap.media.status == PlaybackStatus::Playing
         {
             let refresh_deadline =
                 *next_media_refresh_at.get_or_insert(now + MEDIA_POSITION_REFRESH);
-            timeout_ms = timeout_ms.min(ms_until_deadline(refresh_deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(refresh_deadline, now));
             if dbus_snap.media.length_us.is_some_and(|len| len > 0) {
                 let progress_deadline =
                     *next_media_progress_at.get_or_insert(now + MEDIA_PROGRESS_TICK);
-                timeout_ms = timeout_ms.min(ms_until_deadline(progress_deadline, now));
+                min_timeout(&mut timeout_ms, ms_until_deadline(progress_deadline, now));
             } else {
                 next_media_progress_at = None;
             }
@@ -18307,42 +18415,42 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         if let Some(expiry) =
             notif_hover_pause.next_expiry(&dbus_snap.notifications.active, &pending_expired)
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(expiry, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(expiry, now));
         }
         if let Some(pending) = pending_screenshot.as_ref() {
-            timeout_ms = timeout_ms.min(ms_until_deadline(pending.run_at, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(pending.run_at, now));
         }
         if let Some(cd) = screenshot_countdown.as_ref() {
-            timeout_ms = timeout_ms.min(ms_until_deadline(cd.view.next_wakeup(now), now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(cd.view.next_wakeup(now), now));
         }
         if let Some(deadline) = screenshot_feedback
             .as_ref()
             .and_then(|fb| fb.view.next_deadline(now))
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(deadline) = window_inspector
             .as_ref()
             .and_then(|ov| ov.view.feedback_deadline())
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(deadline) = control_center.as_ref().and_then(|cc| {
             next_brightness_flush_deadline(cc.brightness_last_sent, cc.brightness_pending_pct)
         }) {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(deadline) = control_center
             .as_ref()
             .and_then(|cc| cc.view.slider_override_deadline())
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(deadline) = audio_popup
             .as_ref()
             .and_then(|ap| ap.view.slider_override_deadline())
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if launcher_popup
             .as_ref()
@@ -18351,69 +18459,72 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             || emoji_popup.is_some()
         {
             if let Some(deadline) = key_repeat.next_deadline() {
-                timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+                min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
             }
         }
         if let Some(p) = clipboard_popup.as_ref() {
-            timeout_ms = timeout_ms.min(ms_until_deadline(p.caret_blink_next, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(p.caret_blink_next, now));
             if let Some(deadline) = p.view.copied_feedback_deadline() {
-                timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+                min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
             }
         }
         if let Some(p) = emoji_popup.as_ref() {
-            timeout_ms = timeout_ms.min(ms_until_deadline(p.caret_blink_next, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(p.caret_blink_next, now));
             if let Some(deadline) = p.view.copied_feedback_deadline() {
-                timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+                min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
             }
         }
         if let Some(modal) = polkit_modal
             .as_ref()
             .filter(|m| !m.view.is_closing() && !m.password.is_submitting())
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(modal.caret_blink_next, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(modal.caret_blink_next, now));
         }
         if let Some(modal) = pinentry_modal
             .as_ref()
             .filter(|m| !m.view.is_closing() && m.request.kind == PinentryKind::GetPin)
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(modal.caret_blink_next, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(modal.caret_blink_next, now));
         }
         if let Some(modal) = luks_modal
             .as_ref()
             .filter(|m| !m.view.is_closing() && !m.password.is_submitting())
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(modal.caret_blink_next, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(modal.caret_blink_next, now));
         }
         if let Some(deadline) = osd.next_deadline() {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(deadline) = power_policy.next_deadline() {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(deadline) = pending_display_off_at {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if let Some(recorder) = active_recorder.as_ref() {
             if let Some(elapsed) = recorder.elapsed(now) {
                 let next_half_ms = 500 - (elapsed.as_millis() % 500) as u64;
-                timeout_ms = timeout_ms.min(next_half_ms.clamp(1, 500));
+                min_timeout(&mut timeout_ms, next_half_ms.clamp(1, 500));
             } else {
-                timeout_ms = timeout_ms.min(500);
+                min_timeout(&mut timeout_ms, 500);
             }
         }
         if control_center
             .as_ref()
             .is_some_and(|cc| !cc.closing && cc.view.has_active_progress(&dbus_snap))
         {
-            timeout_ms = timeout_ms.min(ms_until_deadline(cc_spinner_next, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(cc_spinner_next, now));
         }
         if let Some(deadline) = cc_wifi_scan_deadline {
-            timeout_ms = timeout_ms.min(ms_until_deadline(deadline, now));
+            min_timeout(&mut timeout_ms, ms_until_deadline(deadline, now));
         }
         if !pending_startup_events.is_empty() || client.has_buffered_events() {
-            timeout_ms = 0;
+            timeout_ms = Some(0);
         }
-        let poll_timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::MAX);
+        let poll_timeout = match timeout_ms {
+            None => PollTimeout::NONE,
+            Some(ms) => PollTimeout::try_from(ms).unwrap_or(PollTimeout::MAX),
+        };
 
         match poll(&mut pollfds, poll_timeout) {
             Ok(_) => {}
@@ -18588,6 +18699,16 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 sync_ddc_outputs(&ddc, &tema_ipc.state().outputs, &mut last_ddc_hints);
             }
         }
+        let display_paused =
+            is_shell_display_paused(tema_ipc.state().session_locked, &tema_ipc.state().outputs);
+        if prev_display_paused && !display_paused {
+            next_clock_tick = now;
+            if has_bar_stats_module(&config) || monitor_popup.is_some() {
+                next_sample_at = now;
+            }
+            bars_dirty = true;
+        }
+        prev_display_paused = display_paused;
         if ipc_changed {
             let fs = tema_ipc
                 .state()
@@ -19207,7 +19328,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
             }
         }
-        if now >= next_clock_tick {
+        if !display_paused && now >= next_clock_tick {
             next_clock_tick =
                 now + Duration::from_millis(clock::ms_until_next_tick(bar_clock_format(&config)));
             bars_dirty = true;
@@ -19236,7 +19357,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
             }
         }
-        if now >= next_sample_at {
+        let telemetry_needed = has_bar_stats_module(&config) || monitor_popup.is_some();
+        if !display_paused && telemetry_needed && now >= next_sample_at {
             collector.sample(now);
             next_sample_at = now + Duration::from_millis(stats_interval_ms(&config));
             let events =
@@ -19252,7 +19374,9 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 bar.view.set_telemetry(snap.clone());
                 bar.view.set_resource_health(health_snap.clone());
             }
-            bars_dirty = true;
+            if has_bar_stats_module(&config) {
+                bars_dirty = true;
+            }
             if let Some(monitor) = monitor_popup.as_mut() {
                 monitor.view.set_resource_health(health_snap);
                 resize_monitor_popup(monitor, has_alert, &mut client);
@@ -19796,6 +19920,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     }
                     if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
                         bar.configured = Some((width, height));
+                        bar.last_render_key = None;
                         present_bar(
                             &mut client,
                             gpu.as_mut(),
@@ -19803,6 +19928,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             &config,
                             tema_ipc.state(),
                             &tray_icon_textures,
+                            Some(&tray_icon_hashes),
                             &media_art_tex,
                             Some(serial),
                             width,
@@ -20975,6 +21101,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     );
                     if let Some(bar) = bars.iter_mut().find(|b| b.ids.surface_id == surface_id) {
                         bar.scale_120 = scale_120;
+                        bar.last_render_key = None;
                         if let Some((w, h)) = bar.configured {
                             present_bar(
                                 &mut client,
@@ -20983,6 +21110,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                 &config,
                                 tema_ipc.state(),
                                 &tray_icon_textures,
+                                Some(&tray_icon_hashes),
                                 &media_art_tex,
                                 None,
                                 w,
@@ -21909,6 +22037,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                         &config,
                                         tema_ipc.state(),
                                         &tray_icon_textures,
+                                        Some(&tray_icon_hashes),
                                         &media_art_tex,
                                         None,
                                         w,
@@ -22707,6 +22836,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &config,
                                     tema_ipc.state(),
                                     &tray_icon_textures,
+                                    Some(&tray_icon_hashes),
                                     &media_art_tex,
                                     None,
                                     w,
@@ -23426,6 +23556,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &config,
                                     tema_ipc.state(),
                                     &tray_icon_textures,
+                                    Some(&tray_icon_hashes),
                                     &media_art_tex,
                                     None,
                                     w,
@@ -23879,6 +24010,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &config,
                                     tema_ipc.state(),
                                     &tray_icon_textures,
+                                    Some(&tray_icon_hashes),
                                     &media_art_tex,
                                     None,
                                     w,
@@ -29082,6 +29214,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     &config,
                                     tema_ipc.state(),
                                     &tray_icon_textures,
+                                    Some(&tray_icon_hashes),
                                     &media_art_tex,
                                     None,
                                     w,
@@ -30891,22 +31024,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             }
             for bar in &mut bars {
                 bar.view.set_audio_state(state.clone());
-                if let Some((w, h)) = bar.configured {
-                    present_bar(
-                        &mut client,
-                        gpu.as_mut(),
-                        bar,
-                        &config,
-                        tema_ipc.state(),
-                        &tray_icon_textures,
-                        &media_art_tex,
-                        None,
-                        w,
-                        h,
-                        bar.view.has_active_animations(),
-                    )?;
-                }
             }
+            bars_dirty = true;
             if let Some(cc) = control_center.as_mut() {
                 sync_control_center_height(cc, &state, &dbus_snap, &ddc_snap, &mut client);
                 if let Some((w, h)) = cc.host.configured {
@@ -31140,22 +31259,8 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             for bar in &mut bars {
                 bar.view.set_has_media_art(media_art_tex.texture.is_some());
                 bar.view.set_dbus_snapshot(dbus_snap.clone());
-                if let Some((w, h)) = bar.configured {
-                    present_bar(
-                        &mut client,
-                        gpu.as_mut(),
-                        bar,
-                        &config,
-                        tema_ipc.state(),
-                        &tray_icon_textures,
-                        &media_art_tex,
-                        None,
-                        w,
-                        h,
-                        bar.view.has_active_animations(),
-                    )?;
-                }
             }
+            bars_dirty = true;
             sync_notification_surface(
                 &mut notif_surface,
                 &dbus_snap.notifications,
@@ -32981,7 +33086,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                 }
             }
         }
-        if bars_dirty {
+        if bars_dirty && !display_paused {
             for bar in &mut bars {
                 if let Some((w, h)) = bar.configured {
                     present_bar(
@@ -32991,6 +33096,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         &config,
                         tema_ipc.state(),
                         &tray_icon_textures,
+                        Some(&tray_icon_hashes),
                         &media_art_tex,
                         None,
                         w,
@@ -35637,5 +35743,159 @@ mod tests {
             "exactly12chs (198% CPU)"
         );
         assert_eq!(format_resource_alert_offender(None, ProcessSort::Cpu), "—");
+    }
+
+    #[test]
+    fn bar_render_key_equality_and_overlay_hash() {
+        let tray_rects = vec![(
+            RectF { x: 100.0, y: 8.0, width: 18.0, height: 18.0 },
+            "org.kde.StatusNotifierItem-1".to_string(),
+        )];
+        let mut tray_hashes = HashMap::new();
+        tray_hashes.insert("org.kde.StatusNotifierItem-1".to_string(), 0xDEAD_BEEF_u64);
+        let tray_dims = |id: &str| {
+            if id == "org.kde.StatusNotifierItem-1" {
+                Some((24, 24))
+            } else {
+                None
+            }
+        };
+        let art_rect = Some(RectF { x: 200.0, y: 6.0, width: 18.0, height: 18.0 });
+
+        let base_overlays = hash_bar_overlays(
+            &tray_rects,
+            &tray_hashes,
+            tray_dims,
+            art_rect,
+            Some("https://example.com/art1.png"),
+            Some((64, 64)),
+        );
+        let base_key = BarRenderKey {
+            phys_w: 1920,
+            phys_h: 40,
+            scale_bits: 1.0_f32.to_bits(),
+            layout_hash: 0x1234_5678,
+            overlays_hash: base_overlays,
+        };
+
+        // Identical inputs yield identical key.
+        let same_overlays = hash_bar_overlays(
+            &tray_rects,
+            &tray_hashes,
+            tray_dims,
+            art_rect,
+            Some("https://example.com/art1.png"),
+            Some((64, 64)),
+        );
+        assert_eq!(base_key, BarRenderKey { overlays_hash: same_overlays, ..base_key });
+
+        // Tray icon hash change changes overlays hash & key.
+        let mut changed_tray_hashes = tray_hashes.clone();
+        changed_tray_hashes.insert("org.kde.StatusNotifierItem-1".to_string(), 0xCAFE_BABE_u64);
+        let diff_tray_hash = hash_bar_overlays(
+            &tray_rects,
+            &changed_tray_hashes,
+            tray_dims,
+            art_rect,
+            Some("https://example.com/art1.png"),
+            Some((64, 64)),
+        );
+        assert_ne!(base_overlays, diff_tray_hash);
+        assert_ne!(base_key, BarRenderKey { overlays_hash: diff_tray_hash, ..base_key });
+
+        // Media art URL change changes overlays hash & key.
+        let diff_art_url = hash_bar_overlays(
+            &tray_rects,
+            &tray_hashes,
+            tray_dims,
+            art_rect,
+            Some("https://example.com/art2.png"),
+            Some((64, 64)),
+        );
+        assert_ne!(base_overlays, diff_art_url);
+
+        // Media art rect change changes overlays hash & key.
+        let diff_art_rect = hash_bar_overlays(
+            &tray_rects,
+            &tray_hashes,
+            tray_dims,
+            Some(RectF { x: 204.0, y: 6.0, width: 18.0, height: 18.0 }),
+            Some("https://example.com/art1.png"),
+            Some((64, 64)),
+        );
+        assert_ne!(base_overlays, diff_art_rect);
+
+        // Tray icon texture availability / dimension change changes overlays hash.
+        let diff_tray_dims = hash_bar_overlays(
+            &tray_rects,
+            &tray_hashes,
+            |_| None,
+            art_rect,
+            Some("https://example.com/art1.png"),
+            Some((64, 64)),
+        );
+        assert_ne!(base_overlays, diff_tray_dims);
+    }
+
+    #[test]
+    fn shell_display_paused_respects_lock_and_output_power() {
+        let make_output = |name: &str, powered: bool| tema_ipc::Output {
+            name: name.to_string(),
+            make: "Test".to_string(),
+            model: "Panel".to_string(),
+            description: "Test Panel".to_string(),
+            enabled: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale: 1.0,
+            active_workspace: None,
+            powered,
+            modes: Vec::new(),
+            mirror_of: None,
+            supersample: None,
+        };
+
+        assert!(!is_shell_display_paused(false, &[]));
+        assert!(is_shell_display_paused(true, &[]));
+
+        let mixed = [make_output("eDP-1", false), make_output("DP-1", true)];
+        assert!(!is_shell_display_paused(false, &mixed));
+        assert!(is_shell_display_paused(true, &mixed));
+
+        let all_off = [make_output("eDP-1", false), make_output("DP-1", false)];
+        assert!(is_shell_display_paused(false, &all_off));
+        assert!(is_shell_display_paused(true, &all_off));
+    }
+
+    #[test]
+    fn has_bar_stats_module_detects_direct_and_nested_pill_stats() {
+        let mut cfg = ShellConfig::default();
+        cfg.bar.left.clear();
+        cfg.bar.center.clear();
+        cfg.bar.right = vec![BarModule::Title];
+        assert!(!has_bar_stats_module(&cfg));
+
+        let stats = BarModule::Stats {
+            interval_ms: 1000,
+            show_cpu: true,
+            show_memory: true,
+            show_temp: false,
+            show_net: false,
+        };
+        cfg.bar.right.push(stats.clone());
+        assert!(has_bar_stats_module(&cfg));
+
+        cfg.bar.right = vec![BarModule::Title];
+        cfg.bar.left = vec![BarModule::Pill {
+            spacing: 8,
+            children: vec![BarModule::Clock { format: "%H:%M".to_string() }],
+        }];
+        assert!(!has_bar_stats_module(&cfg));
+
+        cfg.bar.left = vec![BarModule::Pill { spacing: 8, children: vec![stats] }];
+        assert!(has_bar_stats_module(&cfg));
     }
 }

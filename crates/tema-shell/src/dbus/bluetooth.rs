@@ -30,8 +30,9 @@ use {
             msg_adapter_method, msg_device_method, msg_get_managed_objects, msg_register_agent,
             msg_remove_device, msg_request_default_agent, msg_set_bool_property,
             msg_unregister_agent, parse_managed_objects, BLUEZ_AGENT_IFACE, BLUEZ_ERR_CANCELED,
-            BLUEZ_ERR_REJECTED, MATCH_BLUEZ_INTERFACES_ADDED, MATCH_BLUEZ_INTERFACES_REMOVED,
-            MATCH_BLUEZ_NAME_OWNER, MATCH_BLUEZ_PROPS_CHANGED,
+            BLUEZ_ERR_REJECTED, MATCH_BLUEZ_ADAPTER_PROPS_CHANGED,
+            MATCH_BLUEZ_BATTERY_PROPS_CHANGED, MATCH_BLUEZ_DEVICE_PROPS_CHANGED,
+            MATCH_BLUEZ_INTERFACES_ADDED, MATCH_BLUEZ_INTERFACES_REMOVED, MATCH_BLUEZ_NAME_OWNER,
         },
         session_worker::{SessionState, DBUS_CALL_TIMEOUT, DBUS_INTERACTIVE_TIMEOUT},
         system::SystemAction,
@@ -466,7 +467,24 @@ impl BluetoothModel {
             MATCH_BLUEZ_INTERFACES_REMOVED,
             "bluez-interfaces-removed",
         );
-        dispatch_bt_match(cid, dispatcher, MATCH_BLUEZ_PROPS_CHANGED, "bluez-props-changed");
+        dispatch_bt_match(
+            cid,
+            dispatcher,
+            MATCH_BLUEZ_DEVICE_PROPS_CHANGED,
+            "bluez-device-props-changed",
+        );
+        dispatch_bt_match(
+            cid,
+            dispatcher,
+            MATCH_BLUEZ_BATTERY_PROPS_CHANGED,
+            "bluez-battery-props-changed",
+        );
+        dispatch_bt_match(
+            cid,
+            dispatcher,
+            MATCH_BLUEZ_ADAPTER_PROPS_CHANGED,
+            "bluez-adapter-props-changed",
+        );
         dispatch_bt_match(cid, dispatcher, MATCH_BLUEZ_NAME_OWNER, "bluez-name-owner");
 
         if !mode.owns_daemon_services() {
@@ -2451,6 +2469,8 @@ mod tests {
         assert_eq!(
             members,
             vec![
+                "AddMatch",
+                "AddMatch",
                 "AddMatch",
                 "AddMatch",
                 "AddMatch",
