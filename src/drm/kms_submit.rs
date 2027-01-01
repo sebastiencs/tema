@@ -175,6 +175,7 @@ pub(super) struct AsyncFlipGate {
     pub(super) committed_vrr_enabled: Option<bool>,
     pub(super) vrr_enabled: bool,
     pub(super) overlays_active_or_detaching: bool,
+    pub(super) drr_switch_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -192,7 +193,7 @@ pub(super) fn async_flip_block_reason(gate: &AsyncFlipGate) -> Option<AsyncFlipB
     if !gate.supports_async_flip {
         return Some(AsyncFlipBlock::Capability);
     }
-    if gate.pending_modeset {
+    if gate.pending_modeset || gate.drr_switch_pending {
         return Some(AsyncFlipBlock::Modeset);
     }
     if gate.committed_geometry != Some(gate.geometry) {
@@ -642,6 +643,7 @@ impl Drm {
             vrr_enabled: output.in_use.crtc.vrr_enabled,
             overlays_active_or_detaching: has_overlays
                 || !output.committed_overlay_planes.is_empty(),
+            drr_switch_pending: output.drr.pending_step_down.is_some(),
         })
     }
 
@@ -754,6 +756,96 @@ impl Drm {
         Ok(damage_blob_guard
             .as_mut()
             .and_then(PropertyBlobGuard::disarm))
+    }
+
+    fn prepare_drr_step_up_blob(
+        &self,
+        drm_crtc_id: u32,
+        pending_modeset: bool,
+    ) -> Option<(PropId, PropertyBlobGuard)> {
+        if pending_modeset {
+            return None;
+        }
+        let output = self.output(drm_crtc_id)?;
+        if output.drr.pending_step_down != Some(false) {
+            return None;
+        }
+        let mode_id_prop = output.in_use.crtc.mode_id_prop?;
+        match self
+            .fd
+            .kms()
+            .create_blob_typed(output.drm_mode.raw())
+            .map(|id| u64::from(id.raw()))
+        {
+            Ok(blob_id) => Some((mode_id_prop, PropertyBlobGuard::new(self.fd.clone(), blob_id))),
+            Err(error) => {
+                log::warn!("drm drr step-up: failed to create MODE_ID blob: {error}");
+                None
+            }
+        }
+    }
+
+    fn commit_with_optional_drr_step_up(
+        &mut self,
+        drm_crtc_id: u32,
+        mut changes: AtomicReq,
+        flags: AtomicCommitFlags,
+        submission_id: u64,
+        pending_modeset: bool,
+    ) -> (std::io::Result<()>, Option<PropertyBlobGuard>) {
+        let mut drr_blob_guard = None;
+        let base_changes = if let Some((mode_id_prop, guard)) =
+            self.prepare_drr_step_up_blob(drm_crtc_id, pending_modeset)
+        {
+            let base = changes.clone();
+            let crtc = self.output(drm_crtc_id).unwrap().in_use.crtc.handle;
+            let blob_id = guard.id().expect("drr mode blob id");
+            changes.set(crtc, mode_id_prop, blob_id);
+            drr_blob_guard = Some(guard);
+            Some(base)
+        } else {
+            None
+        };
+        let mut result = self.fd.kms().atomic_commit(&changes, flags, submission_id);
+        if let Err(ref error) = result {
+            if let Some(guard) = drr_blob_guard.take() {
+                drop(guard);
+                if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ERANGE)) {
+                    if let Some(output) = self.output_mut(drm_crtc_id) {
+                        output.drr.fastset_supported = Some(false);
+                        output.drr.pending_step_down = None;
+                    }
+                    if let Some(retry_changes) = base_changes {
+                        result = self
+                            .fd
+                            .kms()
+                            .atomic_commit(&retry_changes, flags, submission_id);
+                    }
+                }
+            }
+        }
+        (result, drr_blob_guard)
+    }
+
+    fn finish_drr_step_up_blob(
+        &mut self,
+        drm_crtc_id: u32,
+        drr_blob_guard: Option<PropertyBlobGuard>,
+    ) {
+        let Some(mut guard) = drr_blob_guard else {
+            return;
+        };
+        let new_blob_id = guard.disarm().expect("drr mode blob id");
+        let retired = {
+            let output = self.output_mut(drm_crtc_id).unwrap();
+            let previous = output.in_use.crtc.owned_mode_blob_id.replace(new_blob_id);
+            output.drr.stepped_down = false;
+            output.drr.pending_step_down = None;
+            retired_mode_blob(previous, new_blob_id)
+        };
+        if let Some(blob) = retired {
+            self.fd.destroy_blob_u64(blob);
+        }
     }
 
     fn note_async_flip_rejected(&mut self, drm_crtc_id: u32, error: &std::io::Error) {
@@ -1175,12 +1267,16 @@ impl Drm {
                 .unwrap()
                 .allocate_submission_id();
             let commit_started_at = Instant::now();
-            let commit_result = self
-                .fd
-                .kms()
-                .atomic_commit(&changes, commit_flags, submission_id);
+            let (commit_result, drr_blob_guard) = self.commit_with_optional_drr_step_up(
+                drm_crtc_id,
+                changes,
+                commit_flags,
+                submission_id,
+                pending_modeset.is_some(),
+            );
             match commit_result {
                 Ok(()) => {
+                    self.finish_drr_step_up_blob(drm_crtc_id, drr_blob_guard);
                     let damage_blob = damage_blob_guard
                         .as_mut()
                         .and_then(PropertyBlobGuard::disarm);
@@ -1548,15 +1644,21 @@ impl Drm {
         if color_blobs.hdr_applied.is_some() || color_blobs.content_type_applied.is_some() {
             scanout_flags |= AtomicCommitFlags::ALLOW_MODESET;
         }
+        let pending_modeset = self
+            .output(drm_crtc_id)
+            .is_some_and(|output| output.pending_modeset.is_some());
         let submission_id = self
             .output_mut(drm_crtc_id)
             .unwrap()
             .allocate_submission_id();
         let commit_started_at = Instant::now();
-        let commit_result = self
-            .fd
-            .kms()
-            .atomic_commit(&changes, scanout_flags, submission_id);
+        let (commit_result, drr_blob_guard) = self.commit_with_optional_drr_step_up(
+            drm_crtc_id,
+            changes,
+            scanout_flags,
+            submission_id,
+            pending_modeset,
+        );
         drop(acquire_fence);
         if let Err(error) = commit_result {
             drop(plane_color_blobs);
@@ -1564,6 +1666,7 @@ impl Drm {
             self.wait_cursor_render_from(cursor_plane.take());
             return Err(DirectScanoutSubmitError::Commit(error));
         }
+        self.finish_drr_step_up_blob(drm_crtc_id, drr_blob_guard);
         drop(plane_color_blobs);
         self.finish_output_color_commit(drm_crtc_id, color_blobs);
         self.note_successful_commit(
@@ -1648,6 +1751,7 @@ pub(super) struct CursorOnlyGate {
     pub protected_matches: bool,
     pub cursor_changed: bool,
     pub has_cursor_plane: bool,
+    pub drr_switch_pending: bool,
 }
 
 impl CursorOnlyGate {
@@ -1664,6 +1768,7 @@ impl CursorOnlyGate {
             || !self.presentation_feedbacks_empty
             || self.live_workspace_transition
             || !self.protected_matches
+            || self.drr_switch_pending
         {
             return CursorOnlyDecision::FullPath;
         }
@@ -1815,6 +1920,112 @@ pub(super) fn submit_cursor_only(
     });
     Ok(SubmittedFrameRegistration {
         in_frame_surfaces,
+        submission_id,
+        output_id,
+        zero_copy: false,
+        presentation_feedbacks: Vec::new(),
+        async_flip: false,
+        is_modeset: false,
+        hdr_rejected: false,
+    })
+}
+
+pub(super) fn build_drr_mode_fastset_req(
+    crtc: CrtcId,
+    mode_id_prop: PropId,
+    blob_id: u64,
+) -> AtomicReq {
+    let mut changes = AtomicReq::new();
+    changes.set(crtc, mode_id_prop, blob_id);
+    changes
+}
+
+pub(super) fn submit_drr_mode_fastset(
+    drm: &mut Drm,
+    drm_crtc_id: u32,
+    output_id: Option<OutputId>,
+    step_down: bool,
+) -> std::io::Result<SubmittedFrameRegistration> {
+    let (crtc_handle, mode_id_prop, target_mode) = {
+        let Some(output) = drm.output(drm_crtc_id) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing DRM output"));
+        };
+        let Some(mode_id_prop) = output.in_use.crtc.mode_id_prop else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "CRTC has no MODE_ID property",
+            ));
+        };
+        let target_mode = if step_down {
+            let Some((low_mode, _)) = output.drr.low_mode else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "no DRR low-refresh mode cached",
+                ));
+            };
+            low_mode
+        } else {
+            output.drm_mode
+        };
+        (output.in_use.crtc.handle, mode_id_prop, target_mode)
+    };
+    let blob_id = drm
+        .fd
+        .kms()
+        .create_blob_typed(target_mode.raw())
+        .map(|id| u64::from(id.raw()))?;
+    let mut blob_guard = PropertyBlobGuard::new(drm.fd.clone(), blob_id);
+    let changes = build_drr_mode_fastset_req(crtc_handle, mode_id_prop, blob_id);
+    let submission_id = drm
+        .output_mut(drm_crtc_id)
+        .unwrap()
+        .allocate_submission_id();
+    let commit_start = Instant::now();
+    if let Err(error) = drm.fd.kms().atomic_commit(
+        &changes,
+        AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK,
+        submission_id,
+    ) {
+        drop(blob_guard);
+        if let Some(output) = drm.output_mut(drm_crtc_id) {
+            output.drr.fastset_supported = Some(false);
+            output.drr.pending_step_down = None;
+        }
+        return Err(error);
+    }
+    let new_blob_id = blob_guard.disarm().expect("drr mode blob id");
+    let submitted_at = Instant::now();
+    let commit_duration = submitted_at.saturating_duration_since(commit_start);
+    let retired = {
+        let output = drm.output_mut(drm_crtc_id).unwrap();
+        let previous = output.in_use.crtc.owned_mode_blob_id.replace(new_blob_id);
+        output.drr.stepped_down = step_down;
+        output.drr.pending_step_down = None;
+        retired_mode_blob(previous, new_blob_id)
+    };
+    if let Some(blob) = retired {
+        drm.fd.destroy_blob_u64(blob);
+    }
+    let output = drm.output_mut(drm_crtc_id).unwrap();
+    let submission = output.build_submission(
+        submission_id,
+        output_id,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        false,
+        Vec::new(),
+        Duration::ZERO,
+        Duration::ZERO,
+        commit_duration,
+        submitted_at,
+        false,
+        false,
+    );
+    output.mark_frame_submitted(SubmittedFrame::ModeFastset { submission });
+    Ok(SubmittedFrameRegistration {
+        in_frame_surfaces: Vec::new(),
         submission_id,
         output_id,
         zero_copy: false,
@@ -2067,6 +2278,7 @@ mod tests {
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
             overlays_active_or_detaching: false,
+            drr_switch_pending: false,
         };
         assert_eq!(async_flip_block_reason(&gate), None);
         assert!(async_flip_is_allowed(&gate));
@@ -2111,6 +2323,7 @@ mod tests {
             protected_matches: true,
             cursor_changed: false,
             has_cursor_plane: true,
+            drr_switch_pending: false,
         }
     }
 
@@ -2154,5 +2367,52 @@ mod tests {
         for gate in dirty_cases {
             assert_eq!(gate.decide(), CursorOnlyDecision::FullPath);
         }
+    }
+
+    #[test]
+    fn cursor_only_and_async_gates_block_when_drr_switch_pending() {
+        let geometry = primary_plane_geometry(1920, 1080);
+        let cursor = RecordedCursor::Shown(CommittedCursor {
+            slot: 0,
+            x: 10,
+            y: 20,
+            hotspot_x: 0,
+            hotspot_y: 0,
+        });
+        let async_gate = AsyncFlipGate {
+            supports_async_flip: true,
+            pending_modeset: false,
+            committed_geometry: Some(geometry),
+            geometry,
+            committed_cursor: Some(cursor),
+            cursor,
+            cursor_newly_uploaded: false,
+            gamma_dirty: false,
+            degamma_dirty: false,
+            ctm_dirty: false,
+            hdr_dirty: false,
+            content_type_dirty: false,
+            plane_color_pipeline_active_or_changing: false,
+            committed_vrr_enabled: Some(false),
+            vrr_enabled: false,
+            overlays_active_or_detaching: false,
+            drr_switch_pending: true,
+        };
+        assert_eq!(async_flip_block_reason(&async_gate), Some(AsyncFlipBlock::Modeset));
+        assert!(!async_flip_is_allowed(&async_gate));
+
+        let cursor_only_gate = CursorOnlyGate {
+            cursor_changed: true,
+            drr_switch_pending: true,
+            ..clean_cursor_only_gate()
+        };
+        assert_eq!(cursor_only_gate.decide(), CursorOnlyDecision::FullPath);
+
+        let noop_gate = CursorOnlyGate {
+            cursor_changed: false,
+            drr_switch_pending: true,
+            ..clean_cursor_only_gate()
+        };
+        assert_eq!(noop_gate.decide(), CursorOnlyDecision::FullPath);
     }
 }

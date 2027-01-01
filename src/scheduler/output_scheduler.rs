@@ -95,6 +95,8 @@ pub struct OutputScheduler {
     retry_backoff_until: Option<Instant>,
     startup_hold_until: Option<Instant>,
     animation_wakeup: Option<Instant>,
+    drr_idle_deadline: Option<Instant>,
+    drr_stepped_down: bool,
     watchdog_timeouts: u64,
     last_predicted_present: Option<Instant>,
     last_actual_present: Option<Instant>,
@@ -130,6 +132,8 @@ pub enum OutputSchedulerAction {
     },
     FrameCompleted(FrameCompletionOutcome),
     ModeUpdated,
+    DrrPolicyChanged,
+    NoteActivity,
     SessionChanged {
         active: bool,
     },
@@ -155,6 +159,8 @@ impl ModelAction for OutputSchedulerAction {
             | Self::PipelineBlocked { .. }
             | Self::FrameCompleted(_)
             | Self::ModeUpdated
+            | Self::DrrPolicyChanged
+            | Self::NoteActivity
             | Self::SessionChanged { .. }
             | Self::Disarm
             | Self::Restored
@@ -191,6 +197,8 @@ impl OutputScheduler {
             retry_backoff_until: None,
             startup_hold_until: None,
             animation_wakeup: None,
+            drr_idle_deadline: None,
+            drr_stepped_down: false,
             watchdog_timeouts: 0,
             last_predicted_present: None,
             last_actual_present: None,
@@ -250,7 +258,7 @@ impl OutputScheduler {
             .try_get(self.output_id)
             .map(|output| {
                 (
-                    output.current_mode.refresh_millihz.max(0) as u32,
+                    output.effective_refresh_millihz().max(0) as u32,
                     output.vrr_capable,
                     output.vrr_policy_enabled,
                     output.vrr_range,
@@ -293,12 +301,41 @@ impl OutputScheduler {
         }
     }
 
+    fn note_drr_activity(&mut self, state: &State, dispatcher: &mut Dispatcher, now: Instant) {
+        if self.drr_stepped_down {
+            self.drr_stepped_down = false;
+            crate::drm::dispatch_output_drr_step_up(state, self.output_id, dispatcher);
+        }
+        if self.session_active && state.output_drr_eligible(self.output_id) {
+            self.drr_idle_deadline =
+                Some(now + Duration::from_millis(u64::from(state.config.general.drr_idle_ms)));
+        } else {
+            self.drr_idle_deadline = None;
+        }
+    }
+
+    fn on_drr_policy_changed(&mut self, state: &State, dispatcher: &mut Dispatcher) {
+        if !self.session_active || !state.output_drr_eligible(self.output_id) {
+            self.drr_idle_deadline = None;
+            if self.drr_stepped_down {
+                self.drr_stepped_down = false;
+                crate::drm::dispatch_output_drr_step_up(state, self.output_id, dispatcher);
+            }
+        } else if !self.drr_stepped_down && self.drr_idle_deadline.is_none() {
+            self.drr_idle_deadline = Some(
+                Instant::now() + Duration::from_millis(u64::from(state.config.general.drr_idle_ms)),
+            );
+        }
+        self.arm_from_clock(dispatcher);
+    }
+
     fn request_frame(
         &mut self,
         state: &State,
         dispatcher: &mut Dispatcher,
         reason: RequestFrameReason,
     ) {
+        self.note_drr_activity(state, dispatcher, Instant::now());
         self.sync_mode_from_state(state);
         self.clock.request_frame(reason);
         self.try_dispatch_render(state, dispatcher);
@@ -317,6 +354,7 @@ impl OutputScheduler {
         let Some(delay_msec) = delay_msec else {
             return;
         };
+        self.note_drr_activity(state, dispatcher, Instant::now());
         self.sync_mode_from_state(state);
         let delay = Duration::from_millis(u64::from(delay_msec).max(1));
         let wakeup = Instant::now() + delay;
@@ -366,6 +404,15 @@ impl OutputScheduler {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 };
+                let next_deadline = if !self.clock.pending_work() && self.animation_wakeup.is_none()
+                {
+                    match (next_deadline, self.drr_idle_deadline) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    }
+                } else {
+                    next_deadline
+                };
                 match next_deadline {
                     Some(deadline) => one_shot_expiration(deadline, Instant::now()),
                     None => {
@@ -381,7 +428,7 @@ impl OutputScheduler {
         self.dispatch_read(dispatcher);
     }
 
-    fn disarm_clock(&mut self) {
+    fn disarm_clock(&mut self, state: &mut State) {
         self.session_active = false;
         self.restore_confirmed = false;
         self.blocked_on_pipeline = false;
@@ -390,6 +437,11 @@ impl OutputScheduler {
         self.retry_backoff_until = None;
         self.startup_hold_until = None;
         self.animation_wakeup = None;
+        self.drr_idle_deadline = None;
+        self.drr_stepped_down = false;
+        if let Some(out) = state.outputs.try_get_mut(self.output_id) {
+            out.drr_refresh_millihz = None;
+        }
         self.clock.update_mode(FrameClockMode::Passive, 60_000);
         let _ = self.set_expiration(None);
     }
@@ -570,6 +622,7 @@ impl OutputScheduler {
                     );
                 }
                 self.clock.notify_presented(sample);
+                self.note_drr_activity(state, dispatcher, Instant::now());
             }
             FrameCompletionOutcome::MissedTarget => {
                 self.clock.note_missed_frame();
@@ -659,6 +712,13 @@ impl Model for OutputScheduler {
                 self.try_dispatch_render(state, dispatcher);
                 self.arm_from_clock(dispatcher);
             }
+            OutputSchedulerAction::DrrPolicyChanged => {
+                self.on_drr_policy_changed(state, dispatcher);
+            }
+            OutputSchedulerAction::NoteActivity => {
+                self.note_drr_activity(state, dispatcher, Instant::now());
+                self.arm_from_clock(dispatcher);
+            }
             OutputSchedulerAction::RenderAttempted { outcome } => {
                 self.on_render_attempted(dispatcher, outcome);
             }
@@ -681,7 +741,7 @@ impl Model for OutputScheduler {
                 if active {
                     self.maybe_resume_after_restore(state, dispatcher);
                 } else {
-                    self.disarm_clock();
+                    self.disarm_clock(state);
                 }
             }
             OutputSchedulerAction::Restored => {
@@ -708,13 +768,14 @@ impl Model for OutputScheduler {
                     }
                 }
             }
-            OutputSchedulerAction::Disarm => self.disarm_clock(),
+            OutputSchedulerAction::Disarm => self.disarm_clock(state),
             OutputSchedulerAction::Fired => {
                 self.read_op_id = None;
+                let now = Instant::now();
                 if self.blocked_on_pipeline
                     && self
                         .flip_watchdog_deadline
-                        .is_some_and(|deadline| Instant::now() >= deadline)
+                        .is_some_and(|deadline| now >= deadline)
                 {
                     self.watchdog_timeouts = self.watchdog_timeouts.saturating_add(1);
                     log::warn!(
@@ -724,15 +785,28 @@ impl Model for OutputScheduler {
                     );
                     crate::drm::dispatch_output_flip_watchdog(state, self.output_id, dispatcher);
                 } else {
-                    if self
-                        .retry_backoff_until
-                        .is_some_and(|until| Instant::now() >= until)
-                    {
+                    if self.retry_backoff_until.is_some_and(|until| now >= until) {
                         self.retry_backoff_until = None;
                     }
-                    if self.animation_wakeup.is_some_and(|at| Instant::now() >= at) {
+                    if self.animation_wakeup.is_some_and(|at| now >= at) {
                         self.animation_wakeup = None;
                         self.clock.request_frame(RequestFrameReason::Animation);
+                    }
+                    if self.drr_idle_deadline.is_some_and(|d| now >= d) {
+                        self.drr_idle_deadline = None;
+                        if !self.clock.pending_work()
+                            && !self.blocked_on_pipeline
+                            && self.animation_wakeup.is_none()
+                            && state.output_drr_eligible(self.output_id)
+                            && !self.drr_stepped_down
+                        {
+                            self.drr_stepped_down = true;
+                            crate::drm::dispatch_output_drr_step_down(
+                                state,
+                                self.output_id,
+                                dispatcher,
+                            );
+                        }
                     }
                     self.try_dispatch_render(state, dispatcher);
                     self.arm_from_clock(dispatcher);
@@ -745,6 +819,8 @@ impl Model for OutputScheduler {
             }
             OutputSchedulerAction::Stop => {
                 self.animation_wakeup = None;
+                self.drr_idle_deadline = None;
+                self.drr_stepped_down = false;
                 let _ = self.set_expiration(None);
                 if let Some(read_op_id) = self.read_op_id.take() {
                     dispatcher.dispatch(IoUringAction::Cancel { target: read_op_id });
@@ -1632,6 +1708,8 @@ mod tests {
         dispatcher.dispatch_to(scheduler_id, OutputSchedulerAction::Restored);
         dispatcher.dispatch_to(scheduler_id, OutputSchedulerAction::ModeUpdated);
         dispatcher.dispatch_to(scheduler_id, OutputSchedulerAction::Arm);
+        dispatcher.dispatch_to(scheduler_id, OutputSchedulerAction::DrrPolicyChanged);
+        dispatcher.dispatch_to(scheduler_id, OutputSchedulerAction::NoteActivity);
         dispatcher.dispatch_to(
             scheduler_id,
             OutputSchedulerAction::Failed { error: std::io::Error::other("test") },
@@ -1705,6 +1783,20 @@ mod tests {
             dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
                 a,
                 OutputSchedulerAction::Arm
+            )),
+            Some(crate::runner::Phase::EventHandling as usize)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
+                a,
+                OutputSchedulerAction::DrrPolicyChanged
+            )),
+            Some(crate::runner::Phase::EventHandling as usize)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
+                a,
+                OutputSchedulerAction::NoteActivity
             )),
             Some(crate::runner::Phase::EventHandling as usize)
         );
@@ -1823,5 +1915,245 @@ mod tests {
             .process(&mut state, OutputSchedulerAction::Disarm, &mut dispatcher3)
             .unwrap();
         assert!(scheduler3.startup_hold_until.is_none());
+    }
+
+    #[test]
+    fn drr_arms_idle_deadline_steps_down_once_and_steps_up_on_activity() {
+        let mut state = state_for_tests();
+        state.on_battery = true;
+        state.config.general.drr = crate::config::DrrMode::Battery;
+        state.config.general.drr_idle_ms = 500;
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "eDP-1",
+        ));
+        state
+            .outputs
+            .try_get_mut(output_id)
+            .unwrap()
+            .current_mode
+            .refresh_millihz = 120_000;
+
+        let mut scheduler = OutputScheduler::new(output_id);
+        let mut dispatcher = Dispatcher::default();
+
+        // Activity arms the idle deadline and TimerFd while leaving DRR active.
+        scheduler
+            .process(&mut state, OutputSchedulerAction::NoteActivity, &mut dispatcher)
+            .unwrap();
+        assert!(scheduler.drr_idle_deadline.is_some());
+        assert!(!scheduler.drr_stepped_down);
+        assert!(scheduler.timer_fd.get().ok().flatten().is_some());
+        assert_eq!(
+            dispatcher.test_count_queued_action(|a: &DrmAction| matches!(
+                a,
+                DrmAction::DrrStepDown | DrmAction::DrrStepUp
+            )),
+            0
+        );
+
+        // When the idle deadline elapses while idle, step down once and disarm TimerFd.
+        scheduler.drr_idle_deadline = Some(Instant::now() - Duration::from_millis(1));
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Fired, &mut dispatcher)
+            .unwrap();
+        assert_eq!(
+            dispatcher
+                .test_count_queued_action(|a: &DrmAction| matches!(a, DrmAction::DrrStepDown)),
+            1
+        );
+        assert!(scheduler.drr_stepped_down);
+        assert!(scheduler.drr_idle_deadline.is_none());
+        assert!(scheduler.timer_fd.get().ok().flatten().is_none());
+
+        // Fastset flip completion (NoPresent + ScheduleAnimation(None)) and ModeUpdated
+        // must keep DRR stepped down, update FrameClock interval, and leave TimerFd disarmed.
+        state
+            .outputs
+            .try_get_mut(output_id)
+            .unwrap()
+            .drr_refresh_millihz = Some(60_000);
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::PipelineBlocked {
+                    watchdog_deadline: Instant::now() + Duration::from_millis(100),
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        scheduler
+            .process(&mut state, OutputSchedulerAction::ModeUpdated, &mut dispatcher)
+            .unwrap();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::FrameCompleted(FrameCompletionOutcome::NoPresent),
+                &mut dispatcher,
+            )
+            .unwrap();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::ScheduleAnimation { delay_msec: None },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(scheduler.drr_stepped_down);
+        assert!(scheduler.drr_idle_deadline.is_none());
+        assert!(scheduler.timer_fd.get().ok().flatten().is_none());
+        assert_eq!(
+            scheduler.clock.nominal_interval(),
+            Duration::from_nanos(1_000_000_000_000u64 / 60_000)
+        );
+        assert_eq!(
+            dispatcher.test_count_queued_action(|a: &DrmAction| matches!(a, DrmAction::DrrStepUp)),
+            0
+        );
+
+        // Input activity immediately steps back up and re-arms the idle deadline.
+        scheduler
+            .process(&mut state, OutputSchedulerAction::NoteActivity, &mut dispatcher)
+            .unwrap();
+        assert_eq!(
+            dispatcher.test_count_queued_action(|a: &DrmAction| matches!(a, DrmAction::DrrStepUp)),
+            1
+        );
+        assert!(!scheduler.drr_stepped_down);
+        assert!(scheduler.drr_idle_deadline.is_some());
+
+        // Step down again, then verify RequestFrame also steps back up immediately.
+        scheduler.drr_idle_deadline = Some(Instant::now() - Duration::from_millis(1));
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Fired, &mut dispatcher)
+            .unwrap();
+        assert_eq!(
+            dispatcher
+                .test_count_queued_action(|a: &DrmAction| matches!(a, DrmAction::DrrStepDown)),
+            2
+        );
+        assert!(scheduler.drr_stepped_down);
+
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(
+            dispatcher.test_count_queued_action(|a: &DrmAction| matches!(a, DrmAction::DrrStepUp)),
+            2
+        );
+        assert!(scheduler.clock.pending_work());
+        assert!(scheduler.timer_fd.get().ok().flatten().is_some());
+        assert!(!scheduler.drr_stepped_down);
+        assert!(scheduler.drr_idle_deadline.is_some());
+    }
+
+    #[test]
+    fn drr_steps_up_immediately_on_ac_power_or_vrr_policy_change() {
+        let mut state = state_for_tests();
+        state.on_battery = true;
+        state.config.general.drr = crate::config::DrrMode::Battery;
+        state.config.general.drr_idle_ms = 500;
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "eDP-1",
+        ));
+        {
+            let output = state.outputs.try_get_mut(output_id).unwrap();
+            output.current_mode.refresh_millihz = 120_000;
+            output.vrr_capable = true;
+            output.vrr_policy_enabled = true;
+        }
+
+        let mut scheduler = OutputScheduler::new(output_id);
+        let mut dispatcher = Dispatcher::default();
+
+        // Arm via policy change while eligible and idle, then fire step-down.
+        scheduler
+            .process(&mut state, OutputSchedulerAction::DrrPolicyChanged, &mut dispatcher)
+            .unwrap();
+        assert!(scheduler.drr_idle_deadline.is_some());
+        scheduler.drr_idle_deadline = Some(Instant::now() - Duration::from_millis(1));
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Fired, &mut dispatcher)
+            .unwrap();
+        assert!(scheduler.drr_stepped_down);
+        assert_eq!(
+            dispatcher
+                .test_count_queued_action(|a: &DrmAction| matches!(a, DrmAction::DrrStepDown)),
+            1
+        );
+
+        // Plugging in AC power immediately triggers step-up and clears the deadline.
+        state.on_battery = false;
+        scheduler
+            .process(&mut state, OutputSchedulerAction::DrrPolicyChanged, &mut dispatcher)
+            .unwrap();
+        assert!(!scheduler.drr_stepped_down);
+        assert!(scheduler.drr_idle_deadline.is_none());
+        assert!(scheduler.timer_fd.get().ok().flatten().is_none());
+        assert_eq!(
+            dispatcher.test_count_queued_action(|a: &DrmAction| matches!(a, DrmAction::DrrStepUp)),
+            1
+        );
+
+        // Unplugging AC re-arms; after stepping down again, enabling VRR steps back up.
+        state.on_battery = true;
+        scheduler
+            .process(&mut state, OutputSchedulerAction::DrrPolicyChanged, &mut dispatcher)
+            .unwrap();
+        assert!(scheduler.drr_idle_deadline.is_some());
+        scheduler.drr_idle_deadline = Some(Instant::now() - Duration::from_millis(1));
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Fired, &mut dispatcher)
+            .unwrap();
+        assert!(scheduler.drr_stepped_down);
+
+        state.config.general.vrr = crate::config::VrrMode::On;
+        scheduler
+            .process(&mut state, OutputSchedulerAction::DrrPolicyChanged, &mut dispatcher)
+            .unwrap();
+        assert!(!scheduler.drr_stepped_down);
+        assert!(scheduler.drr_idle_deadline.is_none());
+        assert_eq!(
+            dispatcher.test_count_queued_action(|a: &DrmAction| matches!(a, DrmAction::DrrStepUp)),
+            2
+        );
+
+        // Disarm clears DRR state and stale drr_refresh_millihz.
+        state.config.general.vrr = crate::config::VrrMode::Off;
+        state
+            .outputs
+            .try_get_mut(output_id)
+            .unwrap()
+            .drr_refresh_millihz = Some(60_000);
+        scheduler.drr_idle_deadline = Some(Instant::now() + Duration::from_secs(1));
+        scheduler.drr_stepped_down = true;
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Disarm, &mut dispatcher)
+            .unwrap();
+        assert!(!scheduler.drr_stepped_down);
+        assert!(scheduler.drr_idle_deadline.is_none());
+        assert_eq!(
+            state
+                .outputs
+                .try_get(output_id)
+                .unwrap()
+                .drr_refresh_millihz,
+            None
+        );
     }
 }

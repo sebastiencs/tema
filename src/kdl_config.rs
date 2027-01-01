@@ -1161,6 +1161,14 @@ fn parse_general(doc: &KdlDocument, out: &mut GeneralConfigFile) -> anyhow::Resu
                 mark_seen(&mut seen, name, "general")?;
                 out.vrr = single_string(node, &ctx)?;
             }
+            "drr" => {
+                mark_seen(&mut seen, name, "general")?;
+                out.drr = single_string(node, &ctx)?;
+            }
+            "drr-idle-ms" => {
+                mark_seen(&mut seen, name, "general")?;
+                out.drr_idle_ms = single_u32(node, &ctx)?;
+            }
             "supersample-2x" => {
                 mark_seen(&mut seen, name, "general")?;
                 out.supersample_2x = single_string(node, &ctx)?;
@@ -1662,6 +1670,10 @@ fn parse_output(
             }
             "vrr" => {
                 out.vrr
+                    .insert(connector.to_string(), single_string(node, &ctx)?);
+            }
+            "drr" => {
+                out.drr
                     .insert(connector.to_string(), single_string(node, &ctx)?);
             }
             "supersample-2x" => {
@@ -2378,6 +2390,8 @@ mod tests {
             defaults.general.fullscreen_hides_top_layer
         );
         assert_eq!(parsed.general.vrr, defaults.general.vrr);
+        assert_eq!(parsed.general.drr, defaults.general.drr);
+        assert_eq!(parsed.general.drr_idle_ms, defaults.general.drr_idle_ms);
         assert_eq!(parsed.general.supersample_2x, defaults.general.supersample_2x);
         assert_eq!(parsed.general.supersample_filter, defaults.general.supersample_filter);
         assert_eq!(parsed.general.anr_timeout_ms, defaults.general.anr_timeout_ms);
@@ -2419,6 +2433,8 @@ mod tests {
                 send-content-type #false
                 fullscreen-hides-top-layer #false
                 vrr "auto"
+                drr "auto"
+                drr-idle-ms 1500
                 anr-timeout-ms 3000
                 exec-once "quickshell" "waybar"
                 exec-once "mako"
@@ -2456,6 +2472,8 @@ mod tests {
         assert!(!parsed.general.send_content_type);
         assert!(!parsed.general.fullscreen_hides_top_layer);
         assert_eq!(parsed.general.vrr, "auto");
+        assert_eq!(parsed.general.drr, "auto");
+        assert_eq!(parsed.general.drr_idle_ms, 1500);
         assert_eq!(parsed.general.anr_timeout_ms, 3000);
         assert_eq!(parsed.general.exec_once, vec!["quickshell", "waybar", "mako"]);
 
@@ -3171,8 +3189,9 @@ mod tests {
         use crate::{
             animation_config::{AnimationNode, AnimationStyle},
             config::{
-                OutputColorMode, OutputColorPrimaries, OutputColorTransfer, OutputScaleSetting,
-                RendererSelection, RuntimeConfig, SwipeDirection, VrrMode, XwaylandScalingMode,
+                DrrMode, OutputColorMode, OutputColorPrimaries, OutputColorTransfer,
+                OutputScaleSetting, RendererSelection, RuntimeConfig, SwipeDirection, VrrMode,
+                XwaylandScalingMode,
             },
             night_light::NightBrightness,
             state::FractionalScale,
@@ -3300,6 +3319,7 @@ mod tests {
                 scale "auto"
                 tearing #false
                 vrr "off"
+                drr "auto"
             }
 
             idle {
@@ -3420,6 +3440,9 @@ mod tests {
         assert!(!compiled.output_allows_tearing("eDP-1"));
         assert_eq!(compiled.output_vrr_entry("DP-1"), Some(VrrMode::On));
         assert_eq!(compiled.output_vrr_entry("eDP-1"), Some(VrrMode::Off));
+        assert_eq!(compiled.general.drr, DrrMode::Battery);
+        assert_eq!(compiled.general.drr_idle_ms, 3000);
+        assert_eq!(compiled.output_drr_entry("eDP-1"), Some(DrrMode::Auto));
 
         let dp1_color = compiled.output_color("DP-1");
         assert_eq!(dp1_color.tf, OutputColorTransfer::Srgb);

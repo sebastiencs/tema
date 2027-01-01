@@ -4,7 +4,7 @@ use std::{
         fd::{AsFd, AsRawFd, OwnedFd, RawFd},
         unix::prelude::OsStrExt,
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -196,6 +196,7 @@ impl Model for Udev {
     ) -> std::result::Result<(), crate::runner::ModelFailure> {
         match action {
             UdevAction::Start => {
+                state.on_battery = is_on_battery_at(Path::new("/sys/class/power_supply"));
                 self.dispatch_poll(dispatcher);
                 if let Err(error) = self.enumerate(dispatcher) {
                     return Err(ModelFailure::Shutdown(ShutdownReason::Fatal {
@@ -393,11 +394,37 @@ impl Model for Udev {
     }
 }
 
+/// Returns `true` when at least one `Mains` supply exists under `power_supply_dir`
+/// and none of them reports `online == "1"`. Desktops/VMs with no `Mains` return `false`.
+pub(crate) fn is_on_battery_at(power_supply_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(power_supply_dir) else {
+        return false;
+    };
+    let mut saw_mains = false;
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let Ok(supply_type) = std::fs::read_to_string(entry_path.join("type")) else {
+            continue;
+        };
+        if supply_type.trim() != "Mains" {
+            continue;
+        }
+        saw_mains = true;
+        if let Ok(online) = std::fs::read_to_string(entry_path.join("online")) {
+            if online.trim() == "1" {
+                return false;
+            }
+        }
+    }
+    saw_mains
+}
+
 impl Udev {
     pub fn new() -> Result<Box<Udev>, std::io::Error> {
         let udev_monitor = udev::MonitorBuilder::new()?
             .match_subsystem("input")?
             .match_subsystem("drm")?
+            .match_subsystem("power_supply")?
             .listen()?;
         let pending = BTreeMap::default();
 
@@ -509,6 +536,22 @@ impl Udev {
         dispatcher: &mut Dispatcher,
     ) -> std::result::Result<(), ModelFailure> {
         use udev::EventType::*;
+
+        if event.device().subsystem() == Some(std::ffi::OsStr::new("power_supply")) {
+            let on_battery = is_on_battery_at(Path::new("/sys/class/power_supply"));
+            if state.on_battery != on_battery {
+                state.on_battery = on_battery;
+                for (output_id, output) in state.outputs.iter() {
+                    if matches!(output.backend, crate::state::OutputBackend::Drm { .. }) {
+                        dispatcher.dispatch_to(
+                            crate::scheduler::output_scheduler_id(output_id),
+                            crate::scheduler::OutputSchedulerAction::DrrPolicyChanged,
+                        );
+                    }
+                }
+            }
+            return Ok(());
+        }
 
         match event.event_type() {
             Add => self.handle_new_device(event.device(), dispatcher),
@@ -646,6 +689,11 @@ impl Udev {
                 return Vec::new();
             }
         };
+        for output_id in state.output_ids_for_backend(BackendOutputRef::new(drm_id)) {
+            if let Some(output) = state.outputs.try_get_mut(output_id) {
+                output.drr_refresh_millihz = None;
+            }
+        }
         if outcome.unplugged_crtcs.is_empty() {
             return outcome.retrain_crtcs;
         }
@@ -2758,5 +2806,46 @@ mod tests {
         udev.process(&mut state, super::UdevAction::ProbeAwaitingMonitors, &mut dispatcher)
             .expect("probing awaiting monitors succeeds");
         assert!(udev.last_input_probe.is_some());
+    }
+
+    #[test]
+    fn is_on_battery_at_handles_ac_battery_dual_mains_and_desktop() {
+        let missing = std::path::Path::new("/nonexistent/tema-power-supply-test");
+        assert!(!super::is_on_battery_at(missing));
+
+        let temp = crate::test_support::Temp::new_dir().unwrap();
+        let root = temp.to_path_buf();
+
+        // Desktop/VM with no Mains entries -> false.
+        assert!(!super::is_on_battery_at(&root));
+
+        // Only a Battery entry (no Mains) -> false.
+        let bat0 = root.join("BAT0");
+        std::fs::create_dir_all(&bat0).unwrap();
+        std::fs::write(bat0.join("type"), "Battery\n").unwrap();
+        assert!(!super::is_on_battery_at(&root));
+
+        // Single Mains online=0 -> true (on battery).
+        let ac = root.join("AC");
+        std::fs::create_dir_all(&ac).unwrap();
+        std::fs::write(ac.join("type"), "Mains\n").unwrap();
+        std::fs::write(ac.join("online"), "0\n").unwrap();
+        assert!(super::is_on_battery_at(&root));
+
+        // Single Mains online=1 -> false (on AC).
+        std::fs::write(ac.join("online"), "1\n").unwrap();
+        assert!(!super::is_on_battery_at(&root));
+
+        // Dual Mains: one offline, one online -> false (on AC).
+        std::fs::write(ac.join("online"), "0\n").unwrap();
+        let usbc = root.join("ucsi-source-psy-USBC000:001");
+        std::fs::create_dir_all(&usbc).unwrap();
+        std::fs::write(usbc.join("type"), "Mains\n").unwrap();
+        std::fs::write(usbc.join("online"), "1\n").unwrap();
+        assert!(!super::is_on_battery_at(&root));
+
+        // Dual Mains: both offline -> true (on battery).
+        std::fs::write(usbc.join("online"), "0\n").unwrap();
+        assert!(super::is_on_battery_at(&root));
     }
 }

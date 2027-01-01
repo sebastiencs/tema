@@ -387,6 +387,7 @@ impl OutputPipelineCore {
                         cursor_slot.or_else(|| self.retiring_cursor_slot.take());
                 }
             }
+            Some(SubmittedFrame::ModeFastset { .. }) => {}
             None => {
                 if self.displayed_external_fb.is_none() {
                     self.displayed_external_fb = self.retiring_external_fb.take();
@@ -549,13 +550,18 @@ impl OutputPipelineCore {
         self.in_flight_frame.as_ref().map(|frame| match frame {
             SubmittedFrame::Composited { submission, .. }
             | SubmittedFrame::DirectScanout { submission, .. }
-            | SubmittedFrame::CursorOnly { submission, .. } => submission.id,
+            | SubmittedFrame::CursorOnly { submission, .. }
+            | SubmittedFrame::ModeFastset { submission } => submission.id,
         })
     }
 
     pub(super) fn mark_frame_submitted(&mut self, frame: SubmittedFrame) {
         self.phase = PipelinePhase::WaitingForFlip;
         self.waiting_for_flip_since = Some(Instant::now());
+        if matches!(frame, SubmittedFrame::ModeFastset { .. }) {
+            self.in_flight_frame = Some(frame);
+            return;
+        }
         if matches!(frame, SubmittedFrame::CursorOnly { .. }) {
             self.retiring_cursor_slot = self.displayed_cursor_slot.take();
             self.in_flight_frame = Some(frame);
@@ -620,7 +626,7 @@ impl OutputPipelineCore {
                 }
                 self.retire_submitted_pending_damage();
                 self.last_presented_protected = Some(submission.protected);
-                Some(CompletedSubmission { submission, damage_blob })
+                Some(CompletedSubmission { submission, damage_blob, mode_fastset: false })
             }
             Some(SubmittedFrame::DirectScanout {
                 submission,
@@ -643,7 +649,7 @@ impl OutputPipelineCore {
                 self.displayed_cursor_slot = cursor_slot;
                 self.rendered_buffer_present_id = [None, None];
                 self.damage_history.clear();
-                Some(CompletedSubmission { submission, damage_blob: None })
+                Some(CompletedSubmission { submission, damage_blob: None, mode_fastset: false })
             }
             Some(SubmittedFrame::CursorOnly {
                 submission,
@@ -652,7 +658,18 @@ impl OutputPipelineCore {
             }) => {
                 self.displayed_cursor_slot = cursor_slot;
                 self.retiring_cursor_slot = None;
-                return Some(CompletedSubmission { submission, damage_blob: None });
+                return Some(CompletedSubmission {
+                    submission,
+                    damage_blob: None,
+                    mode_fastset: false,
+                });
+            }
+            Some(SubmittedFrame::ModeFastset { submission }) => {
+                return Some(CompletedSubmission {
+                    submission,
+                    damage_blob: None,
+                    mode_fastset: true,
+                });
             }
             None => None,
         };
@@ -722,6 +739,7 @@ impl OutputPipelineCore {
                 }
                 (submission.presentation_feedbacks, None)
             }
+            SubmittedFrame::ModeFastset { submission } => (submission.presentation_feedbacks, None),
         }
     }
 }
@@ -1745,5 +1763,121 @@ mod tests {
         assert!(core.displayed_external_fb.is_some());
         assert_eq!(core.displayed_cursor_slot, Some(1));
         assert_eq!(core.retiring_cursor_slot, None);
+    }
+
+    #[test]
+    fn mode_fastset_preserves_swapchain_age_cursor_and_overlays() {
+        let queue = crate::sync::BufferReleaseQueue::default();
+        let make_token = |buffer_id: u32| {
+            let buffer = crate::clients::Resolved::new(
+                crate::clients::ClientId::from_raw(1),
+                crate::protocol_generated::WlBufferId::from(buffer_id),
+                crate::state::ObjectId::from(buffer_id as usize),
+            );
+            crate::sync::BufferReleaseToken::new(
+                buffer,
+                crate::sync::ReleasePoint::None,
+                Vec::new(),
+                queue.clone(),
+            )
+        };
+
+        let mut core = OutputPipelineCore::new();
+
+        // Two composited flips establish buffer_age() == Some(2), damage_history.len() == 2,
+        // an active overlay FB, and an active cursor slot.
+        assert!(core.begin_render());
+        let id1 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::from_rect(rect(0, 0, 10, 10)),
+            submission: test_submission(id1),
+            damage_blob: None,
+            cursor_slot: Some(0),
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(!core.finish_page_flip(id1).unwrap().mode_fastset);
+
+        assert!(core.begin_render());
+        let id2 = core.allocate_submission_id();
+        let mut sub2 = test_submission(id2);
+        sub2.protected = true;
+        let ov_token = make_token(60);
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::from_rect(rect(10, 0, 10, 10)),
+            submission: sub2,
+            damage_blob: None,
+            cursor_slot: Some(1),
+            release_tokens: Vec::new(),
+            overlay_fbs: vec![ExternalScanoutFb::test_dummy(Some(ov_token))],
+        });
+        assert!(!core.finish_page_flip(id2).unwrap().mode_fastset);
+
+        // ModeFastset submission and completion preserve swapchain age, present_count,
+        // damage_history, cursor slot, overlay FBs, and last_presented_protected.
+        let id3 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::ModeFastset { submission: test_submission(id3) });
+        assert_eq!(core.phase(), PipelinePhase::WaitingForFlip);
+        assert_eq!(core.in_flight_submission_id(), Some(id3));
+        assert_eq!(core.displayed_cursor_slot, Some(1));
+        assert_eq!(core.displayed_overlay_fbs.len(), 1);
+        assert!(queue.is_empty());
+
+        let completed = core
+            .finish_page_flip(id3)
+            .expect("ModeFastset flip must complete");
+        assert_eq!(completed.submission.id, id3);
+        assert!(completed.mode_fastset);
+        assert!(completed.damage_blob.is_none());
+        assert_eq!(core.phase(), PipelinePhase::Idle);
+        assert_eq!(core.present_count, 2);
+        assert_eq!(core.displayed_buffer_index, 0);
+        assert_eq!(core.render_buffer_index, 1);
+        assert_eq!(core.buffer_age(), Some(2));
+        assert_eq!(core.damage_history.len(), 2);
+        assert_eq!(core.displayed_cursor_slot, Some(1));
+        assert_eq!(core.displayed_overlay_fbs.len(), 1);
+        assert_eq!(core.last_presented_protected, Some(true));
+        assert!(queue.is_empty());
+
+        // DirectScanout external FB also remains pinned across ModeFastset flip, failure, and discard.
+        let scanout_token = make_token(61);
+        let id4 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::DirectScanout {
+            submission: test_submission(id4),
+            scanout: ExternalScanoutFb::test_dummy(Some(scanout_token)),
+            cursor_slot: Some(0),
+            cursor_release_tokens: Vec::new(),
+        });
+        assert!(!core.finish_page_flip(id4).unwrap().mode_fastset);
+        // Drain ov_token released when DirectScanout retired the overlay FB.
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        queue.drain_into(&mut dispatcher);
+        let _ = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(queue.is_empty());
+
+        let id5 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::ModeFastset { submission: test_submission(id5) });
+        assert!(core.finish_page_flip(id5).unwrap().mode_fastset);
+        assert!(core.displayed_external_fb.is_some());
+        assert_eq!(core.displayed_cursor_slot, Some(0));
+        assert!(queue.is_empty());
+
+        let id6 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::ModeFastset { submission: test_submission(id6) });
+        core.mark_render_failed();
+        assert!(core.displayed_external_fb.is_some());
+        assert_eq!(core.displayed_cursor_slot, Some(0));
+        assert!(queue.is_empty());
+
+        let id7 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::ModeFastset { submission: test_submission(id7) });
+        let (_, blob) = core.take_in_flight_presentation_feedbacks_for_discard();
+        assert!(blob.is_none());
+        assert!(core.displayed_external_fb.is_some());
+        assert_eq!(core.displayed_cursor_slot, Some(0));
+        assert!(queue.is_empty());
     }
 }
