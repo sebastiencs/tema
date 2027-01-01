@@ -844,7 +844,6 @@ pub struct DrmOutput {
 
 const UNDERLAY_ENTRY_COMMITS: usize = 3;
 const UNDERLAY_ENTRY_WINDOW: Duration = Duration::from_millis(500);
-#[allow(dead_code)]
 const UNDERLAY_IDLE_COLLAPSE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Default)]
@@ -894,7 +893,6 @@ impl UnderlayActivityPolicy {
         self.recent_commits.len() >= UNDERLAY_ENTRY_COMMITS
     }
 
-    #[allow(dead_code)]
     fn request_collapse(
         &mut self,
         underlay_active: bool,
@@ -9165,6 +9163,7 @@ pub enum DrmAction {
     },
     DrrStepDown,
     DrrStepUp,
+    UnderlayCollapse,
     FlipComplete {
         sequence: u32,
         tv_sec: u32,
@@ -9185,9 +9184,10 @@ pub enum DrmAction {
 impl ModelAction for DrmAction {
     fn phase(&self) -> usize {
         match self {
-            Self::RenderFrame { .. } | Self::DrrStepDown | Self::DrrStepUp => {
-                Phase::Present as usize
-            }
+            Self::RenderFrame { .. }
+            | Self::DrrStepDown
+            | Self::DrrStepUp
+            | Self::UnderlayCollapse => Phase::Present as usize,
             Self::Start
             | Self::FlipComplete { .. }
             | Self::FlipWatchdog
@@ -9363,6 +9363,51 @@ pub(crate) fn dispatch_output_drr_step_up(
         Some(OutputBackend::Drm { .. })
     ) {
         dispatcher.dispatch_to(output_id, DrmAction::DrrStepUp);
+    }
+}
+
+pub(crate) fn dispatch_output_underlay_collapse(
+    state: &State,
+    output_id: OutputId,
+    dispatcher: &mut Dispatcher,
+) {
+    if matches!(
+        state.outputs.try_get(output_id).map(|o| o.backend),
+        Some(OutputBackend::Drm { .. })
+    ) {
+        dispatcher.dispatch_to(output_id, DrmAction::UnderlayCollapse);
+    }
+}
+
+fn clear_underlay_collapse_and_cancel(
+    output: &mut DrmOutput,
+    output_id: OutputId,
+    dispatcher: &mut Dispatcher,
+) {
+    let should_cancel =
+        output.pipeline.is_underlay_active() || output.underlay_policy.collapse_pending;
+    output.underlay_policy.clear_collapse();
+    if should_cancel {
+        dispatcher.dispatch_to(
+            output_scheduler_id(output_id),
+            OutputSchedulerAction::CancelUnderlayIdleCollapse,
+        );
+    }
+}
+
+fn mark_render_failed_and_cancel_underlay(
+    output: &mut DrmOutput,
+    output_id: OutputId,
+    dispatcher: &mut Dispatcher,
+) {
+    let should_cancel =
+        output.pipeline.is_underlay_active() || output.underlay_policy.collapse_pending;
+    output.mark_render_failed();
+    if should_cancel {
+        dispatcher.dispatch_to(
+            output_scheduler_id(output_id),
+            OutputSchedulerAction::CancelUnderlayIdleCollapse,
+        );
     }
 }
 
@@ -9846,6 +9891,9 @@ impl Model for DrmOutputModel {
             }
             DrmAction::DrrStepUp => {
                 self.handle_drr_step_up(state, dispatcher);
+            }
+            DrmAction::UnderlayCollapse => {
+                self.handle_underlay_collapse(state, dispatcher);
             }
             DrmAction::FlipComplete {
                 sequence,
@@ -11125,7 +11173,11 @@ impl DrmOutputModel {
         let render_completion = match render_result {
             Ok(completion) => completion,
             Err(error) => {
-                drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
+                mark_render_failed_and_cancel_underlay(
+                    drm.output_mut(drm_crtc_id).unwrap(),
+                    self.output_id,
+                    dispatcher,
+                );
                 match render_output_failure_decision(&error) {
                     RenderFailureAction::DeviceLostRemoveBackend => {
                         self.handle_device_lost(state, dispatcher);
@@ -11188,10 +11240,11 @@ impl DrmOutputModel {
 
         let (rolled_back, hdr_rejected) = match submit_result {
             Ok(registration) => {
-                drm.output_mut(drm_crtc_id)
-                    .unwrap()
-                    .underlay_policy
-                    .clear_collapse();
+                clear_underlay_collapse_and_cancel(
+                    drm.output_mut(drm_crtc_id).unwrap(),
+                    self.output_id,
+                    dispatcher,
+                );
                 state.presentation.register_submission(
                     self.output_id,
                     crate::scheduler::presentation::SubmissionRecord {
@@ -11220,7 +11273,11 @@ impl DrmOutputModel {
                     Some(self.output_id),
                     dispatcher,
                 );
-                drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
+                mark_render_failed_and_cancel_underlay(
+                    drm.output_mut(drm_crtc_id).unwrap(),
+                    self.output_id,
+                    dispatcher,
+                );
                 if !render_completion.used_blocking_fallback {
                     if let Some(in_fence_fd) = render_completion.in_fence_fd {
                         if let Err(wait_error) = drm.renderer.wait_fence(in_fence_fd) {
@@ -11335,6 +11392,10 @@ impl DrmOutputModel {
             if let Some(out) = state.outputs.try_get_mut(self.output_id) {
                 out.drr_refresh_millihz = None;
             }
+            dispatcher.dispatch_to(
+                output_scheduler_id(self.output_id),
+                OutputSchedulerAction::CancelUnderlayIdleCollapse,
+            );
         }
         let (rolled_back, hdr_rejected) = {
             if !ready {
@@ -11809,10 +11870,11 @@ impl DrmOutputModel {
                                     tearing_eligible,
                                 ) {
                                     Ok(registration) => {
-                                        drm.output_mut(drm_crtc_id)
-                                            .unwrap()
-                                            .underlay_policy
-                                            .clear_collapse();
+                                        clear_underlay_collapse_and_cancel(
+                                            drm.output_mut(drm_crtc_id).unwrap(),
+                                            self.output_id,
+                                            dispatcher,
+                                        );
                                         drm.output_mut(drm_crtc_id)
                                             .unwrap()
                                             .scanout_backoff
@@ -11990,7 +12052,7 @@ impl DrmOutputModel {
                         buffer_damage: ul_buffer_damage,
                         fully_opaque_buffer: ul_fully_opaque,
                         representation: ul_representation,
-                        candidate_committed: _,
+                        candidate_committed: ul_candidate_committed,
                         content_changed: ul_content_changed,
                         overlay:
                             UnderlayOverlayPlan {
@@ -12288,7 +12350,11 @@ impl DrmOutputModel {
                             }),
                             Err(error) => match render_output_failure_decision(&error) {
                                 RenderFailureAction::DeviceLostRemoveBackend => {
-                                    drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
+                                    mark_render_failed_and_cancel_underlay(
+                                        drm.output_mut(drm_crtc_id).unwrap(),
+                                        self.output_id,
+                                        dispatcher,
+                                    );
                                     drop(cursor_plane);
                                     if !presentation_feedbacks.is_empty() {
                                         PresentationSubsystem::dispatch_discarded(
@@ -12364,10 +12430,21 @@ impl DrmOutputModel {
                         scene_build_duration,
                     ) {
                         Ok(registration) => {
-                            drm.output_mut(drm_crtc_id)
-                                .unwrap()
-                                .underlay_backoff
-                                .record_success(dmabuf_id);
+                            {
+                                let output = drm.output_mut(drm_crtc_id).unwrap();
+                                output.underlay_backoff.record_success(dmabuf_id);
+                                if output.primary_supports_damage_clips()
+                                    && (ul_candidate_committed || !was_underlay_active)
+                                {
+                                    dispatcher.dispatch_to(
+                                        output_scheduler_id(self.output_id),
+                                        OutputSchedulerAction::ArmUnderlayIdleCollapse {
+                                            deadline: Instant::now()
+                                                + UNDERLAY_IDLE_COLLAPSE_TIMEOUT,
+                                        },
+                                    );
+                                }
+                            }
                             let _ = record_submitted_frame(
                                 &mut state.outputs,
                                 &mut state.presentation,
@@ -12706,7 +12783,11 @@ impl DrmOutputModel {
                 ) {
                     Ok(completion) => completion,
                     Err(error) => {
-                        drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
+                        mark_render_failed_and_cancel_underlay(
+                            drm.output_mut(drm_crtc_id).unwrap(),
+                            self.output_id,
+                            dispatcher,
+                        );
                         match render_output_failure_decision(&error) {
                             RenderFailureAction::DeviceLostRemoveBackend => {
                                 drop(cursor_plane);
@@ -12864,10 +12945,13 @@ impl DrmOutputModel {
                             ) {
                                 Ok(completion) => completion,
                                 Err(error) => {
-                                    drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
-                                    drm.output_mut(drm_crtc_id)
-                                        .unwrap()
-                                        .note_cursor_plane_failure();
+                                    let output = drm.output_mut(drm_crtc_id).unwrap();
+                                    mark_render_failed_and_cancel_underlay(
+                                        output,
+                                        self.output_id,
+                                        dispatcher,
+                                    );
+                                    output.note_cursor_plane_failure();
                                     match render_output_failure_decision(&error) {
                                         RenderFailureAction::DeviceLostRemoveBackend => {
                                             if !fallback_plan.presentation_feedbacks.is_empty() {
@@ -12971,10 +13055,11 @@ impl DrmOutputModel {
                                 Vec::new(),
                             ) {
                                 Ok(registration) => {
-                                    drm.output_mut(drm_crtc_id)
-                                        .unwrap()
-                                        .underlay_policy
-                                        .clear_collapse();
+                                    clear_underlay_collapse_and_cancel(
+                                        drm.output_mut(drm_crtc_id).unwrap(),
+                                        self.output_id,
+                                        dispatcher,
+                                    );
                                     if let Some(output) = state.outputs.try_get_mut(self.output_id)
                                     {
                                         note_tearing_submission(
@@ -13032,10 +13117,13 @@ impl DrmOutputModel {
                                         output_id,
                                         dispatcher,
                                     );
-                                    drm.output_mut(drm_crtc_id)
-                                        .unwrap()
-                                        .note_cursor_plane_failure();
-                                    drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
+                                    let output = drm.output_mut(drm_crtc_id).unwrap();
+                                    output.note_cursor_plane_failure();
+                                    mark_render_failed_and_cancel_underlay(
+                                        output,
+                                        self.output_id,
+                                        dispatcher,
+                                    );
                                     if !fallback_render_completion.used_blocking_fallback {
                                         if let Some(in_fence_fd) =
                                             fallback_render_completion.in_fence_fd
@@ -13108,10 +13196,13 @@ impl DrmOutputModel {
                             log::warn!(
                                 "Hardware cursor failed (atomic submission failed: {error:?}); backing off to software cursor"
                             );
-                            drm.output_mut(drm_crtc_id)
-                                .unwrap()
-                                .note_cursor_plane_failure();
-                            drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
+                            let output = drm.output_mut(drm_crtc_id).unwrap();
+                            output.note_cursor_plane_failure();
+                            mark_render_failed_and_cancel_underlay(
+                                output,
+                                self.output_id,
+                                dispatcher,
+                            );
                             if !render_completion.used_blocking_fallback {
                                 if let Some(in_fence_fd) = render_completion.in_fence_fd {
                                     if let Err(wait_error) = drm.renderer.wait_fence(in_fence_fd) {
@@ -13168,7 +13259,11 @@ impl DrmOutputModel {
                             output_id,
                             dispatcher,
                         );
-                        drm.output_mut(drm_crtc_id).unwrap().mark_render_failed();
+                        mark_render_failed_and_cancel_underlay(
+                            drm.output_mut(drm_crtc_id).unwrap(),
+                            self.output_id,
+                            dispatcher,
+                        );
                         if !render_completion.used_blocking_fallback {
                             if let Some(in_fence_fd) = render_completion.in_fence_fd {
                                 if let Err(wait_error) = drm.renderer.wait_fence(in_fence_fd) {
@@ -13220,10 +13315,11 @@ impl DrmOutputModel {
                     }
                 } else {
                     let registration = submit_result.expect("submit result already checked");
-                    drm.output_mut(drm_crtc_id)
-                        .unwrap()
-                        .underlay_policy
-                        .clear_collapse();
+                    clear_underlay_collapse_and_cancel(
+                        drm.output_mut(drm_crtc_id).unwrap(),
+                        self.output_id,
+                        dispatcher,
+                    );
                     record_submitted_frame(
                         &mut state.outputs,
                         &mut state.presentation,
@@ -13442,6 +13538,33 @@ impl DrmOutputModel {
                 watchdog_deadline: Instant::now() + MODESET_FLIP_WATCHDOG_FLOOR,
             },
         );
+    }
+
+    fn handle_underlay_collapse(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
+        if !state.session_active || !output_lit(state, self.drm_id, self.output_id) {
+            return;
+        }
+        let Some(drm_crtc_id) = state.output_crtc_id(self.output_id) else {
+            return;
+        };
+        let should_request = {
+            let Some(drm) = state
+                .drm
+                .try_get_mut(self.drm_id)
+                .filter(|drm| !drm.device_lost && !drm.vt_switch_pending)
+            else {
+                return;
+            };
+            let Some(output) = drm.output_mut(drm_crtc_id) else {
+                return;
+            };
+            let supports_dc = output.primary_supports_damage_clips();
+            let active = output.pipeline.is_underlay_active();
+            output.underlay_policy.request_collapse(active, supports_dc)
+        };
+        if should_request {
+            request_output_frame(state, self.output_id, RequestFrameReason::Damage, dispatcher);
+        }
     }
 
     fn handle_drr_step_down(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
@@ -28248,6 +28371,7 @@ mod phase_tests {
         dispatcher.dispatch_to(output_id, DrmAction::FlipWatchdog);
         dispatcher.dispatch_to(output_id, DrmAction::SessionChanged { active: true });
         dispatcher.dispatch_to(output_id, DrmAction::SyncPower);
+        dispatcher.dispatch_to(output_id, DrmAction::UnderlayCollapse);
 
         assert_eq!(
             dispatcher
@@ -28271,6 +28395,10 @@ mod phase_tests {
         assert_eq!(
             dispatcher.test_queued_phase::<DrmAction>(|a| matches!(a, DrmAction::SyncPower)),
             Some(Phase::EventHandling as usize)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<DrmAction>(|a| matches!(a, DrmAction::UnderlayCollapse)),
+            Some(Phase::Present as usize)
         );
 
         dispatcher.dispatch(VisualAnimationPumpAction::Kick);

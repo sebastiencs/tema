@@ -116,6 +116,7 @@ pub struct OutputScheduler {
     startup_hold_until: Option<Instant>,
     animation_wakeup: Option<Instant>,
     drr_idle_deadline: Option<Instant>,
+    underlay_idle_deadline: Option<Instant>,
     drr_stepped_down: bool,
     last_output_activity: Option<Instant>,
     drr_recent_presents: VecDeque<Instant>,
@@ -159,6 +160,10 @@ pub enum OutputSchedulerAction {
     ModeUpdated,
     DrrPolicyChanged,
     NoteActivity,
+    ArmUnderlayIdleCollapse {
+        deadline: Instant,
+    },
+    CancelUnderlayIdleCollapse,
     SessionChanged {
         active: bool,
     },
@@ -186,6 +191,8 @@ impl ModelAction for OutputSchedulerAction {
             | Self::ModeUpdated
             | Self::DrrPolicyChanged
             | Self::NoteActivity
+            | Self::ArmUnderlayIdleCollapse { .. }
+            | Self::CancelUnderlayIdleCollapse
             | Self::SessionChanged { .. }
             | Self::Disarm
             | Self::Restored
@@ -223,6 +230,7 @@ impl OutputScheduler {
             startup_hold_until: None,
             animation_wakeup: None,
             drr_idle_deadline: None,
+            underlay_idle_deadline: None,
             drr_stepped_down: false,
             last_output_activity: None,
             drr_recent_presents: VecDeque::with_capacity(DRR_SUSTAINED_FRAME_THRESHOLD),
@@ -470,10 +478,10 @@ impl OutputScheduler {
                     (a, b) => a.or(b),
                 };
                 if !self.clock.pending_work() && self.animation_wakeup.is_none() {
-                    match (next_deadline, self.drr_idle_deadline) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    }
+                    [next_deadline, self.drr_idle_deadline, self.underlay_idle_deadline]
+                        .into_iter()
+                        .flatten()
+                        .min()
                 } else {
                     next_deadline
                 }
@@ -497,6 +505,7 @@ impl OutputScheduler {
         self.startup_hold_until = None;
         self.animation_wakeup = None;
         self.drr_idle_deadline = None;
+        self.underlay_idle_deadline = None;
         self.drr_recent_presents.clear();
         self.set_drr_stepped_down(state, false);
         if let Some(out) = state.outputs.try_get_mut(self.output_id) {
@@ -807,6 +816,17 @@ impl Model for OutputScheduler {
                 self.note_drr_activity(state, dispatcher, Instant::now());
                 self.arm_from_clock(dispatcher);
             }
+            OutputSchedulerAction::ArmUnderlayIdleCollapse { deadline } => {
+                if self.session_active {
+                    self.underlay_idle_deadline = Some(deadline);
+                    self.arm_from_clock(dispatcher);
+                }
+            }
+            OutputSchedulerAction::CancelUnderlayIdleCollapse => {
+                if self.underlay_idle_deadline.take().is_some() {
+                    self.arm_from_clock(dispatcher);
+                }
+            }
             OutputSchedulerAction::RenderAttempted { outcome } => {
                 self.on_render_attempted(dispatcher, outcome);
             }
@@ -912,6 +932,18 @@ impl Model for OutputScheduler {
                             }
                         }
                     }
+                    if self.underlay_idle_deadline.is_some_and(|d| now >= d)
+                        && !self.clock.pending_work()
+                        && !self.blocked_on_pipeline
+                        && self.animation_wakeup.is_none()
+                    {
+                        self.underlay_idle_deadline = None;
+                        crate::drm::dispatch_output_underlay_collapse(
+                            state,
+                            self.output_id,
+                            dispatcher,
+                        );
+                    }
                     self.try_dispatch_render(state, dispatcher);
                     self.arm_from_clock(dispatcher);
                 }
@@ -924,6 +956,7 @@ impl Model for OutputScheduler {
             OutputSchedulerAction::Stop => {
                 self.animation_wakeup = None;
                 self.drr_idle_deadline = None;
+                self.underlay_idle_deadline = None;
                 self.drr_recent_presents.clear();
                 self.set_drr_stepped_down(state, false);
                 let _ = self.set_expiration(None);
@@ -1817,6 +1850,11 @@ mod tests {
         dispatcher.dispatch_to(scheduler_id, OutputSchedulerAction::NoteActivity);
         dispatcher.dispatch_to(
             scheduler_id,
+            OutputSchedulerAction::ArmUnderlayIdleCollapse { deadline: Instant::now() },
+        );
+        dispatcher.dispatch_to(scheduler_id, OutputSchedulerAction::CancelUnderlayIdleCollapse);
+        dispatcher.dispatch_to(
+            scheduler_id,
             OutputSchedulerAction::Failed { error: std::io::Error::other("test") },
         );
         dispatcher.dispatch_to(scheduler_id, OutputSchedulerAction::Stop);
@@ -1902,6 +1940,20 @@ mod tests {
             dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
                 a,
                 OutputSchedulerAction::NoteActivity
+            )),
+            Some(crate::runner::Phase::EventHandling as usize)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
+                a,
+                OutputSchedulerAction::ArmUnderlayIdleCollapse { .. }
+            )),
+            Some(crate::runner::Phase::EventHandling as usize)
+        );
+        assert_eq!(
+            dispatcher.test_queued_phase::<OutputSchedulerAction>(|a| matches!(
+                a,
+                OutputSchedulerAction::CancelUnderlayIdleCollapse
             )),
             Some(crate::runner::Phase::EventHandling as usize)
         );
@@ -2730,5 +2782,207 @@ mod tests {
             .unwrap();
         assert!(scheduler.drr_idle_deadline.is_some());
         assert!(scheduler.timer_fd.get().ok().flatten().is_some());
+    }
+
+    #[test]
+    fn underlay_idle_collapse_multiplexes_with_drr_idle_deadline_and_cancels_cleanly() {
+        let mut state = state_for_tests();
+        state.on_battery = true;
+        state.config.general.drr = crate::config::DrrMode::Battery;
+        state.config.general.drr_idle_ms = 500;
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "eDP-1",
+        ));
+        state
+            .outputs
+            .try_get_mut(output_id)
+            .unwrap()
+            .current_mode
+            .refresh_millihz = 120_000;
+
+        let mut scheduler = OutputScheduler::new(output_id);
+        let mut dispatcher = Dispatcher::default();
+
+        // 1. drr < 1.5 s: drr_idle_deadline wins min-folding over underlay_idle_deadline.
+        let now = Instant::now();
+        let drr_short = now + Duration::from_millis(500);
+        let underlay_1500 = now + Duration::from_millis(1500);
+        scheduler.drr_idle_deadline = Some(drr_short);
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::ArmUnderlayIdleCollapse { deadline: underlay_1500 },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(scheduler.underlay_idle_deadline, Some(underlay_1500));
+        assert_eq!(scheduler.armed_timer, ArmedTimer::Armed(drr_short));
+
+        // 2. drr > 1.5 s: underlay_idle_deadline wins min-folding; Fired dispatches
+        // UnderlayCollapse while leaving drr_idle_deadline armed without DrrStepDown.
+        let drr_long = now + Duration::from_millis(5000);
+        scheduler.drr_idle_deadline = Some(drr_long);
+        let underlay_expired = now - Duration::from_millis(1);
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::ArmUnderlayIdleCollapse { deadline: underlay_1500 },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(scheduler.armed_timer, ArmedTimer::Armed(underlay_1500));
+
+        scheduler.underlay_idle_deadline = Some(underlay_expired);
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Fired, &mut dispatcher)
+            .unwrap();
+        assert!(scheduler.underlay_idle_deadline.is_none());
+        assert_eq!(scheduler.drr_idle_deadline, Some(drr_long));
+        assert_eq!(scheduler.armed_timer, ArmedTimer::Armed(drr_long));
+        assert!(!scheduler.drr_stepped_down);
+        assert_eq!(
+            dispatcher
+                .test_count_queued_action(|a: &DrmAction| matches!(a, DrmAction::UnderlayCollapse)),
+            1
+        );
+        assert_eq!(
+            dispatcher
+                .test_count_queued_action(|a: &DrmAction| matches!(a, DrmAction::DrrStepDown)),
+            0
+        );
+
+        // 3. CancelUnderlayIdleCollapse and Disarm clear underlay_idle_deadline cleanly;
+        // late ArmUnderlayIdleCollapse while !session_active is ignored.
+        let underlay_next = Instant::now() + Duration::from_millis(1500);
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::ArmUnderlayIdleCollapse { deadline: underlay_next },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(scheduler.armed_timer, ArmedTimer::Armed(underlay_next));
+
+        scheduler
+            .process(&mut state, OutputSchedulerAction::CancelUnderlayIdleCollapse, &mut dispatcher)
+            .unwrap();
+        assert!(scheduler.underlay_idle_deadline.is_none());
+        assert_eq!(scheduler.armed_timer, ArmedTimer::Armed(drr_long));
+
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::ArmUnderlayIdleCollapse { deadline: underlay_next },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(scheduler.underlay_idle_deadline.is_some());
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Disarm, &mut dispatcher)
+            .unwrap();
+        assert!(scheduler.underlay_idle_deadline.is_none());
+        assert_eq!(scheduler.armed_timer, ArmedTimer::Disarmed);
+
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::ArmUnderlayIdleCollapse { deadline: underlay_next },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(scheduler.underlay_idle_deadline.is_none());
+
+        // 4. Simultaneous drr_idle_deadline + underlay_idle_deadline expiry on the same
+        // Fired tick, followed by RequestFrame { Damage } + Presented keeps drr_stepped_down.
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Restored, &mut dispatcher)
+            .unwrap();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::SessionChanged { active: true },
+                &mut dispatcher,
+            )
+            .unwrap();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RenderAttempted { outcome: RenderAttemptOutcome::Started },
+                &mut dispatcher,
+            )
+            .unwrap();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::FrameCompleted(FrameCompletionOutcome::NoPresent),
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(scheduler.session_active);
+        assert!(!scheduler.clock.pending_work());
+        assert!(!scheduler.blocked_on_pipeline);
+        assert!(scheduler.animation_wakeup.is_none());
+
+        let past = Instant::now() - Duration::from_millis(1);
+        scheduler.drr_idle_deadline = Some(past);
+        scheduler.underlay_idle_deadline = Some(past);
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Fired, &mut dispatcher)
+            .unwrap();
+        assert!(scheduler.drr_stepped_down);
+        assert!(scheduler.drr_idle_deadline.is_none());
+        assert!(scheduler.underlay_idle_deadline.is_none());
+        assert_eq!(
+            dispatcher
+                .test_count_queued_action(|a: &DrmAction| matches!(a, DrmAction::DrrStepDown)),
+            1
+        );
+        assert_eq!(
+            dispatcher
+                .test_count_queued_action(|a: &DrmAction| matches!(a, DrmAction::UnderlayCollapse)),
+            2
+        );
+
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(scheduler.drr_stepped_down);
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RenderAttempted { outcome: RenderAttemptOutcome::Started },
+                &mut dispatcher,
+            )
+            .unwrap();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::FrameCompleted(FrameCompletionOutcome::Presented(
+                    crate::scheduler::frame_clock::PresentSample {
+                        present_time: Instant::now(),
+                        sequence: 1,
+                        flags: crate::scheduler::frame_clock::PresentFlags {
+                            zero_copy: false,
+                            refresh_is_constant: true,
+                            async_flip: false,
+                            kernel_timestamp: true,
+                        },
+                        timing: None,
+                    },
+                )),
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(scheduler.drr_stepped_down);
     }
 }
