@@ -8740,6 +8740,9 @@ pub fn request_output_frame(
         log::warn!("request_output: invalid logical output {:?}", output_id);
         return;
     }
+    if reason != RequestFrameReason::CursorOnly {
+        state.mark_output_scene_dirty(output_id);
+    }
     dispatcher.dispatch_to(
         output_scheduler_id(output_id),
         OutputSchedulerAction::RequestFrame { reason },
@@ -8826,16 +8829,27 @@ pub fn request_output_color_redraws(state: &mut State, dispatcher: &mut Dispatch
     request_outputs(state, output_ids, dispatcher);
 }
 
-pub fn request_outputs<I>(state: &State, output_ids: I, dispatcher: &mut Dispatcher)
-where
+fn request_outputs_with_reason<I>(
+    state: &State,
+    output_ids: I,
+    reason: RequestFrameReason,
+    dispatcher: &mut Dispatcher,
+) where
     I: IntoIterator<Item = OutputId>,
 {
     let mut unique = BTreeSet::new();
     for output_id in output_ids {
         if unique.insert(output_id) {
-            request_output_frame(state, output_id, RequestFrameReason::Damage, dispatcher);
+            request_output_frame(state, output_id, reason, dispatcher);
         }
     }
+}
+
+pub fn request_outputs<I>(state: &State, output_ids: I, dispatcher: &mut Dispatcher)
+where
+    I: IntoIterator<Item = OutputId>,
+{
+    request_outputs_with_reason(state, output_ids, RequestFrameReason::Damage, dispatcher);
 }
 
 pub fn request_outputs_for_rect(state: &State, rect: RectI, dispatcher: &mut Dispatcher) {
@@ -8867,16 +8881,40 @@ where
     request_outputs(state, output_ids, dispatcher);
 }
 
-pub fn request_outputs_for_points(
+fn request_outputs_for_points_with_reason(
     state: &State,
     points: impl IntoIterator<Item = (f64, f64)>,
+    reason: RequestFrameReason,
     dispatcher: &mut Dispatcher,
 ) {
     let output_ids = points.into_iter().filter_map(|(x, y)| {
         let (x, y) = state.clamp_point_to_outputs(x.round() as i32, y.round() as i32)?;
         state.output_at_point(x, y)
     });
-    request_outputs(state, output_ids, dispatcher);
+    request_outputs_with_reason(state, output_ids, reason, dispatcher);
+}
+
+pub fn request_outputs_for_points(
+    state: &State,
+    points: impl IntoIterator<Item = (f64, f64)>,
+    dispatcher: &mut Dispatcher,
+) {
+    request_outputs_for_points_with_reason(state, points, RequestFrameReason::Damage, dispatcher);
+}
+
+/// Schedule a pure hardware-cursor-only frame on outputs covering `points`
+/// (does NOT bump `Output::scene_dirty_gen`).
+pub fn request_cursor_outputs_for_points(
+    state: &State,
+    points: impl IntoIterator<Item = (f64, f64)>,
+    dispatcher: &mut Dispatcher,
+) {
+    request_outputs_for_points_with_reason(
+        state,
+        points,
+        RequestFrameReason::CursorOnly,
+        dispatcher,
+    );
 }
 
 pub fn kick_visual_animation_pump(dispatcher: &mut Dispatcher) {

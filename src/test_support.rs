@@ -207,6 +207,7 @@ pub fn test_output(
         management: Default::default(),
         mirror_of: None,
         active_supersample: None,
+        scene_dirty_gen: std::cell::Cell::new(1),
     }
 }
 

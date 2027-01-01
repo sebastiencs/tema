@@ -99,7 +99,15 @@ impl WaylandObject for WpCursorShapeDeviceV1 {
                         crate::clients::ClientAction::RefreshSurfaceOutputs,
                     );
                     let pointer_pos = state.seats[seat].pointer_position();
-                    crate::drm::request_outputs_for_points(state, [pointer_pos], dispatcher);
+                    if seat == crate::seats::SeatId::SEAT0 {
+                        crate::drm::request_cursor_outputs_for_points(
+                            state,
+                            [pointer_pos],
+                            dispatcher,
+                        );
+                    } else {
+                        crate::drm::request_outputs_for_points(state, [pointer_pos], dispatcher);
+                    }
                 }
             }
         }

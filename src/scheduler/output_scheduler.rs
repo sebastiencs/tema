@@ -414,6 +414,9 @@ impl OutputScheduler {
             self.ensure_drr_idle_armed(state, dispatcher, now);
         }
         self.sync_mode_from_state(state);
+        if reason != RequestFrameReason::CursorOnly {
+            state.mark_output_scene_dirty(self.output_id);
+        }
         self.clock.request_frame(reason);
         self.try_dispatch_render(state, dispatcher);
         self.arm_from_clock(dispatcher);
@@ -518,6 +521,7 @@ impl OutputScheduler {
         self.flip_watchdog_deadline = None;
         self.sync_mode_from_state(state);
         self.ensure_drr_idle_armed(state, dispatcher, Instant::now());
+        state.mark_output_scene_dirty(self.output_id);
         self.clock.request_frame(RequestFrameReason::ModeChange);
         self.try_dispatch_render(state, dispatcher);
         self.arm_from_clock(dispatcher);
@@ -694,6 +698,7 @@ impl OutputScheduler {
                         self.consecutive_discards,
                     );
                     self.retry_backoff_until = Some(Instant::now() + delay);
+                    state.mark_output_scene_dirty(self.output_id);
                     self.clock
                         .request_frame(RequestFrameReason::RetryAfterPresent);
                 }
@@ -874,6 +879,7 @@ impl Model for OutputScheduler {
                     }
                     if self.animation_wakeup.is_some_and(|at| now >= at) {
                         self.animation_wakeup = None;
+                        state.mark_output_scene_dirty(self.output_id);
                         self.clock.request_frame(RequestFrameReason::Animation);
                     }
                     if self.drr_idle_deadline.is_some_and(|d| now >= d) {

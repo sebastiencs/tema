@@ -234,7 +234,15 @@ impl WaylandObject for WlPointer {
                         crate::clients::ClientAction::RefreshSurfaceOutputs,
                     );
                     let pointer_pos = state.seats[seat].pointer_position();
-                    crate::drm::request_outputs_for_points(state, [pointer_pos], dispatcher);
+                    if seat == SeatId::SEAT0 && surface.is_none() {
+                        crate::drm::request_cursor_outputs_for_points(
+                            state,
+                            [pointer_pos],
+                            dispatcher,
+                        );
+                    } else {
+                        crate::drm::request_outputs_for_points(state, [pointer_pos], dispatcher);
+                    }
                 }
             }
             Release => {

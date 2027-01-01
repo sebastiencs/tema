@@ -396,6 +396,8 @@ pub struct Output {
     pub mirror_of: Option<String>,
     /// Active Retina 2x supersampling state for this output.
     pub active_supersample: Option<ActiveSupersample>,
+    /// Monotonic generation bumped on every non-cursor scene change or redraw invalidation.
+    pub(crate) scene_dirty_gen: Cell<u64>,
 }
 
 /// Fields advertised to clients or used to place the output. Identity and
@@ -507,6 +509,7 @@ impl Output {
             management: OutputManagementState::default(),
             mirror_of: None,
             active_supersample: None,
+            scene_dirty_gen: Cell::new(1),
         };
         output.refresh_from_backend(drm);
         output
@@ -563,6 +566,7 @@ impl Output {
             },
             mirror_of: None,
             active_supersample: None,
+            scene_dirty_gen: Cell::new(1),
         }
     }
 
@@ -580,6 +584,15 @@ impl Output {
 
     pub fn drm_ref(&self) -> Option<(DrmId, u32)> {
         self.backend.drm_ref()
+    }
+
+    pub(crate) fn scene_dirty_gen(&self) -> u64 {
+        self.scene_dirty_gen.get()
+    }
+
+    pub(crate) fn mark_scene_dirty(&self) {
+        self.scene_dirty_gen
+            .set(self.scene_dirty_gen.get().wrapping_add(1).max(1));
     }
 
     pub fn refresh_from_backend(&mut self, drm: &Drm) {
@@ -7258,7 +7271,14 @@ impl State {
         Some(EdidChromaticities::from_edid(&edid.color))
     }
 
+    pub(crate) fn mark_output_scene_dirty(&self, output_id: OutputId) {
+        if let Some(output) = self.outputs.try_get(output_id) {
+            output.mark_scene_dirty();
+        }
+    }
+
     pub(crate) fn force_output_redraw(&mut self, output_id: OutputId) {
+        self.mark_output_scene_dirty(output_id);
         let Some((drm_id, crtc_id)) = self.output_drm_ref(output_id) else {
             return;
         };
@@ -8730,6 +8750,7 @@ mod tests {
             management: Default::default(),
             mirror_of: None,
             active_supersample: None,
+            scene_dirty_gen: Cell::new(1),
         });
         let right_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
@@ -8763,6 +8784,7 @@ mod tests {
             management: Default::default(),
             mirror_of: None,
             active_supersample: None,
+            scene_dirty_gen: Cell::new(1),
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.extents(), RectI::from_extents(-100, 0, 120, 80));
@@ -8806,6 +8828,7 @@ mod tests {
             management: Default::default(),
             mirror_of: None,
             active_supersample: None,
+            scene_dirty_gen: Cell::new(1),
         });
         let second_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
@@ -8839,6 +8862,7 @@ mod tests {
             management: Default::default(),
             mirror_of: None,
             active_supersample: None,
+            scene_dirty_gen: Cell::new(1),
         });
         let layout = OutputLayout::from_outputs(&outputs);
         let even_split = RectI::new(50, 0, 100, 100).unwrap();
@@ -8882,6 +8906,7 @@ mod tests {
             management: Default::default(),
             mirror_of: None,
             active_supersample: None,
+            scene_dirty_gen: Cell::new(1),
         });
         let right_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
@@ -8915,6 +8940,7 @@ mod tests {
             management: Default::default(),
             mirror_of: None,
             active_supersample: None,
+            scene_dirty_gen: Cell::new(1),
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.nearest_point(150, 10), Some((right_id, (200, 10))));
@@ -8972,6 +8998,7 @@ mod tests {
             management: Default::default(),
             mirror_of: None,
             active_supersample: None,
+            scene_dirty_gen: Cell::new(1),
         });
         let real_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(1usize), crtc_id: 2 },
@@ -9005,6 +9032,7 @@ mod tests {
             management: Default::default(),
             mirror_of: None,
             active_supersample: None,
+            scene_dirty_gen: Cell::new(1),
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.entries().len(), 1);
