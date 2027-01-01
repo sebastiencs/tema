@@ -1375,6 +1375,33 @@ struct PendingDirectScanout {
 }
 
 #[derive(Debug)]
+struct UnderlayOverlayPlan {
+    items: Vec<SceneItem>,
+    frame_elements: Vec<RecordedFrameElement>,
+    scene: Vec<SceneItemState>,
+    effects: Vec<RecordedEffectState>,
+    /// Unaccumulated history damage for the upper `ARGB8888` overlay (empty on 0-GPU underlay-only flips).
+    history_damage: DamageRegion,
+    /// Age-accumulated render damage for the upper `ARGB8888` overlay (empty when no overlay redraw is needed).
+    render_damage: DamageRegion,
+}
+
+#[derive(Debug)]
+struct PendingUnderlay {
+    surface_key: SurfaceKey,
+    bounds: RectI,
+    sync: crate::sync::SurfaceSyncState,
+    buffer: Rc<crate::buffer_content::BufferContent>,
+    release_token: Option<BufferReleaseToken>,
+    color: Option<ColorTransform>,
+    buffer_damage: Option<DamageRegion>,
+    fully_opaque_buffer: bool,
+    representation: crate::color::ColorRepresentation,
+    content_changed: bool,
+    overlay: UnderlayOverlayPlan,
+}
+
+#[derive(Debug)]
 struct DirectScanoutCandidate {
     surface_key: SurfaceKey,
     bounds: RectI,
@@ -2104,6 +2131,7 @@ struct FramePlan {
     history_damage: DamageRegion,
     effects: Vec<RecordedEffectState>,
     direct_scanout: Option<PendingDirectScanout>,
+    underlay: Option<PendingUnderlay>,
     scanout_candidate: Option<Resolved<WlSurfaceId>>,
     cursor_plane: Option<CursorPlaneCandidate>,
     preserve_contents: bool,
@@ -11403,6 +11431,7 @@ impl DrmOutputModel {
                 mut history_damage,
                 mut effects,
                 mut direct_scanout,
+                underlay: _,
                 mut scanout_candidate,
                 mut cursor_plane,
                 mut preserve_contents,

@@ -243,33 +243,7 @@ pub(super) fn build_frame_plan_with_core(
         None
     };
 
-    let mut occluded = DamageRegion::new();
-    for element in frame_elements.iter().rev() {
-        match element {
-            super::RecordedFrameElement::Texture { item_index, .. } => {
-                let item = &mut items[*item_index];
-                if !render_damage.intersects_rect(item.state.bounds) {
-                    item.damage = DamageRegion::new();
-                } else {
-                    let mut visible_damage = render_damage.clone();
-                    visible_damage.intersect_rect(item.state.bounds);
-                    visible_damage.subtract_region(&occluded);
-                    visible_damage.coalesce_extents(MAX_DAMAGE_RECTS);
-                    item.damage = visible_damage;
-                }
-                if item.opaque {
-                    occluded.add_region(&item.opaque_region);
-                }
-            }
-            super::RecordedFrameElement::Effect { element, .. } => {
-                if let Some((_, padded_rect)) = blur_padded_bounds(element, output_bounds) {
-                    if render_damage.intersects_rect(padded_rect) {
-                        occluded.subtract_rect(padded_rect);
-                    }
-                }
-            }
-        }
-    }
+    compute_visible_item_damage(output_bounds, &render_damage, &mut items, &frame_elements);
 
     let scanout_blocked = super::direct_scanout_blocked(pending_modeset, protected);
     // Uncropped fullscreen surfaces (`items[0].state.bounds == output_bounds`) scale
@@ -322,6 +296,7 @@ pub(super) fn build_frame_plan_with_core(
         history_damage,
         effects: current_effects,
         direct_scanout,
+        underlay: None,
         scanout_candidate,
         cursor_plane,
         preserve_contents: crate::ENABLE_DAMAGE
@@ -851,6 +826,225 @@ pub(super) fn damage_live_workspace_transition(
 ) {
     if live {
         damage.add_rect_capped(output_bounds, MAX_DAMAGE_RECTS);
+    }
+}
+
+fn compute_visible_item_damage(
+    output_bounds: RectI,
+    render_damage: &DamageRegion,
+    items: &mut [super::SceneItem],
+    frame_elements: &[super::RecordedFrameElement],
+) {
+    let mut occluded = DamageRegion::new();
+    for element in frame_elements.iter().rev() {
+        match element {
+            super::RecordedFrameElement::Texture { item_index, .. } => {
+                let item = &mut items[*item_index];
+                if !render_damage.intersects_rect(item.state.bounds) {
+                    item.damage = DamageRegion::new();
+                } else {
+                    let mut visible_damage = render_damage.clone();
+                    visible_damage.intersect_rect(item.state.bounds);
+                    visible_damage.subtract_region(&occluded);
+                    visible_damage.coalesce_extents(MAX_DAMAGE_RECTS);
+                    item.damage = visible_damage;
+                }
+                if item.opaque {
+                    occluded.add_region(&item.opaque_region);
+                }
+            }
+            super::RecordedFrameElement::Effect { element, .. } => {
+                if let Some((_, padded_rect)) = blur_padded_bounds(element, output_bounds) {
+                    if render_damage.intersects_rect(padded_rect) {
+                        occluded.subtract_rect(padded_rect);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn underlay_cutout_for_item(
+    bounds: RectI,
+    mask: &super::SceneItemMask,
+) -> Option<(crate::state::RootSurfaceClip, bool)> {
+    match mask {
+        super::SceneItemMask::None => Some((
+            crate::state::RootSurfaceClip::new(bounds, 0, crate::config::RoundingPower::DEFAULT),
+            false,
+        )),
+        super::SceneItemMask::RoundedClip { clip } => {
+            super::overlay_alloc::rect_contains_rect(bounds, clip.outer_rect)
+                .then_some((*clip, false))
+        }
+        super::SceneItemMask::RoundedClipUnderBorder { clip } => {
+            super::overlay_alloc::rect_contains_rect(bounds, clip.outer_rect)
+                .then_some((*clip, true))
+        }
+        super::SceneItemMask::CornerRoundedClip { clip } => {
+            (bounds == clip.outer_rect).then_some((*clip, false))
+        }
+        super::SceneItemMask::FrameRing { .. } => None,
+    }
+}
+
+pub(super) fn select_underlay_candidate_index(
+    output_bounds: RectI,
+    items: &[super::SceneItem],
+    blurs: &[(RectI, RectI)],
+    core: &super::output_pipeline::OutputPipelineCore,
+    require_buffer: bool,
+) -> Option<usize> {
+    let out_area = (output_bounds.width as i64).saturating_mul(output_bounds.height as i64);
+    if out_area <= 0 {
+        return None;
+    }
+    let active_underlay_key = if core.is_underlay_active() {
+        core.overlay_last_underlay().map(|(key, _)| key)
+    } else {
+        None
+    };
+
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let surface_key = item.state.surface_key?;
+            if !item.underlay_candidate || (require_buffer && item.underlay_buffer.is_none()) {
+                return None;
+            }
+            if !super::overlay_alloc::rect_contains_rect(output_bounds, item.state.bounds) {
+                return None;
+            }
+            let area =
+                (item.state.bounds.width as i64).saturating_mul(item.state.bounds.height as i64);
+            if area.saturating_mul(4) < out_area {
+                return None;
+            }
+            underlay_cutout_for_item(item.state.bounds, &item.state.mask)?;
+            if blurs
+                .iter()
+                .any(|&(_, padded)| padded.intersects(item.state.bounds))
+            {
+                return None;
+            }
+            let actively_updating = !item.damage.is_empty()
+                || core.last_surface_revision(surface_key) != Some(item.content_revision);
+            let is_current_underlay = active_underlay_key == Some(surface_key);
+            Some((idx, (actively_updating, is_current_underlay, area, idx)))
+        })
+        .max_by_key(|&(_, score)| score)
+        .map(|(idx, _)| idx)
+}
+
+pub(super) fn split_scene_for_underlay(
+    output_bounds: RectI,
+    items: &[super::SceneItem],
+    frame_elements: &[super::RecordedFrameElement],
+    underlay_idx: usize,
+    cutout_clip: crate::state::RootSurfaceClip,
+    grow_under_border: bool,
+    blurs: &[(RectI, RectI)],
+    pending_damage: &DamageRegion,
+    core: &super::output_pipeline::OutputPipelineCore,
+) -> super::UnderlayOverlayPlan {
+    let mut index_map = vec![None; items.len()];
+    let mut overlay_items = Vec::with_capacity(items.len().saturating_sub(1));
+    for (old_idx, item) in items.iter().enumerate() {
+        if old_idx == underlay_idx {
+            continue;
+        }
+        index_map[old_idx] = Some(overlay_items.len());
+        overlay_items.push(item.clone());
+    }
+
+    let mut overlay_frame_elements = Vec::with_capacity(frame_elements.len());
+    for element in frame_elements {
+        match element {
+            super::RecordedFrameElement::Texture { phase, item_index } => {
+                if *item_index == underlay_idx {
+                    overlay_frame_elements.push(super::RecordedFrameElement::Effect {
+                        phase: *phase,
+                        element: crate::render::EffectElement::TransparentCutout {
+                            clip: cutout_clip,
+                            grow_under_border,
+                        },
+                    });
+                } else {
+                    let new_idx = index_map[*item_index]
+                        .expect("overlay texture element references non-underlay item");
+                    overlay_frame_elements.push(super::RecordedFrameElement::Texture {
+                        phase: *phase,
+                        item_index: new_idx,
+                    });
+                }
+            }
+            super::RecordedFrameElement::Effect { .. } => {
+                overlay_frame_elements.push(element.clone());
+            }
+        }
+    }
+
+    let overlay_scene: Vec<super::SceneItemState> = overlay_items
+        .iter()
+        .map(|item| item.state.clone())
+        .collect();
+    let overlay_effects = collect_recorded_effects(&overlay_frame_elements);
+
+    let mut overlay_history_damage = scene_change_damage(
+        output_bounds,
+        &overlay_items,
+        core.overlay_last_scene(),
+        &overlay_effects,
+        core.overlay_last_effects(),
+        core.overlay_force_full_redraw(),
+    );
+    overlay_history_damage.add_region_capped(pending_damage, MAX_DAMAGE_RECTS);
+    overlay_history_damage.intersect_rect(output_bounds);
+    expand_damage_for_padding_and_blurs(
+        &mut overlay_history_damage,
+        &overlay_items,
+        blurs,
+        output_bounds,
+        false,
+    );
+
+    let overlay_render_damage = if overlay_history_damage.is_empty()
+        && !core.overlay_force_full_redraw()
+        && core.is_underlay_active()
+    {
+        for item in &mut overlay_items {
+            item.damage.clear();
+        }
+        DamageRegion::new()
+    } else {
+        let mut overlay_render_damage =
+            core.overlay_accumulate_damage_from_age(&overlay_history_damage, output_bounds);
+        expand_damage_for_padding_and_blurs(
+            &mut overlay_render_damage,
+            &overlay_items,
+            blurs,
+            output_bounds,
+            true,
+        );
+        overlay_render_damage.intersect_rect(output_bounds);
+        overlay_render_damage.coalesce_extents(MAX_DAMAGE_RECTS);
+        compute_visible_item_damage(
+            output_bounds,
+            &overlay_render_damage,
+            &mut overlay_items,
+            &overlay_frame_elements,
+        );
+        overlay_render_damage
+    };
+
+    super::UnderlayOverlayPlan {
+        items: overlay_items,
+        frame_elements: overlay_frame_elements,
+        scene: overlay_scene,
+        effects: overlay_effects,
+        history_damage: overlay_history_damage,
+        render_damage: overlay_render_damage,
     }
 }
 
@@ -3037,5 +3231,474 @@ mod tests {
             assert_eq!(super::effect_damage_bounds(&cutout), Some(cutout_rect));
             assert_eq!(super::blur_padded_bounds(&cutout, output_bounds), None);
         }
+    }
+
+    fn make_dmabuf_buffer() -> std::rc::Rc<crate::buffer_content::BufferContent> {
+        let fd = std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let dmabuf = crate::dmabuf::DmaBuf {
+            id: crate::dmabuf::DmaBufId::next(),
+            width: 1280,
+            height: 720,
+            format: super::super::XRGB8888,
+            modifier: super::super::Modifier::LINEAR,
+            planes: Box::new([crate::dmabuf::DmaBufPlane { offset: 0, stride: 1280 * 4, fd }]),
+            sampling_device: None,
+        };
+        crate::buffer_content::BufferContent::new_dmabuf(dmabuf, false, false)
+    }
+
+    fn submit_underlay_and_flip(
+        core: &mut super::super::output_pipeline::OutputPipelineCore,
+        underlay_identity: (super::super::SurfaceKey, RectI),
+        overlay: Option<&super::super::UnderlayOverlayPlan>,
+        buffer_index: usize,
+        surface_revisions: Vec<(super::super::SurfaceKey, u64)>,
+    ) {
+        let id = core.allocate_submission_id();
+        let submission = super::super::OutputSubmission {
+            id,
+            output_id: None,
+            scene: Vec::new(),
+            in_frame_surfaces: Vec::new(),
+            surface_revisions,
+            presentation_feedbacks: Vec::new(),
+            zero_copy: false,
+            effects: Vec::new(),
+            scene_build_duration: std::time::Duration::ZERO,
+            render_submit_duration: std::time::Duration::ZERO,
+            commit_duration: std::time::Duration::ZERO,
+            submitted_at: std::time::Instant::now(),
+            protected: false,
+            async_flip: false,
+        };
+        let overlay_redraw = overlay.map(|plan| super::super::UnderlayOverlayRedraw {
+            buffer_index,
+            damage: plan.history_damage.clone(),
+            scene: plan.scene.clone(),
+            effects: plan.effects.clone(),
+        });
+        core.mark_frame_submitted(super::super::SubmittedFrame::Underlay {
+            submission,
+            underlay_identity,
+            underlay_scanout: None,
+            overlay_redraw,
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id).is_some());
+    }
+
+    #[test]
+    fn underlay_cutout_rejects_oversized_clip_and_frame_ring() {
+        let bounds = RectI::new(100, 80, 640, 480).unwrap();
+        let full_clip = clip(100, 80, 640, 480, 12);
+        let inset_clip = clip(110, 90, 620, 460, 12);
+        let oversized_clip = clip(90, 80, 660, 480, 12);
+
+        assert_eq!(
+            underlay_cutout_for_item(bounds, &super::super::SceneItemMask::None),
+            Some((RootSurfaceClip::new(bounds, 0, crate::config::RoundingPower::DEFAULT), false,))
+        );
+        assert_eq!(
+            underlay_cutout_for_item(
+                bounds,
+                &super::super::SceneItemMask::RoundedClip { clip: inset_clip }
+            ),
+            Some((inset_clip, false))
+        );
+        assert_eq!(
+            underlay_cutout_for_item(
+                bounds,
+                &super::super::SceneItemMask::RoundedClip { clip: oversized_clip }
+            ),
+            None
+        );
+        assert_eq!(
+            underlay_cutout_for_item(
+                bounds,
+                &super::super::SceneItemMask::RoundedClipUnderBorder { clip: full_clip }
+            ),
+            Some((full_clip, true))
+        );
+        assert_eq!(
+            underlay_cutout_for_item(
+                bounds,
+                &super::super::SceneItemMask::RoundedClipUnderBorder { clip: oversized_clip }
+            ),
+            None
+        );
+        assert_eq!(
+            underlay_cutout_for_item(
+                bounds,
+                &super::super::SceneItemMask::CornerRoundedClip { clip: full_clip }
+            ),
+            Some((full_clip, false))
+        );
+        assert_eq!(
+            underlay_cutout_for_item(
+                bounds,
+                &super::super::SceneItemMask::CornerRoundedClip { clip: inset_clip }
+            ),
+            None
+        );
+        assert_eq!(
+            underlay_cutout_for_item(
+                bounds,
+                &super::super::SceneItemMask::FrameRing {
+                    ring: crate::render::RoundedRing { outer: full_clip, inner: inset_clip },
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn select_underlay_candidate_prefers_active_window_and_rejects_blur_or_small_area() {
+        let output_bounds = RectI::new(0, 0, 1000, 1000).unwrap();
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+
+        // Exact 25% area (500x500 = 250_000 out of 1_000_000) passes; 499x500 fails.
+        let mut small = item(
+            1,
+            RectI::new(0, 0, 499, 500).unwrap(),
+            u8::MAX,
+            super::super::SceneItemMask::None,
+            RectI::new(0, 0, 499, 500).unwrap(),
+        );
+        small.underlay_candidate = true;
+        small.underlay_buffer = Some(make_dmabuf_buffer());
+
+        let mut exact_quarter = item(
+            2,
+            RectI::new(0, 0, 500, 500).unwrap(),
+            u8::MAX,
+            super::super::SceneItemMask::None,
+            RectI::new(0, 0, 500, 500).unwrap(),
+        );
+        exact_quarter.underlay_candidate = true;
+        exact_quarter.underlay_buffer = Some(make_dmabuf_buffer());
+
+        assert_eq!(
+            select_underlay_candidate_index(output_bounds, &[small.clone()], &[], &core, true),
+            None
+        );
+        assert_eq!(
+            select_underlay_candidate_index(
+                output_bounds,
+                &[small, exact_quarter.clone()],
+                &[],
+                &core,
+                true,
+            ),
+            Some(1)
+        );
+
+        // Offscreen or FrameRing or blur-overlapping candidates are rejected.
+        let mut offscreen = exact_quarter.clone();
+        offscreen.state.bounds = RectI::new(600, 0, 500, 500).unwrap();
+        let mut frame_ring = exact_quarter.clone();
+        frame_ring.state.mask = super::super::SceneItemMask::FrameRing {
+            ring: crate::render::RoundedRing {
+                outer: clip(0, 0, 500, 500, 8),
+                inner: clip(4, 4, 492, 492, 6),
+            },
+        };
+        assert_eq!(
+            select_underlay_candidate_index(
+                output_bounds,
+                &[offscreen, frame_ring],
+                &[],
+                &core,
+                true,
+            ),
+            None
+        );
+        let blur_overlap =
+            [(RectI::new(450, 450, 100, 100).unwrap(), RectI::new(430, 430, 140, 140).unwrap())];
+        assert_eq!(
+            select_underlay_candidate_index(
+                output_bounds,
+                &[exact_quarter.clone()],
+                &blur_overlap,
+                &core,
+                true,
+            ),
+            None
+        );
+
+        // Missing underlay_buffer is rejected when require_buffer == true, allowed when false.
+        let mut no_buf = exact_quarter.clone();
+        no_buf.underlay_buffer = None;
+        assert_eq!(
+            select_underlay_candidate_index(output_bounds, &[no_buf.clone()], &[], &core, true),
+            None
+        );
+        assert_eq!(
+            select_underlay_candidate_index(output_bounds, &[no_buf], &[], &core, false),
+            Some(0)
+        );
+
+        // Actively updating smaller window (id 3, 500x500) beats larger idle window (id 4, 800x800).
+        let mut active_small = item(
+            3,
+            RectI::new(0, 0, 500, 500).unwrap(),
+            u8::MAX,
+            super::super::SceneItemMask::None,
+            RectI::new(10, 10, 20, 20).unwrap(),
+        );
+        active_small.underlay_candidate = true;
+        active_small.underlay_buffer = Some(make_dmabuf_buffer());
+        active_small.content_revision = 5;
+
+        let mut idle_large = item(
+            4,
+            RectI::new(200, 200, 800, 800).unwrap(),
+            u8::MAX,
+            super::super::SceneItemMask::None,
+            RectI::new(0, 0, 1, 1).unwrap(),
+        );
+        idle_large.damage.clear();
+        idle_large.underlay_candidate = true;
+        idle_large.underlay_buffer = Some(make_dmabuf_buffer());
+        idle_large.content_revision = 2;
+
+        // Seed core so id 4 is already the active underlay with matching revision 2.
+        submit_underlay_and_flip(
+            &mut core,
+            (surface_key(4), idle_large.state.bounds),
+            None,
+            1,
+            vec![(surface_key(4), 2)],
+        );
+        assert_eq!(
+            select_underlay_candidate_index(
+                output_bounds,
+                &[idle_large.clone(), active_small.clone()],
+                &[],
+                &core,
+                true,
+            ),
+            Some(1)
+        );
+
+        // Once both are idle (damage cleared, revisions match), current underlay (id 3, smaller
+        // and lower Z-order at index 0) stays preferred over larger idle window (id 4 at index 1),
+        // preventing split-screen flapping on overlay-only frames.
+        active_small.damage.clear();
+        submit_underlay_and_flip(
+            &mut core,
+            (surface_key(3), active_small.state.bounds),
+            None,
+            0,
+            vec![(surface_key(3), 5), (surface_key(4), 2)],
+        );
+        assert_eq!(
+            select_underlay_candidate_index(
+                output_bounds,
+                &[active_small, idle_large],
+                &[],
+                &core,
+                true,
+            ),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn split_scene_for_underlay_emits_cutout_and_zero_overlay_damage_on_content_only_commit() {
+        let output_bounds = RectI::new(0, 0, 1920, 1080).unwrap();
+        let underlay_bounds = RectI::new(100, 80, 1280, 720).unwrap();
+        let cutout_clip = clip(100, 80, 1280, 720, 12);
+        let border_ring =
+            crate::render::RoundedRing { outer: clip(96, 76, 1288, 728, 14), inner: cutout_clip };
+        let border_element = crate::render::EffectElement::WindowBorder {
+            ring: border_ring,
+            gradient: crate::render::BorderGradient {
+                start_color: crate::config::RgbaColor::new(255, 255, 255, 255).into(),
+                end_color: crate::config::RgbaColor::new(128, 128, 128, 255).into(),
+                angle_degrees: 0,
+            },
+            alpha: u8::MAX,
+        };
+
+        let mut wallpaper =
+            item(1, output_bounds, u8::MAX, super::super::SceneItemMask::None, output_bounds);
+        wallpaper.damage.clear();
+
+        let mut underlay_win = item(
+            2,
+            underlay_bounds,
+            u8::MAX,
+            super::super::SceneItemMask::RoundedClipUnderBorder { clip: cutout_clip },
+            underlay_bounds,
+        );
+        underlay_win.underlay_candidate = true;
+        underlay_win.underlay_buffer = Some(make_dmabuf_buffer());
+
+        let mut top_bar = item(
+            3,
+            RectI::new(0, 0, 1920, 32).unwrap(),
+            u8::MAX,
+            super::super::SceneItemMask::None,
+            RectI::new(0, 0, 1920, 32).unwrap(),
+        );
+        top_bar.damage.clear();
+
+        let mut sw_cursor = cursor_item(RectI::new(1500, 400, 24, 24).unwrap(), 11);
+        sw_cursor.damage.clear();
+
+        let items =
+            vec![wallpaper.clone(), underlay_win.clone(), top_bar.clone(), sw_cursor.clone()];
+        let elements = vec![
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::UnderWindow,
+                item_index: 0,
+            },
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 1,
+            },
+            super::super::RecordedFrameElement::Effect {
+                phase: crate::render::FramePhase::OverWindow,
+                element: border_element.clone(),
+            },
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Overlay,
+                item_index: 2,
+            },
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Overlay,
+                item_index: 3,
+            },
+        ];
+
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        let pending_empty = DamageRegion::new();
+        let identity = (surface_key(2), underlay_bounds);
+
+        // 1. Initial underlay split: TransparentCutout sits between wallpaper (0) and border/bar/cursor.
+        let plan1 = split_scene_for_underlay(
+            output_bounds,
+            &items,
+            &elements,
+            1,
+            cutout_clip,
+            true,
+            &[],
+            &pending_empty,
+            &core,
+        );
+        assert_eq!(plan1.items.len(), 3);
+        assert_eq!(plan1.items[0].state.surface_key, Some(surface_key(1)));
+        assert_eq!(plan1.items[1].state.surface_key, Some(surface_key(3)));
+        assert_eq!(plan1.items[2].state.key, super::super::SceneItemKey::Cursor);
+        assert_eq!(plan1.frame_elements.len(), 5);
+        assert_eq!(
+            plan1.frame_elements[0],
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::UnderWindow,
+                item_index: 0,
+            }
+        );
+        assert_eq!(
+            plan1.frame_elements[1],
+            super::super::RecordedFrameElement::Effect {
+                phase: crate::render::FramePhase::Content,
+                element: crate::render::EffectElement::TransparentCutout {
+                    clip: cutout_clip,
+                    grow_under_border: true,
+                },
+            }
+        );
+        assert_eq!(
+            plan1.frame_elements[2],
+            super::super::RecordedFrameElement::Effect {
+                phase: crate::render::FramePhase::OverWindow,
+                element: border_element.clone(),
+            }
+        );
+        assert_eq!(
+            plan1.frame_elements[3],
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Overlay,
+                item_index: 1,
+            }
+        );
+        assert_eq!(
+            plan1.frame_elements[4],
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Overlay,
+                item_index: 2,
+            }
+        );
+        assert_eq!(plan1.render_damage.rects(), &[output_bounds]);
+
+        // Complete two overlay redraws (buffer 1 then buffer 0) so age tracking is warmed up.
+        submit_underlay_and_flip(&mut core, identity, Some(&plan1), 1, Vec::new());
+        let plan_warm = split_scene_for_underlay(
+            output_bounds,
+            &items,
+            &elements,
+            1,
+            cutout_clip,
+            true,
+            &[],
+            &pending_empty,
+            &core,
+        );
+        submit_underlay_and_flip(&mut core, identity, Some(&plan_warm), 0, Vec::new());
+        assert!(core.is_underlay_active());
+        assert!(!core.overlay_force_full_redraw());
+        assert_eq!(core.overlay_buffer_age(), Some(2));
+
+        // 2. Underlay-only content commit: new buffer/content_key + damage on underlay_win -> 0 overlay damage!
+        let mut updated_underlay = underlay_win;
+        updated_underlay.state.content_key =
+            super::super::SceneItemContentKey::Buffer(buffer_key(99));
+        updated_underlay.damage = DamageRegion::from_rect(RectI::new(200, 150, 320, 240).unwrap());
+        let items_underlay_only =
+            vec![wallpaper.clone(), updated_underlay.clone(), top_bar.clone(), sw_cursor.clone()];
+        let plan2 = split_scene_for_underlay(
+            output_bounds,
+            &items_underlay_only,
+            &elements,
+            1,
+            cutout_clip,
+            true,
+            &[],
+            &pending_empty,
+            &core,
+        );
+        assert!(plan2.history_damage.is_empty());
+        assert!(plan2.render_damage.is_empty());
+        assert!(plan2.items.iter().all(|item| item.damage.is_empty()));
+
+        // 3. Overlay-only update (software cursor moves): targeted overlay damage, not full output.
+        let old_cursor_rect = sw_cursor.state.bounds;
+        let new_cursor_rect = RectI::new(1600, 500, 24, 24).unwrap();
+        let mut moved_cursor = cursor_item(new_cursor_rect, 11);
+        moved_cursor.damage = DamageRegion::from_rect(new_cursor_rect);
+        let items_cursor_moved = vec![wallpaper, updated_underlay, top_bar, moved_cursor];
+        let plan3 = split_scene_for_underlay(
+            output_bounds,
+            &items_cursor_moved,
+            &elements,
+            1,
+            cutout_clip,
+            true,
+            &[],
+            &pending_empty,
+            &core,
+        );
+        assert!(plan3.history_damage.intersects_rect(old_cursor_rect));
+        assert!(plan3.history_damage.intersects_rect(new_cursor_rect));
+        assert!(plan3.render_damage.intersects_rect(old_cursor_rect));
+        assert!(plan3.render_damage.intersects_rect(new_cursor_rect));
+        assert!(!plan3
+            .render_damage
+            .intersects_rect(RectI::new(0, 900, 50, 50).unwrap()));
+        assert!(plan3.items[1].damage.is_empty());
+        assert!(!plan3.items[2].damage.is_empty());
     }
 }
