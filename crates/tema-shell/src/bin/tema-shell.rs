@@ -85,7 +85,7 @@ use tema_shell::{
     },
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GbmBo, GlesRenderer,
-        GlesTexture, RectF, TextEngine,
+        GlesTexture, RectF, TextEngine, INITIAL_ATLAS_SIZE,
     },
     resource_health::{ResourceAlertEvent, ResourceHealthEngine, ResourceHealthSnapshot},
     screenshot::{self, CropRect, ScreenshotMode},
@@ -403,8 +403,8 @@ struct WallpaperGpu {
 }
 
 impl WallpaperGpu {
-    fn into_gpu_state(self) -> GpuState {
-        let mut text = TextEngine::new();
+    fn into_gpu_state(self, primary_font: &str) -> GpuState {
+        let mut text = TextEngine::with_config(primary_font, INITIAL_ATLAS_SIZE);
         text.set_text_rendering(self.text_rendering);
         GpuState {
             _gbm: self.gbm,
@@ -14853,6 +14853,7 @@ fn reload_config(
                 tema_shell::mem_hygiene::trim_glibc_heap();
                 gpu.renderer.set_text_rendering(config.theme.text_rendering);
                 gpu.text.set_text_rendering(config.theme.text_rendering);
+                gpu.text.ensure_font_family(&config.theme.font);
             }
             for wp in wallpapers.iter_mut() {
                 if let Some((w, h)) = wp.configured {
@@ -18133,7 +18134,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
     }
 
-    let mut gpu = wallpaper_gpu.map(WallpaperGpu::into_gpu_state);
+    let mut gpu = wallpaper_gpu.map(|wg| wg.into_gpu_state(&config.theme.font));
     tema_shell::mem_hygiene::trim_glibc_heap();
 
     let mut watcher =

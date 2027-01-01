@@ -26,7 +26,7 @@ use tema_shell::{
     greetd::{self, GreetdEvent, GreetdSession},
     render::{
         DmabufSwapchain, EglContext, EglRenderTarget, GbmAllocator, GlesRenderer, RoundedRectStyle,
-        SwapchainError, TextEngine,
+        SwapchainError, TextEngine, COMPACT_ATLAS_SIZE,
     },
     ui::{
         compute_layout, HitId, LayoutOutput, PasswordEvent, PasswordInput, TextSpec, UiBackground,
@@ -220,6 +220,7 @@ impl GpuState {
 fn init_gpu(
     client: &WaylandClient,
     wallpaper_mode: &WallpaperMode,
+    primary_font: &str,
     text_rendering: TextRenderingMode,
 ) -> Option<GpuState> {
     let Some(feedback) = client.dmabuf_feedback() else {
@@ -259,7 +260,7 @@ fn init_gpu(
     renderer.set_text_rendering(text_rendering);
 
     let wallpaper = WallpaperRenderer::from_config(wallpaper_mode, &mut renderer);
-    let mut text = TextEngine::new();
+    let mut text = TextEngine::with_config(primary_font, COMPACT_ATLAS_SIZE);
     text.set_text_rendering(text_rendering);
 
     log::info!("initialized GLES3 GPU renderer via GBM + zwp_linux_dmabuf_v1");
@@ -1001,7 +1002,8 @@ fn run_greeter(opts: CliOptions) -> Result<(), String> {
     let mut client = WaylandClient::connect().map_err(|e| format!("Wayland connect: {e}"))?;
 
     // Initialize `gpu` before `surfaces` so `surfaces` drops first on exit.
-    let mut gpu = init_gpu(&client, &config.wallpaper, config.theme.text_rendering);
+    let mut gpu =
+        init_gpu(&client, &config.wallpaper, &config.theme.font, config.theme.text_rendering);
     let mut surfaces: Vec<GreeterSurface> = Vec::new();
 
     let initial_outputs = client.outputs().to_vec();
