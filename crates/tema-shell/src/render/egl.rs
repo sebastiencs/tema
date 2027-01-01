@@ -42,6 +42,10 @@ fn has_extension_token(extensions: &str, wanted: &str) -> bool {
         .any(|token| token == wanted)
 }
 
+fn egl_vendor_supports_implicit_sync_flush(vendor: &str) -> bool {
+    vendor.contains("Mesa")
+}
+
 fn last_egl_error() -> egl::Error {
     match unsafe { egl::GetError() as _ } {
         egl::SUCCESS | egl::BAD_PARAMETER => egl::Error::BadParameter,
@@ -238,6 +242,7 @@ impl Drop for EglContextHandle {
 pub struct EglContext {
     handle: Rc<EglContextHandle>,
     supports_dmabuf_modifiers: bool,
+    prefer_implicit_sync_flush: bool,
 }
 
 impl EglContext {
@@ -288,6 +293,14 @@ impl EglContext {
 
         let supports_dmabuf_modifiers =
             has_extension_token(&exts, "EGL_EXT_image_dma_buf_import_modifiers");
+        let vendor_ptr = unsafe { egl::QueryString(display, egl::VENDOR) };
+        let prefer_implicit_sync_flush = if vendor_ptr.is_null() {
+            false
+        } else {
+            egl_vendor_supports_implicit_sync_flush(
+                &unsafe { CStr::from_ptr(vendor_ptr) }.to_string_lossy(),
+            )
+        };
 
         let config = if has_extension_token(&exts, "EGL_KHR_no_config_context") {
             egl::NO_CONFIG_KHR
@@ -311,7 +324,11 @@ impl EglContext {
         load_procs()?;
         handle.alive.set(true);
 
-        Ok(Self { handle: Rc::new(handle), supports_dmabuf_modifiers })
+        Ok(Self {
+            handle: Rc::new(handle),
+            supports_dmabuf_modifiers,
+            prefer_implicit_sync_flush,
+        })
     }
 
     fn find_gles3_config(display: egl::EGLDisplay) -> Result<egl::EGLConfig, EglError> {
@@ -555,7 +572,11 @@ impl EglContext {
 
     pub fn finish(&self) {
         if self.make_current().is_ok() {
-            unsafe { gl::Finish() };
+            if self.prefer_implicit_sync_flush {
+                unsafe { gl::Flush() };
+            } else {
+                unsafe { gl::Finish() };
+            }
         }
     }
 }
@@ -604,5 +625,19 @@ impl Drop for EglRenderTarget {
             self.context.destroy_image(self.image);
             self.image = std::ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn egl_vendor_supports_implicit_sync_flush_matches_mesa_only() {
+        assert!(egl_vendor_supports_implicit_sync_flush("Mesa Project"));
+        assert!(egl_vendor_supports_implicit_sync_flush("Mesa/X.org"));
+        assert!(!egl_vendor_supports_implicit_sync_flush("NVIDIA Corporation"));
+        assert!(!egl_vendor_supports_implicit_sync_flush("ARM"));
+        assert!(!egl_vendor_supports_implicit_sync_flush(""));
     }
 }
