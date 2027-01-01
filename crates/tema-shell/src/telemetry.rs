@@ -50,6 +50,33 @@ pub struct PsiMetrics {
     pub io_some_avg10: Option<f32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BasicSampleMask {
+    pub cpu: bool,
+    pub memory: bool,
+    pub temp: bool,
+    pub net: bool,
+    pub psi: bool,
+    pub hw_throttle: bool,
+}
+
+impl BasicSampleMask {
+    pub const ALL: Self = Self {
+        cpu: true,
+        memory: true,
+        temp: true,
+        net: true,
+        psi: true,
+        hw_throttle: true,
+    };
+}
+
+impl Default for BasicSampleMask {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProcessEntry {
     pub pid: u32,
@@ -611,7 +638,7 @@ struct ProcessSlot {
     disk_write_bytes: Option<u64>,
 }
 
-fn read_file_into(path: &str, buf: &mut String) -> bool {
+fn read_file_into(path: impl AsRef<Path>, buf: &mut String) -> bool {
     buf.clear();
     let Ok(mut file) = fs::File::open(path) else {
         return false;
@@ -749,6 +776,7 @@ pub struct TelemetryCollector {
     proc_slots: HashMap<u32, ProcessSlot>,
     proc_generation: u64,
     thermal_cache: Option<Option<CachedThermalPaths>>,
+    throttle_cache: Option<Vec<PathBuf>>,
     snapshot: TelemetrySnapshot,
 }
 
@@ -795,6 +823,7 @@ impl TelemetryCollector {
             proc_slots: HashMap::new(),
             proc_generation: 0,
             thermal_cache: None,
+            throttle_cache: None,
             snapshot,
         }
     }
@@ -901,9 +930,14 @@ impl TelemetryCollector {
     }
 
     pub fn sample(&mut self, now: Instant) {
+        self.sample_with_mask(now, BasicSampleMask::ALL);
+    }
+
+    pub fn sample_with_mask(&mut self, now: Instant, mask: BasicSampleMask) {
         let collect_full = self.full_mode || self.monitor_mode;
+        let effective = if collect_full { BasicSampleMask::ALL } else { mask };
         let mut delta_total_cpu = 0u64;
-        if read_file_into("/proc/stat", &mut self.proc_buf) {
+        if effective.cpu && read_file_into("/proc/stat", &mut self.proc_buf) {
             if let Some((agg, per_core)) = parse_proc_stat_totals(&self.proc_buf) {
                 self.snapshot.cpu_pct = self
                     .prev_cpu_agg
@@ -942,33 +976,47 @@ impl TelemetryCollector {
             }
         }
 
-        let mut mem_total_kib = 0u64;
-        if read_file_into("/proc/meminfo", &mut self.proc_buf) {
-            let (used_gib, total_gib, cache_gib, ram_pct, swap_pct, total_kib) =
-                parse_proc_meminfo_raw(&self.proc_buf);
-            self.snapshot.ram_used_gb = used_gib;
-            self.snapshot.ram_total_gb = total_gib;
-            self.snapshot.ram_cache_gb = cache_gib;
-            self.snapshot.ram_pct = ram_pct;
-            self.snapshot.swap_pct = swap_pct;
-            mem_total_kib = total_kib;
+        let mut mem_total_kib = self.last_mem_total_kib;
+        if effective.memory {
+            mem_total_kib = 0;
+            if read_file_into("/proc/meminfo", &mut self.proc_buf) {
+                let (used_gib, total_gib, cache_gib, ram_pct, swap_pct, total_kib) =
+                    parse_proc_meminfo_raw(&self.proc_buf);
+                self.snapshot.ram_used_gb = used_gib;
+                self.snapshot.ram_total_gb = total_gib;
+                self.snapshot.ram_cache_gb = cache_gib;
+                self.snapshot.ram_pct = ram_pct;
+                self.snapshot.swap_pct = swap_pct;
+                mem_total_kib = total_kib;
+            }
+
+            self.last_mem_total_kib = mem_total_kib;
         }
 
-        self.last_mem_total_kib = mem_total_kib;
+        if effective.temp {
+            let (temp_c, temp_crit_c) = self.read_cpu_temp_and_crit_cached(
+                Path::new("/sys/class/hwmon"),
+                Path::new("/sys/class/thermal"),
+            );
+            self.snapshot.temp_c = temp_c;
+            self.snapshot.temp_crit_c = temp_crit_c;
+        }
+        if effective.psi {
+            self.snapshot.psi = read_psi_metrics_into(&mut self.proc_buf);
+        } else {
+            self.snapshot.psi = PsiMetrics::default();
+        }
+        if effective.hw_throttle {
+            let hw_throttle_count =
+                self.read_hw_throttle_count_cached(Path::new("/sys/devices/system/cpu"));
+            self.snapshot.hw_thermal_throttling =
+                hw_throttle_increased(self.prev_hw_throttle_count, hw_throttle_count);
+            self.prev_hw_throttle_count = hw_throttle_count;
+        } else {
+            self.snapshot.hw_thermal_throttling = false;
+        }
 
-        let (temp_c, temp_crit_c) = self.read_cpu_temp_and_crit_cached(
-            Path::new("/sys/class/hwmon"),
-            Path::new("/sys/class/thermal"),
-        );
-        self.snapshot.temp_c = temp_c;
-        self.snapshot.temp_crit_c = temp_crit_c;
-        self.snapshot.psi = read_psi_metrics();
-        let hw_throttle_count = read_hw_throttle_count();
-        self.snapshot.hw_thermal_throttling =
-            hw_throttle_increased(self.prev_hw_throttle_count, hw_throttle_count);
-        self.prev_hw_throttle_count = hw_throttle_count;
-
-        if read_file_into("/proc/net/dev", &mut self.proc_buf) {
+        if effective.net && read_file_into("/proc/net/dev", &mut self.proc_buf) {
             let net_dt = self
                 .prev_net
                 .map(|(prev_time, _, _)| now.saturating_duration_since(prev_time).as_secs_f64())
@@ -1458,6 +1506,23 @@ impl TelemetryCollector {
             None => (None, None),
         }
     }
+
+    fn read_hw_throttle_count_cached(&mut self, cpu_root: &Path) -> Option<u64> {
+        let paths = self
+            .throttle_cache
+            .get_or_insert_with(|| discover_hw_throttle_paths(cpu_root));
+        let mut total = 0u64;
+        let mut found = false;
+        for path in paths.iter() {
+            if read_file_into(path, &mut self.proc_buf) {
+                if let Ok(count) = self.proc_buf.trim().parse::<u64>() {
+                    total = total.saturating_add(count);
+                    found = true;
+                }
+            }
+        }
+        found.then_some(total)
+    }
 }
 
 fn cmp_proc_cpu_desc(a: &ProcessEntry, b: &ProcessEntry) -> std::cmp::Ordering {
@@ -1528,16 +1593,16 @@ pub fn parse_psi_file(content: &str) -> (Option<f32>, Option<f32>) {
     (some, full)
 }
 
-fn read_psi_metrics() -> PsiMetrics {
-    let (cpu_some_avg10, _) = fs::read_to_string("/proc/pressure/cpu")
-        .map(|s| parse_psi_file(&s))
-        .unwrap_or((None, None));
-    let (mem_some_avg10, mem_full_avg10) = fs::read_to_string("/proc/pressure/memory")
-        .map(|s| parse_psi_file(&s))
-        .unwrap_or((None, None));
-    let (io_some_avg10, _) = fs::read_to_string("/proc/pressure/io")
-        .map(|s| parse_psi_file(&s))
-        .unwrap_or((None, None));
+fn read_psi_metrics_into(buf: &mut String) -> PsiMetrics {
+    let (cpu_some_avg10, _) =
+        if read_file_into("/proc/pressure/cpu", buf) { parse_psi_file(buf) } else { (None, None) };
+    let (mem_some_avg10, mem_full_avg10) = if read_file_into("/proc/pressure/memory", buf) {
+        parse_psi_file(buf)
+    } else {
+        (None, None)
+    };
+    let (io_some_avg10, _) =
+        if read_file_into("/proc/pressure/io", buf) { parse_psi_file(buf) } else { (None, None) };
     PsiMetrics {
         cpu_some_avg10,
         mem_some_avg10,
@@ -1550,10 +1615,9 @@ fn hw_throttle_increased(prev: Option<u64>, cur: Option<u64>) -> bool {
     matches!((prev, cur), (Some(p), Some(c)) if c > p)
 }
 
-fn read_hw_throttle_count() -> Option<u64> {
-    let mut total = 0u64;
-    let mut found = false;
-    for dir in sorted_dir_entries(Path::new("/sys/devices/system/cpu")) {
+fn discover_hw_throttle_paths(cpu_root: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for dir in sorted_dir_entries(cpu_root) {
         let Some(fname) = dir.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
@@ -1565,15 +1629,13 @@ fn read_hw_throttle_count() -> Option<u64> {
         }
         let throttle_dir = dir.join("thermal_throttle");
         for file in ["package_throttle_count", "core_throttle_count"] {
-            if let Ok(raw) = fs::read_to_string(throttle_dir.join(file)) {
-                if let Ok(count) = raw.trim().parse::<u64>() {
-                    total = total.saturating_add(count);
-                    found = true;
-                }
+            let path = throttle_dir.join(file);
+            if path.is_file() {
+                paths.push(path);
             }
         }
     }
-    found.then_some(total)
+    paths
 }
 
 fn discover_thermal_zone_crit_path(dir: &Path) -> Option<PathBuf> {
@@ -3241,5 +3303,93 @@ full avg10=-5.0
         let (temp4, crit4) = collector.read_cpu_temp_and_crit_cached(&hwmon_root, &thermal_root);
         assert_eq!(temp4, None);
         assert_eq!(crit4, None);
+    }
+
+    #[test]
+    fn hw_throttle_paths_are_discovered_once_and_summed_from_cache() {
+        let root = ThermalTempDir::new("hw-throttle-cache");
+        let cpu0_tt = root.0.join("cpu0/thermal_throttle");
+        let cpu1_tt = root.0.join("cpu1/thermal_throttle");
+        let cpufreq_tt = root.0.join("cpufreq/thermal_throttle");
+        fs::create_dir_all(&cpu0_tt).unwrap();
+        fs::create_dir_all(&cpu1_tt).unwrap();
+        fs::create_dir_all(&cpufreq_tt).unwrap();
+
+        fs::write(cpu0_tt.join("package_throttle_count"), "10\n").unwrap();
+        fs::write(cpu0_tt.join("core_throttle_count"), "5\n").unwrap();
+        fs::write(cpu1_tt.join("core_throttle_count"), "3\n").unwrap();
+        fs::write(cpufreq_tt.join("package_throttle_count"), "999\n").unwrap();
+
+        let mut collector = TelemetryCollector::new();
+        assert!(collector.throttle_cache.is_none());
+
+        assert_eq!(collector.read_hw_throttle_count_cached(&root.0), Some(18));
+        assert_eq!(collector.throttle_cache.as_ref().map(Vec::len), Some(3));
+
+        // Add cpu2 (should not be discovered because cache is populated) and update cpu0.
+        let cpu2_tt = root.0.join("cpu2/thermal_throttle");
+        fs::create_dir_all(&cpu2_tt).unwrap();
+        fs::write(cpu2_tt.join("core_throttle_count"), "100\n").unwrap();
+        fs::write(cpu0_tt.join("core_throttle_count"), "7\n").unwrap();
+
+        assert_eq!(collector.read_hw_throttle_count_cached(&root.0), Some(20));
+
+        // Empty cpu root caches empty vec and returns None without rescanning.
+        let empty_root = ThermalTempDir::new("hw-throttle-empty");
+        let mut empty_collector = TelemetryCollector::new();
+        assert_eq!(empty_collector.read_hw_throttle_count_cached(&empty_root.0), None);
+        assert_eq!(empty_collector.throttle_cache, Some(Vec::new()));
+        let new_cpu0_tt = empty_root.0.join("cpu0/thermal_throttle");
+        fs::create_dir_all(&new_cpu0_tt).unwrap();
+        fs::write(new_cpu0_tt.join("core_throttle_count"), "42\n").unwrap();
+        assert_eq!(empty_collector.read_hw_throttle_count_cached(&empty_root.0), None);
+    }
+
+    #[test]
+    fn sample_with_mask_skips_disabled_psi_and_throttle_while_full_mode_reads_all() {
+        let mut collector = TelemetryCollector::new();
+        collector.snapshot.psi = PsiMetrics {
+            cpu_some_avg10: Some(12.3),
+            mem_some_avg10: Some(4.5),
+            mem_full_avg10: Some(1.2),
+            io_some_avg10: Some(0.8),
+        };
+        collector.snapshot.hw_thermal_throttling = true;
+        collector.prev_hw_throttle_count = Some(42);
+        collector.last_mem_total_kib = 123_456;
+        collector.snapshot.ram_pct = 37.5;
+        collector.snapshot.temp_c = Some(55.0);
+
+        let t0 = Instant::now();
+        let all_off = BasicSampleMask {
+            cpu: false,
+            memory: false,
+            temp: false,
+            net: false,
+            psi: false,
+            hw_throttle: false,
+        };
+        collector.sample_with_mask(t0, all_off);
+
+        assert_eq!(collector.snapshot.psi, PsiMetrics::default());
+        assert!(!collector.snapshot.hw_thermal_throttling);
+        assert_eq!(collector.prev_hw_throttle_count, Some(42));
+        assert!(collector.throttle_cache.is_none());
+        assert!(collector.thermal_cache.is_none());
+        assert_eq!(collector.last_mem_total_kib, 123_456);
+        assert_eq!(collector.snapshot.ram_pct, 37.5);
+        assert_eq!(collector.snapshot.temp_c, Some(55.0));
+        assert!(collector.prev_cpu_agg.is_none());
+        assert!(collector.prev_net.is_none());
+
+        // Full mode overrides the mask to BasicSampleMask::ALL.
+        collector.set_full_mode(true);
+        collector.sample_with_mask(t0 + Duration::from_secs(1), all_off);
+        assert!(collector.prev_cpu_agg.is_some());
+        assert!(collector.last_mem_total_kib > 0 && collector.last_mem_total_kib != 123_456);
+        assert!(collector.prev_net.is_some());
+        assert!(collector.throttle_cache.is_some());
+        assert!(collector.thermal_cache.is_some());
+        assert!(!collector.snapshot().per_core_pct.is_empty());
     }
 }
