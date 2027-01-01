@@ -101,6 +101,7 @@ pub(super) enum RenderOp {
     Border(PreparedEffectDraw),
     Shadow(PreparedEffectDraw),
     Dim(PreparedEffectDraw),
+    Cutout(PreparedEffectDraw),
     Blur(PreparedBlurOp),
 }
 
@@ -577,6 +578,52 @@ fn prepare_dim(
     Ok(Some(RenderOp::Dim(PreparedEffectDraw { quad_ubo_va, ps_ubo_va, scissors })))
 }
 
+fn cutout_ps_uniforms(clip: RootSurfaceClip, grow_under_border: bool) -> DimPsUniforms {
+    DimPsUniforms {
+        outer_rect: [0.0, 0.0, clip.outer_rect.width as f32, clip.outer_rect.height as f32],
+        params: [
+            clip.corner_radius.max(0) as f32,
+            clip.rounding_power.get().max(0.0001),
+            1.0,
+            if grow_under_border { 1.0 } else { 0.0 },
+        ],
+    }
+}
+
+fn prepare_cutout(
+    ctx: &Basic3dContext,
+    target_w: i32,
+    target_h: i32,
+    projection: Mat3,
+    frame: &RenderFrame<'_>,
+    clip: RootSurfaceClip,
+    grow_under_border: bool,
+    ubo_arena: &mut UboArena,
+    ubo_pool: &mut Vec<GpuBo>,
+) -> Result<Option<RenderOp>, RendererError> {
+    let bounds = clip.outer_rect;
+    let Some(scissors) = effect_scissors(target_w, target_h, frame, bounds) else {
+        return Ok(None);
+    };
+    let bw = bounds.width as f32;
+    let bh = bounds.height as f32;
+    let quad_ubo =
+        make_quad_uniforms(bounds.x as f32, bounds.y as f32, bw, bh, projection, Mat3::identity());
+    let quad_ubo_va =
+        upload_quad_ubo_with_va(&ctx.device, ubo_arena, ubo_pool, &quad_ubo, "cutout quad")?;
+
+    let ps_ubo = cutout_ps_uniforms(clip, grow_under_border);
+    let ps_ubo_va = upload_ubo_bytes_with_va(
+        &ctx.device,
+        ubo_arena,
+        ubo_pool,
+        &ps_ubo.to_le_bytes(),
+        "cutout ps",
+    )?;
+
+    Ok(Some(RenderOp::Cutout(PreparedEffectDraw { quad_ubo_va, ps_ubo_va, scissors })))
+}
+
 fn allocate_blur_scratch(
     device: &Rc<AmdGpuDevice>,
     levels: &[(u32, u32)],
@@ -955,7 +1002,17 @@ pub(super) fn prepare_effect(
         EffectElement::DimOverlay { clip, alpha } => {
             prepare_dim(ctx, tw, th, projection, frame, *clip, *alpha, ubo_arena, ubo_pool)
         }
-        EffectElement::TransparentCutout { .. } => Ok(None),
+        EffectElement::TransparentCutout { clip, grow_under_border } => prepare_cutout(
+            ctx,
+            tw,
+            th,
+            projection,
+            frame,
+            *clip,
+            *grow_under_border,
+            ubo_arena,
+            ubo_pool,
+        ),
         EffectElement::WindowBlurBackdrop { ring, style, alpha } => prepare_window_blur(
             ctx,
             target_view,
@@ -1327,5 +1384,26 @@ mod tests {
         assert_eq!(pool.len(), 0);
         assert_eq!(pool.take(&k_argb_10), None);
         assert_eq!(pool.take(&k_argb_30), None);
+    }
+
+    #[test]
+    fn prepare_cutout_encodes_grow_flag_and_unit_alpha() {
+        let power = RoundingPower::sanitize(3.0);
+        let clip =
+            RootSurfaceClip::new(RectI::new(12, 24, 320, 180).expect("cutout rect"), 14, power);
+
+        let plain = cutout_ps_uniforms(clip, false);
+        assert_eq!(plain.outer_rect, [0.0, 0.0, 320.0, 180.0]);
+        assert_eq!(plain.params, [14.0, power.get(), 1.0, 0.0]);
+
+        let grown = cutout_ps_uniforms(clip, true);
+        assert_eq!(grown.outer_rect, [0.0, 0.0, 320.0, 180.0]);
+        assert_eq!(grown.params, [14.0, power.get(), 1.0, 1.0]);
+
+        let neg_radius_clip =
+            RootSurfaceClip::new(RectI::new(0, 0, 64, 32).expect("neg radius rect"), -5, power);
+        let clamped = cutout_ps_uniforms(neg_radius_clip, true);
+        assert_eq!(clamped.outer_rect, [0.0, 0.0, 64.0, 32.0]);
+        assert_eq!(clamped.params, [0.0, power.get(), 1.0, 1.0]);
     }
 }

@@ -538,5 +538,6 @@ mod tests {
         assert_eq!(BlendMode::None.cb_blend0_control(), 0x0000_0000);
         assert_eq!(BlendMode::Premultiplied.cb_blend0_control(), 0x6501_0501);
         assert_eq!(BlendMode::SrcOver.cb_blend0_control(), 0x6501_0504);
+        assert_eq!(BlendMode::DstOut.cb_blend0_control(), 0x6500_0500);
     }
 }

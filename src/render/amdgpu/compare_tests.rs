@@ -2441,6 +2441,80 @@ fn live_compare_vulkan_dim_border_and_shadow() {
 }
 
 #[test]
+fn amdgpu_matches_vulkan_transparent_cutout() {
+    let Some(mut rig) = open_test_rig() else {
+        eprintln!("skipping amdgpu_matches_vulkan_transparent_cutout: no Navi 31 node");
+        return;
+    };
+
+    let green_8x8 = solid([0, 255, 0, 255], 8, 8);
+    let amd_8x8 = shm_argb(&mut rig.amdgpu, &green_8x8, 8, 8);
+    let vk_8x8 = shm_argb(&mut rig.vulkan, &green_8x8, 8, 8);
+
+    let cutout_clip = RootSurfaceClip::new(
+        RectI::new(1, 1, 6, 6).expect("cutout clip"),
+        3,
+        RoundingPower::sanitize(3.0),
+    );
+
+    let mut plain_pixels = None;
+    let mut grown_pixels = None;
+
+    for grow_under_border in [false, true] {
+        let scene = |tex| {
+            vec![
+                simple_element(tex, 0, 0, 8, 8),
+                FrameElement::Effect {
+                    phase: FramePhase::OverWindow,
+                    element: EffectElement::TransparentCutout {
+                        clip: cutout_clip,
+                        grow_under_border,
+                    },
+                },
+            ]
+        };
+        let amd_pixels = paint_offscreen(
+            &mut rig.amdgpu,
+            scene(Rc::clone(&amd_8x8)),
+            8,
+            8,
+            OutputPresentationTransform::FlipY,
+            None,
+        );
+        let vk_pixels = paint_offscreen(
+            &mut rig.vulkan,
+            scene(Rc::clone(&vk_8x8)),
+            8,
+            8,
+            OutputPresentationTransform::FlipY,
+            None,
+        );
+        assert_eq!(pixel(&amd_pixels, 8, 0, 0), &[0, 255, 0, 255]);
+        assert_eq!(pixel(&amd_pixels, 8, 4, 4), &[0, 0, 0, 0]);
+        assert_pixels_close(
+            &format!("TransparentCutout grow_under_border={grow_under_border}"),
+            &amd_pixels,
+            &vk_pixels,
+            1,
+        );
+        if grow_under_border {
+            grown_pixels = Some(amd_pixels);
+        } else {
+            plain_pixels = Some(amd_pixels);
+        }
+    }
+
+    let plain = plain_pixels.expect("plain cutout pixels");
+    let grown = grown_pixels.expect("grown cutout pixels");
+    assert!(
+        pixel(&grown, 8, 1, 1)[3] < pixel(&plain, 8, 1, 1)[3],
+        "grow_under_border=true must punch more corner alpha at (1,1): grown={:?} plain={:?}",
+        pixel(&grown, 8, 1, 1),
+        pixel(&plain, 8, 1, 1)
+    );
+}
+
+#[test]
 fn live_compare_vulkan_window_and_surface_blur_backdrops() {
     let Some(mut rig) = open_test_rig() else {
         eprintln!(

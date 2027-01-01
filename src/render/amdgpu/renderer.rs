@@ -1921,6 +1921,7 @@ fn prepare_and_emit_pass(
                     &effect_shaders.ps_border,
                     &attr_rsrc,
                     draw,
+                    BlendMode::Premultiplied,
                 ),
                 RenderOp::Shadow(draw) => emit_solid_effect_draw(
                     pm4,
@@ -1928,6 +1929,7 @@ fn prepare_and_emit_pass(
                     &effect_shaders.ps_shadow,
                     &attr_rsrc,
                     draw,
+                    BlendMode::Premultiplied,
                 ),
                 RenderOp::Dim(draw) => emit_solid_effect_draw(
                     pm4,
@@ -1935,6 +1937,15 @@ fn prepare_and_emit_pass(
                     &effect_shaders.ps_dim,
                     &attr_rsrc,
                     draw,
+                    BlendMode::Premultiplied,
+                ),
+                RenderOp::Cutout(draw) => emit_solid_effect_draw(
+                    pm4,
+                    &ctx.gs_1_param,
+                    &effect_shaders.ps_dim,
+                    &attr_rsrc,
+                    draw,
+                    BlendMode::DstOut,
                 ),
                 RenderOp::Blur(blur) => {
                     emit_blur_op(pm4, ctx, effect_shaders, target_view, blur);
@@ -1952,9 +1963,10 @@ fn emit_solid_effect_draw(
     ps: &GpuShader,
     attr_rsrc: &[u32; 4],
     draw: &PreparedEffectDraw,
+    blend: BlendMode,
 ) {
     emit_bind_shaders(pm4, gs, ps);
-    emit_blend_mode(pm4, BlendMode::Premultiplied);
+    emit_blend_mode(pm4, blend);
     emit_gs_user_data_ubo(pm4, attr_rsrc, draw.quad_ubo_va);
     emit_ps_user_data(pm4, 0, &[draw.ps_ubo_va as u32, (draw.ps_ubo_va >> 32) as u32]);
     for &scissor in &draw.scissors {

@@ -805,6 +805,7 @@ mod tests {
         emit_blend_mode(&mut bl, BlendMode::None);
         emit_blend_mode(&mut bl, BlendMode::Premultiplied);
         emit_blend_mode(&mut bl, BlendMode::SrcOver);
+        emit_blend_mode(&mut bl, BlendMode::DstOut);
         assert_eq!(
             bl.as_slice(),
             &[
@@ -817,6 +818,9 @@ mod tests {
                 pkt3_header(PKT3_SET_CONTEXT_REG, 2),
                 CB_BLEND0_CONTROL - 0xA000,
                 0x6501_0504,
+                pkt3_header(PKT3_SET_CONTEXT_REG, 2),
+                CB_BLEND0_CONTROL - 0xA000,
+                0x6500_0500,
             ]
         );
 

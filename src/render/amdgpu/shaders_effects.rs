@@ -130,7 +130,7 @@ impl ShadowPsUniforms {
 pub struct DimPsUniforms {
     /// Offset 0: `[0.0, 0.0, w, h]`
     pub outer_rect: [f32; 4],
-    /// Offset 16: `[corner_radius, rounding_power, alpha, 0.0]`
+    /// Offset 16: `[corner_radius, rounding_power, alpha, grow_px]`
     pub params: [f32; 4],
 }
 const _: () = assert!(core::mem::size_of::<DimPsUniforms>() == 32);
@@ -622,7 +622,7 @@ pub fn build_shadow_ps() -> Result<CompiledShader, CompileError> {
     compile_shader(&b.finish())
 }
 
-/// Builds the GFX1100 Wave32 pixel shader for rounded-rect `DimOverlay`.
+/// Builds the GFX1100 Wave32 pixel shader for rounded-rect `DimOverlay` and `TransparentCutout`.
 ///
 /// User data ABI (`user_sgpr_count = 2`, `num_params = 1`, `col_format_fp16_packed = true`):
 /// - `s[0:1]`: 64-bit GPU VA of [`DimPsUniforms`]
@@ -641,7 +641,11 @@ pub fn build_dim_ps() -> Result<CompiledShader, CompileError> {
     let params = load_vec4_from_ubo(&mut b, ubo_ptr, 16);
 
     let zero = b.vconst_f32(0.0);
-    let cov = emit_rounded_rect_coverage(&mut b, lx, ly, outer_rect, params[0], params[1]);
+    let in_rect = emit_point_in_rect(&mut b, lx, ly, outer_rect);
+    let raw_cov = emit_rounded_rect_coverage_grown(
+        &mut b, lx, ly, outer_rect, params[0], params[1], params[3],
+    );
+    let cov = b.vselect(in_rect, raw_cov, zero);
     let dead = b.vcmp_f32(CmpOp::Le, cov, zero);
     b.discard_if(dead);
 
