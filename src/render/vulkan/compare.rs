@@ -570,6 +570,16 @@ fn paint_elements(
     width: i32,
     height: i32,
 ) -> Vec<u8> {
+    paint_elements_with_clear(renderer, elements, width, height, None)
+}
+
+fn paint_elements_with_clear(
+    renderer: &mut dyn Renderer,
+    elements: Vec<FrameElement>,
+    width: i32,
+    height: i32,
+    clear_color: Option<[f32; 4]>,
+) -> Vec<u8> {
     let recipe = OutputFrameRecipe { elements };
     let damage = DamageRegion::from_rect(RectI::new(0, 0, width, height).expect("damage"));
     let mut target = renderer
@@ -585,7 +595,7 @@ fn paint_elements(
                 presentation_transform: OutputPresentationTransform::FlipY,
                 sync_mode: RenderSyncMode::BlockingFinishFallback,
                 blur_reference: None,
-                clear_color: None,
+                clear_color,
                 linear_blend: None,
                 supersample: None,
                 supersample_damage: None,
@@ -691,6 +701,81 @@ fn vulkan_matches_gles_dim_border_and_shadow() {
         &paint_elements(&mut *pair.vulkan, vec![shadow], 8, 8),
         2,
     );
+}
+
+#[test]
+fn vulkan_matches_gles_transparent_cutout() {
+    let Some(mut pair) = pair() else {
+        eprintln!("skipping vulkan transparent cutout comparison: no matching DRM node");
+        return;
+    };
+    let _ = pair.gbm;
+    let bg = Some([0.2, 0.4, 0.8, 1.0]);
+    let cutout_rect = RectI::new(4, 4, 24, 24).expect("cutout");
+
+    // 1. Sharp corners (corner_radius = 0).
+    let sharp = vec![FrameElement::Effect {
+        phase: FramePhase::Content,
+        element: EffectElement::TransparentCutout {
+            clip: RootSurfaceClip::new(cutout_rect, 0, RoundingPower::default()),
+            grow_under_border: false,
+        },
+    }];
+    let gles_sharp = paint_elements_with_clear(&mut *pair.gl, sharp.clone(), 32, 32, bg);
+    let vulkan_sharp = paint_elements_with_clear(&mut *pair.vulkan, sharp, 32, 32, bg);
+    assert_eq!(pixel(&gles_sharp, 32, 0, 0)[3], 255);
+    assert_eq!(pixel(&gles_sharp, 32, 3, 3)[3], 255);
+    assert_eq!(pixel(&gles_sharp, 32, 4, 4), &[0, 0, 0, 0]);
+    assert_eq!(pixel(&gles_sharp, 32, 16, 16), &[0, 0, 0, 0]);
+    assert_close(&gles_sharp, &vulkan_sharp, 1);
+
+    // 2. Rounded corners (corner_radius = 12, grow_under_border = false).
+    let rounded_clip = RootSurfaceClip::new(cutout_rect, 12, RoundingPower::default());
+    let rounded = vec![FrameElement::Effect {
+        phase: FramePhase::Content,
+        element: EffectElement::TransparentCutout { clip: rounded_clip, grow_under_border: false },
+    }];
+    let gles_rounded = paint_elements_with_clear(&mut *pair.gl, rounded.clone(), 32, 32, bg);
+    let vulkan_rounded = paint_elements_with_clear(&mut *pair.vulkan, rounded, 32, 32, bg);
+    assert_eq!(pixel(&gles_rounded, 32, 0, 0)[3], 255);
+    assert_eq!(pixel(&gles_rounded, 32, 4, 4)[3], 255);
+    assert_eq!(pixel(&gles_rounded, 32, 16, 16), &[0, 0, 0, 0]);
+    assert_close(&gles_rounded, &vulkan_rounded, 1);
+
+    // 3. Rounded corners grown under a WindowBorder (grow_under_border = true).
+    let border_outer = RootSurfaceClip::new(
+        RectI::new(2, 2, 28, 28).expect("border outer"),
+        14,
+        RoundingPower::default(),
+    );
+    let under_border = vec![
+        FrameElement::Effect {
+            phase: FramePhase::Content,
+            element: EffectElement::TransparentCutout {
+                clip: rounded_clip,
+                grow_under_border: true,
+            },
+        },
+        FrameElement::Effect {
+            phase: FramePhase::OverWindow,
+            element: EffectElement::WindowBorder {
+                ring: RoundedRing { outer: border_outer, inner: rounded_clip },
+                gradient: BorderGradient {
+                    start_color: RgbaColor::new(255, 255, 255, 255).into(),
+                    end_color: RgbaColor::new(255, 255, 255, 255).into(),
+                    angle_degrees: 0,
+                },
+                alpha: u8::MAX,
+            },
+        },
+    ];
+    let gles_under_border =
+        paint_elements_with_clear(&mut *pair.gl, under_border.clone(), 32, 32, bg);
+    let vulkan_under_border =
+        paint_elements_with_clear(&mut *pair.vulkan, under_border, 32, 32, bg);
+    assert_eq!(pixel(&gles_under_border, 32, 0, 0)[3], 255);
+    assert_eq!(pixel(&gles_under_border, 32, 16, 16), &[0, 0, 0, 0]);
+    assert_close(&gles_under_border, &vulkan_under_border, 1);
 }
 
 #[test]

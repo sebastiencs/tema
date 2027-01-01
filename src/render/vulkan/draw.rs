@@ -150,6 +150,23 @@ const _: () = assert!(std::mem::size_of::<ShadowUniforms>() == 112);
 const _: () = assert!(std::mem::offset_of!(ShadowUniforms, shadow_color) == 80);
 const _: () = assert!(std::mem::offset_of!(ShadowUniforms, inner_rect) == 96);
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CutoutUniforms {
+    transform_c0: [f32; 4],
+    transform_c1: [f32; 4],
+    transform_c2: [f32; 4],
+    item_size: [f32; 2],
+    outer_radius: f32,
+    outer_power: f32,
+    outer_rect: [f32; 4],
+    grow_under_border: f32,
+    _pad: [f32; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<CutoutUniforms>() == 96);
+const _: () = assert!(std::mem::offset_of!(CutoutUniforms, outer_rect) == 64);
+
 struct BlendPass {
     blend_image: Rc<super::resources::BlendImage>,
     render_pass: vk::RenderPass,
@@ -1755,7 +1772,10 @@ fn prepare_effect(
         EffectElement::SurfaceBlurBackdrop { region, style, alpha } => {
             prepare_surface_blur(device, draw, arena, target, frame, region, *style, *alpha)
         }
-        EffectElement::TransparentCutout { .. } => None,
+        EffectElement::TransparentCutout { clip, grow_under_border } => {
+            prepare_cutout(device, draw, arena, target, frame, *clip, *grow_under_border)
+                .map(FrameOp::Quad)
+        }
     }
 }
 
@@ -1873,6 +1893,53 @@ fn prepare_shadow(
         &uniforms,
         scissors,
         "shadow",
+    )
+}
+
+fn prepare_cutout(
+    device: &Rc<VulkanDevice>,
+    draw: &mut DrawState,
+    arena: &mut UniformArena,
+    target: &dyn PaintedTarget,
+    frame: &RenderFrame<'_>,
+    clip: RootSurfaceClip,
+    grow_under_border: bool,
+) -> Option<QuadDraw> {
+    let bounds = clip.outer_rect;
+    let scissors = effect_scissors(target, frame, bounds)?;
+    let projection = transform::output_projection(
+        target.width() as f32,
+        target.height() as f32,
+        frame.presentation_transform,
+    );
+    let transform = columns(transform::project_box(
+        bounds.x as f32,
+        bounds.y as f32,
+        bounds.width as f32,
+        bounds.height as f32,
+        projection,
+    ));
+    let uniforms = CutoutUniforms {
+        transform_c0: transform[0],
+        transform_c1: transform[1],
+        transform_c2: transform[2],
+        item_size: [bounds.width as f32, bounds.height as f32],
+        outer_radius: clip.corner_radius.max(0) as f32,
+        outer_power: clip.rounding_power.get().max(0.0001),
+        outer_rect: [0.0, 0.0, bounds.width as f32, bounds.height as f32],
+        grow_under_border: if grow_under_border { 1.0 } else { 0.0 },
+        _pad: [0.0; 3],
+    };
+    solid_quad(
+        device,
+        draw,
+        arena,
+        draw.cutout_pipeline(),
+        draw.cutout_layout(),
+        draw.cutout_set_layout(),
+        &uniforms,
+        scissors,
+        "cutout",
     )
 }
 

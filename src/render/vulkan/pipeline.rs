@@ -218,7 +218,7 @@ impl DrawState {
             compiled_shaders::TEXTURE_VERT,
             compiled_shaders::TEXTURE_FRAG,
             false,
-            true,
+            PipelineBlendMode::SrcOver,
             &[],
         ) {
             Ok(pipeline) => pipeline,
@@ -415,6 +415,8 @@ impl DrawState {
             if let Some(pipeline) = self.texture_pipelines.get(&key).copied() {
                 return Ok(pipeline);
             }
+            let blend =
+                if key.blend { PipelineBlendMode::SrcOver } else { PipelineBlendMode::None };
             let pipeline = graphics_pipeline(
                 &self.device.device,
                 self.pipeline_layout,
@@ -422,7 +424,7 @@ impl DrawState {
                 compiled_shaders::TEXTURE_VERT,
                 compiled_shaders::TEXTURE_FRAG,
                 false,
-                key.blend,
+                blend,
                 &key.specialization_constants(),
             )?;
             self.texture_pipelines.insert(key, pipeline);
@@ -435,6 +437,7 @@ impl DrawState {
             return Ok(pipeline);
         }
         let render_pass = self.extra[&self.active].render_pass;
+        let blend = if key.blend { PipelineBlendMode::SrcOver } else { PipelineBlendMode::None };
         let pipeline = graphics_pipeline(
             &self.device.device,
             self.pipeline_layout,
@@ -442,7 +445,7 @@ impl DrawState {
             compiled_shaders::TEXTURE_VERT,
             compiled_shaders::TEXTURE_FRAG,
             false,
-            key.blend,
+            blend,
             &key.specialization_constants(),
         )?;
         self.extra
@@ -543,6 +546,18 @@ impl DrawState {
 
     pub(super) fn shadow_set_layout(&self) -> vk::DescriptorSetLayout {
         self.active_effects().shadow_set_layout
+    }
+
+    pub(super) fn cutout_pipeline(&self) -> vk::Pipeline {
+        self.active_effects().cutout_pipeline
+    }
+
+    pub(super) fn cutout_layout(&self) -> vk::PipelineLayout {
+        self.active_effects().cutout_layout
+    }
+
+    pub(super) fn cutout_set_layout(&self) -> vk::DescriptorSetLayout {
+        self.active_effects().cutout_set_layout
     }
 
     pub(super) fn blur_down_pipeline(&self) -> vk::Pipeline {
@@ -825,6 +840,39 @@ fn create_downsample_layouts(
     Ok((sampler, set_layout, pipeline_layout))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PipelineBlendMode {
+    None,
+    SrcOver,
+    DstOut,
+}
+
+fn blend_attachment_state(mode: PipelineBlendMode) -> vk::PipelineColorBlendAttachmentState {
+    match mode {
+        PipelineBlendMode::None => vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(vk::ColorComponentFlags::RGBA),
+        PipelineBlendMode::SrcOver => vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA),
+        PipelineBlendMode::DstOut => vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ZERO)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA),
+    }
+}
+
 fn downsample_graphics_pipeline(
     device: &ash::Device,
     layout: vk::PipelineLayout,
@@ -838,7 +886,7 @@ fn downsample_graphics_pipeline(
         compiled_shaders::DOWNSAMPLE_FRAG,
         VertexInput::None,
         vk::PrimitiveTopology::TRIANGLE_LIST,
-        false,
+        PipelineBlendMode::None,
         &[],
     )
 }
@@ -850,7 +898,7 @@ fn graphics_pipeline(
     vertex_spirv: &[u8],
     fragment_spirv: &[u8],
     position_only: bool,
-    blend: bool,
+    blend: PipelineBlendMode,
     specialization: &[(u32, u32)],
 ) -> Result<vk::Pipeline, String> {
     build_graphics_pipeline(
@@ -874,7 +922,7 @@ fn build_graphics_pipeline(
     fragment_spirv: &[u8],
     vertex_input_mode: VertexInput,
     topology: vk::PrimitiveTopology,
-    blend: bool,
+    blend: PipelineBlendMode,
     specialization: &[(u32, u32)],
 ) -> Result<vk::Pipeline, String> {
     let vertex = shader_module(device, vertex_spirv)?;
@@ -955,15 +1003,7 @@ fn build_graphics_pipeline(
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    let blend_attachment = vk::PipelineColorBlendAttachmentState::default()
-        .blend_enable(blend)
-        .src_color_blend_factor(vk::BlendFactor::ONE)
-        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-        .color_blend_op(vk::BlendOp::ADD)
-        .src_alpha_blend_factor(vk::BlendFactor::ONE)
-        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-        .alpha_blend_op(vk::BlendOp::ADD)
-        .color_write_mask(vk::ColorComponentFlags::RGBA);
+    let blend_attachment = blend_attachment_state(blend);
     let blend = vk::PipelineColorBlendStateCreateInfo::default()
         .attachments(std::slice::from_ref(&blend_attachment));
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
@@ -1053,7 +1093,7 @@ impl ExtraPass {
             compiled_shaders::TEXTURE_VERT,
             compiled_shaders::TEXTURE_FRAG,
             false,
-            true,
+            PipelineBlendMode::SrcOver,
             &[],
         ) {
             Ok(pipeline) => pipeline,
@@ -1110,6 +1150,9 @@ struct EffectGpu {
     shadow_pipeline: vk::Pipeline,
     shadow_layout: vk::PipelineLayout,
     shadow_set_layout: vk::DescriptorSetLayout,
+    cutout_pipeline: vk::Pipeline,
+    cutout_layout: vk::PipelineLayout,
+    cutout_set_layout: vk::DescriptorSetLayout,
     blur_down_pipeline: vk::Pipeline,
     blur_up_pipeline: vk::Pipeline,
     dim: Rc<dyn Texture>,
@@ -1126,15 +1169,31 @@ impl EffectGpu {
             render_pass,
             compiled_shaders::BORDER_VERT,
             compiled_shaders::BORDER_FRAG,
+            PipelineBlendMode::SrcOver,
         )?;
         let (shadow_pipeline, shadow_layout, shadow_set_layout) = match uniform_pipeline(
             &device.device,
             render_pass,
             compiled_shaders::SHADOW_VERT,
             compiled_shaders::SHADOW_FRAG,
+            PipelineBlendMode::SrcOver,
         ) {
             Ok(pipeline) => pipeline,
             Err(error) => {
+                destroy_uniform(&device.device, border_pipeline, border_layout, border_set_layout);
+                return Err(error);
+            }
+        };
+        let (cutout_pipeline, cutout_layout, cutout_set_layout) = match uniform_pipeline(
+            &device.device,
+            render_pass,
+            compiled_shaders::CUTOUT_VERT,
+            compiled_shaders::CUTOUT_FRAG,
+            PipelineBlendMode::DstOut,
+        ) {
+            Ok(pipeline) => pipeline,
+            Err(error) => {
+                destroy_uniform(&device.device, shadow_pipeline, shadow_layout, shadow_set_layout);
                 destroy_uniform(&device.device, border_pipeline, border_layout, border_set_layout);
                 return Err(error);
             }
@@ -1146,11 +1205,12 @@ impl EffectGpu {
             compiled_shaders::BLUR_VERT,
             compiled_shaders::BLUR_DOWN_FRAG,
             false,
-            false,
+            PipelineBlendMode::None,
             &[],
         ) {
             Ok(pipeline) => pipeline,
             Err(error) => {
+                destroy_uniform(&device.device, cutout_pipeline, cutout_layout, cutout_set_layout);
                 destroy_uniform(&device.device, shadow_pipeline, shadow_layout, shadow_set_layout);
                 destroy_uniform(&device.device, border_pipeline, border_layout, border_set_layout);
                 return Err(error);
@@ -1163,12 +1223,13 @@ impl EffectGpu {
             compiled_shaders::BLUR_VERT,
             compiled_shaders::BLUR_UP_FRAG,
             false,
-            false,
+            PipelineBlendMode::None,
             &[],
         ) {
             Ok(pipeline) => pipeline,
             Err(error) => {
                 unsafe { device.device.destroy_pipeline(blur_down_pipeline, None) };
+                destroy_uniform(&device.device, cutout_pipeline, cutout_layout, cutout_set_layout);
                 destroy_uniform(&device.device, shadow_pipeline, shadow_layout, shadow_set_layout);
                 destroy_uniform(&device.device, border_pipeline, border_layout, border_set_layout);
                 return Err(error);
@@ -1181,6 +1242,7 @@ impl EffectGpu {
                     device.device.destroy_pipeline(blur_up_pipeline, None);
                     device.device.destroy_pipeline(blur_down_pipeline, None);
                 }
+                destroy_uniform(&device.device, cutout_pipeline, cutout_layout, cutout_set_layout);
                 destroy_uniform(&device.device, shadow_pipeline, shadow_layout, shadow_set_layout);
                 destroy_uniform(&device.device, border_pipeline, border_layout, border_set_layout);
                 return Err("vulkan dim texture failed".to_string());
@@ -1194,6 +1256,9 @@ impl EffectGpu {
             shadow_pipeline,
             shadow_layout,
             shadow_set_layout,
+            cutout_pipeline,
+            cutout_layout,
+            cutout_set_layout,
             blur_down_pipeline,
             blur_up_pipeline,
             dim,
@@ -1210,6 +1275,17 @@ impl EffectGpu {
             if self.blur_down_pipeline != vk::Pipeline::null() {
                 device.destroy_pipeline(self.blur_down_pipeline, None);
                 self.blur_down_pipeline = vk::Pipeline::null();
+            }
+            if self.cutout_pipeline != vk::Pipeline::null() {
+                destroy_uniform(
+                    device,
+                    self.cutout_pipeline,
+                    self.cutout_layout,
+                    self.cutout_set_layout,
+                );
+                self.cutout_pipeline = vk::Pipeline::null();
+                self.cutout_layout = vk::PipelineLayout::null();
+                self.cutout_set_layout = vk::DescriptorSetLayout::null();
             }
             if self.shadow_pipeline != vk::Pipeline::null() {
                 destroy_uniform(
@@ -1248,6 +1324,7 @@ fn uniform_pipeline(
     render_pass: vk::RenderPass,
     vertex_spirv: &[u8],
     fragment_spirv: &[u8],
+    blend: PipelineBlendMode,
 ) -> Result<(vk::Pipeline, vk::PipelineLayout, vk::DescriptorSetLayout), String> {
     let set_layout = uniform_set_layout(device)?;
     let layout = match pipeline_layout(device, set_layout) {
@@ -1264,7 +1341,7 @@ fn uniform_pipeline(
         vertex_spirv,
         fragment_spirv,
         true,
-        true,
+        blend,
         &[],
     ) {
         Ok(pipeline) => Ok((pipeline, layout, set_layout)),
@@ -1314,7 +1391,13 @@ fn trim_idle_rc_buckets<K, V>(map: &mut HashMap<K, Vec<Rc<V>>>) {
 mod tests {
     use std::{collections::HashMap, rc::Rc};
 
-    use super::{align_ubo_offset, downsample_filter_id, trim_idle_rc_buckets, DownsamplePush};
+    use {
+        super::{
+            align_ubo_offset, blend_attachment_state, downsample_filter_id, trim_idle_rc_buckets,
+            DownsamplePush, PipelineBlendMode,
+        },
+        ash::vk,
+    };
 
     #[test]
     fn align_ubo_offset_rounds_up_to_device_alignment_and_rejects_overflow() {
@@ -1363,5 +1446,32 @@ mod tests {
         let retained = map.get(&20).expect("bucket with in-flight entry kept");
         assert_eq!(retained.len(), 1);
         assert!(Rc::ptr_eq(&retained[0], &in_flight_clone));
+    }
+
+    #[test]
+    fn dst_out_blend_attachment_uses_zero_and_one_minus_src_alpha() {
+        let none = blend_attachment_state(PipelineBlendMode::None);
+        assert_eq!(none.blend_enable, vk::FALSE);
+        assert_eq!(none.color_write_mask, vk::ColorComponentFlags::RGBA);
+
+        let src_over = blend_attachment_state(PipelineBlendMode::SrcOver);
+        assert_eq!(src_over.blend_enable, vk::TRUE);
+        assert_eq!(src_over.src_color_blend_factor, vk::BlendFactor::ONE);
+        assert_eq!(src_over.dst_color_blend_factor, vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
+        assert_eq!(src_over.color_blend_op, vk::BlendOp::ADD);
+        assert_eq!(src_over.src_alpha_blend_factor, vk::BlendFactor::ONE);
+        assert_eq!(src_over.dst_alpha_blend_factor, vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
+        assert_eq!(src_over.alpha_blend_op, vk::BlendOp::ADD);
+        assert_eq!(src_over.color_write_mask, vk::ColorComponentFlags::RGBA);
+
+        let dst_out = blend_attachment_state(PipelineBlendMode::DstOut);
+        assert_eq!(dst_out.blend_enable, vk::TRUE);
+        assert_eq!(dst_out.src_color_blend_factor, vk::BlendFactor::ZERO);
+        assert_eq!(dst_out.dst_color_blend_factor, vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
+        assert_eq!(dst_out.color_blend_op, vk::BlendOp::ADD);
+        assert_eq!(dst_out.src_alpha_blend_factor, vk::BlendFactor::ZERO);
+        assert_eq!(dst_out.dst_alpha_blend_factor, vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
+        assert_eq!(dst_out.alpha_blend_op, vk::BlendOp::ADD);
+        assert_eq!(dst_out.color_write_mask, vk::ColorComponentFlags::RGBA);
     }
 }
