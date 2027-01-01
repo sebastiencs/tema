@@ -301,6 +301,7 @@ pub(super) fn build_frame_plan_with_core(
                     release_token,
                     color,
                     buffer_damage,
+                    fully_opaque_buffer: items[0].fully_opaque_buffer,
                 })
         } else {
             None
@@ -930,6 +931,7 @@ mod tests {
             overlay_buffer: None,
             color: None,
             scanout_candidate: false,
+            fully_opaque_buffer: false,
             content_revision: 0,
             presentation_feedbacks: Vec::new(),
             release_token: None,

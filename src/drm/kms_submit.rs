@@ -1351,7 +1351,7 @@ impl Drm {
                 } else {
                     Some(0)
                 };
-                let desired_overlay_blend = overlay.plane_props.pixel_blend_mode_premultiplied;
+                let desired_overlay_blend = overlay.pixel_blend_mode;
                 stage_plane_commit(
                     &mut changes,
                     &PlaneCommit::Attach {
@@ -1546,8 +1546,7 @@ impl Drm {
                         .iter()
                         .filter_map(|overlay| {
                             overlay
-                                .plane_props
-                                .pixel_blend_mode_premultiplied
+                                .pixel_blend_mode
                                 .map(|blend| (overlay.plane_props.handle, blend))
                         })
                         .collect();
@@ -1686,7 +1685,7 @@ impl Drm {
             resolve_scanout_acquire_fence(&candidate.sync.acquire, primary_allows_in_fence_fd)
                 .map_err(DirectScanoutSubmitError::ExportFence)?;
         let mut cursor_plane = cursor_plane.take();
-        let desired_blend = primary_plane.pixel_blend_mode_premultiplied;
+        let desired_blend = candidate.pixel_blend_mode;
         if async_flip
             && self.async_flip_allowed(
                 drm_crtc_id,
