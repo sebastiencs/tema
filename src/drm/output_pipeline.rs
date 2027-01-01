@@ -58,6 +58,23 @@ pub(super) struct OutputPipelineCore {
     planned_damage_through: Option<u64>,
     submitted_damage_through: Option<u64>,
     last_presented_protected: Option<bool>,
+    /// Monotonic counter invalidated whenever the currently scanned-out primary FB
+    /// (composited OR direct-scanout) can no longer be reused as-is for CursorOnly.
+    primary_invalidation_generation: u64,
+    completed_primary_generation: u64,
+    planned_primary_generation: Option<u64>,
+    submitted_primary_generation: Option<u64>,
+    /// Protection flag (`submission.protected`) of the currently scanned-out primary FB
+    /// (set on BOTH `Composited` and `DirectScanout`; preserved on `CursorOnly`/`ModeFastset`).
+    last_scanned_out_protected: Option<bool>,
+    /// Per-output `Output::scene_dirty_gen` captured for the currently planned/submitted/presented primary FB.
+    planned_scene_gen: Option<u64>,
+    submitted_scene_gen: Option<u64>,
+    presented_scene_gen: Option<u64>,
+    /// Whether the currently scanned-out primary FB has a seat0 software cursor baked in.
+    planned_has_software_cursor: bool,
+    submitted_has_software_cursor: bool,
+    last_presented_has_software_cursor: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +139,42 @@ impl OutputPipeline {
 
     pub(super) fn last_presented_protected(&self) -> Option<bool> {
         self.core.last_presented_protected
+    }
+
+    pub(super) fn last_scanned_out_protected(&self) -> Option<bool> {
+        self.core.last_scanned_out_protected()
+    }
+
+    pub(super) fn primary_fb_valid(&self) -> bool {
+        self.core.primary_fb_valid()
+    }
+
+    pub(super) fn invalidate_swapchain_buffers(&mut self) {
+        self.core.invalidate_swapchain_buffers();
+    }
+
+    pub(super) fn begin_scene_plan(&mut self, scene_gen: u64) {
+        self.core.begin_scene_plan(scene_gen);
+    }
+
+    pub(super) fn set_planned_software_cursor(&mut self, has_software_cursor: bool) {
+        self.core.set_planned_software_cursor(has_software_cursor);
+    }
+
+    pub(super) fn commit_noop_scene_gen(&mut self, scene_gen: u64) {
+        self.core.commit_noop_scene_gen(scene_gen);
+    }
+
+    pub(super) fn presented_scene_gen(&self) -> Option<u64> {
+        self.core.presented_scene_gen()
+    }
+
+    pub(super) fn last_presented_has_software_cursor(&self) -> bool {
+        self.core.last_presented_has_software_cursor()
+    }
+
+    pub(super) fn has_pending_damage(&self) -> bool {
+        self.core.has_pending_damage()
     }
 
     pub(super) fn displayed_buffer_index(&self) -> usize {
@@ -312,6 +365,17 @@ impl OutputPipelineCore {
             planned_damage_through: None,
             submitted_damage_through: None,
             last_presented_protected: None,
+            primary_invalidation_generation: 1,
+            completed_primary_generation: 0,
+            planned_primary_generation: None,
+            submitted_primary_generation: None,
+            last_scanned_out_protected: None,
+            planned_scene_gen: None,
+            submitted_scene_gen: None,
+            presented_scene_gen: None,
+            planned_has_software_cursor: false,
+            submitted_has_software_cursor: false,
+            last_presented_has_software_cursor: false,
         }
     }
 
@@ -343,6 +407,7 @@ impl OutputPipelineCore {
         self.planned_full_redraw_generation = None;
         self.submitted_full_redraw_generation = None;
         self.last_presented_protected = None;
+        self.clear_primary_fb_tracking();
     }
 
     pub(super) fn last_effects(&self) -> &[RecordedEffectState] {
@@ -412,6 +477,7 @@ impl OutputPipelineCore {
         self.submitted_full_redraw_generation = None;
         self.waiting_for_flip_since = None;
         self.submitted_damage_through = None;
+        self.clear_primary_fb_tracking();
     }
 
     fn queue_pending_damage(&mut self, rect: RectI) {
@@ -442,6 +508,7 @@ impl OutputPipelineCore {
         self.open_damage_generation = self.open_damage_generation.saturating_add(1);
         self.planned_damage_through = Some(through);
         self.planned_full_redraw_generation = Some(self.force_full_redraw_generation);
+        self.planned_primary_generation = Some(self.primary_invalidation_generation);
         region
     }
 
@@ -490,21 +557,80 @@ impl OutputPipelineCore {
     fn mark_frame_idle(&mut self) {
         self.phase = PipelinePhase::Idle;
         self.planned_full_redraw_generation = None;
+        self.planned_primary_generation = None;
+        self.planned_scene_gen = None;
+        self.planned_has_software_cursor = false;
     }
 
     pub(super) fn force_full_redraw(&self) -> bool {
         self.force_full_redraw_generation > self.completed_full_redraw_generation
     }
 
+    pub(super) fn primary_fb_valid(&self) -> bool {
+        self.primary_invalidation_generation <= self.completed_primary_generation
+    }
+
+    pub(super) fn invalidate_swapchain_buffers(&mut self) {
+        self.force_full_redraw_generation = self
+            .force_full_redraw_generation
+            .saturating_add(1)
+            .max(self.completed_full_redraw_generation.saturating_add(1));
+    }
+
     fn set_force_full_redraw(&mut self, force: bool) {
         if force {
-            self.force_full_redraw_generation = self
-                .force_full_redraw_generation
+            self.invalidate_swapchain_buffers();
+            self.primary_invalidation_generation = self
+                .primary_invalidation_generation
                 .saturating_add(1)
-                .max(self.completed_full_redraw_generation.saturating_add(1));
+                .max(self.completed_primary_generation.saturating_add(1));
         } else {
             self.completed_full_redraw_generation = self.force_full_redraw_generation;
+            self.completed_primary_generation = self.primary_invalidation_generation;
         }
+    }
+
+    pub(super) fn begin_scene_plan(&mut self, scene_gen: u64) {
+        self.planned_scene_gen = Some(scene_gen);
+        self.planned_has_software_cursor = false;
+    }
+
+    pub(super) fn set_planned_software_cursor(&mut self, has_software_cursor: bool) {
+        self.planned_has_software_cursor = has_software_cursor;
+    }
+
+    pub(super) fn commit_noop_scene_gen(&mut self, scene_gen: u64) {
+        if self.primary_fb_valid() {
+            self.presented_scene_gen = Some(scene_gen);
+        }
+    }
+
+    pub(super) fn presented_scene_gen(&self) -> Option<u64> {
+        self.presented_scene_gen
+    }
+
+    pub(super) fn last_scanned_out_protected(&self) -> Option<bool> {
+        self.last_scanned_out_protected
+    }
+
+    pub(super) fn last_presented_has_software_cursor(&self) -> bool {
+        self.last_presented_has_software_cursor
+    }
+
+    pub(super) fn has_pending_damage(&self) -> bool {
+        !self.pending_damage.is_empty()
+    }
+
+    fn clear_primary_fb_tracking(&mut self) {
+        self.planned_primary_generation = None;
+        self.submitted_primary_generation = None;
+        self.planned_scene_gen = None;
+        self.submitted_scene_gen = None;
+        self.planned_has_software_cursor = false;
+        self.submitted_has_software_cursor = false;
+        self.last_scanned_out_protected = None;
+        self.presented_scene_gen = None;
+        self.last_presented_has_software_cursor = false;
     }
 
     pub(super) fn buffer_age(&self) -> Option<usize> {
@@ -526,6 +652,11 @@ impl OutputPipelineCore {
         self.displayed_overlay_fbs.clear();
         self.retiring_overlay_fbs.clear();
         self.last_presented_protected = None;
+        self.primary_invalidation_generation = self
+            .primary_invalidation_generation
+            .saturating_add(1)
+            .max(self.completed_primary_generation.saturating_add(1));
+        self.clear_primary_fb_tracking();
     }
 
     fn quiesce(&mut self) -> (Vec<SubmissionPresentationFeedback>, Option<u64>) {
@@ -573,12 +704,19 @@ impl OutputPipelineCore {
             self.in_flight_frame = Some(frame);
             return;
         }
+        self.submitted_has_software_cursor =
+            matches!(frame, SubmittedFrame::Composited { .. }) && self.planned_has_software_cursor;
         self.in_flight_frame = Some(frame);
         self.submitted_damage_through = self.planned_damage_through;
         self.submitted_full_redraw_generation = Some(
             self.planned_full_redraw_generation
                 .unwrap_or(self.force_full_redraw_generation),
         );
+        self.submitted_primary_generation = Some(
+            self.planned_primary_generation
+                .unwrap_or(self.primary_invalidation_generation),
+        );
+        self.submitted_scene_gen = self.planned_scene_gen;
         self.retiring_external_fb = self.displayed_external_fb.take();
         self.retiring_overlay_fbs = std::mem::take(&mut self.displayed_overlay_fbs);
         self.retiring_cursor_slot = self.displayed_cursor_slot.take();
@@ -630,8 +768,22 @@ impl OutputPipelineCore {
                         self.planned_full_redraw_generation = None;
                     }
                 }
+                if let Some(generation) = self.submitted_primary_generation.take() {
+                    self.completed_primary_generation =
+                        self.completed_primary_generation.max(generation);
+                    if self
+                        .planned_primary_generation
+                        .is_some_and(|planned| planned <= generation)
+                    {
+                        self.planned_primary_generation = None;
+                    }
+                }
                 self.retire_submitted_pending_damage();
                 self.last_presented_protected = Some(submission.protected);
+                self.last_scanned_out_protected = Some(submission.protected);
+                self.presented_scene_gen = self.submitted_scene_gen.take();
+                self.last_presented_has_software_cursor = self.submitted_has_software_cursor;
+                self.submitted_has_software_cursor = false;
                 Some(CompletedSubmission { submission, damage_blob, mode_fastset: false })
             }
             Some(SubmittedFrame::DirectScanout {
@@ -643,9 +795,23 @@ impl OutputPipelineCore {
                 self.present_count = self.present_count.saturating_add(1);
                 self.submitted_full_redraw_generation = None;
                 self.planned_full_redraw_generation = None;
-                self.set_force_full_redraw(true);
+                self.invalidate_swapchain_buffers();
+                if let Some(generation) = self.submitted_primary_generation.take() {
+                    self.completed_primary_generation =
+                        self.completed_primary_generation.max(generation);
+                    if self
+                        .planned_primary_generation
+                        .is_some_and(|planned| planned <= generation)
+                    {
+                        self.planned_primary_generation = None;
+                    }
+                }
                 self.retire_submitted_pending_damage();
                 self.last_presented_protected = None;
+                self.last_scanned_out_protected = Some(submission.protected);
+                self.presented_scene_gen = self.submitted_scene_gen.take();
+                self.last_presented_has_software_cursor = false;
+                self.submitted_has_software_cursor = false;
                 self.last_scene = submission.scene.clone();
                 self.last_surface_revisions =
                     submission.surface_revisions.iter().copied().collect();
@@ -691,6 +857,9 @@ impl OutputPipelineCore {
         self.phase = PipelinePhase::Idle;
         self.waiting_for_flip_since = None;
         self.submitted_full_redraw_generation = None;
+        self.submitted_primary_generation = None;
+        self.submitted_scene_gen = None;
+        self.submitted_has_software_cursor = false;
         let Some(in_flight) = self.in_flight_frame.take() else {
             if self.displayed_external_fb.is_none() {
                 self.displayed_external_fb = self.retiring_external_fb.take();
@@ -1885,5 +2054,221 @@ mod tests {
         assert!(core.displayed_external_fb.is_some());
         assert_eq!(core.displayed_cursor_slot, Some(0));
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn direct_scanout_invalidates_swapchain_but_preserves_primary_fb_validity_and_scanned_out_protected(
+    ) {
+        let mut core = OutputPipelineCore::new();
+        assert!(!core.primary_fb_valid());
+        assert_eq!(core.presented_scene_gen(), None);
+        assert_eq!(core.last_scanned_out_protected(), None);
+        assert!(!core.last_presented_has_software_cursor());
+        assert!(!core.has_pending_damage());
+
+        core.queue_pending_damage(rect(0, 0, 10, 10));
+        assert!(core.has_pending_damage());
+
+        assert!(core.begin_render());
+        core.begin_scene_plan(42);
+        let _ = core.snapshot_pending_damage();
+        let id1 = core.allocate_submission_id();
+        let mut sub1 = test_submission(id1);
+        sub1.protected = true;
+        core.mark_frame_submitted(SubmittedFrame::DirectScanout {
+            submission: sub1,
+            scanout: ExternalScanoutFb::test_dummy(None),
+            cursor_slot: Some(0),
+            cursor_release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id1).is_some());
+
+        // Swapchain buffers are invalidated for composited mirrors/reuse, while scanned-out
+        // primary FB remains valid and tracks protected + scene_gen.
+        assert!(core.force_full_redraw());
+        assert_eq!(core.last_presented_protected, None);
+        assert!(core.primary_fb_valid());
+        assert_eq!(core.last_scanned_out_protected(), Some(true));
+        assert_eq!(core.presented_scene_gen(), Some(42));
+        assert!(!core.last_presented_has_software_cursor());
+        assert!(!core.has_pending_damage());
+
+        // invalidate_swapchain_buffers() preserves primary_fb_valid().
+        assert!(core.begin_render());
+        core.begin_scene_plan(43);
+        let _ = core.snapshot_pending_damage();
+        let id2 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: test_submission(id2),
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id2).is_some());
+        assert!(!core.force_full_redraw());
+        assert!(core.primary_fb_valid());
+        assert_eq!(core.last_scanned_out_protected(), Some(false));
+        assert_eq!(core.presented_scene_gen(), Some(43));
+
+        core.invalidate_swapchain_buffers();
+        assert!(core.force_full_redraw());
+        assert!(core.primary_fb_valid());
+    }
+
+    #[test]
+    fn cursor_only_preserves_presented_scene_gen_primary_validity_and_software_cursor_flag() {
+        let mut core = OutputPipelineCore::new();
+
+        // Composited frame with software cursor baked in.
+        assert!(core.begin_render());
+        core.begin_scene_plan(7);
+        core.set_planned_software_cursor(true);
+        let _ = core.snapshot_pending_damage();
+        let id1 = core.allocate_submission_id();
+        let mut sub1 = test_submission(id1);
+        sub1.protected = true;
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: sub1,
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id1).is_some());
+        assert!(core.primary_fb_valid());
+        assert_eq!(core.presented_scene_gen(), Some(7));
+        assert_eq!(core.last_scanned_out_protected(), Some(true));
+        assert!(core.last_presented_has_software_cursor());
+
+        // CursorOnly flip preserves primary validity, scene gen, protection, and sw-cursor flag.
+        let id2 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::CursorOnly {
+            submission: test_submission(id2),
+            cursor_slot: Some(1),
+            cursor_release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id2).is_some());
+        assert!(core.primary_fb_valid());
+        assert_eq!(core.presented_scene_gen(), Some(7));
+        assert_eq!(core.last_scanned_out_protected(), Some(true));
+        assert!(core.last_presented_has_software_cursor());
+
+        // ModeFastset flip also preserves them.
+        let id3 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::ModeFastset { submission: test_submission(id3) });
+        assert!(core.finish_page_flip(id3).is_some());
+        assert!(core.primary_fb_valid());
+        assert_eq!(core.presented_scene_gen(), Some(7));
+        assert_eq!(core.last_scanned_out_protected(), Some(true));
+        assert!(core.last_presented_has_software_cursor());
+
+        // commit_noop_scene_gen advances presented_scene_gen when primary_fb_valid() is true.
+        core.commit_noop_scene_gen(8);
+        assert_eq!(core.presented_scene_gen(), Some(8));
+
+        // Subsequent Composited frame without software cursor clears last_presented_has_software_cursor.
+        assert!(core.begin_render());
+        core.begin_scene_plan(9);
+        core.set_planned_software_cursor(false);
+        let _ = core.snapshot_pending_damage();
+        let id4 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::new(),
+            submission: test_submission(id4),
+            damage_blob: None,
+            cursor_slot: Some(0),
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id4).is_some());
+        assert!(!core.last_presented_has_software_cursor());
+        assert_eq!(core.presented_scene_gen(), Some(9));
+        assert_eq!(core.last_scanned_out_protected(), Some(false));
+    }
+
+    #[test]
+    fn external_force_full_redraw_and_quiesce_invalidate_primary_fb() {
+        let mut core = OutputPipelineCore::new();
+
+        let establish_primary = |core: &mut OutputPipelineCore, scene_gen: u64| {
+            assert!(core.begin_render());
+            core.begin_scene_plan(scene_gen);
+            let _ = core.snapshot_pending_damage();
+            let id = core.allocate_submission_id();
+            core.mark_frame_submitted(SubmittedFrame::Composited {
+                buffer_index: 1,
+                damage: DamageRegion::new(),
+                submission: test_submission(id),
+                damage_blob: None,
+                cursor_slot: None,
+                release_tokens: Vec::new(),
+                overlay_fbs: Vec::new(),
+            });
+            assert!(core.finish_page_flip(id).is_some());
+            assert!(core.primary_fb_valid());
+        };
+
+        // 1. set_force_full_redraw(true) invalidates primary FB and blocks commit_noop_scene_gen.
+        establish_primary(&mut core, 5);
+        core.set_force_full_redraw(true);
+        assert!(!core.primary_fb_valid());
+        assert!(core.force_full_redraw());
+        core.commit_noop_scene_gen(99);
+        assert_eq!(core.presented_scene_gen(), Some(5));
+
+        // 2. set_force_full_redraw(true) arriving after snapshot_pending_damage survives flip.
+        assert!(core.begin_render());
+        core.begin_scene_plan(6);
+        let _ = core.snapshot_pending_damage();
+        core.set_force_full_redraw(true);
+        let id = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::new(),
+            submission: test_submission(id),
+            damage_blob: None,
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id).is_some());
+        assert!(!core.primary_fb_valid());
+
+        // 3. mark_frame_idle clears planned scene_gen and software-cursor flag.
+        assert!(core.begin_render());
+        core.begin_scene_plan(10);
+        core.set_planned_software_cursor(true);
+        core.mark_frame_idle();
+        assert_eq!(core.planned_scene_gen, None);
+        assert!(!core.planned_has_software_cursor);
+        assert_eq!(core.planned_primary_generation, None);
+
+        // 4. clear_external_scanout_fbs invalidates primary FB and clears tracking.
+        establish_primary(&mut core, 11);
+        core.clear_external_scanout_fbs();
+        assert!(!core.primary_fb_valid());
+        assert_eq!(core.presented_scene_gen(), None);
+        assert_eq!(core.last_scanned_out_protected(), None);
+        assert!(!core.last_presented_has_software_cursor());
+
+        // 5. restore_buffers_state invalidates primary FB and clears tracking.
+        establish_primary(&mut core, 12);
+        core.restore_buffers_state(0);
+        assert!(!core.primary_fb_valid());
+        assert_eq!(core.presented_scene_gen(), None);
+        assert_eq!(core.last_scanned_out_protected(), None);
+
+        // 6. quiesce invalidates primary FB and clears tracking.
+        establish_primary(&mut core, 13);
+        let _ = core.quiesce();
+        assert!(!core.primary_fb_valid());
+        assert_eq!(core.presented_scene_gen(), None);
+        assert_eq!(core.last_scanned_out_protected(), None);
     }
 }

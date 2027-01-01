@@ -1782,6 +1782,60 @@ impl CursorOnlyGate {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EarlyCursorOnlyGate {
+    pub scene_gen_matches: bool,
+    pub pending_damage_empty: bool,
+    pub has_committed_primary: bool,
+    pub primary_fb_valid: bool,
+    pub pending_modeset: bool,
+    pub color_dirty: bool,
+    pub hdr_update_pending: bool,
+    pub content_type_update_pending: bool,
+    pub vrr_changed: bool,
+    pub capture_or_mirror_active: bool,
+    pub lock_needs_full_damage: bool,
+    pub live_workspace_transition: bool,
+    pub protected_matches: bool,
+    pub drr_switch_pending: bool,
+    pub last_presented_has_software_cursor: bool,
+    pub secondary_cursor_or_dnd_icon: bool,
+    pub cursor_plane_ready: bool,
+    pub cursor_needs_compositing: bool,
+    pub cursor_changed: bool,
+}
+
+impl EarlyCursorOnlyGate {
+    pub(super) fn decide(self) -> CursorOnlyDecision {
+        if !self.scene_gen_matches
+            || !self.pending_damage_empty
+            || !self.has_committed_primary
+            || !self.primary_fb_valid
+            || self.pending_modeset
+            || self.color_dirty
+            || self.hdr_update_pending
+            || self.content_type_update_pending
+            || self.vrr_changed
+            || self.capture_or_mirror_active
+            || self.lock_needs_full_damage
+            || self.live_workspace_transition
+            || !self.protected_matches
+            || self.drr_switch_pending
+            || self.last_presented_has_software_cursor
+            || self.secondary_cursor_or_dnd_icon
+            || !self.cursor_plane_ready
+            || self.cursor_needs_compositing
+        {
+            return CursorOnlyDecision::FullPath;
+        }
+        if self.cursor_changed {
+            CursorOnlyDecision::CursorOnly
+        } else {
+            CursorOnlyDecision::NoOp
+        }
+    }
+}
+
 pub(super) fn submit_render_buffer(
     drm: &mut Drm,
     drm_crtc_id: u32,
@@ -2412,5 +2466,65 @@ mod tests {
             ..clean_cursor_only_gate()
         };
         assert_eq!(noop_gate.decide(), CursorOnlyDecision::FullPath);
+    }
+
+    fn clean_early_cursor_only_gate() -> EarlyCursorOnlyGate {
+        EarlyCursorOnlyGate {
+            scene_gen_matches: true,
+            pending_damage_empty: true,
+            has_committed_primary: true,
+            primary_fb_valid: true,
+            pending_modeset: false,
+            color_dirty: false,
+            hdr_update_pending: false,
+            content_type_update_pending: false,
+            vrr_changed: false,
+            capture_or_mirror_active: false,
+            lock_needs_full_damage: false,
+            live_workspace_transition: false,
+            protected_matches: true,
+            drr_switch_pending: false,
+            last_presented_has_software_cursor: false,
+            secondary_cursor_or_dnd_icon: false,
+            cursor_plane_ready: true,
+            cursor_needs_compositing: false,
+            cursor_changed: false,
+        }
+    }
+
+    #[test]
+    fn early_cursor_only_gate_allows_cursor_only_over_valid_primary_and_blocks_each_guard() {
+        let clean = clean_early_cursor_only_gate();
+        assert_eq!(clean.decide(), CursorOnlyDecision::NoOp);
+
+        let base = EarlyCursorOnlyGate { cursor_changed: true, ..clean };
+        assert_eq!(base.decide(), CursorOnlyDecision::CursorOnly);
+
+        let blocking_cases = [
+            EarlyCursorOnlyGate { scene_gen_matches: false, ..base },
+            EarlyCursorOnlyGate { pending_damage_empty: false, ..base },
+            EarlyCursorOnlyGate { has_committed_primary: false, ..base },
+            EarlyCursorOnlyGate { primary_fb_valid: false, ..base },
+            EarlyCursorOnlyGate { pending_modeset: true, ..base },
+            EarlyCursorOnlyGate { color_dirty: true, ..base },
+            EarlyCursorOnlyGate { hdr_update_pending: true, ..base },
+            EarlyCursorOnlyGate { content_type_update_pending: true, ..base },
+            EarlyCursorOnlyGate { vrr_changed: true, ..base },
+            EarlyCursorOnlyGate { capture_or_mirror_active: true, ..base },
+            EarlyCursorOnlyGate { lock_needs_full_damage: true, ..base },
+            EarlyCursorOnlyGate { live_workspace_transition: true, ..base },
+            EarlyCursorOnlyGate { protected_matches: false, ..base },
+            EarlyCursorOnlyGate { drr_switch_pending: true, ..base },
+            EarlyCursorOnlyGate { last_presented_has_software_cursor: true, ..base },
+            EarlyCursorOnlyGate { secondary_cursor_or_dnd_icon: true, ..base },
+            EarlyCursorOnlyGate { cursor_plane_ready: false, ..base },
+            EarlyCursorOnlyGate { cursor_needs_compositing: true, ..base },
+            // cursor_plane_ready == false must also force FullPath when cursor_changed == false
+            // so backoff frame counters can advance.
+            EarlyCursorOnlyGate { cursor_plane_ready: false, ..clean },
+        ];
+        for gate in blocking_cases {
+            assert_eq!(gate.decide(), CursorOnlyDecision::FullPath);
+        }
     }
 }
