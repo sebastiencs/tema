@@ -726,6 +726,7 @@ pub struct TelemetryCollector {
     last_mem_total_kib: u64,
     last_top_cpu: Option<ProcessEntry>,
     last_top_mem: Option<ProcessEntry>,
+    last_top_proc_time: Option<Instant>,
     per_core_history: Vec<Vec<f32>>,
     ram_cache_history: Vec<f32>,
     swap_history: Vec<f32>,
@@ -770,6 +771,7 @@ impl TelemetryCollector {
             last_mem_total_kib: 0,
             last_top_cpu: None,
             last_top_mem: None,
+            last_top_proc_time: None,
             per_core_history: Vec::new(),
             ram_cache_history: Vec::with_capacity(HISTORY_LEN),
             swap_history: Vec::with_capacity(HISTORY_LEN),
@@ -795,6 +797,7 @@ impl TelemetryCollector {
         self.prev_proc_cpu_total = None;
         self.last_top_cpu = None;
         self.last_top_mem = None;
+        self.last_top_proc_time = None;
         self.proc_slots.clear();
         self.snapshot.cpu_freq_ghz = None;
         self.snapshot.zram_used_gb = 0.0;
@@ -1186,7 +1189,7 @@ impl TelemetryCollector {
         sort: ProcessSort,
         now: Instant,
     ) -> Option<ProcessEntry> {
-        if self.full_mode || self.monitor_mode {
+        if self.full_mode || self.monitor_mode || self.last_top_proc_time == Some(now) {
             return match sort {
                 ProcessSort::Cpu => self.last_top_cpu.clone(),
                 ProcessSort::Memory => self.last_top_mem.clone(),
@@ -1199,9 +1202,10 @@ impl TelemetryCollector {
             .saturating_sub(self.prev_proc_cpu_total.unwrap_or(0));
         let mem_total_kib = self.last_mem_total_kib;
         let entries = self.scan_proc_entries(now, delta_total_cpu, mem_total_kib, false);
+        self.cache_top_processes(&entries, now);
         match sort {
-            ProcessSort::Cpu => entries.into_iter().min_by(cmp_proc_cpu_desc),
-            ProcessSort::Memory => entries.into_iter().min_by(cmp_proc_mem_desc),
+            ProcessSort::Cpu => self.last_top_cpu.clone(),
+            ProcessSort::Memory => self.last_top_mem.clone(),
         }
     }
 
@@ -1381,6 +1385,18 @@ impl TelemetryCollector {
         entries
     }
 
+    fn cache_top_processes(&mut self, entries: &[ProcessEntry], now: Instant) {
+        self.last_top_cpu = entries
+            .iter()
+            .min_by(|a, b| cmp_proc_cpu_desc(a, b))
+            .cloned();
+        self.last_top_mem = entries
+            .iter()
+            .min_by(|a, b| cmp_proc_mem_desc(a, b))
+            .cloned();
+        self.last_top_proc_time = Some(now);
+    }
+
     fn sample_top_processes(
         &mut self,
         now: Instant,
@@ -1390,14 +1406,7 @@ impl TelemetryCollector {
         let mut entries =
             self.scan_proc_entries(now, delta_total_cpu, mem_total_kib, self.monitor_mode);
 
-        self.last_top_cpu = entries
-            .iter()
-            .min_by(|a, b| cmp_proc_cpu_desc(a, b))
-            .cloned();
-        self.last_top_mem = entries
-            .iter()
-            .min_by(|a, b| cmp_proc_mem_desc(a, b))
-            .cloned();
+        self.cache_top_processes(&entries, now);
 
         match self.process_sort {
             ProcessSort::Cpu => entries.sort_by(cmp_proc_cpu_desc),
@@ -3016,5 +3025,52 @@ full avg10=-5.0
         assert!(!hw_throttle_increased(Some(10), Some(9)));
         assert!(!hw_throttle_increased(Some(10), None));
         assert!(hw_throttle_increased(Some(10), Some(11)));
+    }
+
+    #[test]
+    fn sample_top_process_for_caches_same_instant_in_light_mode() {
+        let mut collector = TelemetryCollector::new();
+        let t0 = Instant::now();
+        collector.prime_process_baseline(t0);
+        assert!(collector.last_top_proc_time.is_none());
+
+        if let Some((&target_pid, slot)) = collector
+            .proc_slots
+            .iter_mut()
+            .filter(|(_, s)| s.ticks > 0)
+            .max_by_key(|(_, s)| s.ticks)
+        {
+            let target_ticks = slot.ticks;
+            slot.ticks = 0;
+            collector.prev_proc_cpu_total = Some(0);
+            collector.prev_cpu_agg = Some(CpuTicks { total: target_ticks.max(1), idle: 0 });
+
+            let t1 = t0 + Duration::from_secs(1);
+            let first_entry = collector
+                .sample_top_process_for(ProcessSort::Cpu, t1)
+                .expect("top cpu process expected");
+            let gen_after_first = collector.proc_generation;
+            assert_eq!(collector.last_top_proc_time, Some(t1));
+            if collector.proc_slots.contains_key(&target_pid) {
+                assert!(first_entry.cpu_pct > 0.0);
+            }
+
+            let second_entry = collector
+                .sample_top_process_for(ProcessSort::Cpu, t1)
+                .expect("cached top cpu process expected");
+            assert_eq!(collector.proc_generation, gen_after_first);
+            assert_eq!(second_entry.pid, first_entry.pid);
+            assert_eq!(second_entry.name, first_entry.name);
+            assert_eq!(second_entry.cpu_pct, first_entry.cpu_pct);
+            assert_eq!(second_entry.mem_pct, first_entry.mem_pct);
+            assert_eq!(second_entry.rss_bytes, first_entry.rss_bytes);
+
+            let mem_entry = collector.sample_top_process_for(ProcessSort::Memory, t1);
+            assert_eq!(collector.proc_generation, gen_after_first);
+            assert_eq!(
+                mem_entry.as_ref().map(|e| e.pid),
+                collector.last_top_mem.as_ref().map(|e| e.pid)
+            );
+        }
     }
 }

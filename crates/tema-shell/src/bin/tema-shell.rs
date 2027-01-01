@@ -16783,6 +16783,31 @@ fn push_storage_toast(
     push_internal_toast(dbus, session_locked, summary, body, actions, -1, internal_toast_actions)
 }
 
+fn format_resource_alert_offender(
+    top_proc: Option<&tema_shell::telemetry::ProcessEntry>,
+    sort_target: tema_shell::telemetry::ProcessSort,
+) -> String {
+    match top_proc {
+        Some(p) => {
+            let mut chars = p.name.chars();
+            let head: String = chars.by_ref().take(12).collect();
+            let name = if chars.next().is_some() {
+                let trimmed: String = head.chars().take(11).collect();
+                format!("{trimmed}…")
+            } else {
+                head
+            };
+            match sort_target {
+                ProcessSort::Cpu => format!("{name} ({:.0}% CPU)", p.cpu_pct),
+                ProcessSort::Memory => {
+                    format!("{name} ({:.1} GiB)", p.rss_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+                }
+            }
+        }
+        None => "—".to_string(),
+    }
+}
+
 fn push_resource_alert_toast(
     event: ResourceAlertEvent,
     collector: &mut TelemetryCollector,
@@ -16792,15 +16817,7 @@ fn push_resource_alert_toast(
     now: Instant,
 ) {
     let top_proc = collector.sample_top_process_for(event.sort_target, now);
-    let offender_value = match top_proc {
-        Some(p) => match event.sort_target {
-            ProcessSort::Cpu => format!("{} ({:.0}% CPU)", p.name, p.cpu_pct),
-            ProcessSort::Memory => {
-                format!("{} ({:.1} GiB)", p.name, p.rss_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
-            }
-        },
-        None => "—".to_string(),
-    };
+    let offender_value = format_resource_alert_offender(top_proc.as_ref(), event.sort_target);
     let action_label = match event.sort_target {
         ProcessSort::Cpu => "Open Monitor (CPU)",
         ProcessSort::Memory => "Open Monitor (RAM)",
@@ -35585,5 +35602,31 @@ mod tests {
         assert_eq!(logical_output_height_from_info(Some(&output_negative_logical), 180), 1440);
 
         assert_eq!(logical_output_height_from_info(None, 120), 900);
+    }
+
+    #[test]
+    fn resource_alert_offender_truncates_long_process_names_to_fit_diagnostic_cap() {
+        let proc = tema_shell::telemetry::ProcessEntry {
+            pid: 42,
+            name: "cargo-rustc-worker-long".to_string(),
+            cpu_pct: 198.0,
+            mem_pct: 40.0,
+            rss_bytes: 4 * 1024 * 1024 * 1024,
+        };
+        let cpu = format_resource_alert_offender(Some(&proc), ProcessSort::Cpu);
+        assert_eq!(cpu, "cargo-rustc… (198% CPU)");
+        assert!(cpu.chars().count() <= 24);
+
+        let mem = format_resource_alert_offender(Some(&proc), ProcessSort::Memory);
+        assert_eq!(mem, "cargo-rustc… (4.0 GiB)");
+        assert!(mem.chars().count() <= 24);
+
+        let short =
+            tema_shell::telemetry::ProcessEntry { name: "exactly12chs".to_string(), ..proc };
+        assert_eq!(
+            format_resource_alert_offender(Some(&short), ProcessSort::Cpu),
+            "exactly12chs (198% CPU)"
+        );
+        assert_eq!(format_resource_alert_offender(None, ProcessSort::Cpu), "—");
     }
 }

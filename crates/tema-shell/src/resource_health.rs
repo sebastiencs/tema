@@ -146,13 +146,13 @@ impl ResourceHealthEngine {
                 .is_some_and(|t| t >= f32::from(self.config.temp_warn_c));
         let thermal_drop_warn = !ppd_thermal
             && !snap.hw_thermal_throttling
-            && snap
-                .temp_c
-                .is_none_or(|t| t < f32::from(self.config.temp_warn_c) - TEMP_HYSTERESIS_C);
+            && snap.temp_c.is_none_or(|t| {
+                !t.is_finite() || t < f32::from(self.config.temp_warn_c) - TEMP_HYSTERESIS_C
+            });
         let thermal_drop_crit = !snap.hw_thermal_throttling
             && snap
                 .temp_c
-                .is_none_or(|t| t < eff_crit_temp - TEMP_HYSTERESIS_C);
+                .is_none_or(|t| !t.is_finite() || t < eff_crit_temp - TEMP_HYSTERESIS_C);
         let thermal_sustained = Duration::from_secs(if snap.hw_thermal_throttling {
             self.config.sustained_secs.min(5)
         } else {
@@ -179,8 +179,10 @@ impl ResourceHealthEngine {
                 .is_none_or(|p| p >= f32::from(self.config.ram_psi_crit_avg10))
                 || snap.swap_pct >= f32::from(self.config.ram_swap_crit_pct));
         let mem_raw_warn = snap.ram_pct >= f32::from(self.config.ram_warn_pct);
-        let mem_drop_warn = snap.ram_pct < f32::from(self.config.ram_warn_pct) - PCT_HYSTERESIS;
-        let mem_drop_crit = snap.ram_pct < f32::from(self.config.ram_crit_pct) - PCT_HYSTERESIS;
+        let mem_drop_warn = !snap.ram_pct.is_finite()
+            || snap.ram_pct < f32::from(self.config.ram_warn_pct) - PCT_HYSTERESIS;
+        let mem_drop_crit = !snap.ram_pct.is_finite()
+            || snap.ram_pct < f32::from(self.config.ram_crit_pct) - PCT_HYSTERESIS;
         let standard_sustained = Duration::from_secs(self.config.sustained_secs);
 
         let memory = advance_metric(
@@ -200,8 +202,10 @@ impl ResourceHealthEngine {
                 .cpu_some_avg10
                 .is_none_or(|p| p >= f32::from(self.config.cpu_psi_crit_avg10));
         let cpu_raw_warn = snap.cpu_pct >= f32::from(self.config.cpu_warn_pct);
-        let cpu_drop_warn = snap.cpu_pct < f32::from(self.config.cpu_warn_pct) - PCT_HYSTERESIS;
-        let cpu_drop_crit = snap.cpu_pct < f32::from(self.config.cpu_crit_pct) - PCT_HYSTERESIS;
+        let cpu_drop_warn = !snap.cpu_pct.is_finite()
+            || snap.cpu_pct < f32::from(self.config.cpu_warn_pct) - PCT_HYSTERESIS;
+        let cpu_drop_crit = !snap.cpu_pct.is_finite()
+            || snap.cpu_pct < f32::from(self.config.cpu_crit_pct) - PCT_HYSTERESIS;
 
         let cpu = advance_metric(
             self.snapshot.cpu,
@@ -722,5 +726,34 @@ mod tests {
             engine.snapshot().active_alert.as_ref().map(|a| a.kind),
             Some(ResourceAlertKind::Thermal)
         );
+    }
+
+    #[test]
+    fn nan_readings_clear_critical_alerts_via_hysteresis() {
+        let mut engine = ResourceHealthEngine::new(ResourceAlertsConfig::default());
+        let t0 = Instant::now();
+        let ppd = PowerProfileState::default();
+
+        let mut snap = base_snap();
+        snap.temp_c = Some(95.0);
+        snap.ram_pct = 95.0;
+        snap.psi.mem_some_avg10 = None;
+        snap.cpu_pct = 98.0;
+        snap.psi.cpu_some_avg10 = Some(30.0);
+
+        engine.update(&snap, &ppd, t0);
+        engine.update(&snap, &ppd, t0 + Duration::from_secs(15));
+        assert_eq!(engine.snapshot().thermal, ResourceSeverity::Critical);
+        assert_eq!(engine.snapshot().memory, ResourceSeverity::Critical);
+        assert_eq!(engine.snapshot().cpu, ResourceSeverity::Critical);
+
+        snap.temp_c = Some(f32::NAN);
+        snap.ram_pct = f32::NAN;
+        snap.cpu_pct = f32::NAN;
+        engine.update(&snap, &ppd, t0 + Duration::from_secs(16));
+        assert_eq!(engine.snapshot().thermal, ResourceSeverity::Normal);
+        assert_eq!(engine.snapshot().memory, ResourceSeverity::Normal);
+        assert_eq!(engine.snapshot().cpu, ResourceSeverity::Normal);
+        assert!(engine.snapshot().active_alert.is_none());
     }
 }

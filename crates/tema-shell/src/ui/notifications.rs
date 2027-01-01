@@ -378,7 +378,7 @@ fn estimate_action_rows(actions: &[NotificationAction], max_row_width: u32) -> u
 
 fn toast_logical_height(notif: &Notification, notif_cfg: &NotificationsConfig) -> u32 {
     let mut inner_h = 34_u32;
-    if !notif_cfg.hide_body && !notif.body.trim().is_empty() {
+    if notif.diagnostic.is_none() && !notif_cfg.hide_body && !notif.body.trim().is_empty() {
         inner_h += 34;
     }
     if notif.diagnostic.is_some() {
@@ -497,7 +497,11 @@ fn build_toast_card(
         - (CARD_PAD_X_LOGICAL * 2.0)
         - STRIPE_W_LOGICAL
         - STRIPE_GAP_LOGICAL
-        - if icon_sentinel.is_some() { ICON_SIZE_LOGICAL + ICON_GAP_LOGICAL } else { 0.0 };
+        - if notif.diagnostic.is_none() && icon_sentinel.is_some() {
+            ICON_SIZE_LOGICAL + ICON_GAP_LOGICAL
+        } else {
+            0.0
+        };
     let text_max_w = (inner_w * s).max(40.0);
     let has_icon = icon_sentinel.is_some();
 
