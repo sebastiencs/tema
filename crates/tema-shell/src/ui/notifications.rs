@@ -1134,7 +1134,7 @@ fn build_toast_card(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
     use crate::{notifications::MAX_VISIBLE_TOASTS, ui::layout::DrawOp};
 
@@ -1156,7 +1156,7 @@ mod tests {
                 NotificationAction { key: "reply".to_string(), label: "Reply".to_string() },
                 NotificationAction { key: "mute".to_string(), label: "Mute".to_string() },
             ],
-            icon_rgba: Some((2, 2, vec![255; 16])),
+            icon_rgba: Some((2, 2, Arc::from(vec![255; 16]))),
             internal: false,
             created_at: t0,
             expires_at: Some(t0 + Duration::from_secs(5)),
@@ -1349,7 +1349,7 @@ mod tests {
             urgency: Urgency::Normal,
             resident: false,
             actions: vec![],
-            icon_rgba: Some((2, 2, vec![255; 16])),
+            icon_rgba: Some((2, 2, Arc::from(vec![255; 16]))),
             internal: false,
             created_at: t0,
             expires_at: None,
