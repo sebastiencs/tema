@@ -5,7 +5,7 @@ use std::{
     fs::{DirBuilder, OpenOptions},
     io::{ErrorKind, Read, Write},
     os::{
-        fd::{AsFd, OwnedFd},
+        fd::OwnedFd,
         unix::{
             fs::{DirBuilderExt, OpenOptionsExt},
             net::UnixStream,
@@ -16,11 +16,10 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use {
-    nix::poll::{poll, PollFd, PollFlags, PollTimeout},
     serde::{Deserialize, Serialize},
     tema_dbus::{
         server::{
@@ -30,8 +29,7 @@ use {
         wire::Value,
     },
     tema_ipc::{
-        encode_line, socket_path, Event, GlobalShortcutSpec, LineBuffer, Reply, Request, Response,
-        Topic,
+        encode_line, socket_path, GlobalShortcutSpec, LineBuffer, Reply, Request, Response,
     },
     tema_runner::Dispatcher,
 };
@@ -51,11 +49,6 @@ use {
 pub const GLOBAL_SHORTCUTS_VERSION: u32 = 2;
 
 const IPC_REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
-const WATCHER_POLL_TIMEOUT_MS: u16 = 200;
-const WATCHER_INITIAL_BACKOFF_MS: u64 = 200;
-const WATCHER_MAX_BACKOFF_MS: u64 = 1_000;
-const WATCHER_STOP_SLICE_MS: u64 = 100;
-const WATCHER_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1023,195 +1016,12 @@ pub fn complete_global_shortcuts_configure(
     }
 }
 
-enum WatchConnectionOutcome {
-    Disconnected { saw_traffic: bool },
-    ChannelClosed,
-}
-
-fn sleep_interruptible(duration: Duration, stop_flag: &AtomicBool) {
-    let slice = Duration::from_millis(WATCHER_STOP_SLICE_MS);
-    let deadline = Instant::now() + duration;
-    while !stop_flag.load(Ordering::Acquire) {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        std::thread::sleep((deadline - now).min(slice));
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GlobalShortcutPathEvent {
     pub session_handle: String,
     pub shortcut_id: String,
     pub timestamp: u64,
     pub activated: bool,
-}
-
-fn process_watcher_lines(
-    read_buf: &mut LineBuffer,
-    on_raw_event: &impl Fn(&str, String, u64, bool) -> bool,
-    saw_traffic: &mut bool,
-) -> Result<bool, String> {
-    while let Some(line) = read_buf
-        .next_line()
-        .map_err(|err| format!("IPC line error: {err}"))?
-    {
-        if let Ok(event) = serde_json::from_str::<Event>(&line) {
-            *saw_traffic = true;
-            let delivered = match event {
-                Event::GlobalShortcutActivated { session_id, shortcut_id, timestamp_ms } => {
-                    on_raw_event(&session_id, shortcut_id, timestamp_ms, true)
-                }
-                Event::GlobalShortcutDeactivated { session_id, shortcut_id, timestamp_ms } => {
-                    on_raw_event(&session_id, shortcut_id, timestamp_ms, false)
-                }
-                _ => true,
-            };
-            if !delivered {
-                return Ok(false);
-            }
-            continue;
-        }
-
-        match serde_json::from_str::<Reply>(&line) {
-            Ok(Reply::Ok(Response::Subscribed)) | Ok(Reply::Ok(_)) => {
-                *saw_traffic = true;
-            }
-            Ok(Reply::Error(msg)) => {
-                return Err(format!("subscribe rejected: {msg}"));
-            }
-            Err(err) => {
-                log::debug!(
-                    "ignoring unparseable tema IPC line in global-shortcuts watcher: {err}"
-                );
-            }
-        }
-    }
-    Ok(true)
-}
-
-fn watch_global_shortcuts_connection(
-    sock_path: &Path,
-    on_raw_event: &impl Fn(&str, String, u64, bool) -> bool,
-    stop_flag: &AtomicBool,
-) -> Result<WatchConnectionOutcome, String> {
-    let mut stream =
-        UnixStream::connect(sock_path).map_err(|err| format!("connect failed: {err}"))?;
-    stream
-        .set_write_timeout(Some(WATCHER_WRITE_TIMEOUT))
-        .map_err(|err| format!("set write timeout failed: {err}"))?;
-
-    let req = Request::Subscribe { events: vec![Topic::GlobalShortcuts] };
-    stream
-        .write_all(&encode_line(&req))
-        .map_err(|err| format!("write subscribe failed: {err}"))?;
-    stream
-        .flush()
-        .map_err(|err| format!("flush subscribe failed: {err}"))?;
-    stream
-        .set_nonblocking(true)
-        .map_err(|err| format!("set nonblocking failed: {err}"))?;
-
-    let mut read_buf = LineBuffer::default();
-    let mut buf = [0u8; 4096];
-    let mut saw_traffic = false;
-
-    while !stop_flag.load(Ordering::Acquire) {
-        let mut fds = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
-        match poll(&mut fds, PollTimeout::from(WATCHER_POLL_TIMEOUT_MS)) {
-            Ok(0) => continue,
-            Ok(_) => {}
-            Err(nix::errno::Errno::EINTR) => continue,
-            Err(err) => {
-                log::debug!("global-shortcuts watcher poll failed: {err}");
-                return Ok(WatchConnectionOutcome::Disconnected { saw_traffic });
-            }
-        }
-
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) => {
-                    return Ok(WatchConnectionOutcome::Disconnected { saw_traffic });
-                }
-                Ok(n) => {
-                    read_buf.push(&buf[..n]);
-                    match process_watcher_lines(&mut read_buf, on_raw_event, &mut saw_traffic) {
-                        Ok(true) => {}
-                        Ok(false) => return Ok(WatchConnectionOutcome::ChannelClosed),
-                        Err(err) => {
-                            log::debug!("global-shortcuts watcher stream error: {err}");
-                            return Ok(WatchConnectionOutcome::Disconnected { saw_traffic });
-                        }
-                    }
-                }
-                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
-                Err(err) => {
-                    log::debug!("global-shortcuts watcher read error: {err}");
-                    return Ok(WatchConnectionOutcome::Disconnected { saw_traffic });
-                }
-            }
-        }
-    }
-
-    Ok(WatchConnectionOutcome::Disconnected { saw_traffic })
-}
-
-fn run_global_shortcuts_watcher_loop(
-    sock_path: &Path,
-    on_raw_event: &impl Fn(&str, String, u64, bool) -> bool,
-    stop_flag: &AtomicBool,
-) {
-    let mut backoff_ms = WATCHER_INITIAL_BACKOFF_MS;
-    while !stop_flag.load(Ordering::Acquire) {
-        match watch_global_shortcuts_connection(sock_path, on_raw_event, stop_flag) {
-            Ok(WatchConnectionOutcome::ChannelClosed) => break,
-            Ok(WatchConnectionOutcome::Disconnected { saw_traffic }) => {
-                if saw_traffic {
-                    backoff_ms = WATCHER_INITIAL_BACKOFF_MS;
-                }
-            }
-            Err(err) => {
-                log::debug!("global-shortcuts watcher connect ({}): {err}", sock_path.display());
-            }
-        }
-
-        if stop_flag.load(Ordering::Acquire) {
-            break;
-        }
-        sleep_interruptible(Duration::from_millis(backoff_ms), stop_flag);
-        backoff_ms = (backoff_ms * 2).min(WATCHER_MAX_BACKOFF_MS);
-    }
-}
-
-/// Spawns a background thread subscribing to `tema-ipc` `Topic::GlobalShortcuts` and
-/// forwarding [`GlobalShortcutPathEvent`] notifications for active sessions in `store`
-/// until `stop_flag` is raised or `on_event` returns `false`.
-pub fn spawn_global_shortcuts_path_watcher(
-    store: GlobalShortcutsPathStore,
-    on_event: impl Fn(GlobalShortcutPathEvent) -> bool + Send + 'static,
-    stop_flag: Arc<AtomicBool>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
-        .name("portal-global-shortcuts".to_string())
-        .spawn(move || {
-            let emit =
-                move |session_id: &str, shortcut_id: String, timestamp: u64, activated: bool| {
-                    if let Some(session_handle) = store.session_handle_for_id(session_id) {
-                        on_event(GlobalShortcutPathEvent {
-                            session_handle,
-                            shortcut_id,
-                            timestamp,
-                            activated,
-                        })
-                    } else {
-                        true
-                    }
-                };
-            run_global_shortcuts_watcher_loop(&socket_path(), &emit, &stop_flag);
-        })
-        .expect("spawn portal-global-shortcuts watcher thread")
 }
 
 #[cfg(test)]
@@ -2130,105 +1940,6 @@ mod tests {
         assert_eq!(sent[5].reply_serial, Some(4));
         assert!(sent[5].body.is_empty());
 
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-    }
-
-    #[test]
-    fn path_store_session_handle_for_id_and_watcher_loop() {
-        let tmp_dir = unique_temp_dir("tema-gs-path-watcher-test");
-        let store = GlobalShortcutsPathStore::load_path(tmp_dir.join("store.json"));
-        let active_session = "/org/freedesktop/portal/desktop/session/1/s_path".to_string();
-        assert_eq!(store.session_handle_for_id(&active_session), None);
-        assert!(store.insert_session(active_session.clone(), "org.example.App".to_string()));
-        assert_eq!(store.session_handle_for_id(&active_session), Some(active_session.clone()));
-
-        let sock_path = tmp_dir.join("tema.ipc.sock");
-        let listener = UnixListener::bind(&sock_path).unwrap();
-        let active_id_srv = active_session.clone();
-        let server_handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let req: Request = serde_json::from_str(line.trim_end()).unwrap();
-            assert_eq!(req, Request::Subscribe { events: vec![Topic::GlobalShortcuts] });
-
-            stream
-                .write_all(&encode_line(&Reply::Ok(Response::Subscribed)))
-                .unwrap();
-            stream
-                .write_all(&encode_line(&Event::GlobalShortcutActivated {
-                    session_id: "/org/freedesktop/portal/desktop/session/1/unknown".to_string(),
-                    shortcut_id: "ignored".to_string(),
-                    timestamp_ms: 10,
-                }))
-                .unwrap();
-            stream
-                .write_all(&encode_line(&Event::GlobalShortcutActivated {
-                    session_id: active_id_srv.clone(),
-                    shortcut_id: "toggle".to_string(),
-                    timestamp_ms: 321,
-                }))
-                .unwrap();
-            stream
-                .write_all(&encode_line(&Event::GlobalShortcutDeactivated {
-                    session_id: active_id_srv,
-                    shortcut_id: "toggle".to_string(),
-                    timestamp_ms: 654,
-                }))
-                .unwrap();
-            stream.flush().unwrap();
-            std::thread::sleep(Duration::from_millis(250));
-        });
-
-        let (event_tx, event_rx) = std::sync::mpsc::channel();
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop_flag);
-        let store_bg = store.clone();
-        let sock_bg = sock_path.clone();
-        let watcher = std::thread::spawn(move || {
-            let emit =
-                move |session_id: &str, shortcut_id: String, timestamp: u64, activated: bool| {
-                    if let Some(session_handle) = store_bg.session_handle_for_id(session_id) {
-                        event_tx
-                            .send(GlobalShortcutPathEvent {
-                                session_handle,
-                                shortcut_id,
-                                timestamp,
-                                activated,
-                            })
-                            .is_ok()
-                    } else {
-                        true
-                    }
-                };
-            run_global_shortcuts_watcher_loop(&sock_bg, &emit, &stop_bg);
-        });
-
-        assert_eq!(
-            event_rx.recv().unwrap(),
-            GlobalShortcutPathEvent {
-                session_handle: active_session.clone(),
-                shortcut_id: "toggle".to_string(),
-                timestamp: 321,
-                activated: true,
-            }
-        );
-        assert_eq!(
-            event_rx.recv().unwrap(),
-            GlobalShortcutPathEvent {
-                session_handle: active_session.clone(),
-                shortcut_id: "toggle".to_string(),
-                timestamp: 654,
-                activated: false,
-            }
-        );
-
-        stop_flag.store(true, Ordering::Release);
-        watcher.join().unwrap();
-        server_handle.join().unwrap();
-        store.remove_session(&active_session);
-        assert_eq!(store.session_handle_for_id(&active_session), None);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

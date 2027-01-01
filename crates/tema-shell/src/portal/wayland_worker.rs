@@ -4,7 +4,7 @@ use std::{
     rc::Rc,
     sync::{mpsc, Arc, Mutex},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use {
@@ -63,6 +63,24 @@ use {
 };
 
 const SCREENCAST_SLOT_COUNT: usize = 3;
+
+/// Tear down idle EGL/GLES and GBM state after this duration with no active
+/// screenshot, modal, queued modal, or screencast stream.
+const PORTAL_GPU_IDLE_GRACE: Duration = Duration::from_secs(30);
+
+fn next_gpu_idle_deadline(
+    current: Option<Instant>,
+    has_gpu_or_gbm: bool,
+    is_busy: bool,
+    now: Instant,
+    grace: Duration,
+) -> Option<Instant> {
+    if !has_gpu_or_gbm || is_busy {
+        None
+    } else {
+        Some(current.unwrap_or_else(|| now + grace))
+    }
+}
 
 pub type ConsentReplyFn = Arc<dyn Fn(ConsentReply) + Send + Sync>;
 
@@ -1208,6 +1226,16 @@ impl ScreenCastManager {
         }
     }
 
+    fn is_idle(&self) -> bool {
+        self.streams.is_empty() && self.pending_starts.is_empty()
+    }
+
+    fn shutdown_pw_if_idle(&mut self) {
+        if self.is_idle() {
+            self.pw_handle.shutdown();
+        }
+    }
+
     fn alloc_stream_id(&mut self) -> u64 {
         let id = self.next_stream_id;
         self.next_stream_id = self.next_stream_id.wrapping_add(1).max(1);
@@ -2006,6 +2034,7 @@ impl ScreenCastManager {
         let _ = self
             .pw_handle
             .send(PwStreamCommand::DestroyStream { stream_id });
+        self.shutdown_pw_if_idle();
 
         if emit_session_closed_if_empty {
             let session_has_streams = self
@@ -4218,6 +4247,7 @@ fn run_worker_loop(
 ) {
     let mut gbm_cache: Option<Rc<GbmAllocator>> = None;
     let mut gpu: Option<PortalGpuState> = None;
+    let mut gpu_idle_deadline: Option<Instant> = None;
     let mut active: Option<ActiveRequest> = None;
     let mut active_modal: Option<ActiveModal> = None;
     let mut modal_queue: VecDeque<QueuedModal> = VecDeque::new();
@@ -4242,6 +4272,37 @@ fn run_worker_loop(
             wl_events |= PollFlags::POLLOUT;
         }
 
+        let now = Instant::now();
+        let is_busy = active.is_some()
+            || active_modal.is_some()
+            || !modal_queue.is_empty()
+            || !screencast.is_idle();
+        gpu_idle_deadline = next_gpu_idle_deadline(
+            gpu_idle_deadline,
+            gpu.is_some() || gbm_cache.is_some(),
+            is_busy,
+            now,
+            PORTAL_GPU_IDLE_GRACE,
+        );
+        if let Some(deadline) = gpu_idle_deadline {
+            if now >= deadline {
+                // Drop EGL/GLES state before GBM so GL/EGL teardown completes before `gbm_device_destroy`.
+                gpu = None;
+                gbm_cache = None;
+                crate::mem_hygiene::trim_glibc_heap();
+                gpu_idle_deadline = None;
+            }
+        }
+        let poll_timeout = match gpu_idle_deadline {
+            None => PollTimeout::NONE,
+            Some(deadline) => PollTimeout::try_from(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1)),
+            )
+            .unwrap_or(PollTimeout::MAX),
+        };
+
         let (wl_revents, wakeup_revents) = {
             // SAFETY: `client` owns the socket fd and stays alive for the duration of `poll()`.
             let wl_fd = unsafe { BorrowedFd::borrow_raw(client.as_raw_fd()) };
@@ -4250,7 +4311,7 @@ fn run_worker_loop(
                 PollFd::new(wakeup_read_fd.as_fd(), PollFlags::POLLIN),
             ];
 
-            match poll(&mut pollfds, PollTimeout::NONE) {
+            match poll(&mut pollfds, poll_timeout) {
                 Ok(_) => {}
                 Err(Errno::EINTR) => continue,
                 Err(err) => {
@@ -4763,5 +4824,58 @@ mod tests {
         // 1 -> 0 deactivates.
         assert!(mgr.release_token("/req/2"));
         assert!(!mgr.is_active());
+    }
+
+    #[test]
+    fn gpu_idle_deadline_arms_only_when_idle_with_resources_and_resets_when_busy() {
+        let t0 = Instant::now();
+        let grace = Duration::from_secs(30);
+
+        // No resources -> None regardless of busy state.
+        assert_eq!(next_gpu_idle_deadline(None, false, false, t0, grace), None);
+        assert_eq!(next_gpu_idle_deadline(None, false, true, t0, grace), None);
+
+        // Busy with resources -> None.
+        assert_eq!(next_gpu_idle_deadline(None, true, true, t0, grace), None);
+
+        // Idle with resources -> arms deadline at now + grace.
+        let armed = next_gpu_idle_deadline(None, true, false, t0, grace);
+        assert_eq!(armed, Some(t0 + grace));
+
+        // Subsequent idle checks preserve the existing deadline.
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(next_gpu_idle_deadline(armed, true, false, t1, grace), armed);
+
+        // Becoming busy clears the armed deadline.
+        assert_eq!(next_gpu_idle_deadline(armed, true, true, t1, grace), None);
+
+        // Losing resources clears the armed deadline.
+        assert_eq!(next_gpu_idle_deadline(armed, false, false, t1, grace), None);
+    }
+
+    #[test]
+    fn screencast_manager_is_idle_and_shutdown_pw_if_idle() {
+        let (_read_fd, write_fd) = create_wakeup_pipe().expect("wakeup pipe");
+        let (pw_event_tx, _pw_event_rx) = mpsc::channel();
+        let mut mgr = ScreenCastManager::new(pw_event_tx, Arc::new(write_fd), Arc::new(|_| {}));
+
+        assert!(mgr.is_idle());
+        mgr.shutdown_pw_if_idle();
+
+        mgr.pending_starts.push(PendingStart {
+            handle: "/req/1".to_string(),
+            session_handle: "/sess/1".to_string(),
+            stream_ids: vec![1],
+            ready_nodes: HashMap::new(),
+            restore_descriptor: None,
+            effective_persist_mode: 0,
+            on_reply: Arc::new(|_| {}),
+        });
+        assert!(!mgr.is_idle());
+        mgr.shutdown_pw_if_idle();
+
+        mgr.pending_starts.clear();
+        assert!(mgr.is_idle());
+        mgr.shutdown_pw_if_idle();
     }
 }

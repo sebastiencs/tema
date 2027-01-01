@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     sync::{
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        atomic::{AtomicI32, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -39,15 +39,13 @@ use {
         config::{self, ConfigWatcher, ShellConfig},
         portal::{
             eis_client::{EisControlClient, EisSessionMode},
-            global_shortcuts::{
-                self, GlobalShortcutPathEvent, GlobalShortcutsPathStore,
-                GlobalShortcutsPortalHandler,
-            },
+            global_shortcuts::{self, GlobalShortcutsPathStore, GlobalShortcutsPortalHandler},
             inhibit::{self, IdleWorkSender, InhibitMonitorPathStore, InhibitPortalHandler},
             input_capture::{
                 self, EisReceiverConnectFn, InputCapturePathEvent, InputCapturePathStore,
                 InputCapturePortalHandler,
             },
+            ipc_watcher::{PortalIpcEvent, PortalIpcWatcherAction, PortalIpcWatcherModel},
             remote_desktop::{
                 self, EisSenderConnectFn, RemoteDesktopPathStore, RemoteDesktopPortalHandler,
             },
@@ -325,10 +323,7 @@ enum PortalCommand {
     Shutdown,
     ConfigReloaded(ShellConfig),
     SessionClosed(String),
-    SessionLockChanged(bool),
-    OutputsChanged(Vec<tema_ipc::Output>),
     InputCaptureEvent(InputCapturePathEvent),
-    GlobalShortcutEvent(GlobalShortcutPathEvent),
     ScreenshotFinished { handle: String, reply: ScreenshotReply },
     ScreenCastFinished { handle: String, reply: ScreenCastStartReply },
     RemoteDesktopConsentFinished { handle: String, reply: ConsentReply },
@@ -340,6 +335,7 @@ enum PortalCommand {
 enum PortalDaemonAction {
     Start,
     Command(PortalCommand),
+    IpcEvent(PortalIpcEvent),
     InboundMethodCall(ReceivedMessage),
     InboundSignal(ReceivedMessage),
     SessionDisconnected(DbusError),
@@ -653,6 +649,7 @@ impl PortalDaemonModel {
         if self.system_connected {
             dispatcher.dispatch_to(SYSTEM_CONN_ID, DbusAction::Stop);
         }
+        dispatcher.dispatch(PortalIpcWatcherAction::Stop);
         dispatcher.dispatch(CommandBridgeAction::<PortalCommand>::Stop);
         dispatcher.request_shutdown(ShutdownReason::Quit);
     }
@@ -726,40 +723,11 @@ impl PortalDaemonModel {
                 log::info!("closing ScreenCast session from backend: {path}");
                 state.close_session_from_backend(&mut self.server, dispatcher, &path);
             }
-            PortalCommand::SessionLockChanged(locked) => {
-                if let Some(sessions) = self.inhibit_store.set_screensaver_active(locked) {
-                    let emitter = self.server.signal_emitter();
-                    for session in sessions {
-                        inhibit::emit_state_changed(emitter, dispatcher, &session, locked);
-                    }
-                }
-            }
-            PortalCommand::OutputsChanged(outputs) => {
-                let zones = input_capture::zones_from_ipc_outputs(&outputs);
-                let emitter = self.server.signal_emitter();
-                for session_handle in self.ic_store.update_zones(zones) {
-                    input_capture::emit_input_capture_event(
-                        emitter,
-                        dispatcher,
-                        &InputCapturePathEvent::ZonesChanged { session_handle },
-                    );
-                }
-            }
             PortalCommand::InputCaptureEvent(ev) => {
                 input_capture::emit_input_capture_event(
                     self.server.signal_emitter(),
                     dispatcher,
                     &ev,
-                );
-            }
-            PortalCommand::GlobalShortcutEvent(ev) => {
-                global_shortcuts::emit_global_shortcut_event(
-                    self.server.signal_emitter(),
-                    dispatcher,
-                    &ev.session_handle,
-                    &ev.shortcut_id,
-                    ev.timestamp,
-                    ev.activated,
                 );
             }
             PortalCommand::ScreenshotFinished { handle, reply } => {
@@ -835,6 +803,44 @@ impl PortalDaemonModel {
                     );
                 }
                 state.apply_pending_ops(&mut self.server);
+            }
+        }
+    }
+
+    fn handle_ipc_event(
+        &mut self,
+        dispatcher: &mut Dispatcher<PortalServerState>,
+        ev: PortalIpcEvent,
+    ) {
+        match ev {
+            PortalIpcEvent::SessionLockChanged(locked) => {
+                if let Some(sessions) = self.inhibit_store.set_screensaver_active(locked) {
+                    let emitter = self.server.signal_emitter();
+                    for session in sessions {
+                        inhibit::emit_state_changed(emitter, dispatcher, &session, locked);
+                    }
+                }
+            }
+            PortalIpcEvent::OutputsChanged(outputs) => {
+                let zones = input_capture::zones_from_ipc_outputs(&outputs);
+                let emitter = self.server.signal_emitter();
+                for session_handle in self.ic_store.update_zones(zones) {
+                    input_capture::emit_input_capture_event(
+                        emitter,
+                        dispatcher,
+                        &InputCapturePathEvent::ZonesChanged { session_handle },
+                    );
+                }
+            }
+            PortalIpcEvent::GlobalShortcut(ev) => {
+                global_shortcuts::emit_global_shortcut_event(
+                    self.server.signal_emitter(),
+                    dispatcher,
+                    &ev.session_handle,
+                    &ev.shortcut_id,
+                    ev.timestamp,
+                    ev.activated,
+                );
             }
         }
     }
@@ -999,6 +1005,12 @@ impl Model for PortalDaemonModel {
                     self.handle_command(state, dispatcher, cmd);
                 }
             }
+            PortalDaemonAction::IpcEvent(ev) => {
+                if self.stopped {
+                    return Ok(());
+                }
+                self.handle_ipc_event(dispatcher, ev);
+            }
             PortalDaemonAction::Stop => {
                 if !self.stopped {
                     self.stopped = true;
@@ -1132,36 +1144,15 @@ fn run() -> Result<(), String> {
         }
     };
 
-    let lock_stop_flag = Arc::new(AtomicBool::new(false));
-    let lock_tx = cmd_tx.clone();
-    let lock_watcher_handle = inhibit::spawn_session_lock_watcher(
-        move |locked| {
-            lock_tx
-                .send(PortalCommand::SessionLockChanged(locked))
-                .is_ok()
-        },
-        Arc::clone(&lock_stop_flag),
-    );
-    let outputs_tx = cmd_tx.clone();
-    let outputs_watcher_handle = input_capture::spawn_outputs_watcher(
-        move |outputs| {
-            outputs_tx
-                .send(PortalCommand::OutputsChanged(outputs))
-                .is_ok()
-        },
-        Arc::clone(&lock_stop_flag),
-    );
-    let gs_tx = cmd_tx.clone();
-    let gs_watcher_handle = global_shortcuts::spawn_global_shortcuts_path_watcher(
-        gs_store,
-        move |ev| gs_tx.send(PortalCommand::GlobalShortcutEvent(ev)).is_ok(),
-        Arc::clone(&lock_stop_flag),
-    );
-
     let mut runner = Runner::with_state(PortalServerState::new());
     runner.add_model(Box::new(ring));
     runner.add_model(Box::new(model));
     runner.add_model(Box::new(bridge_model));
+    runner.add_model(Box::new(PortalIpcWatcherModel::<PortalServerState>::new(
+        tema_ipc::socket_path(),
+        gs_store,
+        Redispatcher::to::<PortalDaemonModel>(PortalDaemonAction::IpcEvent),
+    )));
     runner.add_instance(SESSION_CONN_ID, session_conn);
     if let Some(sys_conn) = system_conn {
         runner.add_instance(SYSTEM_CONN_ID, sys_conn);
@@ -1169,6 +1160,7 @@ fn run() -> Result<(), String> {
 
     let mut dispatcher = Dispatcher::default();
     dispatcher.dispatch(PortalDaemonAction::Start);
+    dispatcher.dispatch(PortalIpcWatcherAction::Start);
     dispatcher.dispatch(CommandBridgeAction::<PortalCommand>::Start);
     dispatcher.dispatch_to(SESSION_CONN_ID, DbusAction::Start);
     if system_connected {
@@ -1177,13 +1169,9 @@ fn run() -> Result<(), String> {
 
     let outcome = runner.run(dispatcher);
 
-    lock_stop_flag.store(true, Ordering::Release);
     SIGNAL_PIPE_WRITE_FD.store(-1, Ordering::Release);
     write_wakeup_byte(&sig_write_fd);
     let _ = watcher_handle.join();
-    let _ = lock_watcher_handle.join();
-    let _ = outputs_watcher_handle.join();
-    let _ = gs_watcher_handle.join();
     if let Some(handle) = wayland_handle.as_mut() {
         handle.shutdown();
     }
@@ -1573,5 +1561,172 @@ mod tests {
         assert!(!model.system_connected);
         assert!(!model.stopped);
         assert!(!dispatcher.shutdown_requested());
+    }
+
+    struct DummyEisClient;
+
+    impl tema_shell::portal::input_capture::InputCaptureEisClient for DummyEisClient {
+        fn session_id(&self) -> u64 {
+            1
+        }
+        fn set_barriers(
+            &self,
+            _barriers: Vec<tema_shell::portal::eis_client::EisBarrierSpec>,
+        ) -> Result<Vec<u32>, String> {
+            Ok(Vec::new())
+        }
+        fn enable_capture(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn disable_capture(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn release_capture(&self, _cursor_pos: Option<(f64, f64)>) -> Result<(), String> {
+            Ok(())
+        }
+        fn close(&self) {}
+    }
+
+    #[test]
+    fn ipc_event_updates_stores_emits_signals_and_shutdown_stops_watcher() {
+        use tema_shell::portal::{
+            global_shortcuts::GlobalShortcutPathEvent, input_capture::InputCaptureZone,
+        };
+
+        let (mut model, _exit_error, _cmd_tx) = test_model(false, false);
+        let mut state = PortalServerState::new();
+        let mut dispatcher = Dispatcher::<PortalServerState>::default();
+
+        // 1. SessionLockChanged updates inhibit_store and emits StateChanged.
+        let inhibit_sess = "/org/freedesktop/portal/desktop/session/1/inhibit_mon";
+        model.inhibit_store.insert_session(inhibit_sess.to_string());
+        model
+            .process(
+                &mut state,
+                PortalDaemonAction::IpcEvent(PortalIpcEvent::SessionLockChanged(true)),
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(model.inhibit_store.screensaver_active());
+        let lock_sends = dispatcher.test_take_actions_for::<DbusAction, _>(SESSION_CONN_ID);
+        assert_eq!(lock_sends.len(), 1);
+        match &lock_sends[0] {
+            DbusAction::Send { msg, .. } => {
+                assert_eq!(msg.kind, MessageType::Signal);
+                assert_eq!(msg.interface(), Some(INHIBIT_IFACE));
+                assert_eq!(msg.member(), Some("StateChanged"));
+                assert_eq!(msg.body()[0], Value::ObjectPath(inhibit_sess.to_string()));
+            }
+            other => panic!("unexpected DbusAction: {:?}", std::mem::discriminant(other)),
+        }
+
+        // 2. OutputsChanged updates ic_store and emits ZonesChanged for started sessions.
+        let ic_sess = "/org/freedesktop/portal/desktop/session/1/ic_1";
+        assert!(model
+            .ic_store
+            .create_session(ic_sess.to_string(), "org.example.App".to_string()));
+        assert!(model.ic_store.begin_start(ic_sess).is_some());
+        let (_r, eis_fd) = create_signal_pipe().unwrap();
+        assert!(model
+            .ic_store
+            .finish_start(
+                ic_sess,
+                input_capture::SUPPORTED_CAPABILITIES,
+                Arc::new(Mutex::new(Box::new(DummyEisClient))),
+                eis_fd,
+                None,
+            )
+            .is_ok());
+        let output = tema_ipc::Output {
+            name: "DP-1".to_string(),
+            make: "TestMake".to_string(),
+            model: "TestModel".to_string(),
+            description: "Test Output".to_string(),
+            enabled: true,
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            refresh_mhz: 60_000,
+            scale: 2.0,
+            active_workspace: Some("1".to_string()),
+            powered: true,
+            modes: Vec::new(),
+            mirror_of: None,
+            supersample: None,
+        };
+        model
+            .process(
+                &mut state,
+                PortalDaemonAction::IpcEvent(PortalIpcEvent::OutputsChanged(vec![output])),
+                &mut dispatcher,
+            )
+            .unwrap();
+        let (zones, zone_set) = model.ic_store.current_zones();
+        assert_eq!(zone_set, 1);
+        assert_eq!(zones, vec![InputCaptureZone { width: 1920, height: 1080, x: 0, y: 0 }]);
+        let ic_sends = dispatcher.test_take_actions_for::<DbusAction, _>(SESSION_CONN_ID);
+        assert_eq!(ic_sends.len(), 1);
+        match &ic_sends[0] {
+            DbusAction::Send { msg, .. } => {
+                assert_eq!(msg.kind, MessageType::Signal);
+                assert_eq!(msg.interface(), Some(INPUT_CAPTURE_IFACE));
+                assert_eq!(msg.member(), Some("ZonesChanged"));
+                assert_eq!(msg.body()[0], Value::ObjectPath(ic_sess.to_string()));
+            }
+            other => panic!("unexpected DbusAction: {:?}", std::mem::discriminant(other)),
+        }
+
+        // 3. GlobalShortcut emits Activated signal on GLOBAL_SHORTCUTS_IFACE.
+        let gs_sess = "/org/freedesktop/portal/desktop/session/1/gs_1";
+        model
+            .process(
+                &mut state,
+                PortalDaemonAction::IpcEvent(PortalIpcEvent::GlobalShortcut(
+                    GlobalShortcutPathEvent {
+                        session_handle: gs_sess.to_string(),
+                        shortcut_id: "toggle".to_string(),
+                        timestamp: 1234,
+                        activated: true,
+                    },
+                )),
+                &mut dispatcher,
+            )
+            .unwrap();
+        let gs_sends = dispatcher.test_take_actions_for::<DbusAction, _>(SESSION_CONN_ID);
+        assert_eq!(gs_sends.len(), 1);
+        match &gs_sends[0] {
+            DbusAction::Send { msg, .. } => {
+                assert_eq!(msg.kind, MessageType::Signal);
+                assert_eq!(msg.interface(), Some(GLOBAL_SHORTCUTS_IFACE));
+                assert_eq!(msg.member(), Some("Activated"));
+                assert_eq!(msg.body()[0], Value::ObjectPath(gs_sess.to_string()));
+                assert_eq!(msg.body()[1], Value::String("toggle".to_string()));
+                assert_eq!(msg.body()[2], Value::Uint64(1234));
+            }
+            other => panic!("unexpected DbusAction: {:?}", std::mem::discriminant(other)),
+        }
+
+        // 4. shutdown_daemon dispatches PortalIpcWatcherAction::Stop and subsequent IpcEvents are ignored.
+        model.shutdown_daemon(&mut state, &mut dispatcher);
+        assert!(model.stopped);
+        assert!(dispatcher.shutdown_requested());
+        assert!(dispatcher.test_has_queued_action::<PortalIpcWatcherAction>(|a| {
+            matches!(a, PortalIpcWatcherAction::Stop)
+        }));
+        let shutdown_sends = dispatcher.test_take_actions_for::<DbusAction, _>(SESSION_CONN_ID);
+        assert!(shutdown_sends.iter().any(|a| matches!(a, DbusAction::Stop)));
+
+        model
+            .process(
+                &mut state,
+                PortalDaemonAction::IpcEvent(PortalIpcEvent::SessionLockChanged(false)),
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(model.inhibit_store.screensaver_active());
+        assert!(dispatcher
+            .test_take_actions_for::<DbusAction, _>(SESSION_CONN_ID)
+            .is_empty());
     }
 }

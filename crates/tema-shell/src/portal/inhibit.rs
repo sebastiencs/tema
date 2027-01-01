@@ -1,20 +1,10 @@
 use std::{
     collections::HashSet,
-    io::{ErrorKind, Read, Write},
-    os::{
-        fd::{AsFd, OwnedFd},
-        unix::net::UnixStream,
-    },
-    path::Path,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    time::{Duration, Instant},
+    os::fd::OwnedFd,
+    sync::{Arc, Mutex},
 };
 
 use {
-    nix::poll::{poll, PollFd, PollFlags, PollTimeout},
     tema_dbus::{
         server::{
             CallContext, CallOutcome, InterfaceHandler, ObjectServer, SignalEmitter, ERR_FAILED,
@@ -22,7 +12,6 @@ use {
         },
         wire::Value,
     },
-    tema_ipc::{encode_line, socket_path, Event, LineBuffer, Reply, Request, Response, Topic},
     tema_runner::Dispatcher,
 };
 
@@ -40,12 +29,6 @@ pub const INHIBIT_FLAG_SUSPEND: u32 = 4;
 pub const INHIBIT_FLAG_IDLE: u32 = 8;
 
 pub const SESSION_STATE_RUNNING: u32 = 1;
-
-const WATCHER_POLL_TIMEOUT_MS: u16 = 200;
-const WATCHER_INITIAL_BACKOFF_MS: u64 = 200;
-const WATCHER_MAX_BACKOFF_MS: u64 = 1_000;
-const WATCHER_STOP_SLICE_MS: u64 = 100;
-const WATCHER_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
 pub enum InhibitWork {
@@ -381,172 +364,9 @@ pub fn complete_inhibit_with_login1_fd(
     pending.reply.reply(dispatcher, vec![]);
 }
 
-enum WatchConnectionOutcome {
-    Disconnected { saw_traffic: bool },
-    ChannelClosed,
-}
-
-fn sleep_interruptible(duration: Duration, stop_flag: &AtomicBool) {
-    let slice = Duration::from_millis(WATCHER_STOP_SLICE_MS);
-    let deadline = Instant::now() + duration;
-    while !stop_flag.load(Ordering::Acquire) {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        std::thread::sleep((deadline - now).min(slice));
-    }
-}
-
-fn process_watcher_lines(
-    read_buf: &mut LineBuffer,
-    on_lock: &impl Fn(bool) -> bool,
-    saw_traffic: &mut bool,
-) -> Result<bool, String> {
-    while let Some(line) = read_buf
-        .next_line()
-        .map_err(|err| format!("IPC line error: {err}"))?
-    {
-        if let Ok(Event::SessionLock { locked }) = serde_json::from_str::<Event>(&line) {
-            *saw_traffic = true;
-            if !on_lock(locked) {
-                return Ok(false);
-            }
-            continue;
-        }
-        match serde_json::from_str::<Reply>(&line) {
-            Ok(Reply::Ok(Response::Subscribed)) => {
-                *saw_traffic = true;
-            }
-            Ok(Reply::Error(msg)) => {
-                return Err(format!("subscribe rejected: {msg}"));
-            }
-            Ok(Reply::Ok(_)) => {
-                *saw_traffic = true;
-            }
-            Err(err) => {
-                log::debug!("ignoring unparseable tema IPC line in session-lock watcher: {err}");
-            }
-        }
-    }
-    Ok(true)
-}
-
-fn watch_session_lock_connection(
-    sock_path: &Path,
-    on_lock: &impl Fn(bool) -> bool,
-    stop_flag: &AtomicBool,
-) -> Result<WatchConnectionOutcome, String> {
-    let mut stream =
-        UnixStream::connect(sock_path).map_err(|err| format!("connect failed: {err}"))?;
-    stream
-        .set_write_timeout(Some(WATCHER_WRITE_TIMEOUT))
-        .map_err(|err| format!("set write timeout failed: {err}"))?;
-
-    let req = Request::Subscribe { events: vec![Topic::SessionLock] };
-    stream
-        .write_all(&encode_line(&req))
-        .map_err(|err| format!("write subscribe failed: {err}"))?;
-    stream
-        .flush()
-        .map_err(|err| format!("flush subscribe failed: {err}"))?;
-    stream
-        .set_nonblocking(true)
-        .map_err(|err| format!("set nonblocking failed: {err}"))?;
-
-    let mut read_buf = LineBuffer::default();
-    let mut buf = [0u8; 4096];
-    let mut saw_traffic = false;
-
-    while !stop_flag.load(Ordering::Acquire) {
-        let mut fds = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
-        match poll(&mut fds, PollTimeout::from(WATCHER_POLL_TIMEOUT_MS)) {
-            Ok(0) => continue,
-            Ok(_) => {}
-            Err(nix::errno::Errno::EINTR) => continue,
-            Err(err) => {
-                log::debug!("session-lock watcher poll failed: {err}");
-                return Ok(WatchConnectionOutcome::Disconnected { saw_traffic });
-            }
-        }
-
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) => {
-                    return Ok(WatchConnectionOutcome::Disconnected { saw_traffic });
-                }
-                Ok(n) => {
-                    read_buf.push(&buf[..n]);
-                    match process_watcher_lines(&mut read_buf, on_lock, &mut saw_traffic) {
-                        Ok(true) => {}
-                        Ok(false) => return Ok(WatchConnectionOutcome::ChannelClosed),
-                        Err(err) => {
-                            log::debug!("session-lock watcher stream error: {err}");
-                            return Ok(WatchConnectionOutcome::Disconnected { saw_traffic });
-                        }
-                    }
-                }
-                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
-                Err(err) => {
-                    log::debug!("session-lock watcher read error: {err}");
-                    return Ok(WatchConnectionOutcome::Disconnected { saw_traffic });
-                }
-            }
-        }
-    }
-
-    Ok(WatchConnectionOutcome::Disconnected { saw_traffic })
-}
-
-fn run_session_lock_watcher_loop(
-    sock_path: &Path,
-    on_lock: &impl Fn(bool) -> bool,
-    stop_flag: &AtomicBool,
-) {
-    let mut backoff_ms = WATCHER_INITIAL_BACKOFF_MS;
-    while !stop_flag.load(Ordering::Acquire) {
-        match watch_session_lock_connection(sock_path, on_lock, stop_flag) {
-            Ok(WatchConnectionOutcome::ChannelClosed) => break,
-            Ok(WatchConnectionOutcome::Disconnected { saw_traffic }) => {
-                if saw_traffic {
-                    backoff_ms = WATCHER_INITIAL_BACKOFF_MS;
-                }
-            }
-            Err(err) => {
-                log::debug!("session-lock watcher connect ({}): {err}", sock_path.display());
-            }
-        }
-
-        if stop_flag.load(Ordering::Acquire) {
-            break;
-        }
-        sleep_interruptible(Duration::from_millis(backoff_ms), stop_flag);
-        backoff_ms = (backoff_ms * 2).min(WATCHER_MAX_BACKOFF_MS);
-    }
-}
-
-/// Spawns a background thread subscribing to `tema-ipc` `Topic::SessionLock` and forwarding
-/// lock/unlock transitions to `on_lock` until `stop_flag` is raised or `on_lock` returns `false`.
-pub fn spawn_session_lock_watcher(
-    on_lock: impl Fn(bool) -> bool + Send + 'static,
-    stop_flag: Arc<AtomicBool>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
-        .name("portal-session-lock".to_string())
-        .spawn(move || {
-            run_session_lock_watcher_loop(&socket_path(), &on_lock, &stop_flag);
-        })
-        .expect("spawn portal-session-lock watcher thread")
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{
-        io::{BufRead, BufReader},
-        os::{fd::AsRawFd, unix::net::UnixListener},
-        path::PathBuf,
-    };
+    use std::os::fd::AsRawFd;
 
     use super::*;
 
@@ -630,59 +450,6 @@ mod tests {
             .set_screensaver_active(false)
             .expect("changed true -> false");
         assert_eq!(notified2, vec![s2]);
-    }
-
-    #[test]
-    fn session_lock_watcher_forwards_events_and_stops_cleanly() {
-        let tmp_dir =
-            std::env::temp_dir().join(format!("tema-inhibit-watcher-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let sock_path: PathBuf = tmp_dir.join("tema.ipc.sock");
-        let listener = UnixListener::bind(&sock_path).unwrap();
-
-        let server_handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let req: Request = serde_json::from_str(line.trim_end()).unwrap();
-            assert_eq!(req, Request::Subscribe { events: vec![Topic::SessionLock] });
-
-            stream
-                .write_all(&encode_line(&Reply::Ok(Response::Subscribed)))
-                .unwrap();
-            stream
-                .write_all(&encode_line(&Event::SessionLock { locked: true }))
-                .unwrap();
-            stream
-                .write_all(&encode_line(&Event::SessionLock { locked: false }))
-                .unwrap();
-            stream.flush().unwrap();
-
-            // Keep connection open briefly until test finishes reading.
-            std::thread::sleep(Duration::from_millis(250));
-        });
-
-        let (lock_tx, lock_rx) = std::sync::mpsc::channel();
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop_flag);
-        let sock_bg = sock_path.clone();
-        let watcher = std::thread::spawn(move || {
-            run_session_lock_watcher_loop(
-                &sock_bg,
-                &move |locked| lock_tx.send(locked).is_ok(),
-                &stop_bg,
-            );
-        });
-
-        assert!(lock_rx.recv().unwrap());
-        assert!(!lock_rx.recv().unwrap());
-
-        stop_flag.store(true, Ordering::Release);
-        watcher.join().unwrap();
-        server_handle.join().unwrap();
-        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
