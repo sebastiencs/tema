@@ -7201,6 +7201,7 @@ fn execute_power_effects(
                         actions,
                         expire_timeout_ms,
                         suppress_when_locked: false,
+                        diagnostic: None,
                     };
                     if let Some(id) = dbus.push_internal_notification(spec, ctx.session_locked) {
                         *ctx.battery_alert_toast_id = Some(id);
@@ -16694,6 +16695,7 @@ fn push_internal_toast(
         actions: notif_actions,
         expire_timeout_ms,
         suppress_when_locked: true,
+        diagnostic: None,
     };
     if let Some(id) = dbus.push_internal_notification(spec, session_locked) {
         if !actions.is_empty() {

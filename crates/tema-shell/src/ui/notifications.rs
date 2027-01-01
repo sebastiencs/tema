@@ -38,6 +38,8 @@ const ACTION_BTN_HEIGHT_LOGICAL: u32 = 26;
 const ACTION_BTN_GAP_LOGICAL: u32 = 6;
 const ACTION_BTN_PAD_X_LOGICAL: u32 = 10;
 const ACTION_ROW_TOP_MARGIN_LOGICAL: u32 = 8;
+const DIAGNOSTIC_BOX_HEIGHT_LOGICAL: u32 = 54;
+const DIAGNOSTIC_VALUE_MAX_CHARS: usize = 24;
 
 /// Interactive action produced when clicking inside [`NotificationStackView`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -379,6 +381,9 @@ fn toast_logical_height(notif: &Notification, notif_cfg: &NotificationsConfig) -
     if !notif_cfg.hide_body && !notif.body.trim().is_empty() {
         inner_h += 34;
     }
+    if notif.diagnostic.is_some() {
+        inner_h += DIAGNOSTIC_BOX_HEIGHT_LOGICAL;
+    }
     let action_row_w = notif_cfg.width.saturating_sub(
         CARD_BORDER_LOGICAL * 2
             + (CARD_PAD_X_LOGICAL as u32) * 2
@@ -496,94 +501,234 @@ fn build_toast_card(
     let text_max_w = (inner_w * s).max(40.0);
     let has_icon = icon_sentinel.is_some();
 
-    let app_label = if notif.app_name.trim().is_empty() {
-        "Notification".to_string()
-    } else {
-        sanitize_and_truncate(&notif.app_name, 28)
-    };
-    let summary_label = sanitize_and_truncate(&notif.summary, if has_icon { 32 } else { 38 });
-
-    let mut text_col_children = vec![
-        text_node(app_label, theme, 10.5 * s, false, theme.muted, Some(text_max_w)),
-        text_node(summary_label, theme, 12.5 * s, true, theme.text, Some(text_max_w)),
-    ];
-
-    if !notif_cfg.hide_body && !notif.body.trim().is_empty() {
-        let body_label = sanitize_and_truncate(&notif.body, if has_icon { 64 } else { 76 });
-        text_col_children.push(text_node(
-            body_label,
-            theme,
-            11.0 * s,
-            false,
-            theme.secondary_text,
-            Some(text_max_w),
-        ));
-    }
-
-    let text_col = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            flex_grow: 1.0,
-            flex_basis: Dimension::length(0.0),
-            gap: Size {
-                width: LengthPercentage::ZERO,
-                height: LengthPercentage::length(2.0 * s),
-            },
-            ..Default::default()
-        },
-        background: UiBackground::None,
-        hit_id: None,
-        content: UiContent::Container(text_col_children),
-    };
-
-    let mut top_row_children = Vec::new();
-    if let Some(sentinel_id) = icon_sentinel {
-        let icon_px = ICON_SIZE_LOGICAL * s;
-        top_row_children.push(UiNode {
+    let mut body_col_children = if let Some(diag) = &notif.diagnostic {
+        let title_label = format!("\u{f0026}  {}", sanitize_and_truncate(&notif.summary, 32));
+        let title_max_w = ((inner_w - 76.0).max(40.0)) * s;
+        let badge_label = sanitize_and_truncate(&diag.badge, 16);
+        let badge_node = UiNode {
             style: Style {
-                size: Size {
-                    width: Dimension::length(icon_px),
-                    height: Dimension::length(icon_px),
-                },
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                justify_content: JustifyContent::CENTER,
                 flex_shrink: 0.0,
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(7.0 * s),
+                    right: LengthPercentage::length(7.0 * s),
+                    top: LengthPercentage::length(2.0 * s),
+                    bottom: LengthPercentage::length(2.0 * s),
+                },
                 ..Default::default()
             },
             background: UiBackground::RoundedRect(rounded_style(
-                theme.surface,
-                8.0 * s,
+                with_alpha(theme.danger, 38),
+                999.0 * s,
                 0.0,
                 Rgba::new(0, 0, 0, 0),
             )),
-            hit_id: Some(sentinel_id),
-            content: UiContent::Container(Vec::new()),
-        });
-    }
-    top_row_children.push(text_col);
-
-    let top_row = UiNode {
-        style: Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::FLEX_START,
-            gap: Size {
-                width: LengthPercentage::length(ICON_GAP_LOGICAL * s),
-                height: LengthPercentage::ZERO,
+            hit_id: None,
+            content: UiContent::Container(vec![text_node(
+                badge_label,
+                theme,
+                9.5 * s,
+                true,
+                theme.danger,
+                None,
+            )]),
+        };
+        let header_row = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::CENTER,
+                justify_content: JustifyContent::SPACE_BETWEEN,
+                gap: Size {
+                    width: LengthPercentage::length(8.0 * s),
+                    height: LengthPercentage::ZERO,
+                },
+                ..Default::default()
             },
-            ..Default::default()
-        },
-        background: UiBackground::None,
-        hit_id: None,
-        content: UiContent::Container(top_row_children),
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![
+                text_node(title_label, theme, 12.5 * s, true, theme.text, Some(title_max_w)),
+                badge_node,
+            ]),
+        };
+
+        let col_max_w =
+            ((inner_w - 16.0 - (CARD_BORDER_LOGICAL as f32 * 2.0) - 8.0).max(40.0) * 0.5) * s;
+        let make_diag_col = |label: &str, value: &str| UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                flex_grow: 1.0,
+                flex_basis: Dimension::length(0.0),
+                gap: Size {
+                    width: LengthPercentage::ZERO,
+                    height: LengthPercentage::length(2.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(vec![
+                text_node(
+                    sanitize_and_truncate(label, DIAGNOSTIC_VALUE_MAX_CHARS),
+                    theme,
+                    9.5 * s,
+                    false,
+                    theme.muted,
+                    Some(col_max_w),
+                ),
+                text_node(
+                    sanitize_and_truncate(value, DIAGNOSTIC_VALUE_MAX_CHARS),
+                    theme,
+                    11.0 * s,
+                    true,
+                    theme.text,
+                    Some(col_max_w),
+                ),
+            ]),
+        };
+        let diag_box = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                box_sizing: BoxSizing::BorderBox,
+                padding: taffy::Rect {
+                    left: LengthPercentage::length(8.0 * s),
+                    right: LengthPercentage::length(8.0 * s),
+                    top: LengthPercentage::length(8.0 * s),
+                    bottom: LengthPercentage::length(8.0 * s),
+                },
+                border: taffy::Rect {
+                    left: LengthPercentage::length(border_w),
+                    right: LengthPercentage::length(border_w),
+                    top: LengthPercentage::length(border_w),
+                    bottom: LengthPercentage::length(border_w),
+                },
+                gap: Size {
+                    width: LengthPercentage::length(8.0 * s),
+                    height: LengthPercentage::ZERO,
+                },
+                ..Default::default()
+            },
+            background: UiBackground::RoundedRect(rounded_style(
+                theme.background,
+                6.0 * s,
+                border_w,
+                theme.accent,
+            )),
+            hit_id: None,
+            content: UiContent::Container(vec![
+                make_diag_col(&diag.trigger_label, &diag.trigger_value),
+                make_diag_col(&diag.offender_label, &diag.offender_value),
+            ]),
+        };
+        vec![header_row, diag_box]
+    } else {
+        let app_label = if notif.app_name.trim().is_empty() {
+            "Notification".to_string()
+        } else {
+            sanitize_and_truncate(&notif.app_name, 28)
+        };
+        let summary_label = sanitize_and_truncate(&notif.summary, if has_icon { 32 } else { 38 });
+
+        let mut text_col_children = vec![
+            text_node(app_label, theme, 10.5 * s, false, theme.muted, Some(text_max_w)),
+            text_node(summary_label, theme, 12.5 * s, true, theme.text, Some(text_max_w)),
+        ];
+
+        if !notif_cfg.hide_body && !notif.body.trim().is_empty() {
+            let body_label = sanitize_and_truncate(&notif.body, if has_icon { 64 } else { 76 });
+            text_col_children.push(text_node(
+                body_label,
+                theme,
+                11.0 * s,
+                false,
+                theme.secondary_text,
+                Some(text_max_w),
+            ));
+        }
+
+        let text_col = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                flex_grow: 1.0,
+                flex_basis: Dimension::length(0.0),
+                gap: Size {
+                    width: LengthPercentage::ZERO,
+                    height: LengthPercentage::length(2.0 * s),
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(text_col_children),
+        };
+
+        let mut top_row_children = Vec::new();
+        if let Some(sentinel_id) = icon_sentinel {
+            let icon_px = ICON_SIZE_LOGICAL * s;
+            top_row_children.push(UiNode {
+                style: Style {
+                    size: Size {
+                        width: Dimension::length(icon_px),
+                        height: Dimension::length(icon_px),
+                    },
+                    flex_shrink: 0.0,
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    theme.surface,
+                    8.0 * s,
+                    0.0,
+                    Rgba::new(0, 0, 0, 0),
+                )),
+                hit_id: Some(sentinel_id),
+                content: UiContent::Container(Vec::new()),
+            });
+        }
+        top_row_children.push(text_col);
+
+        let top_row = UiNode {
+            style: Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::FLEX_START,
+                gap: Size {
+                    width: LengthPercentage::length(ICON_GAP_LOGICAL * s),
+                    height: LengthPercentage::ZERO,
+                },
+                ..Default::default()
+            },
+            background: UiBackground::None,
+            hit_id: None,
+            content: UiContent::Container(top_row_children),
+        };
+
+        vec![top_row]
     };
 
-    let mut body_col_children = vec![top_row];
-
     if !action_hits.is_empty() {
+        let is_diagnostic = notif.diagnostic.is_some();
         let btn_nodes = action_hits
             .iter()
             .map(|(hit_id, action)| {
                 let label = sanitize_and_truncate(&action.label, ACTION_LABEL_MAX_CHARS);
+                let (fill, btn_border_color, text_color, bold, btn_border_w) = if is_diagnostic {
+                    if action.key != "dismiss" {
+                        (theme.highlight, theme.highlight, theme.background, true, border_w)
+                    } else {
+                        let transparent = Rgba::new(0, 0, 0, 0);
+                        (transparent, transparent, theme.muted, false, 0.0)
+                    }
+                } else {
+                    (theme.surface, theme.accent, theme.text, true, border_w)
+                };
+                let btn_border_len = LengthPercentage::length(btn_border_w);
                 UiNode {
                     style: Style {
                         display: Display::Flex,
@@ -602,26 +747,26 @@ fn build_toast_card(
                             bottom: LengthPercentage::ZERO,
                         },
                         border: taffy::Rect {
-                            left: LengthPercentage::length(border_w),
-                            right: LengthPercentage::length(border_w),
-                            top: LengthPercentage::length(border_w),
-                            bottom: LengthPercentage::length(border_w),
+                            left: btn_border_len,
+                            right: btn_border_len,
+                            top: btn_border_len,
+                            bottom: btn_border_len,
                         },
                         ..Default::default()
                     },
                     background: UiBackground::RoundedRect(rounded_style(
-                        theme.surface,
+                        fill,
                         6.0 * s,
-                        border_w,
-                        theme.accent,
+                        btn_border_w,
+                        btn_border_color,
                     )),
                     hit_id: Some(*hit_id),
                     content: UiContent::Container(vec![text_node(
                         label,
                         theme,
                         11.0 * s,
-                        true,
-                        theme.text,
+                        bold,
+                        text_color,
                         None,
                     )]),
                 }
@@ -633,6 +778,11 @@ fn build_toast_card(
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 flex_wrap: FlexWrap::Wrap,
+                justify_content: if is_diagnostic {
+                    JustifyContent::FLEX_END
+                } else {
+                    JustifyContent::FLEX_START
+                },
                 gap: Size {
                     width: LengthPercentage::length(ACTION_BTN_GAP_LOGICAL as f32 * s),
                     height: LengthPercentage::length(ACTION_BTN_GAP_LOGICAL as f32 * s),
@@ -819,6 +969,7 @@ mod tests {
             created_at: t0,
             expires_at: Some(t0 + Duration::from_secs(5)),
             timeout_duration: Some(Duration::from_secs(5)),
+            diagnostic: None,
         };
 
         let n2 = Notification {
@@ -834,6 +985,7 @@ mod tests {
             created_at: t0,
             expires_at: None,
             timeout_duration: None,
+            diagnostic: None,
         };
 
         assert_eq!(NotificationStackView::preferred_height(&[]), 0);
@@ -994,6 +1146,7 @@ mod tests {
             created_at: t0,
             expires_at: None,
             timeout_duration: None,
+            diagnostic: None,
         };
         let toasts = vec![n1];
         let phys_w = TOAST_LOGICAL_W as f32;
@@ -1073,6 +1226,7 @@ mod tests {
             created_at: t0,
             expires_at: Some(t0 + Duration::from_secs(5)),
             timeout_duration: Some(Duration::from_secs(5)),
+            diagnostic: None,
         };
         let toasts = vec![make_notif(1), make_notif(2), make_notif(3)];
 
@@ -1116,6 +1270,7 @@ mod tests {
             created_at: t0,
             expires_at: Some(t0 + total),
             timeout_duration: Some(total),
+            diagnostic: None,
         };
         // Newly arrived toast created after hover began.
         let t_pause = t0 + Duration::from_secs(2);
@@ -1133,6 +1288,7 @@ mod tests {
             created_at: t_new,
             expires_at: Some(t_new + total),
             timeout_duration: Some(total),
+            diagnostic: None,
         };
 
         let toasts = vec![n1.clone(), n2.clone()];
@@ -1251,6 +1407,7 @@ mod tests {
             created_at: t0,
             expires_at: None,
             timeout_duration: None,
+            diagnostic: None,
         };
         let toasts = vec![n1];
         let mut text = TextEngine::new();
@@ -1340,6 +1497,7 @@ mod tests {
             created_at: t0,
             expires_at: None,
             timeout_duration: None,
+            diagnostic: None,
         };
         let four_action_notif = Notification {
             actions: vec![
@@ -1445,6 +1603,7 @@ mod tests {
             created_at: t0,
             expires_at: None,
             timeout_duration: None,
+            diagnostic: None,
         };
         let two_short_actions = Notification {
             actions: vec![
@@ -1457,5 +1616,107 @@ mod tests {
         let base_h = NotificationStackView::preferred_height(&[no_actions]);
         let with_actions_h = NotificationStackView::preferred_height(&[two_short_actions]);
         assert_eq!(with_actions_h - base_h, 34);
+    }
+
+    #[test]
+    fn diagnostic_toast_increases_height_and_hit_tests_actions() {
+        use crate::notifications::NotificationDiagnostic;
+
+        let config = ShellConfig::default();
+        let t0 = Instant::now();
+        let base_notif = Notification {
+            id: 10,
+            app_name: "System Health".to_string(),
+            summary: "CPU Thermal Throttling (96°C)".to_string(),
+            body: String::new(),
+            urgency: Urgency::Critical,
+            resident: false,
+            actions: vec![
+                NotificationAction { key: "dismiss".to_string(), label: "Dismiss".to_string() },
+                NotificationAction {
+                    key: "monitor".to_string(),
+                    label: "Open Monitor (CPU)".to_string(),
+                },
+            ],
+            icon_rgba: None,
+            internal: true,
+            created_at: t0,
+            expires_at: None,
+            timeout_duration: None,
+            diagnostic: None,
+        };
+        let diag_notif = Notification {
+            diagnostic: Some(NotificationDiagnostic {
+                badge: "CRITICAL".to_string(),
+                trigger_label: "TRIGGER".to_string(),
+                trigger_value: "PROCHOT · 96°C (exceeds max limit)".to_string(),
+                offender_label: "TOP PROCESS".to_string(),
+                offender_value: "cargo-rustc-worker (198% CPU)".to_string(),
+            }),
+            ..base_notif.clone()
+        };
+
+        let base_h = NotificationStackView::preferred_height(&[base_notif]);
+        let diag_h = NotificationStackView::preferred_height(&[diag_notif.clone()]);
+        assert_eq!(diag_h - base_h, DIAGNOSTIC_BOX_HEIGHT_LOGICAL);
+
+        let mut text = TextEngine::new();
+        let mut view = NotificationStackView::new();
+        let phys_w = TOAST_LOGICAL_W as f32;
+        let phys_h = diag_h as f32;
+        view.layout(&config, &[diag_notif], t0, phys_w, phys_h, 1.0, &mut text);
+
+        // 1 card hit rect + 2 action button hit rects.
+        assert_eq!(view.last_layout().hit_rects.len(), 3);
+        let card_hr = &view.last_layout().hit_rects[0];
+        let dismiss_hr = &view.last_layout().hit_rects[1];
+        let monitor_hr = &view.last_layout().hit_rects[2];
+
+        // Action buttons are right-aligned with dismiss before primary action.
+        assert!(dismiss_hr.rect.x < monitor_hr.rect.x);
+        assert!(monitor_hr.rect.x + monitor_hr.rect.width > phys_w * 0.5);
+
+        assert_eq!(
+            view.hit_test(
+                dismiss_hr.rect.x + dismiss_hr.rect.width * 0.5,
+                dismiss_hr.rect.y + dismiss_hr.rect.height * 0.5,
+            ),
+            Some(ToastAction::Invoke { id: 10, key: "dismiss".to_string() })
+        );
+        assert_eq!(
+            view.hit_test(
+                monitor_hr.rect.x + monitor_hr.rect.width * 0.5,
+                monitor_hr.rect.y + monitor_hr.rect.height * 0.5,
+            ),
+            Some(ToastAction::Invoke { id: 10, key: "monitor".to_string() })
+        );
+        // Clicking near top-left of card (away from buttons) dismisses the toast.
+        assert_eq!(
+            view.hit_test(card_hr.rect.x + 20.0, card_hr.rect.y + 12.0),
+            Some(ToastAction::Dismiss(10))
+        );
+
+        // Verify badge pill, diagnostic box, primary highlight fill, and transparent dismiss button.
+        let rounded: Vec<_> = view
+            .last_layout()
+            .draw_ops
+            .iter()
+            .filter_map(|op| match op {
+                DrawOp::RoundedRect { rect, style } => Some((*rect, *style)),
+                _ => None,
+            })
+            .collect();
+        assert!(rounded
+            .iter()
+            .any(|(_, s)| s.fill == with_alpha(config.theme.danger, 38)));
+        assert!(rounded.iter().any(
+            |(_, s)| s.fill == config.theme.background && s.border_color == config.theme.accent
+        ));
+        assert!(rounded
+            .iter()
+            .any(|(_, s)| s.fill == config.theme.highlight));
+        assert!(rounded
+            .iter()
+            .any(|(r, s)| (r.x - dismiss_hr.rect.x).abs() < 0.5 && s.fill.a == 0));
     }
 }
