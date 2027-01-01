@@ -50,6 +50,16 @@ pub struct NotificationAction {
     pub label: String,
 }
 
+/// Structured two-column diagnostic payload rendered in Toast N2 critical alerts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NotificationDiagnostic {
+    pub badge: String,
+    pub trigger_label: String,
+    pub trigger_value: String,
+    pub offender_label: String,
+    pub offender_value: String,
+}
+
 /// Desktop notification state shared between the D-Bus runtime and UI thread.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notification {
@@ -65,6 +75,7 @@ pub struct Notification {
     pub created_at: Instant,
     pub expires_at: Option<Instant>,
     pub timeout_duration: Option<Duration>,
+    pub diagnostic: Option<NotificationDiagnostic>,
 }
 
 /// Admission, timeout, and history retention policy derived from [`crate::config::NotificationsConfig`].
@@ -133,6 +144,7 @@ pub struct InternalNotificationSpec {
     pub actions: Vec<NotificationAction>,
     pub expire_timeout_ms: i32,
     pub suppress_when_locked: bool,
+    pub diagnostic: Option<NotificationDiagnostic>,
 }
 
 /// Combined active toast stack, newest-first history, policy, and suppression state.
@@ -367,6 +379,7 @@ impl NotificationState {
             created_at: now,
             expires_at,
             timeout_duration,
+            diagnostic: None,
         };
 
         if self.should_show_popup(&notif.app_name, urgency) {
@@ -407,6 +420,7 @@ impl NotificationState {
             created_at: now,
             expires_at,
             timeout_duration,
+            diagnostic: None,
         });
         id
     }
@@ -446,6 +460,7 @@ impl NotificationState {
             created_at: now,
             expires_at,
             timeout_duration,
+            diagnostic: spec.diagnostic,
         };
 
         self.insert_active(notif.clone(), replacing_active);
@@ -1952,6 +1967,7 @@ mod tests {
             }],
             expire_timeout_ms: -1,
             suppress_when_locked,
+            diagnostic: None,
         }
     }
 
@@ -2161,5 +2177,32 @@ mod tests {
 
         assert_eq!(reg.resolve(5, "old", true), None);
         assert_eq!(reg.resolve(5, "new", true), Some(2));
+    }
+
+    #[test]
+    fn push_internal_preserves_diagnostic_payload() {
+        let t0 = Instant::now();
+        let mut state = NotificationState::default();
+        let diag = NotificationDiagnostic {
+            badge: "CRITICAL".to_string(),
+            trigger_label: "TRIGGER".to_string(),
+            trigger_value: "PROCHOT · 97°C".to_string(),
+            offender_label: "TOP PROCESS".to_string(),
+            offender_value: "rustc (192% CPU)".to_string(),
+        };
+
+        let mut spec = internal_spec(0, "CPU Thermal Throttling (97°C)", true);
+        spec.urgency = Urgency::Critical;
+        spec.body = String::new();
+        spec.diagnostic = Some(diag.clone());
+
+        let id = state
+            .push_internal(spec, false, t0)
+            .expect("diagnostic internal toast should post");
+        assert_eq!(state.active.len(), 1);
+        assert_eq!(state.active[0].id, id);
+        assert_eq!(state.active[0].diagnostic.as_ref(), Some(&diag));
+        assert_eq!(state.history.len(), 1);
+        assert_eq!(state.history[0].diagnostic.as_ref(), Some(&diag));
     }
 }

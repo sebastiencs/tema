@@ -979,6 +979,7 @@ mod tests {
                 actions: vec![],
                 expire_timeout_ms: -1,
                 suppress_when_locked,
+                diagnostic: None,
             };
 
         // Suppressed toast does not wake UI.
@@ -1113,6 +1114,7 @@ mod tests {
                     actions: vec![],
                     expire_timeout_ms: -1,
                     suppress_when_locked: false,
+                    diagnostic: None,
                 },
                 false,
             )
