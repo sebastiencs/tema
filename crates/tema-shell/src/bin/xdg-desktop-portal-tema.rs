@@ -10,15 +10,11 @@ use std::{
         atomic::{AtomicI32, Ordering},
         Arc, Mutex,
     },
-    thread,
     time::Duration,
 };
 
 use {
-    nix::{
-        poll::{poll, PollFd, PollFlags, PollTimeout},
-        sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal},
-    },
+    nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal},
     tema_dbus::{
         address::BusKind,
         bridge::{command_bridge, CommandBridgeAction, CommandSender},
@@ -29,8 +25,11 @@ use {
         DbusError, ReceivedMessage,
     },
     tema_runner::{
-        io_uring::model::IoUringState, Dispatcher, Model, ModelAction, ModelFailure, Redispatcher,
-        Runner, ShutdownReason,
+        io_uring::{
+            model::{IoUringAction, IoUringState},
+            ring::{PollCompleted, RingId},
+        },
+        Dispatcher, Model, ModelAction, ModelFailure, Redispatcher, Runner, ShutdownReason,
     },
     tema_shell::{
         config::{self, ConfigWatcher, ShellConfig},
@@ -203,6 +202,7 @@ fn drain_pipe(read_fd: BorrowedFd<'_>) {
     }
 }
 
+#[cfg(test)]
 fn write_wakeup_byte(write_fd: &OwnedFd) {
     let byte = [1u8; 1];
     loop {
@@ -231,89 +231,137 @@ fn install_signal_handlers(write_fd: BorrowedFd<'_>) -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_watcher_thread(
-    config_path: PathBuf,
+enum PortalWatcherAction {
+    Start,
+    SigReady(std::io::Result<PollCompleted>),
+    ConfigReady(std::io::Result<PollCompleted>),
+    Stop,
+}
+
+impl ModelAction for PortalWatcherAction {}
+
+struct PortalWatcherModel {
     sig_read_fd: OwnedFd,
-    cmd_tx: CommandSender<PortalCommand>,
-) -> Result<thread::JoinHandle<()>, String> {
-    thread::Builder::new()
-        .name("portal-config-watcher".to_string())
-        .spawn(move || {
-            let mut watcher = match ConfigWatcher::new(config_path.clone()) {
-                Ok(w) => Some(w),
-                Err(err) => {
-                    log::warn!(
-                        "failed to watch config {}: {err}; serving initial settings only",
-                        config_path.display()
-                    );
-                    None
-                }
-            };
+    config_path: PathBuf,
+    watcher: Option<ConfigWatcher>,
+    dispatch_to: Redispatcher<PortalCommand>,
+    sig_poll_id: Option<RingId>,
+    config_poll_id: Option<RingId>,
+    stopped: bool,
+}
 
-            loop {
-                let mut pollfds = Vec::with_capacity(2);
-                pollfds.push(PollFd::new(sig_read_fd.as_fd(), PollFlags::POLLIN));
-                if let Some(w) = watcher.as_ref() {
-                    // SAFETY: `w` owns the inotify fd and remains alive across `poll()`.
-                    let w_fd = unsafe { BorrowedFd::borrow_raw(w.as_raw_fd()) };
-                    pollfds.push(PollFd::new(w_fd, PollFlags::POLLIN));
-                }
+impl PortalWatcherModel {
+    fn new(
+        sig_read_fd: OwnedFd,
+        config_path: PathBuf,
+        watcher: Option<ConfigWatcher>,
+        dispatch_to: Redispatcher<PortalCommand>,
+    ) -> Self {
+        Self {
+            sig_read_fd,
+            config_path,
+            watcher,
+            dispatch_to,
+            sig_poll_id: None,
+            config_poll_id: None,
+            stopped: false,
+        }
+    }
+}
 
-                match poll(&mut pollfds, PollTimeout::NONE) {
-                    Ok(_) => {}
-                    Err(nix::errno::Errno::EINTR) => continue,
+impl Model for PortalWatcherModel {
+    type State = PortalServerState;
+    type Action = PortalWatcherAction;
+    const START: Option<Self::Action> = Some(PortalWatcherAction::Start);
+    const STOP: Option<Self::Action> = Some(PortalWatcherAction::Stop);
+
+    fn process(
+        &mut self,
+        _state: &mut PortalServerState,
+        action: Self::Action,
+        dispatcher: &mut Dispatcher<PortalServerState>,
+    ) -> Result<(), ModelFailure> {
+        match action {
+            PortalWatcherAction::Start => {
+                if self.stopped || self.sig_poll_id.is_some() {
+                    return Ok(());
+                }
+                let sig_id = RingId::fresh();
+                self.sig_poll_id = Some(sig_id);
+                dispatcher.dispatch(IoUringAction::Poll {
+                    id: Some(sig_id),
+                    fd: self.sig_read_fd.as_raw_fd(),
+                    dispatch_to: Redispatcher::to::<Self>(PortalWatcherAction::SigReady),
+                });
+                if let Some(watcher) = self.watcher.as_ref() {
+                    let config_id = RingId::fresh();
+                    self.config_poll_id = Some(config_id);
+                    dispatcher.dispatch(IoUringAction::Poll {
+                        id: Some(config_id),
+                        fd: watcher.as_raw_fd(),
+                        dispatch_to: Redispatcher::to::<Self>(PortalWatcherAction::ConfigReady),
+                    });
+                }
+            }
+            PortalWatcherAction::SigReady(res) => {
+                if self.stopped {
+                    return Ok(());
+                }
+                match res {
+                    Ok(_) => drain_pipe(self.sig_read_fd.as_fd()),
                     Err(err) => {
-                        log::warn!("watcher poll failed: {err}");
-                        let _ = cmd_tx.send(PortalCommand::Shutdown);
-                        break;
+                        self.sig_poll_id = None;
+                        log::warn!("signal pipe poll failed: {err}");
                     }
                 }
-
-                let sig_revents = pollfds[0].revents().unwrap_or_else(PollFlags::empty);
-                let watch_revents = pollfds
-                    .get(1)
-                    .and_then(|p| p.revents())
-                    .unwrap_or_else(PollFlags::empty);
-                drop(pollfds);
-
-                if sig_revents
-                    .intersects(PollFlags::POLLIN | PollFlags::POLLERR | PollFlags::POLLHUP)
-                {
-                    drain_pipe(sig_read_fd.as_fd());
-                    let _ = cmd_tx.send(PortalCommand::Shutdown);
-                    break;
+                dispatcher.redispatch_to(self.dispatch_to.clone(), PortalCommand::Shutdown);
+            }
+            PortalWatcherAction::ConfigReady(res) => {
+                if self.stopped {
+                    return Ok(());
                 }
-
-                if watch_revents.intersects(PollFlags::POLLIN) {
-                    if watcher.as_mut().is_some_and(ConfigWatcher::drain_changed) {
-                        match config::load_from_path(&config_path) {
-                            Ok(next_config) => {
-                                if cmd_tx
-                                    .send(PortalCommand::ConfigReloaded(next_config))
-                                    .is_err()
-                                {
-                                    break;
+                match res {
+                    Ok(_) => {
+                        if self
+                            .watcher
+                            .as_mut()
+                            .is_some_and(ConfigWatcher::drain_changed)
+                        {
+                            match config::load_from_path(&self.config_path) {
+                                Ok(next) => {
+                                    dispatcher.redispatch_to(
+                                        self.dispatch_to.clone(),
+                                        PortalCommand::ConfigReloaded(next),
+                                    );
                                 }
-                            }
-                            Err(err) => {
-                                log::warn!(
-                                    "failed to reload config {}: {err}",
-                                    config_path.display()
-                                );
+                                Err(err) => {
+                                    log::warn!(
+                                        "failed to reload config {}: {err}",
+                                        self.config_path.display()
+                                    );
+                                }
                             }
                         }
                     }
-                } else if watch_revents
-                    .intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
-                {
-                    log::warn!(
-                        "config watcher fd error ({watch_revents:?}); disabling live config reload"
-                    );
-                    watcher = None;
+                    Err(err) => {
+                        self.config_poll_id = None;
+                        self.watcher = None;
+                        log::warn!("config watcher fd error ({err}); disabling live config reload");
+                    }
                 }
             }
-        })
-        .map_err(|e| format!("failed to spawn config watcher thread: {e}"))
+            PortalWatcherAction::Stop => {
+                self.stopped = true;
+                if let Some(target) = self.sig_poll_id.take() {
+                    dispatcher.dispatch(IoUringAction::PollRemove { target });
+                }
+                if let Some(target) = self.config_poll_id.take() {
+                    dispatcher.dispatch(IoUringAction::PollRemove { target });
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 enum PortalCommand {
@@ -643,6 +691,7 @@ impl PortalDaemonModel {
         if self.system_connected {
             dispatcher.dispatch_to(SYSTEM_CONN_ID, DbusAction::Stop);
         }
+        dispatcher.dispatch(PortalWatcherAction::Stop);
         dispatcher.dispatch(PortalIpcWatcherAction::Stop);
         dispatcher.dispatch(CommandBridgeAction::<PortalCommand>::Stop);
         dispatcher.request_shutdown(ShutdownReason::Quit);
@@ -1125,14 +1174,14 @@ fn run() -> Result<(), String> {
         return Err(err);
     }
 
-    let watcher_handle = match spawn_watcher_thread(opts.config_path, sig_read_fd, cmd_tx.clone()) {
-        Ok(handle) => handle,
+    let config_watcher = match ConfigWatcher::new(opts.config_path.clone()) {
+        Ok(w) => Some(w),
         Err(err) => {
-            SIGNAL_PIPE_WRITE_FD.store(-1, Ordering::Release);
-            if let Some(handle) = wayland_handle.as_mut() {
-                handle.shutdown();
-            }
-            return Err(err);
+            log::warn!(
+                "failed to watch config {}: {err}; serving initial settings only",
+                opts.config_path.display()
+            );
+            None
         }
     };
 
@@ -1140,6 +1189,12 @@ fn run() -> Result<(), String> {
     runner.add_model(Box::new(ring));
     runner.add_model(Box::new(model));
     runner.add_model(Box::new(bridge_model));
+    runner.add_model(Box::new(PortalWatcherModel::new(
+        sig_read_fd,
+        opts.config_path,
+        config_watcher,
+        Redispatcher::to::<PortalDaemonModel>(PortalDaemonAction::Command),
+    )));
     runner.add_model(Box::new(PortalIpcWatcherModel::<PortalServerState>::new(
         tema_ipc::socket_path(),
         gs_store,
@@ -1152,6 +1207,7 @@ fn run() -> Result<(), String> {
 
     let mut dispatcher = Dispatcher::default();
     dispatcher.dispatch(PortalDaemonAction::Start);
+    dispatcher.dispatch(PortalWatcherAction::Start);
     dispatcher.dispatch(PortalIpcWatcherAction::Start);
     dispatcher.dispatch(CommandBridgeAction::<PortalCommand>::Start);
     dispatcher.dispatch_to(SESSION_CONN_ID, DbusAction::Start);
@@ -1162,8 +1218,7 @@ fn run() -> Result<(), String> {
     let outcome = runner.run(dispatcher);
 
     SIGNAL_PIPE_WRITE_FD.store(-1, Ordering::Release);
-    write_wakeup_byte(&sig_write_fd);
-    let _ = watcher_handle.join();
+    drop(sig_write_fd);
     if let Some(handle) = wayland_handle.as_mut() {
         handle.shutdown();
     }
@@ -1395,6 +1450,9 @@ mod tests {
             .any(|a| matches!(a, DbusAction::Stop)));
         assert!(dispatcher.test_has_queued_action::<CommandBridgeAction<PortalCommand>>(|a| {
             matches!(a, CommandBridgeAction::Stop)
+        }));
+        assert!(dispatcher.test_has_queued_action::<PortalWatcherAction>(|a| {
+            matches!(a, PortalWatcherAction::Stop)
         }));
     }
 
@@ -1748,5 +1806,118 @@ mod tests {
         assert!(dispatcher
             .test_take_actions_for::<DbusAction, _>(SESSION_CONN_ID)
             .is_empty());
+    }
+
+    enum CollectorAction {
+        Command(PortalCommand),
+    }
+
+    impl ModelAction for CollectorAction {}
+
+    struct CollectorModel {
+        commands: std::rc::Rc<std::cell::RefCell<Vec<PortalCommand>>>,
+    }
+
+    impl Model for CollectorModel {
+        type State = PortalServerState;
+        type Action = CollectorAction;
+
+        fn process(
+            &mut self,
+            _state: &mut PortalServerState,
+            action: Self::Action,
+            dispatcher: &mut Dispatcher<PortalServerState>,
+        ) -> Result<(), ModelFailure> {
+            match action {
+                CollectorAction::Command(cmd) => {
+                    self.commands.borrow_mut().push(cmd);
+                    dispatcher.dispatch(PortalWatcherAction::Stop);
+                    dispatcher.request_shutdown(ShutdownReason::Quit);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn unique_watcher_test_dir(prefix: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn portal_watcher_model_reloads_on_config_write() {
+        let dir = unique_watcher_test_dir("tema-portal-watcher-config-test");
+        let cfg_path = dir.join("config.kdl");
+        std::fs::write(&cfg_path, "theme {\n    highlight \"#112233\"\n}\n").unwrap();
+
+        let watcher = ConfigWatcher::new(cfg_path.clone()).expect("init config watcher");
+        let (sig_read_fd, _sig_write_fd) = create_signal_pipe().unwrap();
+
+        // Trigger an inotify CLOSE_WRITE event before starting Runner so Poll resolves immediately.
+        std::fs::write(&cfg_path, "theme {\n    highlight \"#445566\"\n}\n").unwrap();
+
+        let commands = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runner = Runner::with_state(PortalServerState::new());
+        runner.add_model(Box::new(IoUringState::<PortalServerState>::try_new().unwrap()));
+        runner.add_model(Box::new(PortalWatcherModel::new(
+            sig_read_fd,
+            cfg_path,
+            Some(watcher),
+            Redispatcher::to::<CollectorModel>(CollectorAction::Command),
+        )));
+        runner.add_model(Box::new(CollectorModel { commands: std::rc::Rc::clone(&commands) }));
+
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.dispatch(PortalWatcherAction::Start);
+        // Duplicate Start must be idempotent.
+        dispatcher.dispatch(PortalWatcherAction::Start);
+        let outcome = runner.run(dispatcher);
+
+        assert_eq!(outcome.reason, ShutdownReason::Quit);
+        assert_eq!(outcome.code, 0);
+        let recorded = commands.borrow();
+        assert_eq!(recorded.len(), 1);
+        match &recorded[0] {
+            PortalCommand::ConfigReloaded(cfg) => {
+                assert_eq!(cfg.theme.highlight, tema_shell::config::Rgba::rgb(0x44, 0x55, 0x66));
+            }
+            _ => panic!("expected PortalCommand::ConfigReloaded"),
+        }
+
+        drop(_sig_write_fd);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portal_watcher_model_triggers_shutdown_on_signal_pipe() {
+        let (sig_read_fd, sig_write_fd) = create_signal_pipe().unwrap();
+        write_wakeup_byte(&sig_write_fd);
+
+        let commands = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut runner = Runner::with_state(PortalServerState::new());
+        runner.add_model(Box::new(IoUringState::<PortalServerState>::try_new().unwrap()));
+        runner.add_model(Box::new(PortalWatcherModel::new(
+            sig_read_fd,
+            PathBuf::from("/nonexistent-tema-portal-watcher-signal-test/config.kdl"),
+            None,
+            Redispatcher::to::<CollectorModel>(CollectorAction::Command),
+        )));
+        runner.add_model(Box::new(CollectorModel { commands: std::rc::Rc::clone(&commands) }));
+
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.dispatch(PortalWatcherAction::Start);
+        let outcome = runner.run(dispatcher);
+
+        assert_eq!(outcome.reason, ShutdownReason::Quit);
+        assert_eq!(outcome.code, 0);
+        let recorded = commands.borrow();
+        assert_eq!(recorded.len(), 1);
+        assert!(matches!(recorded[0], PortalCommand::Shutdown));
+
+        drop(sig_write_fd);
     }
 }
