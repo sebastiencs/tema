@@ -2,13 +2,13 @@ use std::{
     env,
     ffi::OsString,
     io::Write,
-    os::fd::BorrowedFd,
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc,
+        atomic::{AtomicBool, AtomicI32, Ordering},
+        mpsc, Arc,
     },
     thread,
     time::{Duration, Instant},
@@ -86,17 +86,75 @@ const WINDOW_TITLE: &str = "Tema Settings";
 const WINDOW_APP_ID: &str = "tema-settings";
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
+static SIGNAL_PIPE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+fn create_nonblocking_pipe() -> Result<(OwnedFd, OwnedFd), String> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        return Err(format!("pipe2 wakeup: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: `pipe2` succeeded and returned two valid, distinct open file descriptors.
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    Ok((read_fd, write_fd))
+}
+
+fn drain_pipe(fd: BorrowedFd<'_>) {
+    let mut buf = [0u8; 64];
+    loop {
+        let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            continue;
+        }
+        if n == 0 {
+            break;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+
+fn signal_pipe(fd: &OwnedFd) {
+    let byte = [1u8; 1];
+    loop {
+        let n = unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
+        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+}
 
 extern "C" fn handle_signal(_: libc::c_int) {
     RUNNING.store(false, Ordering::SeqCst);
+    let fd = SIGNAL_PIPE_WRITE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte = [1u8; 1];
+        loop {
+            let n = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+    }
 }
 
-fn install_signal_handlers() -> Result<(), String> {
+fn install_signal_handlers(sig_write_fd: BorrowedFd<'_>) -> Result<(), String> {
+    SIGNAL_PIPE_WRITE_FD.store(sig_write_fd.as_raw_fd(), Ordering::Release);
     let action =
         SigAction::new(SigHandler::Handler(handle_signal), SaFlags::empty(), SigSet::empty());
     unsafe {
-        sigaction(Signal::SIGINT, &action).map_err(|e| format!("sigaction SIGINT: {e}"))?;
-        sigaction(Signal::SIGTERM, &action).map_err(|e| format!("sigaction SIGTERM: {e}"))?;
+        if let Err(err) = sigaction(Signal::SIGINT, &action) {
+            SIGNAL_PIPE_WRITE_FD.store(-1, Ordering::Release);
+            return Err(format!("sigaction SIGINT: {err}"));
+        }
+        if let Err(err) = sigaction(Signal::SIGTERM, &action) {
+            SIGNAL_PIPE_WRITE_FD.store(-1, Ordering::Release);
+            return Err(format!("sigaction SIGTERM: {err}"));
+        }
     }
     Ok(())
 }
@@ -1900,7 +1958,7 @@ fn handle_submit_notification_sound_file(
 
 fn start_weather_location_search(
     window: &mut WindowState,
-    dbus: &DbusRuntime,
+    bg_wake: Arc<OwnedFd>,
     tx: &mpsc::Sender<(u64, Result<Vec<GeoSearchResult>, String>)>,
     search_seq: &mut u64,
 ) {
@@ -1920,13 +1978,12 @@ fn start_weather_location_search(
     window.layout_dirty = true;
 
     let tx = tx.clone();
-    let wakeup = dbus.wakeup_handle();
     if let Err(err) = thread::Builder::new()
         .name("tema-weather-search".to_string())
         .spawn(move || {
             let res = search_locations_blocking(&query);
             let _ = tx.send((seq, res));
-            wakeup.wake();
+            signal_pipe(&bg_wake);
         })
     {
         window
@@ -3007,12 +3064,14 @@ fn pick_wallpaper_via_portal(directory: bool) -> Result<Option<WallpaperMode>, S
 fn spawn_wallpaper_picker(
     directory: bool,
     tx: mpsc::Sender<Result<Option<WallpaperMode>, String>>,
+    bg_wake: Arc<OwnedFd>,
 ) {
     let _ = thread::Builder::new()
         .name("tema-settings-wp-picker".into())
         .spawn(move || {
             let res = pick_wallpaper_via_portal(directory);
             let _ = tx.send(res);
+            signal_pipe(&bg_wake);
         });
 }
 
@@ -3196,8 +3255,90 @@ fn reload_compositor_settings(
     false
 }
 
+fn min_timeout(acc: &mut Option<u64>, ms: u64) {
+    *acc = Some(match *acc {
+        Some(cur) => cur.min(ms),
+        None => ms,
+    });
+}
+
+fn ms_until_deadline(deadline: Instant, now: Instant) -> u64 {
+    let rem = deadline.saturating_duration_since(now);
+    if rem.is_zero() {
+        0
+    } else {
+        let ms = rem.as_millis() as u64;
+        if rem.subsec_nanos() % 1_000_000 != 0 {
+            ms.saturating_add(1)
+        } else {
+            ms.max(1)
+        }
+    }
+}
+
+/// Milliseconds until the next 1-second display-revert countdown tick or final auto-revert.
+fn ms_until_display_revert_tick(deadline: Instant, now: Instant) -> u64 {
+    let rem_ms = ms_until_deadline(deadline, now);
+    if rem_ms == 0 {
+        0
+    } else {
+        ((rem_ms - 1) % 1000) + 1
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SettingsPollDeadlines {
+    spinner_next: Option<Instant>,
+    wifi_connect_next: Option<Instant>,
+    vpn_poll_next: Option<Instant>,
+    wifi_scan_deadline: Option<Instant>,
+    printer_jobs_next: Option<Instant>,
+    ipc_reconnect_ms: Option<u64>,
+    display_revert_deadline: Option<Instant>,
+    has_buffered_wayland_events: bool,
+}
+
+fn compute_settings_poll_timeout_ms(d: &SettingsPollDeadlines, now: Instant) -> Option<u64> {
+    if d.has_buffered_wayland_events {
+        return Some(0);
+    }
+    let mut timeout_ms: Option<u64> = None;
+    if let Some(t) = d.spinner_next {
+        min_timeout(&mut timeout_ms, ms_until_deadline(t, now));
+    }
+    if let Some(t) = d.wifi_connect_next {
+        min_timeout(&mut timeout_ms, ms_until_deadline(t, now));
+    }
+    if let Some(t) = d.vpn_poll_next {
+        min_timeout(&mut timeout_ms, ms_until_deadline(t, now));
+    }
+    if let Some(t) = d.wifi_scan_deadline {
+        min_timeout(&mut timeout_ms, ms_until_deadline(t, now));
+    }
+    if let Some(t) = d.printer_jobs_next {
+        min_timeout(&mut timeout_ms, ms_until_deadline(t, now));
+    }
+    if let Some(ms) = d.ipc_reconnect_ms {
+        min_timeout(&mut timeout_ms, ms);
+    }
+    if let Some(t) = d.display_revert_deadline {
+        min_timeout(&mut timeout_ms, ms_until_display_revert_tick(t, now));
+    }
+    timeout_ms
+}
+
 fn run_settings(opts: CliOptions) -> Result<(), String> {
-    install_signal_handlers()?;
+    let (sig_read_fd, sig_write_fd) = create_nonblocking_pipe()?;
+    struct SignalPipeGuard;
+    impl Drop for SignalPipeGuard {
+        fn drop(&mut self) {
+            SIGNAL_PIPE_WRITE_FD.store(-1, Ordering::Release);
+        }
+    }
+    let _signal_pipe_guard = SignalPipeGuard;
+    install_signal_handlers(sig_write_fd.as_fd())?;
+    let (bg_wake_read, bg_wake_write) = create_nonblocking_pipe()?;
+    let bg_wake_write = Arc::new(bg_wake_write);
 
     let mut config = match config::load_from_path(&opts.config_path) {
         Ok(cfg) => cfg,
@@ -3359,8 +3500,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         let reaper_fd = tema_shell::reaper::global()
             .poll_fd()
             .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
-        let mut pollfds = Vec::with_capacity(8);
+        let mut pollfds = Vec::with_capacity(10);
         pollfds.push(PollFd::new(wl_fd, wl_events));
+        pollfds.push(PollFd::new(sig_read_fd.as_fd(), PollFlags::POLLIN));
+        pollfds.push(PollFd::new(bg_wake_read.as_fd(), PollFlags::POLLIN));
         if let Some(fd) = shell_watcher_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
@@ -3415,25 +3558,58 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                     || dbus_snap.printers.ppds_loading
                     || dbus_snap.printers.options_loading_for.is_some()))
             || (window.view.active_page() == SettingsPage::Firmware && dbus_snap.firmware.busy);
-        let timeout_ms: u16 = if scanning_active {
-            90
-        } else {
-            tema_ipc
-                .ms_until_reconnect(now)
-                .map_or(100u16, |ms| ms.min(100) as u16)
+        let wifi_connect_active = window.view.active_page() == SettingsPage::Wifi
+            && (dbus_snap.wifi.connecting_ssid.is_some()
+                || dbus_snap.wifi.busy_vpn.is_some()
+                || dbus_snap.wifi.vpns.iter().any(|v| {
+                    v.state.is_connecting() || v.state == VpnConnectionState::Deactivating
+                }));
+        let vpn_poll_active = window.view.active_page() == SettingsPage::Wifi && {
+            let (ts, mv, wp) = vpn_backends_needing_poll(&dbus_snap.vpn);
+            ts || mv || wp
+        };
+        let printer_jobs_active = window.view.active_page() == SettingsPage::Printers
+            && !dbus_snap.printers.jobs.is_empty();
+        let deadlines = SettingsPollDeadlines {
+            spinner_next: scanning_active.then_some(last_spinner_tick + Duration::from_millis(90)),
+            wifi_connect_next: wifi_connect_active
+                .then_some(last_wifi_connect_poll + Duration::from_secs(2)),
+            vpn_poll_next: vpn_poll_active.then_some(last_vpn_poll + Duration::from_secs(2)),
+            wifi_scan_deadline,
+            printer_jobs_next: printer_jobs_active
+                .then_some(last_printer_jobs_poll + Duration::from_secs(2)),
+            ipc_reconnect_ms: tema_ipc.ms_until_reconnect(now),
+            display_revert_deadline: pending_display_revert.as_ref().map(|(_, d)| *d),
+            has_buffered_wayland_events: client.has_buffered_events(),
+        };
+        let poll_timeout = match compute_settings_poll_timeout_ms(&deadlines, now) {
+            None => PollTimeout::NONE,
+            Some(ms) => PollTimeout::try_from(ms).unwrap_or(PollTimeout::MAX),
         };
 
-        match poll(&mut pollfds, PollTimeout::from(timeout_ms)) {
+        match poll(&mut pollfds, poll_timeout) {
             Ok(_) => {}
             Err(Errno::EINTR) => continue,
             Err(e) => break 'main_loop Err(format!("poll failed: {e}")),
         }
 
+        let sig_pipe_ready = pollfds[1]
+            .revents()
+            .is_some_and(|flags| flags.intersects(PollFlags::POLLIN));
+        let bg_wake_ready = pollfds[2]
+            .revents()
+            .is_some_and(|flags| flags.intersects(PollFlags::POLLIN));
         let reaper_ready = reaper_poll_idx
             .and_then(|idx| pollfds[idx].revents())
             .is_some_and(|flags| flags.intersects(PollFlags::POLLIN));
         drop(pollfds);
 
+        if sig_pipe_ready {
+            drain_pipe(sig_read_fd.as_fd());
+        }
+        if bg_wake_ready {
+            drain_pipe(bg_wake_read.as_fd());
+        }
         if reaper_ready {
             let _ = tema_shell::reaper::global().reap_ready();
         }
@@ -3452,12 +3628,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             window.dirty = true;
             window.layout_dirty = true;
         }
-        if window.view.active_page() == SettingsPage::Wifi
-            && (dbus_snap.wifi.connecting_ssid.is_some()
-                || dbus_snap.wifi.busy_vpn.is_some()
-                || dbus_snap.wifi.vpns.iter().any(|v| {
-                    v.state.is_connecting() || v.state == VpnConnectionState::Deactivating
-                }))
+        if wifi_connect_active
             && now.saturating_duration_since(last_wifi_connect_poll) >= Duration::from_secs(2)
         {
             dbus.send_network(NetworkCommand::Refresh);
@@ -3486,8 +3657,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                 dbus.send_network(NetworkCommand::Refresh);
             }
         }
-        if window.view.active_page() == SettingsPage::Printers
-            && !dbus_snap.printers.jobs.is_empty()
+        if printer_jobs_active
             && now.saturating_duration_since(last_printer_jobs_poll) >= Duration::from_secs(2)
         {
             dbus.send_printer(PrinterCommand::RefreshJobs);
@@ -3723,7 +3893,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 SettingsAction::SearchWeatherLocation => {
                                     start_weather_location_search(
                                         &mut window,
-                                        &dbus,
+                                        Arc::clone(&bg_wake_write),
                                         &weather_search_tx,
                                         &mut weather_search_seq,
                                     );
@@ -3911,10 +4081,18 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                             }
                             match action {
                                 SettingsAction::PickWallpaperImage => {
-                                    spawn_wallpaper_picker(false, wallpaper_pick_tx.clone());
+                                    spawn_wallpaper_picker(
+                                        false,
+                                        wallpaper_pick_tx.clone(),
+                                        Arc::clone(&bg_wake_write),
+                                    );
                                 }
                                 SettingsAction::PickWallpaperDirectory => {
-                                    spawn_wallpaper_picker(true, wallpaper_pick_tx.clone());
+                                    spawn_wallpaper_picker(
+                                        true,
+                                        wallpaper_pick_tx.clone(),
+                                        Arc::clone(&bg_wake_write),
+                                    );
                                 }
                                 SettingsAction::SelectPage(page) => {
                                     let prev = window.view.active_page();
@@ -4401,7 +4579,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
                                 SettingsAction::SearchWeatherLocation => {
                                     start_weather_location_search(
                                         &mut window,
-                                        &dbus,
+                                        Arc::clone(&bg_wake_write),
                                         &weather_search_tx,
                                         &mut weather_search_seq,
                                     );
@@ -6240,6 +6418,157 @@ mod tests {
             settings_cursor_shape(&view, 10.0, 10.0),
             wp_cursor_shape_device_v1::SHAPE_DEFAULT
         );
+    }
+
+    #[test]
+    fn settings_poll_timeout_is_none_when_idle_and_picks_min_across_all_seven_deadlines() {
+        let now = Instant::now();
+
+        // Completely idle: blocks indefinitely (`None`).
+        assert_eq!(compute_settings_poll_timeout_ms(&SettingsPollDeadlines::default(), now), None);
+
+        // Each of the 7 active timers individually produces its exact remaining ms.
+        assert_eq!(
+            compute_settings_poll_timeout_ms(
+                &SettingsPollDeadlines {
+                    spinner_next: Some(now + Duration::from_millis(90)),
+                    ..Default::default()
+                },
+                now,
+            ),
+            Some(90)
+        );
+        assert_eq!(
+            compute_settings_poll_timeout_ms(
+                &SettingsPollDeadlines {
+                    wifi_connect_next: Some(now + Duration::from_secs(2)),
+                    ..Default::default()
+                },
+                now,
+            ),
+            Some(2_000)
+        );
+        assert_eq!(
+            compute_settings_poll_timeout_ms(
+                &SettingsPollDeadlines {
+                    vpn_poll_next: Some(now + Duration::from_millis(1_500)),
+                    ..Default::default()
+                },
+                now,
+            ),
+            Some(1_500)
+        );
+        assert_eq!(
+            compute_settings_poll_timeout_ms(
+                &SettingsPollDeadlines {
+                    wifi_scan_deadline: Some(now + Duration::from_millis(4_200)),
+                    ..Default::default()
+                },
+                now,
+            ),
+            Some(4_200)
+        );
+        assert_eq!(
+            compute_settings_poll_timeout_ms(
+                &SettingsPollDeadlines {
+                    printer_jobs_next: Some(now + Duration::from_millis(1_800)),
+                    ..Default::default()
+                },
+                now,
+            ),
+            Some(1_800)
+        );
+        assert_eq!(
+            compute_settings_poll_timeout_ms(
+                &SettingsPollDeadlines { ipc_reconnect_ms: Some(250), ..Default::default() },
+                now,
+            ),
+            Some(250)
+        );
+        assert_eq!(
+            compute_settings_poll_timeout_ms(
+                &SettingsPollDeadlines {
+                    display_revert_deadline: Some(now + Duration::from_millis(5_500)),
+                    ..Default::default()
+                },
+                now,
+            ),
+            Some(500)
+        );
+
+        // Sub-millisecond deadlines round up to avoid busy-spinning before expiry.
+        assert_eq!(
+            compute_settings_poll_timeout_ms(
+                &SettingsPollDeadlines {
+                    spinner_next: Some(now + Duration::from_micros(250)),
+                    ..Default::default()
+                },
+                now,
+            ),
+            Some(1)
+        );
+
+        // Picks minimum across multiple active timers.
+        assert_eq!(
+            compute_settings_poll_timeout_ms(
+                &SettingsPollDeadlines {
+                    spinner_next: Some(now + Duration::from_millis(90)),
+                    wifi_connect_next: Some(now + Duration::from_millis(2_000)),
+                    vpn_poll_next: Some(now + Duration::from_millis(1_500)),
+                    wifi_scan_deadline: Some(now + Duration::from_millis(3_000)),
+                    printer_jobs_next: Some(now + Duration::from_millis(1_200)),
+                    ipc_reconnect_ms: Some(500),
+                    display_revert_deadline: Some(now + Duration::from_millis(14_050)),
+                    has_buffered_wayland_events: false,
+                },
+                now,
+            ),
+            Some(50)
+        );
+
+        // Past-due deadline yields `Some(0)`.
+        assert_eq!(
+            compute_settings_poll_timeout_ms(
+                &SettingsPollDeadlines {
+                    wifi_scan_deadline: Some(now - Duration::from_millis(10)),
+                    display_revert_deadline: Some(now + Duration::from_millis(14_500)),
+                    ..Default::default()
+                },
+                now,
+            ),
+            Some(0)
+        );
+
+        // Buffered Wayland events force `Some(0)` even when idle or timers are in the future.
+        assert_eq!(
+            compute_settings_poll_timeout_ms(
+                &SettingsPollDeadlines { has_buffered_wayland_events: true, ..Default::default() },
+                now,
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            compute_settings_poll_timeout_ms(
+                &SettingsPollDeadlines {
+                    spinner_next: Some(now + Duration::from_millis(90)),
+                    has_buffered_wayland_events: true,
+                    ..Default::default()
+                },
+                now,
+            ),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn display_revert_tick_wakes_on_each_one_second_boundary_and_expiry() {
+        let now = Instant::now();
+        assert_eq!(ms_until_display_revert_tick(now + Duration::from_millis(14_001), now), 1);
+        assert_eq!(ms_until_display_revert_tick(now + Duration::from_millis(14_000), now), 1_000);
+        assert_eq!(ms_until_display_revert_tick(now + Duration::from_millis(1_000), now), 1_000);
+        assert_eq!(ms_until_display_revert_tick(now + Duration::from_millis(500), now), 500);
+        assert_eq!(ms_until_display_revert_tick(now, now), 0);
+        assert_eq!(ms_until_display_revert_tick(now - Duration::from_millis(5), now), 0);
     }
 
     #[test]
