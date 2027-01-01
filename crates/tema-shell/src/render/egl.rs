@@ -228,6 +228,9 @@ impl Drop for EglContextHandle {
             let _ = egl::Terminate(own_display);
         }
         self.display = egl::NO_DISPLAY;
+        unsafe {
+            let _ = egl::ReleaseThread();
+        }
     }
 }
 
