@@ -708,6 +708,13 @@ fn compute_process_cpu_pct(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedThermalPaths {
+    temp_path: PathBuf,
+    crit_path: Option<PathBuf>,
+    crit_fallback_path: Option<PathBuf>,
+}
+
 /// Two-tier native `/proc` & `/sys` telemetry collector.
 pub struct TelemetryCollector {
     full_mode: bool,
@@ -741,6 +748,7 @@ pub struct TelemetryCollector {
     proc_path_buf: String,
     proc_slots: HashMap<u32, ProcessSlot>,
     proc_generation: u64,
+    thermal_cache: Option<Option<CachedThermalPaths>>,
     snapshot: TelemetrySnapshot,
 }
 
@@ -786,6 +794,7 @@ impl TelemetryCollector {
             proc_path_buf: String::new(),
             proc_slots: HashMap::new(),
             proc_generation: 0,
+            thermal_cache: None,
             snapshot,
         }
     }
@@ -947,7 +956,10 @@ impl TelemetryCollector {
 
         self.last_mem_total_kib = mem_total_kib;
 
-        let (temp_c, temp_crit_c) = read_cpu_temp_and_crit();
+        let (temp_c, temp_crit_c) = self.read_cpu_temp_and_crit_cached(
+            Path::new("/sys/class/hwmon"),
+            Path::new("/sys/class/thermal"),
+        );
         self.snapshot.temp_c = temp_c;
         self.snapshot.temp_crit_c = temp_crit_c;
         self.snapshot.psi = read_psi_metrics();
@@ -1421,6 +1433,31 @@ impl TelemetryCollector {
         entries.truncate(6);
         entries
     }
+
+    fn read_cpu_temp_and_crit_cached(
+        &mut self,
+        hwmon_root: &Path,
+        thermal_root: &Path,
+    ) -> (Option<f32>, Option<f32>) {
+        if let Some(cached) = &self.thermal_cache {
+            match cached {
+                Some(paths) => {
+                    if let Some((temp, crit)) = read_cached_thermal(paths) {
+                        return (Some(temp), crit);
+                    }
+                }
+                None => return (None, None),
+            }
+        }
+
+        let discovered = discover_thermal_paths(hwmon_root, thermal_root);
+        let reading = discovered.as_ref().and_then(read_cached_thermal);
+        self.thermal_cache = Some(discovered);
+        match reading {
+            Some((temp, crit)) => (Some(temp), crit),
+            None => (None, None),
+        }
+    }
 }
 
 fn cmp_proc_cpu_desc(a: &ProcessEntry, b: &ProcessEntry) -> std::cmp::Ordering {
@@ -1539,7 +1576,7 @@ fn read_hw_throttle_count() -> Option<u64> {
     found.then_some(total)
 }
 
-fn read_thermal_zone_crit(dir: &Path) -> Option<f32> {
+fn discover_thermal_zone_crit_path(dir: &Path) -> Option<PathBuf> {
     for entry in sorted_dir_entries(dir) {
         let Some(fname) = entry.file_name().and_then(|s| s.to_str()) else {
             continue;
@@ -1555,45 +1592,71 @@ fn read_thermal_zone_crit(dir: &Path) -> Option<f32> {
         };
         if trip_type.trim() == "critical" {
             let temp_path = dir.join(format!("trip_point_{prefix}_temp"));
-            if let Some(crit) = read_millideg_c(&temp_path) {
-                return Some(crit);
+            if read_millideg_c(&temp_path).is_some() {
+                return Some(temp_path);
             }
         }
     }
     None
 }
 
-fn read_cpu_temp_and_crit() -> (Option<f32>, Option<f32>) {
-    let hwmon_dirs = sorted_dir_entries(Path::new("/sys/class/hwmon"));
+fn discover_thermal_paths(hwmon_root: &Path, thermal_root: &Path) -> Option<CachedThermalPaths> {
+    let hwmon_dirs = sorted_dir_entries(hwmon_root);
     for preferred in PREFERRED_HWMON_NAMES {
         for dir in &hwmon_dirs {
             let Ok(name) = fs::read_to_string(dir.join("name")) else {
                 continue;
             };
             if name.trim() == *preferred {
-                if let Some(temp) = read_millideg_c(&dir.join("temp1_input")) {
-                    let crit = read_millideg_c(&dir.join("temp1_crit"))
-                        .or_else(|| read_millideg_c(&dir.join("temp1_max")));
-                    return (Some(temp), crit);
+                let temp_path = dir.join("temp1_input");
+                if read_millideg_c(&temp_path).is_some() {
+                    let crit_path = dir.join("temp1_crit");
+                    let crit_fallback_path = dir.join("temp1_max");
+                    return Some(CachedThermalPaths {
+                        temp_path,
+                        crit_path: crit_path.exists().then_some(crit_path),
+                        crit_fallback_path: crit_fallback_path
+                            .exists()
+                            .then_some(crit_fallback_path),
+                    });
                 }
             }
         }
     }
 
-    for dir in sorted_dir_entries(Path::new("/sys/class/thermal")) {
+    for dir in sorted_dir_entries(thermal_root) {
         let Some(fname) = dir.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
         if !fname.starts_with("thermal_zone") {
             continue;
         }
-        if let Some(temp) = read_millideg_c(&dir.join("temp")) {
-            let crit = read_thermal_zone_crit(&dir);
-            return (Some(temp), crit);
+        let temp_path = dir.join("temp");
+        if read_millideg_c(&temp_path).is_some() {
+            return Some(CachedThermalPaths {
+                temp_path,
+                crit_path: discover_thermal_zone_crit_path(&dir),
+                crit_fallback_path: None,
+            });
         }
     }
 
-    (None, None)
+    None
+}
+
+fn read_cached_thermal(paths: &CachedThermalPaths) -> Option<(f32, Option<f32>)> {
+    let temp = read_millideg_c(&paths.temp_path)?;
+    let crit = paths
+        .crit_path
+        .as_deref()
+        .and_then(read_millideg_c)
+        .or_else(|| {
+            paths
+                .crit_fallback_path
+                .as_deref()
+                .and_then(read_millideg_c)
+        });
+    Some((temp, crit))
 }
 
 fn parse_cpu_freq_khz(content: &str) -> Option<f32> {
@@ -3072,5 +3135,111 @@ full avg10=-5.0
                 collector.last_top_mem.as_ref().map(|e| e.pid)
             );
         }
+    }
+
+    struct ThermalTempDir(PathBuf);
+
+    impl ThermalTempDir {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("tema-telemetry-{label}-{}-{seq}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for ThermalTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn thermal_cache_discovers_hwmon_and_avoids_rescan() {
+        let root = ThermalTempDir::new("hwmon-cache");
+        let hwmon_root = root.0.join("hwmon");
+        let thermal_root = root.0.join("thermal");
+        let hwmon0 = hwmon_root.join("hwmon0");
+        fs::create_dir_all(&hwmon0).unwrap();
+        fs::create_dir_all(&thermal_root).unwrap();
+
+        fs::write(hwmon0.join("name"), "k10temp\n").unwrap();
+        fs::write(hwmon0.join("temp1_input"), "55000\n").unwrap();
+        fs::write(hwmon0.join("temp1_crit"), "95000\n").unwrap();
+
+        let mut collector = TelemetryCollector::new();
+        assert!(collector.thermal_cache.is_none());
+
+        let (temp1, crit1) = collector.read_cpu_temp_and_crit_cached(&hwmon_root, &thermal_root);
+        assert_eq!(temp1, Some(55.0));
+        assert_eq!(crit1, Some(95.0));
+        assert_eq!(
+            collector.thermal_cache,
+            Some(Some(CachedThermalPaths {
+                temp_path: hwmon0.join("temp1_input"),
+                crit_path: Some(hwmon0.join("temp1_crit")),
+                crit_fallback_path: None,
+            }))
+        );
+
+        // Update temp1_input and remove `name` so a rescan would fail to match `k10temp`.
+        fs::write(hwmon0.join("temp1_input"), "60000\n").unwrap();
+        fs::remove_file(hwmon0.join("name")).unwrap();
+
+        let (temp2, crit2) = collector.read_cpu_temp_and_crit_cached(&hwmon_root, &thermal_root);
+        assert_eq!(temp2, Some(60.0));
+        assert_eq!(crit2, Some(95.0));
+    }
+
+    #[test]
+    fn thermal_cache_reprobes_on_sensor_removal_and_falls_back_to_thermal_zone() {
+        let root = ThermalTempDir::new("thermal-fallback");
+        let hwmon_root = root.0.join("hwmon");
+        let thermal_root = root.0.join("thermal");
+        let hwmon0 = hwmon_root.join("hwmon0");
+        let tz0 = thermal_root.join("thermal_zone0");
+        fs::create_dir_all(&hwmon0).unwrap();
+        fs::create_dir_all(&tz0).unwrap();
+
+        fs::write(hwmon0.join("name"), "coretemp\n").unwrap();
+        fs::write(hwmon0.join("temp1_input"), "52000\n").unwrap();
+        fs::write(hwmon0.join("temp1_max"), "100000\n").unwrap();
+
+        let mut collector = TelemetryCollector::new();
+        let (temp1, crit1) = collector.read_cpu_temp_and_crit_cached(&hwmon_root, &thermal_root);
+        assert_eq!(temp1, Some(52.0));
+        assert_eq!(crit1, Some(100.0));
+
+        // Remove hwmon0/temp1_input and add thermal_zone0/temp (+ critical trip point).
+        fs::remove_file(hwmon0.join("temp1_input")).unwrap();
+        fs::write(tz0.join("temp"), "48000\n").unwrap();
+
+        let (temp2, crit2) = collector.read_cpu_temp_and_crit_cached(&hwmon_root, &thermal_root);
+        assert_eq!(temp2, Some(48.0));
+        assert_eq!(crit2, None);
+        assert_eq!(
+            collector.thermal_cache,
+            Some(Some(CachedThermalPaths {
+                temp_path: tz0.join("temp"),
+                crit_path: None,
+                crit_fallback_path: None,
+            }))
+        );
+
+        // Verify thermal_zone removal caches `Some(None)` and stops probing on subsequent reads.
+        fs::remove_file(tz0.join("temp")).unwrap();
+        let (temp3, crit3) = collector.read_cpu_temp_and_crit_cached(&hwmon_root, &thermal_root);
+        assert_eq!(temp3, None);
+        assert_eq!(crit3, None);
+        assert_eq!(collector.thermal_cache, Some(None));
+
+        // Even if a sensor later appears, `Some(None)` skips scanning `/sys`.
+        fs::write(tz0.join("temp"), "49000\n").unwrap();
+        let (temp4, crit4) = collector.read_cpu_temp_and_crit_cached(&hwmon_root, &thermal_root);
+        assert_eq!(temp4, None);
+        assert_eq!(crit4, None);
     }
 }
