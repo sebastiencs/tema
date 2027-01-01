@@ -1829,7 +1829,10 @@ fn fit_input_with_cursor(
 
 #[cfg(test)]
 mod tests {
-    use {super::*, crate::ui::layout::DrawOp};
+    use {
+        super::*,
+        crate::{render::MAX_ATLAS_SIZE, ui::layout::DrawOp},
+    };
 
     const NO_MODS: KeyModifiers =
         KeyModifiers { ctrl: false, alt: false, shift: false, logo: false };
@@ -2290,15 +2293,54 @@ mod tests {
             (EMOJI_LOGICAL_H * 2) as f32,
             2.0,
         );
-        assert_eq!(
-            text.atlas().generation(),
-            gen_before,
-            "virtualized emoji grid must not overflow/reset the glyph atlas on open"
+        assert!(
+            text.atlas().generation() <= gen_before + 1,
+            "virtualized emoji grid should at most grow atlas once on initial 512x512 layout (gen_before={gen_before}, got {})",
+            text.atlas().generation()
         );
+        let (aw, ah) = text.atlas().dimensions();
+        assert!(aw <= MAX_ATLAS_SIZE && ah <= MAX_ATLAS_SIZE);
         assert!(
             view.body_layout().hit_rects.len() <= 96,
             "expected only visible + overscan rows in body_layout, got {}",
             view.body_layout().hit_rects.len()
         );
+
+        let gen_after_first = text.atlas().generation();
+        view.layout(
+            &mut text,
+            ds,
+            &theme,
+            (EMOJI_LOGICAL_W * 2) as f32,
+            (EMOJI_LOGICAL_H * 2) as f32,
+            2.0,
+        );
+        assert_eq!(
+            text.atlas().generation(),
+            gen_after_first,
+            "repeated identical emoji grid layout must not overflow/reset the glyph atlas"
+        );
+
+        let dims_before_scroll = text.atlas().dimensions();
+        view.scroll_by(120.0);
+        view.layout(
+            &mut text,
+            ds,
+            &theme,
+            (EMOJI_LOGICAL_W * 2) as f32,
+            (EMOJI_LOGICAL_H * 2) as f32,
+            2.0,
+        );
+        assert!(
+            text.atlas().generation() <= gen_before + 1,
+            "scrolling emoji grid must not overflow/reset the glyph atlas"
+        );
+        if dims_before_scroll == (MAX_ATLAS_SIZE, MAX_ATLAS_SIZE) {
+            assert_eq!(
+                text.atlas().generation(),
+                gen_after_first,
+                "scrolled emoji grid must not overflow/reset a maxed glyph atlas"
+            );
+        }
     }
 }

@@ -1,5 +1,6 @@
 pub mod colrv1;
 pub mod egl;
+pub(crate) mod fontconfig;
 pub mod gbm;
 pub mod scene;
 pub mod text;

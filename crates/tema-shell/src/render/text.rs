@@ -1,4 +1,7 @@
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 use cosmic_text::{
     Attrs, Buffer, CacheKey, CacheKeyFlags, Family, FontSystem, Metrics, Shaping, SwashCache,
@@ -123,8 +126,6 @@ pub const INITIAL_ATLAS_SIZE: u32 = 512;
 pub const COMPACT_ATLAS_SIZE: u32 = 256;
 pub const MAX_ATLAS_SIZE: u32 = 1024;
 const ATLAS_GUTTER_PX: u32 = 1;
-const DEFAULT_ATLAS_WIDTH: u32 = 1024;
-const DEFAULT_ATLAS_HEIGHT: u32 = 1024;
 const LINE_HEIGHT_FACTOR: f32 = 1.25;
 const MAX_SHAPE_CACHE_ENTRIES: usize = 2048;
 const FALLBACK_FONT_FAMILIES: &[&str] = &[
@@ -603,6 +604,131 @@ fn family_from_name(name: &str) -> Family<'_> {
     }
 }
 
+fn normalize_posix_locale(raw: &str) -> Option<String> {
+    let base = raw.trim().split(['.', '@']).next().unwrap_or("");
+    if base.is_empty() || base == "C" || base == "POSIX" {
+        return None;
+    }
+    Some(base.replace('_', "-"))
+}
+
+fn detect_locale() -> String {
+    for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Ok(raw) = std::env::var(var) {
+            if let Some(locale) = normalize_posix_locale(&raw) {
+                return locale;
+            }
+        }
+    }
+    "en-US".to_string()
+}
+
+fn initial_fontconfig_patterns(primary_font: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(9);
+    let mut push_unique = |p: String| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    let primary = primary_font.trim();
+    if !primary.is_empty() {
+        let escaped = super::fontconfig::escape_family_name(primary);
+        push_unique(escaped.clone());
+        push_unique(format!("{escaped}:bold"));
+    }
+    for pat in [
+        "sans-serif",
+        "sans-serif:bold",
+        "monospace",
+        "monospace:bold",
+        "JetBrainsMono Nerd Font",
+        "JetBrainsMono Nerd Font:bold",
+        "Noto Color Emoji",
+    ] {
+        push_unique(pat.to_string());
+    }
+    out
+}
+
+fn is_emoji_face(face: &cosmic_text::fontdb::FaceInfo) -> bool {
+    face.post_script_name.to_ascii_lowercase().contains("emoji")
+        || face
+            .families
+            .iter()
+            .any(|(n, _)| n.to_ascii_lowercase().contains("emoji"))
+}
+
+fn configure_default_families(db: &mut cosmic_text::fontdb::Database) {
+    let best = select_best_fallback_family(
+        db.faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str())),
+    )
+    .or_else(|| {
+        db.faces()
+            .filter(|face| face.monospaced)
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .next()
+    })
+    .or_else(|| {
+        db.faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .next()
+    });
+
+    let best_sans = select_best_sans_fallback_family(
+        db.faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str())),
+    )
+    .or_else(|| {
+        db.faces()
+            .filter(|face| !face.monospaced && !is_emoji_face(face))
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .next()
+    })
+    .or_else(|| {
+        db.faces()
+            .filter(|face| !face.monospaced)
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .next()
+    })
+    .or_else(|| best.clone());
+
+    if let Some(best) = best {
+        db.set_monospace_family(&best);
+    }
+    if let Some(best_sans) = best_sans {
+        db.set_sans_serif_family(&best_sans);
+    }
+}
+
+fn db_has_family(db: &cosmic_text::fontdb::Database, requested: &str) -> bool {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = strip_ascii_whitespace(trimmed);
+    db.faces()
+        .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str()))
+        .any(|name| {
+            name.eq_ignore_ascii_case(trimmed)
+                || (!normalized.is_empty()
+                    && strip_ascii_whitespace(name).eq_ignore_ascii_case(&normalized))
+        })
+}
+
+fn rebuild_font_system_with_db(
+    font_system: &mut FontSystem,
+    mutate: impl FnOnce(&mut cosmic_text::fontdb::Database),
+) {
+    let placeholder =
+        FontSystem::new_with_locale_and_db(String::new(), cosmic_text::fontdb::Database::new());
+    let prev = std::mem::replace(font_system, placeholder);
+    let (locale, mut db) = prev.into_locale_and_db();
+    mutate(&mut db);
+    configure_default_families(&mut db);
+    *font_system = FontSystem::new_with_locale_and_db(locale, db);
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct ShapeCacheKey {
     text: String,
@@ -623,41 +749,126 @@ pub struct TextEngine {
     colr_font_ids: HashMap<cosmic_text::fontdb::ID, bool>,
     shape_cache: HashMap<ShapeCacheKey, ShapedText>,
     shape_cache_generation: u64,
+    full_system_fonts_loaded: bool,
+    loaded_font_paths: HashSet<PathBuf>,
+    configured_primary_font: String,
 }
 
 impl TextEngine {
-    /// Initialize font discovery, swash rasterizer, and a 1024x1024 RGBA8 glyph atlas.
-    pub fn new() -> Self {
-        let mut font_system = FontSystem::new();
-        let best = select_best_fallback_family(
-            font_system
-                .db()
-                .faces()
-                .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str())),
-        );
-        let best_sans = select_best_sans_fallback_family(
-            font_system
-                .db()
-                .faces()
-                .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str())),
-        )
-        .or_else(|| best.clone());
-        if let Some(best) = best {
-            font_system.db_mut().set_monospace_family(&best);
+    /// Initialize selective font discovery, swash rasterizer, and a growable RGBA8 glyph atlas.
+    pub fn with_config(primary_font: &str, initial_atlas_size: u32) -> Self {
+        let mut db = cosmic_text::fontdb::Database::new();
+        let mut loaded_font_paths = HashSet::new();
+        let mut full_system_fonts_loaded = false;
+        let patterns = initial_fontconfig_patterns(primary_font);
+
+        match crate::render::fontconfig::resolve_font_files(&patterns) {
+            Some(paths) => {
+                for path in paths {
+                    if loaded_font_paths.contains(&path) {
+                        continue;
+                    }
+                    if let Err(err) = db.load_font_file(&path) {
+                        log::debug!("failed to load font file {}: {err}", path.display());
+                    } else {
+                        loaded_font_paths.insert(path);
+                    }
+                }
+                if db.is_empty() {
+                    db.load_system_fonts();
+                    full_system_fonts_loaded = true;
+                }
+            }
+            None => {
+                db.load_system_fonts();
+                full_system_fonts_loaded = true;
+            }
         }
-        if let Some(best_sans) = best_sans {
-            font_system.db_mut().set_sans_serif_family(&best_sans);
-        }
+
+        configure_default_families(&mut db);
+        let font_system = FontSystem::new_with_locale_and_db(detect_locale(), db);
         Self {
             font_system,
             swash_cache: SwashCache::new(),
             scale_context: swash::scale::ScaleContext::new(),
             text_rendering: crate::config::TextRenderingMode::default(),
-            atlas: GlyphAtlas::new(DEFAULT_ATLAS_WIDTH, DEFAULT_ATLAS_HEIGHT),
+            atlas: GlyphAtlas::new_growable(
+                initial_atlas_size,
+                initial_atlas_size,
+                MAX_ATLAS_SIZE,
+                MAX_ATLAS_SIZE,
+            ),
             resolved_families: HashMap::new(),
             colr_font_ids: HashMap::new(),
             shape_cache: HashMap::new(),
             shape_cache_generation: 0,
+            full_system_fonts_loaded,
+            loaded_font_paths,
+            configured_primary_font: primary_font.trim().to_string(),
+        }
+    }
+
+    /// Initialize font discovery, swash rasterizer, and a 512x512 RGBA8 glyph atlas growable to 1024x1024.
+    pub fn new() -> Self {
+        Self::with_config(crate::config::ThemeConfig::default().font.as_str(), INITIAL_ATLAS_SIZE)
+    }
+
+    fn ensure_full_system_fonts(&mut self) {
+        if self.full_system_fonts_loaded {
+            return;
+        }
+        rebuild_font_system_with_db(&mut self.font_system, |db| {
+            db.load_system_fonts();
+        });
+        self.full_system_fonts_loaded = true;
+        self.resolved_families.clear();
+        self.colr_font_ids.clear();
+        self.shape_cache.clear();
+        self.swash_cache.image_cache.clear();
+    }
+
+    /// Ensure `font_family` is loaded into the font database on live config reload.
+    pub fn ensure_font_family(&mut self, font_family: &str) {
+        let trimmed = font_family.trim();
+        if trimmed.is_empty()
+            || is_generic_family(trimmed)
+            || self.full_system_fonts_loaded
+            || trimmed.eq_ignore_ascii_case(&self.configured_primary_font)
+            || db_has_family(self.font_system.db(), trimmed)
+        {
+            return;
+        }
+
+        self.configured_primary_font = trimmed.to_string();
+
+        let escaped = super::fontconfig::escape_family_name(trimmed);
+        let patterns = [escaped.clone(), format!("{escaped}:bold")];
+        let new_paths: Vec<PathBuf> = crate::render::fontconfig::resolve_font_files(&patterns)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|path| !self.loaded_font_paths.contains(path))
+            .collect();
+
+        if !new_paths.is_empty() {
+            let loaded_paths = &mut self.loaded_font_paths;
+            rebuild_font_system_with_db(&mut self.font_system, |db| {
+                for path in new_paths {
+                    if let Err(err) = db.load_font_file(&path) {
+                        log::debug!("failed to load font file {}: {err}", path.display());
+                    } else {
+                        loaded_paths.insert(path);
+                    }
+                }
+            });
+        }
+
+        if db_has_family(self.font_system.db(), trimmed) {
+            self.resolved_families.clear();
+            self.colr_font_ids.clear();
+            self.shape_cache.clear();
+            self.swash_cache.image_cache.clear();
+        } else {
+            self.ensure_full_system_fonts();
         }
     }
 
@@ -806,12 +1017,12 @@ impl TextEngine {
             return ShapedText { width: 0.0, height: 0.0, quads: Vec::new() };
         }
 
-        let resolved_family = self.resolve_family(font_family);
+        let mut resolved_family = self.resolve_family(font_family);
         if self.shape_cache_generation != self.atlas.generation() {
             self.shape_cache.clear();
             self.shape_cache_generation = self.atlas.generation();
         }
-        let key = ShapeCacheKey {
+        let mut key = ShapeCacheKey {
             text: text.to_string(),
             family: resolved_family.clone(),
             font_size_bits: font_size_px.to_bits(),
@@ -832,6 +1043,22 @@ impl TextEngine {
         }
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
+
+        if !self.full_system_fonts_loaded
+            && buffer
+                .layout_runs()
+                .any(|run| run.glyphs.iter().any(|glyph| glyph.glyph_id == 0))
+        {
+            self.ensure_full_system_fonts();
+            resolved_family = self.resolve_family(font_family);
+            key.family = resolved_family.clone();
+            let mut attrs = Attrs::new().family(family_from_name(&resolved_family));
+            if bold {
+                attrs = attrs.weight(Weight::BOLD);
+            }
+            buffer.set_text(text, &attrs, Shaping::Advanced, None);
+            buffer.shape_until_scroll(&mut self.font_system, false);
+        }
 
         // Retry up to 3 times if the atlas grows or resets mid-line so no returned quad
         // references stale UVs.
@@ -1391,5 +1618,114 @@ mod tests {
         for (q1, q2) in first.quads.iter().zip(second.quads.iter()) {
             assert_eq!((q1.u0, q1.v0, q1.u1, q1.v1), (q2.u0, q2.v0, q2.u1, q2.v1));
         }
+    }
+
+    #[test]
+    fn normalize_posix_locale_handles_c_posix_encodings_and_modifiers() {
+        assert_eq!(normalize_posix_locale(""), None);
+        assert_eq!(normalize_posix_locale("   "), None);
+        assert_eq!(normalize_posix_locale("C"), None);
+        assert_eq!(normalize_posix_locale("POSIX"), None);
+        assert_eq!(normalize_posix_locale("C.UTF-8"), None);
+        assert_eq!(normalize_posix_locale("C@euro"), None);
+        assert_eq!(normalize_posix_locale(".UTF-8"), None);
+        assert_eq!(normalize_posix_locale("fr_FR.UTF-8@euro"), Some("fr-FR".to_string()));
+        assert_eq!(normalize_posix_locale("en_US"), Some("en-US".to_string()));
+    }
+
+    #[test]
+    fn selective_startup_loads_subset_of_faces_and_starts_at_512_atlas() {
+        let engine = TextEngine::new();
+        assert_eq!(engine.atlas().dimensions(), (INITIAL_ATLAS_SIZE, INITIAL_ATLAS_SIZE));
+
+        if crate::render::fontconfig::resolve_font_files(&["sans-serif".to_string()])
+            .is_none_or(|p| p.is_empty())
+        {
+            return;
+        }
+
+        assert!(!engine.full_system_fonts_loaded);
+        assert!(!engine.loaded_font_paths.is_empty());
+        assert!(engine.font_system.db().faces().count() > 0);
+    }
+
+    #[test]
+    fn missing_glyph_triggers_lazy_full_system_font_load_once() {
+        if crate::render::fontconfig::resolve_font_files(&["sans-serif".to_string()])
+            .is_none_or(|p| p.is_empty())
+        {
+            return;
+        }
+
+        let mut engine = TextEngine::new();
+        assert!(!engine.full_system_fonts_loaded);
+
+        let _ = engine.shape_line("\u{13000}", "sans-serif", 16.0, false, None);
+        assert!(engine.full_system_fonts_loaded);
+        let faces_after_first = engine.font_system.db().faces().count();
+
+        let _ = engine.shape_line("\u{13001}", "sans-serif", 16.0, false, None);
+        assert!(engine.full_system_fonts_loaded);
+        assert_eq!(engine.font_system.db().faces().count(), faces_after_first);
+    }
+
+    #[test]
+    fn ensure_font_family_handles_generic_existing_and_reloaded_families() {
+        if crate::render::fontconfig::resolve_font_files(&["sans-serif".to_string()])
+            .is_none_or(|p| p.is_empty())
+        {
+            return;
+        }
+
+        let mut engine = TextEngine::new();
+        assert!(!engine.full_system_fonts_loaded);
+        let initial_paths = engine.loaded_font_paths.len();
+
+        engine.ensure_font_family("");
+        engine.ensure_font_family("sans-serif");
+        engine.ensure_font_family(&crate::config::ThemeConfig::default().font);
+        assert!(!engine.full_system_fonts_loaded);
+        assert_eq!(engine.loaded_font_paths.len(), initial_paths);
+
+        let loaded_family = engine
+            .font_system
+            .db()
+            .faces()
+            .flat_map(|f| f.families.iter().map(|(n, _)| n.clone()))
+            .find(|n| !n.eq_ignore_ascii_case(&crate::config::ThemeConfig::default().font));
+        if let Some(existing) = loaded_family {
+            engine.ensure_font_family(&existing);
+            assert!(!engine.full_system_fonts_loaded);
+            assert_eq!(engine.loaded_font_paths.len(), initial_paths);
+        }
+
+        if let Some(serif_paths) =
+            crate::render::fontconfig::resolve_font_files(&["serif".to_string()])
+        {
+            let unseen: Vec<PathBuf> = serif_paths
+                .into_iter()
+                .filter(|p| !engine.loaded_font_paths.contains(p))
+                .collect();
+            if !unseen.is_empty() {
+                let mut tmp_db = cosmic_text::fontdb::Database::new();
+                for path in &unseen {
+                    let _ = tmp_db.load_font_file(path);
+                }
+                let new_family = tmp_db
+                    .faces()
+                    .flat_map(|f| f.families.iter().map(|(n, _)| n.clone()))
+                    .find(|n| !is_generic_family(n) && !db_has_family(engine.font_system.db(), n));
+                if let Some(family) = new_family {
+                    let before_paths = engine.loaded_font_paths.len();
+                    engine.ensure_font_family(&family);
+                    assert!(!engine.full_system_fonts_loaded);
+                    assert!(engine.loaded_font_paths.len() > before_paths);
+                    assert!(db_has_family(engine.font_system.db(), &family));
+                }
+            }
+        }
+
+        engine.ensure_font_family("NonExistentReloadFamily");
+        assert!(engine.full_system_fonts_loaded);
     }
 }
