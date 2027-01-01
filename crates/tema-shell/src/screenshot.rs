@@ -568,9 +568,7 @@ pub fn spawn_wl_copy_png(png: Vec<u8>) {
                 drop(stdin);
             }
 
-            if let Err(err) = child.wait() {
-                log::debug!("failed to wait on wl-copy process: {err}");
-            }
+            crate::reaper::global().register(child);
         })
     {
         log::debug!("failed to spawn wl-copy helper thread: {err}");

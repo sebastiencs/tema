@@ -2218,15 +2218,8 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
                 .stderr(Stdio::null());
             tema_shell::mem_hygiene::scrub_child_env(&mut cmd);
             match cmd.spawn() {
-                Ok(mut child) => {
-                    if let Err(err) = thread::Builder::new()
-                        .name("tema-open-url".to_string())
-                        .spawn(move || {
-                            let _ = child.wait();
-                        })
-                    {
-                        log::warn!("failed to spawn tema-open-url thread: {err}");
-                    }
+                Ok(child) => {
+                    tema_shell::reaper::global().register(child);
                 }
                 Err(err) => {
                     window.status = SettingsStatus {
@@ -2269,7 +2262,7 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
                 .stderr(Stdio::null())
                 .spawn()
             {
-                Ok(mut child) => {
+                Ok(child) => {
                     let summary = if value.contains('\n') {
                         "Copied to clipboard".to_string()
                     } else if value.chars().count() > 36 {
@@ -2279,14 +2272,7 @@ fn handle_wifi_action(action: SettingsAction, dbus: &DbusRuntime, window: &mut W
                         format!("Copied {value}")
                     };
                     window.status = SettingsStatus { message: Some(summary), is_error: false };
-                    if let Err(err) = thread::Builder::new()
-                        .name("tema-wl-copy".to_string())
-                        .spawn(move || {
-                            let _ = child.wait();
-                        })
-                    {
-                        log::warn!("failed to spawn tema-wl-copy thread: {err}");
-                    }
+                    tema_shell::reaper::global().register(child);
                 }
                 Err(err) => {
                     window.status = SettingsStatus {
@@ -3039,15 +3025,8 @@ fn handle_launch_ime_config(tool: &str, window: &mut WindowState) {
         .stderr(Stdio::null());
     tema_shell::mem_hygiene::scrub_child_env(&mut cmd);
     match cmd.spawn() {
-        Ok(mut child) => {
-            if let Err(err) = thread::Builder::new()
-                .name("tema-ime-config".to_string())
-                .spawn(move || {
-                    let _ = child.wait();
-                })
-            {
-                log::warn!("failed to spawn tema-ime-config thread: {err}");
-            }
+        Ok(child) => {
+            tema_shell::reaper::global().register(child);
         }
         Err(err) => {
             window.status = SettingsStatus {
@@ -3372,7 +3351,10 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         let ddc_fd = ddc
             .wakeup_fd()
             .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
-        let mut pollfds = Vec::with_capacity(7);
+        let reaper_fd = tema_shell::reaper::global()
+            .poll_fd()
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
+        let mut pollfds = Vec::with_capacity(8);
         pollfds.push(PollFd::new(wl_fd, wl_events));
         if let Some(fd) = shell_watcher_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
@@ -3392,6 +3374,11 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         if let Some(fd) = ddc_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
+        let reaper_poll_idx = reaper_fd.map(|fd| {
+            let idx = pollfds.len();
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+            idx
+        });
 
         let now = Instant::now();
         let scanning_active = (window.view.active_page() == SettingsPage::Wifi
@@ -3435,6 +3422,15 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
             Ok(_) => {}
             Err(Errno::EINTR) => continue,
             Err(e) => break 'main_loop Err(format!("poll failed: {e}")),
+        }
+
+        let reaper_ready = reaper_poll_idx
+            .and_then(|idx| pollfds[idx].revents())
+            .is_some_and(|flags| flags.intersects(PollFlags::POLLIN));
+        drop(pollfds);
+
+        if reaper_ready {
+            let _ = tema_shell::reaper::global().reap_ready();
         }
 
         if !RUNNING.load(Ordering::SeqCst) {
@@ -4529,6 +4525,7 @@ fn run_settings(opts: CliOptions) -> Result<(), String> {
         }
     };
 
+    let _ = tema_shell::reaper::global().reap_ready();
     if pending_display_revert.is_some() {
         revert_pending_display_changes(
             &mut pending_display_revert,

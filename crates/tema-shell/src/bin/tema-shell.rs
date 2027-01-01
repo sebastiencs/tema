@@ -7282,10 +7282,8 @@ fn spawn_lock_screen() {
         .filter(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from("tema-lock"));
     match Command::new(&lock_bin).stdin(Stdio::null()).spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+        Ok(child) => {
+            tema_shell::reaper::global().register(child);
         }
         Err(err) => {
             log::error!("failed to spawn {}: {err}", lock_bin.display());
@@ -7455,10 +7453,8 @@ fn spawn_annotate(path: &Path) {
         None,
         false,
     ) {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+        Ok(child) => {
+            tema_shell::reaper::global().register(child);
         }
         Err(err) => {
             log::error!("failed to spawn {}: {err}", annotate_bin.display());
@@ -7484,10 +7480,8 @@ fn spawn_settings(page: Option<&str>) {
         None,
         false,
     ) {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+        Ok(child) => {
+            tema_shell::reaper::global().register(child);
         }
         Err(err) => {
             log::error!("failed to spawn {}: {err}", settings_bin.display());
@@ -7524,7 +7518,7 @@ fn spawn_monitor(tab: Option<&str>, sort: Option<&str>) -> std::io::Result<()> {
         args.push(OsString::from("--sort"));
         args.push(OsString::from(sort));
     }
-    let mut child = tema_shell::app_scope::spawn_scoped_command(
+    let child = tema_shell::app_scope::spawn_scoped_command(
         &monitor_bin,
         &args,
         "tema-monitor",
@@ -7532,9 +7526,7 @@ fn spawn_monitor(tab: Option<&str>, sort: Option<&str>) -> std::io::Result<()> {
         None,
         false,
     )?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    tema_shell::reaper::global().register(child);
     Ok(())
 }
 
@@ -9348,34 +9340,26 @@ fn play_notification_sound(audio: &AudioBackend, cfg: &NotificationsConfig) {
             audio.play_pcm(synthesize_notification_chime(cfg.sound_preset, cfg.sound_volume));
         }
         NotificationSoundPreset::Custom => {
-            let Some(path) = cfg.sound_file.clone() else {
+            let Some(ref path) = cfg.sound_file else {
                 return;
             };
             let vol_arg = format!("{:.2}", cfg.sound_volume.min(100) as f32 / 100.0);
-            if let Err(err) = std::thread::Builder::new()
-                .name("tema-notif-sound".into())
-                .spawn(move || {
-                    match Command::new("pw-play")
-                        .arg("--volume")
-                        .arg(&vol_arg)
-                        .arg("--")
-                        .arg(&path)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                    {
-                        Ok(status) if !status.success() => {
-                            log::debug!("pw-play exited with {status} for {}", path.display());
-                        }
-                        Err(err) => {
-                            log::warn!("failed to run pw-play for {}: {err}", path.display());
-                        }
-                        Ok(_) => {}
-                    }
-                })
+            match Command::new("pw-play")
+                .arg("--volume")
+                .arg(&vol_arg)
+                .arg("--")
+                .arg(path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
             {
-                log::warn!("failed to spawn tema-notif-sound thread: {err}");
+                Ok(child) => {
+                    tema_shell::reaper::global().register(child);
+                }
+                Err(err) => {
+                    log::warn!("failed to run pw-play for {}: {err}", path.display());
+                }
             }
         }
     }
@@ -16875,36 +16859,21 @@ fn pick_primary_or_internal_output(
 }
 
 fn open_path_in_file_manager(config: &ShellConfig, path: &str) {
-    let program = config
-        .devices
-        .file_manager
-        .as_deref()
-        .unwrap_or("xdg-open")
-        .to_string();
-    let path = path.to_string();
-    if let Err(err) = std::thread::Builder::new()
-        .name("tema-open-dir".into())
-        .spawn(move || {
-            let mut child = match tema_shell::app_scope::spawn_scoped_command(
-                &program,
-                &[OsString::from(&path)],
-                &program,
-                Some("File Manager"),
-                None,
-                false,
-            ) {
-                Ok(child) => child,
-                Err(err) => {
-                    log::warn!("failed to launch file manager {program} for {path}: {err}");
-                    return;
-                }
-            };
-            if let Err(err) = child.wait() {
-                log::debug!("failed to wait on file manager {program}: {err}");
-            }
-        })
-    {
-        log::warn!("failed to spawn tema-open-dir thread: {err}");
+    let program = config.devices.file_manager.as_deref().unwrap_or("xdg-open");
+    match tema_shell::app_scope::spawn_scoped_command(
+        program,
+        &[OsString::from(path)],
+        program,
+        Some("File Manager"),
+        None,
+        false,
+    ) {
+        Ok(child) => {
+            tema_shell::reaper::global().register(child);
+        }
+        Err(err) => {
+            log::warn!("failed to launch file manager {program} for {path}: {err}");
+        }
     }
 }
 
@@ -16927,31 +16896,21 @@ fn open_path_in_terminal(config: &ShellConfig, path: &str) {
     };
     let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
     argv.push(shell);
-    let path = path.to_string();
-    if let Err(err) = std::thread::Builder::new()
-        .name("tema-open-term".into())
-        .spawn(move || {
-            let args: Vec<OsString> = argv[1..].iter().map(OsString::from).collect();
-            let mut child = match tema_shell::app_scope::spawn_scoped_command(
-                &argv[0],
-                &args,
-                &argv[0],
-                Some("Terminal"),
-                Some(Path::new(&path)),
-                false,
-            ) {
-                Ok(child) => child,
-                Err(err) => {
-                    log::warn!("failed to launch terminal {} for {path}: {err}", argv[0]);
-                    return;
-                }
-            };
-            if let Err(err) = child.wait() {
-                log::debug!("failed to wait on terminal {}: {err}", argv[0]);
-            }
-        })
-    {
-        log::warn!("failed to spawn tema-open-term thread: {err}");
+    let args: Vec<OsString> = argv[1..].iter().map(OsString::from).collect();
+    match tema_shell::app_scope::spawn_scoped_command(
+        &argv[0],
+        &args,
+        &argv[0],
+        Some("Terminal"),
+        Some(Path::new(path)),
+        false,
+    ) {
+        Ok(child) => {
+            tema_shell::reaper::global().register(child);
+        }
+        Err(err) => {
+            log::warn!("failed to launch terminal {} for {path}: {err}", argv[0]);
+        }
     }
 }
 
@@ -16981,31 +16940,21 @@ fn open_systemd_unit_logs_in_terminal(config: &ShellConfig, scope: SystemdScope,
     argv.push("-n".to_string());
     argv.push("80".to_string());
     argv.push("-e".to_string());
-    let unit = unit.to_string();
-    if let Err(err) = std::thread::Builder::new()
-        .name("tema-open-logs".into())
-        .spawn(move || {
-            let args: Vec<OsString> = argv[1..].iter().map(OsString::from).collect();
-            let mut child = match tema_shell::app_scope::spawn_scoped_command(
-                &argv[0],
-                &args,
-                &argv[0],
-                Some("Systemd Logs"),
-                None,
-                false,
-            ) {
-                Ok(child) => child,
-                Err(err) => {
-                    log::warn!("failed to launch terminal {} for {unit} logs: {err}", argv[0]);
-                    return;
-                }
-            };
-            if let Err(err) = child.wait() {
-                log::debug!("failed to wait on terminal {}: {err}", argv[0]);
-            }
-        })
-    {
-        log::warn!("failed to spawn tema-open-logs thread: {err}");
+    let args: Vec<OsString> = argv[1..].iter().map(OsString::from).collect();
+    match tema_shell::app_scope::spawn_scoped_command(
+        &argv[0],
+        &args,
+        &argv[0],
+        Some("Systemd Logs"),
+        None,
+        false,
+    ) {
+        Ok(child) => {
+            tema_shell::reaper::global().register(child);
+        }
+        Err(err) => {
+            log::warn!("failed to launch terminal {} for {unit} logs: {err}", argv[0]);
+        }
     }
 }
 
@@ -18479,7 +18428,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         let clip_wake_fd = clip_wake_read
             .as_ref()
             .map(|fd| unsafe { BorrowedFd::borrow_raw(fd.as_raw_fd()) });
-        let mut pollfds = Vec::with_capacity(13);
+        let reaper_fd = tema_shell::reaper::global()
+            .poll_fd()
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
+        let mut pollfds = Vec::with_capacity(16);
         pollfds.push(PollFd::new(wl_fd, wl_events));
         pollfds.push(PollFd::new(inotify_fd, PollFlags::POLLIN));
         pollfds.push(PollFd::new(ctl_fd, PollFlags::POLLIN));
@@ -18527,6 +18479,11 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
             idx
         });
         let clip_poll_idx = clip_wake_fd.map(|fd| {
+            let idx = pollfds.len();
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+            idx
+        });
+        let reaper_poll_idx = reaper_fd.map(|fd| {
             let idx = pollfds.len();
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
             idx
@@ -18815,7 +18772,14 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         let clip_ready = clip_poll_idx
             .and_then(|idx| pollfds[idx].revents())
             .is_some_and(|flags| flags.intersects(PollFlags::POLLIN));
+        let reaper_ready = reaper_poll_idx
+            .and_then(|idx| pollfds[idx].revents())
+            .is_some_and(|flags| flags.intersects(PollFlags::POLLIN));
         drop(pollfds);
+
+        if reaper_ready {
+            let _ = tema_shell::reaper::global().reap_ready();
+        }
 
         if pinentry_client_hup
             || pinentry_modal
@@ -33382,6 +33346,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
         }
     }
 
+    let _ = tema_shell::reaper::global().reap_ready();
     log::info!("shutting down");
     close_polkit_modal(
         &mut polkit_modal,

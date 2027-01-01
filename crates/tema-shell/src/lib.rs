@@ -36,6 +36,7 @@ pub mod portal;
 pub mod power;
 pub mod printers;
 pub mod process_ctl;
+pub mod reaper;
 pub mod recorder;
 pub mod render;
 pub mod resource_health;

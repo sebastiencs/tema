@@ -1844,13 +1844,21 @@ fn run_annotate(opts: CliOptions) -> Result<(), String> {
         let shell_watcher_fd = shell_watcher
             .as_ref()
             .map(|w| unsafe { BorrowedFd::borrow_raw(w.as_raw_fd()) });
+        let reaper_fd = tema_shell::reaper::global()
+            .poll_fd()
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
 
-        let mut pollfds = Vec::with_capacity(3);
+        let mut pollfds = Vec::with_capacity(4);
         pollfds.push(PollFd::new(wl_fd, wl_events));
         pollfds.push(PollFd::new(save_as_fd, PollFlags::POLLIN));
         if let Some(fd) = shell_watcher_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
+        let reaper_poll_idx = reaper_fd.map(|fd| {
+            let idx = pollfds.len();
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+            idx
+        });
 
         let now = Instant::now();
         let timeout = match window.status_banner.as_ref() {
@@ -1865,6 +1873,15 @@ fn run_annotate(opts: CliOptions) -> Result<(), String> {
             Ok(_) => {}
             Err(Errno::EINTR) => continue,
             Err(e) => break 'main_loop Err(format!("poll failed: {e}")),
+        }
+
+        let reaper_ready = reaper_poll_idx
+            .and_then(|idx| pollfds[idx].revents())
+            .is_some_and(|flags| flags.intersects(PollFlags::POLLIN));
+        drop(pollfds);
+
+        if reaper_ready {
+            let _ = tema_shell::reaper::global().reap_ready();
         }
 
         if !RUNNING.load(Ordering::SeqCst) {
@@ -2117,6 +2134,7 @@ fn run_annotate(opts: CliOptions) -> Result<(), String> {
         }
     };
 
+    let _ = tema_shell::reaper::global().reap_ready();
     window.targets.clear();
     window.swapchain.clear(&mut client);
     client.destroy_xdg_toplevel(&ids);

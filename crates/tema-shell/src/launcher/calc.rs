@@ -64,9 +64,7 @@ pub fn copy_text_to_clipboard(text: &str) {
                 drop(stdin);
             }
 
-            if let Err(err) = child.wait() {
-                log::debug!("failed to wait on wl-copy process: {err}");
-            }
+            crate::reaper::global().register(child);
         })
     {
         log::debug!("failed to spawn wl-copy helper thread: {err}");

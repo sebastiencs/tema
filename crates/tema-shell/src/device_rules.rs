@@ -66,7 +66,7 @@ impl DeviceRuleEngine {
         matched
     }
 
-    /// Evaluate `rules` and spawn matching commands on detached `"tema-device-rule"` threads.
+    /// Evaluate `rules` and spawn matching commands, registering children with [`crate::reaper`].
     pub fn dispatch(
         &mut self,
         rules: &[DeviceRule],
@@ -207,37 +207,28 @@ pub fn build_rule_env(ctx: &DeviceEventContext) -> Vec<(&'static str, String)> {
     env
 }
 
-/// Spawn a detached thread that runs `argv` directly without a shell and reaps the child.
+/// Spawn `argv` directly without a shell and register the child for detached reaping.
 pub fn spawn_rule_command(argv: Vec<String>, env: Vec<(&'static str, String)>) {
     if argv.is_empty() {
         return;
     }
 
-    if let Err(err) = std::thread::Builder::new()
-        .name("tema-device-rule".into())
-        .spawn(move || {
-            let mut cmd = Command::new(&argv[0]);
-            cmd.args(&argv[1..]);
-            crate::mem_hygiene::scrub_child_env(&mut cmd);
-            match cmd
-                .envs(env)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(mut child) => {
-                    if let Err(err) = child.wait() {
-                        log::warn!("device rule `{}` wait failed: {err}", argv[0]);
-                    }
-                }
-                Err(err) => {
-                    log::warn!("failed to spawn device rule `{}`: {err}", argv[0]);
-                }
-            }
-        })
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    crate::mem_hygiene::scrub_child_env(&mut cmd);
+    match cmd
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
     {
-        log::warn!("failed to spawn device rule thread: {err}");
+        Ok(child) => {
+            crate::reaper::global().register(child);
+        }
+        Err(err) => {
+            log::warn!("failed to spawn device rule `{}`: {err}", argv[0]);
+        }
     }
 }
 

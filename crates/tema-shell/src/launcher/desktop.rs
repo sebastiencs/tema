@@ -655,17 +655,8 @@ pub fn spawn_shell_command(command: &str, activation_token: Option<&str>) -> Res
     Ok(())
 }
 
-pub(crate) fn reap_child_detached(mut child: std::process::Child) {
-    if let Err(err) = std::thread::Builder::new()
-        .name("tema-launch-reap".into())
-        .spawn(move || {
-            if let Err(err) = child.wait() {
-                log::debug!("failed to wait on launched process: {err}");
-            }
-        })
-    {
-        log::debug!("failed to spawn launcher reaper thread: {err}");
-    }
+pub(crate) fn reap_child_detached(child: std::process::Child) {
+    crate::reaper::global().register(child);
 }
 
 pub struct DesktopWatcher {

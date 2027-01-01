@@ -749,15 +749,8 @@ fn handle_monitor_action(
                 .stderr(Stdio::null());
             tema_shell::mem_hygiene::scrub_child_env(&mut cmd);
             match cmd.spawn() {
-                Ok(mut child) => {
-                    if let Err(err) = std::thread::Builder::new()
-                        .name("tema-mon-xdg-open-reaper".to_string())
-                        .spawn(move || {
-                            let _ = child.wait();
-                        })
-                    {
-                        log::warn!("failed to spawn xdg-open reaper thread: {err}");
-                    }
+                Ok(child) => {
+                    tema_shell::reaper::global().register(child);
                 }
                 Err(err) => {
                     window
@@ -869,8 +862,11 @@ fn run_monitor(opts: CliOptions) -> Result<(), String> {
             .as_ref()
             .and_then(|w| w.wakeup_fd())
             .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
+        let reaper_fd = tema_shell::reaper::global()
+            .poll_fd()
+            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) });
 
-        let mut pollfds = Vec::with_capacity(3);
+        let mut pollfds = Vec::with_capacity(4);
         pollfds.push(PollFd::new(wl_fd, wl_events));
         if let Some(fd) = shell_watcher_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
@@ -878,6 +874,11 @@ fn run_monitor(opts: CliOptions) -> Result<(), String> {
         if let Some(fd) = dbus_wakeup_fd {
             pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
         }
+        let reaper_poll_idx = reaper_fd.map(|fd| {
+            let idx = pollfds.len();
+            pollfds.push(PollFd::new(fd, PollFlags::POLLIN));
+            idx
+        });
 
         let now = Instant::now();
         let timeout = match window.view.refresh_rate().interval_ms() {
@@ -893,6 +894,15 @@ fn run_monitor(opts: CliOptions) -> Result<(), String> {
             Ok(_) => {}
             Err(Errno::EINTR) => continue,
             Err(e) => break 'main_loop Err(format!("poll failed: {e}")),
+        }
+
+        let reaper_ready = reaper_poll_idx
+            .and_then(|idx| pollfds[idx].revents())
+            .is_some_and(|flags| flags.intersects(PollFlags::POLLIN));
+        drop(pollfds);
+
+        if reaper_ready {
+            let _ = tema_shell::reaper::global().reap_ready();
         }
 
         if !RUNNING.load(Ordering::SeqCst) {
@@ -1139,6 +1149,7 @@ fn run_monitor(opts: CliOptions) -> Result<(), String> {
         }
     };
 
+    let _ = tema_shell::reaper::global().reap_ready();
     window.targets.clear();
     window.swapchain.clear(&mut client);
     for buf in window.shm_buffers.drain(..) {

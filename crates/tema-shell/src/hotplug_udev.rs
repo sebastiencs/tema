@@ -336,7 +336,7 @@ pub fn spawn_gio_mount_and_open(
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             crate::mem_hygiene::scrub_child_env(&mut cmd);
-            let mut child = match cmd.spawn() {
+            let child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(err) => {
                     on_error(format!("Failed to launch {program}: {err}"));
@@ -344,9 +344,7 @@ pub fn spawn_gio_mount_and_open(
                 }
             };
 
-            if let Err(err) = child.wait() {
-                log::debug!("failed to wait on file manager {program}: {err}");
-            }
+            crate::reaper::global().register(child);
         })
     {
         log::warn!("failed to spawn tema-gio-open thread: {err}");
