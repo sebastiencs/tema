@@ -8457,7 +8457,12 @@ fn present_notifications(
             for &(rect, id) in notif.view.icon_rects() {
                 if let Some(n) = visible.iter().find(|n| n.id == id) {
                     if let Some(tex) = notif.icon_textures.get(&(n.id, n.created_at)) {
-                        renderer.draw_texture(rect, 8.0 * scale, tex, icon_tint);
+                        renderer.draw_texture(
+                            rect,
+                            tema_shell::ui::notifications::TOAST_ICON_RADIUS_LOGICAL * scale,
+                            tex,
+                            icon_tint,
+                        );
                     }
                 }
             }
@@ -23343,13 +23348,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         .as_mut()
                         .filter(|n| n.host.surface_id() == surface_id)
                     {
+                        let enter_now = Instant::now();
                         notif.host.pointer_enter_serial = Some(serial);
                         notif.host.pointer_pos = Some((x, y));
                         if config.notifications.pause_on_hover {
-                            notif_hover_pause.pause(Instant::now());
+                            notif_hover_pause.pause(enter_now);
                         }
                         let scale = notif.host.effective_scale();
-                        let hit = notif.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        let hover_changed = notif.view.set_hover(phys_x, phys_y);
+                        let hit = notif.view.hit_test(phys_x, phys_y);
                         let shape = if hit.is_some() {
                             wp_cursor_shape_device_v1::SHAPE_POINTER
                         } else {
@@ -23357,6 +23366,28 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         };
                         client.set_cursor_shape(serial, shape);
                         notif.host.last_cursor_shape = Some(shape);
+                        if hover_changed {
+                            if let Some((w, h)) = notif.host.configured {
+                                let request_frame = has_expiring_visible_toast(
+                                    &dbus_snap.notifications,
+                                    &config.notifications,
+                                    &notif_hover_pause,
+                                ) || notif.view.has_active_animations();
+                                present_notifications(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    notif,
+                                    &config,
+                                    &dbus_snap.notifications.active,
+                                    &notif_hover_pause,
+                                    enter_now,
+                                    None,
+                                    w,
+                                    h,
+                                    request_frame,
+                                )?;
+                            }
+                        }
                     } else if let Some(modal) = polkit_modal
                         .as_mut()
                         .filter(|m| m.host.surface_id() == surface_id)
@@ -23884,14 +23915,17 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                         notif.host.pointer_enter_serial = None;
                         notif.host.last_cursor_shape = None;
                         notif.host.pointer_pos = None;
-                        if notif_hover_pause.resume(&dbus_snap.notifications.active, leave_now)
-                            && has_expiring_visible_toast(
-                                &dbus_snap.notifications,
-                                &config.notifications,
-                                &notif_hover_pause,
-                            )
-                        {
+                        let hover_changed = notif.view.clear_hover();
+                        let resumed =
+                            notif_hover_pause.resume(&dbus_snap.notifications.active, leave_now);
+                        let expiring = has_expiring_visible_toast(
+                            &dbus_snap.notifications,
+                            &config.notifications,
+                            &notif_hover_pause,
+                        );
+                        if hover_changed || (resumed && expiring) {
                             if let Some((w, h)) = notif.host.configured {
+                                let request_frame = expiring || notif.view.has_active_animations();
                                 present_notifications(
                                     &mut client,
                                     gpu.as_mut(),
@@ -23903,7 +23937,7 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                                     None,
                                     w,
                                     h,
-                                    true,
+                                    request_frame,
                                 )?;
                             }
                         }
@@ -24588,7 +24622,10 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                     {
                         notif.host.pointer_pos = Some((x, y));
                         let scale = notif.host.effective_scale();
-                        let hit = notif.view.hit_test((x as f32) * scale, (y as f32) * scale);
+                        let phys_x = (x as f32) * scale;
+                        let phys_y = (y as f32) * scale;
+                        let hover_changed = notif.view.set_hover(phys_x, phys_y);
+                        let hit = notif.view.hit_test(phys_x, phys_y);
                         if let Some(serial) = notif.host.pointer_enter_serial {
                             let shape = if hit.is_some() {
                                 wp_cursor_shape_device_v1::SHAPE_POINTER
@@ -24598,6 +24635,28 @@ fn run_daemon(config_path: PathBuf) -> Result<(), String> {
                             if notif.host.last_cursor_shape != Some(shape) {
                                 client.set_cursor_shape(serial, shape);
                                 notif.host.last_cursor_shape = Some(shape);
+                            }
+                        }
+                        if hover_changed {
+                            if let Some((w, h)) = notif.host.configured {
+                                let request_frame = has_expiring_visible_toast(
+                                    &dbus_snap.notifications,
+                                    &config.notifications,
+                                    &notif_hover_pause,
+                                ) || notif.view.has_active_animations();
+                                present_notifications(
+                                    &mut client,
+                                    gpu.as_mut(),
+                                    notif,
+                                    &config,
+                                    &dbus_snap.notifications.active,
+                                    &notif_hover_pause,
+                                    Instant::now(),
+                                    None,
+                                    w,
+                                    h,
+                                    request_frame,
+                                )?;
                             }
                         }
                     } else if let Some(modal) = polkit_modal
