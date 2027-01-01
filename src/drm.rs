@@ -14605,7 +14605,8 @@ fn push_scene_items_from_snapshots_with(
                     WindowClip::Frame(clip) => SceneItemMask::RoundedClip { clip },
                     WindowClip::Corners(clip) => SceneItemMask::CornerRoundedClip { clip },
                 };
-                (mask, DamageRegion::new(), false)
+                let opaque = !opaque_region.is_empty();
+                (mask, opaque_region, opaque)
             } else {
                 let opaque = !opaque_region.is_empty();
                 (SceneItemMask::None, opaque_region, opaque)
