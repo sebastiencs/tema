@@ -719,6 +719,17 @@ impl Renderer for AmdGpuRenderer {
             let Some(full_bounds) = RectI::new(0, 0, ss.render_width, ss.render_height) else {
                 return Err(RendererError::RenderFailed);
             };
+            let Some((scene_damage, horiz_scissors, phys_scissors, partial)) =
+                supersample_pass_damage_and_scissors(
+                    &frame,
+                    ss.render_width,
+                    ss.render_height,
+                    w as i32,
+                    h_i32,
+                )
+            else {
+                return Err(RendererError::RenderFailed);
+            };
             let rw = ss.render_width as u32;
             let rh = ss.render_height as u32;
 
@@ -748,12 +759,18 @@ impl Renderer for AmdGpuRenderer {
             ];
             let retargeted = retarget_elements(&frame.recipe.elements, ss.output_tf);
             let scene_recipe = OutputFrameRecipe { elements: retargeted };
-            let scene_damage = DamageRegion::from_rect(full_bounds);
-            let scene_clear_scissors = vec![ScissorRect { x: 0, y: 0, width: rw, height: rh }];
+            let scene_clear_scissors = compute_clear_scissors(
+                rw,
+                rh,
+                full_bounds,
+                &scene_damage,
+                partial,
+                frame.presentation_transform,
+            );
             let scene_frame = RenderFrame {
                 recipe: &scene_recipe,
                 damage: &scene_damage,
-                preserve_contents: false,
+                preserve_contents: partial,
                 presentation_transform: frame.presentation_transform,
                 sync_mode,
                 clear_color: Some(linear_clear),
@@ -776,77 +793,93 @@ impl Renderer for AmdGpuRenderer {
                 &mut self.blur_scratch_pool,
                 false,
             )?;
-            pm4.pws_cb_flush_and_wait(false, false);
 
-            let quad_ubo_va = upload_quad_ubo_with_va(
-                &self.ctx.device,
-                &mut resources.ubo_arena,
-                &mut self.ubo_pool,
-                &QuadVertexUniforms::fullscreen(),
-                "supersample quad",
-            )?;
-            let attr_rsrc = self.ctx.attr_ring.buf_rsrc();
-            let samp_nearest = build_sq_img_samp_2d(SamplerFilter::Nearest);
+            if !horiz_scissors.is_empty() || !phys_scissors.is_empty() {
+                let quad_ubo_va = upload_quad_ubo_with_va(
+                    &self.ctx.device,
+                    &mut resources.ubo_arena,
+                    &mut self.ubo_pool,
+                    &QuadVertexUniforms::fullscreen(),
+                    "supersample quad",
+                )?;
+                let attr_rsrc = self.ctx.attr_ring.buf_rsrc();
+                let samp_nearest = build_sq_img_samp_2d(SamplerFilter::Nearest);
 
-            let h_ps = self
-                .downsample_shaders
-                .get_or_compile(DownsampleShaderKey { filter: ss.filter, encode_tf: None })
-                .map_err(|e| {
-                    log::warn!("amdgpu downsample H shader failed: {e}");
-                    RendererError::RenderFailed
-                })?;
-            let h_ubo = DownsamplePsUniforms {
-                src_size: [rw as f32, rh as f32],
-                dst_size: [w as f32, rh as f32],
-                axis: [1.0, 0.0],
-                dst_bt1886_lb_over_lw: 0.0,
-                dst_power_exponent: 1.0,
-            };
-            let h_ubo_va = upload_ubo_bytes_with_va(
-                &self.ctx.device,
-                &mut resources.ubo_arena,
-                &mut self.ubo_pool,
-                &h_ubo.to_le_bytes(),
-                "supersample H ps",
-            )?;
-            emit_bind_color_target(&mut pm4, &horiz_cb_regs, w, rh);
-            emit_bind_shaders(&mut pm4, &self.ctx.gs_1_param, &h_ps);
-            emit_blend_mode(&mut pm4, BlendMode::None);
-            emit_gs_user_data_ubo(&mut pm4, &attr_rsrc, quad_ubo_va);
-            emit_ps_img_ubo_user_data(&mut pm4, &full_img_rsrc, &samp_nearest, h_ubo_va);
-            emit_draw_quad(&mut pm4);
-            pm4.pws_cb_flush_and_wait(false, false);
+                if !horiz_scissors.is_empty() {
+                    pm4.pws_cb_flush_and_wait(false, false);
 
-            let tf_id = shader_tf(ss.output_tf);
-            let encode_xform = encode_from_linear(ss.output_tf);
-            let color_u = color_uniforms(Some(&encode_xform));
-            let v_ps = self
-                .downsample_shaders
-                .get_or_compile(DownsampleShaderKey { filter: ss.filter, encode_tf: Some(tf_id) })
-                .map_err(|e| {
-                    log::warn!("amdgpu downsample V shader failed: {e}");
-                    RendererError::RenderFailed
-                })?;
-            let v_ubo = DownsamplePsUniforms {
-                src_size: [w as f32, rh as f32],
-                dst_size: [w as f32, h as f32],
-                axis: [0.0, 1.0],
-                dst_bt1886_lb_over_lw: color_u.dst_bt1886_lb_over_lw,
-                dst_power_exponent: color_u.dst_power_exponent,
-            };
-            let v_ubo_va = upload_ubo_bytes_with_va(
-                &self.ctx.device,
-                &mut resources.ubo_arena,
-                &mut self.ubo_pool,
-                &v_ubo.to_le_bytes(),
-                "supersample V ps",
-            )?;
-            emit_bind_color_target(&mut pm4, &target_view.cb_regs, w, h);
-            emit_bind_shaders(&mut pm4, &self.ctx.gs_1_param, &v_ps);
-            emit_blend_mode(&mut pm4, BlendMode::None);
-            emit_gs_user_data_ubo(&mut pm4, &attr_rsrc, quad_ubo_va);
-            emit_ps_img_ubo_user_data(&mut pm4, &horiz_img_rsrc, &samp_nearest, v_ubo_va);
-            emit_draw_quad(&mut pm4);
+                    let h_ps = self
+                        .downsample_shaders
+                        .get_or_compile(DownsampleShaderKey { filter: ss.filter, encode_tf: None })
+                        .map_err(|e| {
+                            log::warn!("amdgpu downsample H shader failed: {e}");
+                            RendererError::RenderFailed
+                        })?;
+                    let h_ubo = DownsamplePsUniforms {
+                        src_size: [rw as f32, rh as f32],
+                        dst_size: [w as f32, rh as f32],
+                        axis: [1.0, 0.0],
+                        dst_bt1886_lb_over_lw: 0.0,
+                        dst_power_exponent: 1.0,
+                    };
+                    let h_ubo_va = upload_ubo_bytes_with_va(
+                        &self.ctx.device,
+                        &mut resources.ubo_arena,
+                        &mut self.ubo_pool,
+                        &h_ubo.to_le_bytes(),
+                        "supersample H ps",
+                    )?;
+                    emit_bind_color_target(&mut pm4, &horiz_cb_regs, w, rh);
+                    emit_bind_shaders(&mut pm4, &self.ctx.gs_1_param, &h_ps);
+                    emit_blend_mode(&mut pm4, BlendMode::None);
+                    emit_gs_user_data_ubo(&mut pm4, &attr_rsrc, quad_ubo_va);
+                    emit_ps_img_ubo_user_data(&mut pm4, &full_img_rsrc, &samp_nearest, h_ubo_va);
+                    for &scissor in &horiz_scissors {
+                        emit_scissor(&mut pm4, scissor);
+                        emit_draw_quad(&mut pm4);
+                    }
+                    pm4.pws_cb_flush_and_wait(false, false);
+                }
+
+                if !phys_scissors.is_empty() {
+                    let tf_id = shader_tf(ss.output_tf);
+                    let encode_xform = encode_from_linear(ss.output_tf);
+                    let color_u = color_uniforms(Some(&encode_xform));
+                    let v_ps = self
+                        .downsample_shaders
+                        .get_or_compile(DownsampleShaderKey {
+                            filter: ss.filter,
+                            encode_tf: Some(tf_id),
+                        })
+                        .map_err(|e| {
+                            log::warn!("amdgpu downsample V shader failed: {e}");
+                            RendererError::RenderFailed
+                        })?;
+                    let v_ubo = DownsamplePsUniforms {
+                        src_size: [w as f32, rh as f32],
+                        dst_size: [w as f32, h as f32],
+                        axis: [0.0, 1.0],
+                        dst_bt1886_lb_over_lw: color_u.dst_bt1886_lb_over_lw,
+                        dst_power_exponent: color_u.dst_power_exponent,
+                    };
+                    let v_ubo_va = upload_ubo_bytes_with_va(
+                        &self.ctx.device,
+                        &mut resources.ubo_arena,
+                        &mut self.ubo_pool,
+                        &v_ubo.to_le_bytes(),
+                        "supersample V ps",
+                    )?;
+                    emit_bind_color_target(&mut pm4, &target_view.cb_regs, w, h);
+                    emit_bind_shaders(&mut pm4, &self.ctx.gs_1_param, &v_ps);
+                    emit_blend_mode(&mut pm4, BlendMode::None);
+                    emit_gs_user_data_ubo(&mut pm4, &attr_rsrc, quad_ubo_va);
+                    emit_ps_img_ubo_user_data(&mut pm4, &horiz_img_rsrc, &samp_nearest, v_ubo_va);
+                    for &scissor in &phys_scissors {
+                        emit_scissor(&mut pm4, scissor);
+                        emit_draw_quad(&mut pm4);
+                    }
+                }
+            }
         } else if use_linear_blend {
             let output_tf = frame.linear_blend.unwrap();
             let regions = create_regions(&frame.recipe.elements, output_bounds, true);
@@ -1543,6 +1576,19 @@ fn allocate_blend_target(
     Ok(BlendTarget { bo: Rc::new(bo), surface, cb_regs, img_rsrc })
 }
 
+fn damage_to_scissors(
+    damage: &DamageRegion,
+    target_height: i32,
+    presentation_transform: OutputPresentationTransform,
+) -> Vec<ScissorRect> {
+    damage
+        .rects()
+        .iter()
+        .filter_map(|rect| framebuffer_rect(target_height, *rect, presentation_transform))
+        .filter_map(amdgpu_scissor)
+        .collect()
+}
+
 fn compute_clear_scissors(
     w: u32,
     h: u32,
@@ -1555,13 +1601,43 @@ fn compute_clear_scissors(
     if crate::render::should_full_clear(&effective, output_bounds, preserve_contents) {
         vec![ScissorRect { x: 0, y: 0, width: w, height: h }]
     } else {
-        let h_i32 = h as i32;
-        effective
-            .rects()
-            .iter()
-            .filter_map(|rect| framebuffer_rect(h_i32, *rect, presentation_transform))
-            .filter_map(amdgpu_scissor)
-            .collect()
+        damage_to_scissors(&effective, h as i32, presentation_transform)
+    }
+}
+
+/// Resolves per-pass damage and scissor rectangles for two-pass GPU supersampling.
+fn supersample_pass_damage_and_scissors(
+    frame: &RenderFrame<'_>,
+    render_width: i32,
+    render_height: i32,
+    phys_width: i32,
+    phys_height: i32,
+) -> Option<(DamageRegion, Vec<ScissorRect>, Vec<ScissorRect>, bool)> {
+    let full_bounds = RectI::new(0, 0, render_width, render_height)?;
+    let _phys_bounds = RectI::new(0, 0, phys_width, phys_height)?;
+    if let Some(ss_damage) = frame.supersample_damage.filter(|_| frame.preserve_contents) {
+        let horiz_scissors = damage_to_scissors(
+            &ss_damage.horiz_damage,
+            render_height,
+            frame.presentation_transform,
+        );
+        let phys_scissors =
+            damage_to_scissors(&ss_damage.phys_damage, phys_height, frame.presentation_transform);
+        Some((ss_damage.scene_damage.clone(), horiz_scissors, phys_scissors, true))
+    } else {
+        let horiz_scissors = vec![ScissorRect {
+            x: 0,
+            y: 0,
+            width: phys_width as u32,
+            height: render_height as u32,
+        }];
+        let phys_scissors = vec![ScissorRect {
+            x: 0,
+            y: 0,
+            width: phys_width as u32,
+            height: phys_height as u32,
+        }];
+        Some((DamageRegion::from_rect(full_bounds), horiz_scissors, phys_scissors, false))
     }
 }
 
@@ -2299,6 +2375,65 @@ mod tests {
             OutputPresentationTransform::FlipY,
         );
         assert_eq!(scissors, vec![ScissorRect { x: 0, y: 0, width: 100, height: 100 }]);
+    }
+
+    #[test]
+    fn supersample_pass_damage_and_scissors_uses_partial_regions_and_skips_empty_or_unpreserved() {
+        let recipe = OutputFrameRecipe::default();
+        let accumulated = DamageRegion::from_rect(RectI::new(100, 100, 40, 40).unwrap());
+        let ss_plan =
+            crate::render::backend::supersample_damage_plan(&accumulated, (400, 200), (250, 125));
+        let empty_damage = DamageRegion::new();
+
+        // Preserved partial frame -> scissored horiz and phys passes.
+        let partial_frame = RenderFrame {
+            recipe: &recipe,
+            damage: &empty_damage,
+            preserve_contents: true,
+            presentation_transform: OutputPresentationTransform::Normal,
+            sync_mode: RenderSyncMode::BlockingFinishFallback,
+            clear_color: None,
+            blur_reference: None,
+            linear_blend: None,
+            supersample: None,
+            supersample_damage: Some(&ss_plan),
+        };
+        let (scene_dmg, horiz_scissors, phys_scissors, partial) =
+            supersample_pass_damage_and_scissors(&partial_frame, 400, 200, 250, 125).unwrap();
+        assert!(partial);
+        assert_eq!(scene_dmg, ss_plan.scene_damage);
+        assert_eq!(horiz_scissors.len(), ss_plan.horiz_damage.rects().len());
+        assert_eq!(phys_scissors.len(), ss_plan.phys_damage.rects().len());
+        assert!(horiz_scissors[0].width < 250);
+        assert!(phys_scissors[0].width < 250);
+        assert!(phys_scissors[0].height < 125);
+
+        // Empty supersample damage with preserve_contents = true -> empty scissor lists (skip draws).
+        let empty_ss = crate::render::SupersampleDamagePlan {
+            phys_damage: DamageRegion::new(),
+            horiz_damage: DamageRegion::new(),
+            scene_damage: DamageRegion::new(),
+        };
+        let empty_frame = RenderFrame { supersample_damage: Some(&empty_ss), ..partial_frame };
+        let (scene_dmg, horiz_scissors, phys_scissors, partial) =
+            supersample_pass_damage_and_scissors(&empty_frame, 400, 200, 250, 125).unwrap();
+        assert!(partial);
+        assert!(scene_dmg.is_empty());
+        assert!(horiz_scissors.is_empty());
+        assert!(phys_scissors.is_empty());
+
+        // preserve_contents = false -> falls back to full bounds and single fullscreen scissor.
+        let unpreserved_frame = RenderFrame {
+            preserve_contents: false,
+            supersample_damage: Some(&ss_plan),
+            ..partial_frame
+        };
+        let (scene_dmg, horiz_scissors, phys_scissors, partial) =
+            supersample_pass_damage_and_scissors(&unpreserved_frame, 400, 200, 250, 125).unwrap();
+        assert!(!partial);
+        assert_eq!(scene_dmg, DamageRegion::from_rect(RectI::new(0, 0, 400, 200).unwrap()));
+        assert_eq!(horiz_scissors, vec![ScissorRect { x: 0, y: 0, width: 250, height: 200 }]);
+        assert_eq!(phys_scissors, vec![ScissorRect { x: 0, y: 0, width: 250, height: 125 }]);
     }
 
     #[test]
