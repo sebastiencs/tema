@@ -422,9 +422,19 @@ impl ScreenshotFeedbackView {
                 }
                 let edit_rect = RectF { x: btn_rect.x + translate_x, ..btn_rect };
 
-                let saved_shaped =
-                    text.shape_line("Saved · Copied", &theme.font, 11.5 * s, true, None);
-                let edit_shaped = text.shape_line("Edit", &theme.font, 10.5 * s, true, None);
+                let (saved_shaped, edit_shaped) = {
+                    let mut attempts = 0u8;
+                    loop {
+                        let gen_before = text.atlas().generation();
+                        let saved =
+                            text.shape_line("Saved · Copied", &theme.font, 11.5 * s, true, None);
+                        let edit = text.shape_line("Edit", &theme.font, 10.5 * s, true, None);
+                        attempts += 1;
+                        if text.atlas().generation() == gen_before || attempts >= 4 {
+                            break (saved, edit);
+                        }
+                    }
+                };
 
                 let edit_active = self.edit_hovered && phase == FeedbackPhase::CardHold;
                 let edit_fill = if edit_active {

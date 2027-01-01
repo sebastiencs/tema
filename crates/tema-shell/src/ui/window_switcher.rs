@@ -595,7 +595,7 @@ impl WindowSwitcherView {
         };
         self.scroll_offset = next_scroll_offset;
 
-        let key = SwitcherLayoutCacheKey {
+        let mut key = SwitcherLayoutCacheKey {
             theme: config.theme.clone(),
             style: config.switcher.style,
             card_width: config.switcher.card_width,
@@ -1038,6 +1038,7 @@ impl WindowSwitcherView {
                 }
             });
 
+            key.atlas_generation = text.atlas().generation();
             self.cache_key = Some(key);
             #[cfg(test)]
             {
@@ -1084,7 +1085,9 @@ impl WindowSwitcherView {
 
         let s = scale.max(0.5);
         let white = Rgba::rgb(0xFF, 0xFF, 0xFF);
-        let mut pending_monograms = Vec::new();
+        let gen_before_monograms = text.atlas().generation();
+        let mut pending_monograms: Vec<(f32, f32, String, f32, crate::render::ShapedText, Rgba)> =
+            Vec::new();
 
         if config.switcher.style == SwitcherStyle::Strip {
             let open_t = self.open_anim.value().clamp(0.0, 1.0);
@@ -1226,6 +1229,8 @@ impl WindowSwitcherView {
                     pending_monograms.push((
                         gx,
                         gy,
+                        letter,
+                        font_size,
                         shaped,
                         fade_rgba(config.theme.secondary_text, monogram_alpha),
                     ));
@@ -1266,7 +1271,14 @@ impl WindowSwitcherView {
                         RectF { x: pill_x, y: top_y, width: pill_w, height: pill_h },
                         rounded_style(fill, 5.0 * s, (1.0 * s).max(1.0), border_c),
                     );
-                    pending_monograms.push((pill_x + badge_pad_x, top_y + badge_pad_y, shaped, fg));
+                    pending_monograms.push((
+                        pill_x + badge_pad_x,
+                        top_y + badge_pad_y,
+                        label,
+                        9.5 * s,
+                        shaped,
+                        fg,
+                    ));
                     right_cursor = pill_x - badge_gap;
                 }
                 if card.xwayland {
@@ -1286,6 +1298,8 @@ impl WindowSwitcherView {
                     pending_monograms.push((
                         pill_x + badge_pad_x,
                         top_y + badge_pad_y,
+                        "X11".to_string(),
+                        9.5 * s,
                         shaped,
                         fade_rgba(config.theme.secondary_text, card_open_t),
                     ));
@@ -1377,7 +1391,7 @@ impl WindowSwitcherView {
                     } else {
                         config.theme.secondary_text
                     };
-                    pending_monograms.push((gx, gy, shaped, color));
+                    pending_monograms.push((gx, gy, letter, font_size, shaped, color));
                 }
             }
         }
@@ -1408,6 +1422,8 @@ impl WindowSwitcherView {
                 pending_monograms.push((
                     gx,
                     gy,
+                    letter,
+                    font_size,
                     shaped,
                     fade_rgba(config.theme.secondary_text, icon_open_t),
                 ));
@@ -1415,8 +1431,20 @@ impl WindowSwitcherView {
         }
 
         if !pending_monograms.is_empty() {
+            if text.atlas().generation() != gen_before_monograms {
+                for _attempt in 0..4 {
+                    let gen_before = text.atlas().generation();
+                    for (_, _, label, font_size, shaped, _) in &mut pending_monograms {
+                        *shaped =
+                            text.shape_line(label, &config.theme.font, *font_size, true, None);
+                    }
+                    if text.atlas().generation() == gen_before {
+                        break;
+                    }
+                }
+            }
             renderer.sync_text_atlas(text);
-            for (gx, gy, shaped, color) in &pending_monograms {
+            for (gx, gy, _, _, shaped, color) in &pending_monograms {
                 renderer.draw_text(*gx, *gy, shaped, *color);
             }
         }

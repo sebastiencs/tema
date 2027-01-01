@@ -61,49 +61,63 @@ impl ConfigErrorBannerView {
         let title_str = format!("Config error ({})", errors.len());
         let dismiss_str = "Click to dismiss";
 
-        let dismiss_shaped = text.shape_line(dismiss_str, &theme.font, 11.5 * s, false, None);
-        let title_max_w =
-            (phys_w - pad_x * 2.0 - dot_d - dot_gap - dismiss_shaped.width - 12.0 * s).max(40.0);
-        let title_display = truncate_single_line_to_width(
-            &title_str,
-            &theme.font,
-            13.0 * s,
-            true,
-            title_max_w,
-            text,
-        );
-        let title_shaped = text.shape_line(&title_display, &theme.font, 13.0 * s, true, None);
-
         let line_max_w = (phys_w - pad_x * 2.0).max(40.0);
         let visible_count = errors.len().min(CONFIG_ERROR_BANNER_MAX_LINES);
-        let mut line_shapes = Vec::with_capacity(visible_count);
-        for err in &errors[..visible_count] {
-            let prefixed = format!("• {err}");
-            let display = truncate_single_line_to_width(
-                &prefixed,
-                &theme.font,
-                12.0 * s,
-                false,
-                line_max_w,
-                text,
-            );
-            line_shapes.push(text.shape_line(&display, &theme.font, 12.0 * s, false, None));
-        }
+        let (dismiss_shaped, title_shaped, line_shapes, extra_shaped) = {
+            let mut attempts = 0u8;
+            loop {
+                let gen_before = text.atlas().generation();
+                let dismiss_shaped =
+                    text.shape_line(dismiss_str, &theme.font, 11.5 * s, false, None);
+                let title_max_w =
+                    (phys_w - pad_x * 2.0 - dot_d - dot_gap - dismiss_shaped.width - 12.0 * s)
+                        .max(40.0);
+                let title_display = truncate_single_line_to_width(
+                    &title_str,
+                    &theme.font,
+                    13.0 * s,
+                    true,
+                    title_max_w,
+                    text,
+                );
+                let title_shaped =
+                    text.shape_line(&title_display, &theme.font, 13.0 * s, true, None);
 
-        let extra_shaped = if errors.len() > CONFIG_ERROR_BANNER_MAX_LINES {
-            let remaining = errors.len() - CONFIG_ERROR_BANNER_MAX_LINES;
-            let more_str = format!("+{remaining} more — check tema logs");
-            let display = truncate_single_line_to_width(
-                &more_str,
-                &theme.font,
-                11.5 * s,
-                false,
-                line_max_w,
-                text,
-            );
-            Some(text.shape_line(&display, &theme.font, 11.5 * s, false, None))
-        } else {
-            None
+                let mut line_shapes = Vec::with_capacity(visible_count);
+                for err in &errors[..visible_count] {
+                    let prefixed = format!("• {err}");
+                    let display = truncate_single_line_to_width(
+                        &prefixed,
+                        &theme.font,
+                        12.0 * s,
+                        false,
+                        line_max_w,
+                        text,
+                    );
+                    line_shapes.push(text.shape_line(&display, &theme.font, 12.0 * s, false, None));
+                }
+
+                let extra_shaped = if errors.len() > CONFIG_ERROR_BANNER_MAX_LINES {
+                    let remaining = errors.len() - CONFIG_ERROR_BANNER_MAX_LINES;
+                    let more_str = format!("+{remaining} more — check tema logs");
+                    let display = truncate_single_line_to_width(
+                        &more_str,
+                        &theme.font,
+                        11.5 * s,
+                        false,
+                        line_max_w,
+                        text,
+                    );
+                    Some(text.shape_line(&display, &theme.font, 11.5 * s, false, None))
+                } else {
+                    None
+                };
+
+                attempts += 1;
+                if text.atlas().generation() == gen_before || attempts >= 4 {
+                    break (dismiss_shaped, title_shaped, line_shapes, extra_shaped);
+                }
+            }
         };
 
         renderer.sync_text_atlas(text);

@@ -449,203 +449,217 @@ impl ClipboardView {
         phys_h: f32,
         scale: f32,
     ) {
-        self.hit_map.clear();
-        self.thumb_slots.clear();
-        self.thumb_rects.clear();
-        self.row_hit_ids.clear();
-        self.body_layout = LayoutOutput::default();
-        self.body_rect = None;
-        self.search_box_rect = None;
-        self.clear_search_rect = None;
-        self.max_scroll = 0.0;
+        let initial_pending_scroll = self.pending_scroll_to_selected;
+        let initial_scroll_y = self.scroll_y;
+        for _attempt in 0..4 {
+            self.pending_scroll_to_selected = initial_pending_scroll;
+            self.scroll_y = initial_scroll_y;
+            let gen_before = text.atlas().generation();
+            self.hit_map.clear();
+            self.thumb_slots.clear();
+            self.thumb_rects.clear();
+            self.row_hit_ids.clear();
+            self.body_layout = LayoutOutput::default();
+            self.body_rect = None;
+            self.search_box_rect = None;
+            self.clear_search_rect = None;
+            self.max_scroll = 0.0;
 
-        let s = scale.max(0.5);
-        self.last_scale = s;
-        let w = phys_w.max(1.0);
-        let h = phys_h.max(1.0);
-        let border_w = (1.0 * s).max(1.0);
-        let inner_w = (w - 2.0 * border_w).max(80.0);
-        let mut next_hit_id = 1_u64;
+            let s = scale.max(0.5);
+            self.last_scale = s;
+            let w = phys_w.max(1.0);
+            let h = phys_h.max(1.0);
+            let border_w = (1.0 * s).max(1.0);
+            let inner_w = (w - 2.0 * border_w).max(80.0);
+            let mut next_hit_id = 1_u64;
 
-        let filtered = history.filter(self.search.text());
-        if filtered.is_empty() {
-            self.selected_idx = 0;
-        } else {
-            self.selected_idx = self.selected_idx.min(filtered.len() - 1);
-        }
-        let has_unpinned = history.entries().iter().any(|entry| !entry.pinned);
-
-        let header = build_header(
-            theme,
-            filtered.len(),
-            history.len(),
-            has_unpinned,
-            &self.hovered_action,
-            &mut next_hit_id,
-            &mut self.hit_map,
-            s,
-            border_w,
-        );
-        let search_bar = build_search_bar(
-            theme,
-            &self.search,
-            self.search_hovered,
-            self.clear_search_hovered,
-            self.caret_visible,
-            inner_w,
-            s,
-            text,
-        );
-        let top_divider = build_divider(theme, s);
-        let body_slot = UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                flex_grow: 1.0,
-                flex_basis: Dimension::length(0.0),
-                size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
-                ..Default::default()
-            },
-            background: UiBackground::None,
-            hit_id: Some(HIT_BODY_SLOT),
-            content: UiContent::Container(Vec::new()),
-        };
-        let bottom_divider = build_divider(theme, s);
-        let footer = build_footer(theme, self.copied_feedback.is_some(), s);
-
-        let root = UiNode {
-            style: Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                box_sizing: BoxSizing::BorderBox,
-                size: Size { width: Dimension::length(w), height: Dimension::length(h) },
-                border: uniform_rect(border_w),
-                ..Default::default()
-            },
-            background: UiBackground::RoundedRect(rounded_style(
-                theme.background,
-                14.0 * s,
-                border_w,
-                theme.accent,
-            )),
-            hit_id: None,
-            content: UiContent::Container(vec![
-                header,
-                search_bar,
-                top_divider,
-                body_slot,
-                bottom_divider,
-                footer,
-            ]),
-        };
-
-        self.layout = compute_layout(&root, w, h, text);
-        if let Some(idx) = self
-            .layout
-            .hit_rects
-            .iter()
-            .position(|hr| hr.id == HIT_SEARCH_BOX)
-        {
-            self.search_box_rect = Some(self.layout.hit_rects.remove(idx).rect);
-        }
-        if let Some(idx) = self
-            .layout
-            .hit_rects
-            .iter()
-            .position(|hr| hr.id == HIT_CLEAR_SEARCH)
-        {
-            self.clear_search_rect = Some(self.layout.hit_rects.remove(idx).rect);
-        }
-        let extracted_body_rect = self
-            .layout
-            .hit_rects
-            .iter()
-            .position(|hr| hr.id == HIT_BODY_SLOT)
-            .map(|idx| self.layout.hit_rects.remove(idx).rect);
-
-        if let Some(rect) = extracted_body_rect {
-            let pad_x = 12.0 * s;
-            let pad_y = 10.0 * s;
-            let scrollbar_reserve = 8.0 * s;
-            let body_w = (rect.width - pad_x - (pad_x + scrollbar_reserve)).max(80.0 * s);
-
-            let body = if filtered.is_empty() {
-                build_empty_state(theme, !self.search.is_empty(), rect.height, s)
+            let filtered = history.filter(self.search.text());
+            if filtered.is_empty() {
+                self.selected_idx = 0;
             } else {
-                build_entries_list(
-                    theme,
-                    &filtered,
-                    self.selected_idx,
-                    self.copied_feedback.map(|(id, _)| id),
-                    &self.hovered_action,
-                    body_w,
-                    pad_x,
-                    pad_y,
-                    pad_x + scrollbar_reserve,
-                    s,
-                    border_w,
-                    &mut next_hit_id,
-                    &mut self.hit_map,
-                    &mut self.thumb_slots,
-                    &mut self.row_hit_ids,
-                    text,
-                )
-            };
-
-            let mut body_out =
-                compute_layout(&body, rect.width.max(1.0), BODY_UNBOUNDED_HEIGHT_LOGICAL * s, text);
-
-            // Remove thumbnail slot HitIds from `hit_rects` after recording their rects so
-            // clicking an image thumbnail always hits its parent row (`Select(id)`).
-            for &(slot_hit_id, entry_id) in &self.thumb_slots {
-                if let Some(pos) = body_out
-                    .hit_rects
-                    .iter()
-                    .position(|hr| hr.id == slot_hit_id)
-                {
-                    let slot_rect = body_out.hit_rects.remove(pos).rect;
-                    self.thumb_rects.insert(entry_id, slot_rect);
-                }
+                self.selected_idx = self.selected_idx.min(filtered.len() - 1);
             }
+            let has_unpinned = history.entries().iter().any(|entry| !entry.pinned);
 
-            let content_bottom = if filtered.is_empty() {
-                rect.height
-            } else {
-                layout_content_bottom(&body_out) + pad_y
+            let header = build_header(
+                theme,
+                filtered.len(),
+                history.len(),
+                has_unpinned,
+                &self.hovered_action,
+                &mut next_hit_id,
+                &mut self.hit_map,
+                s,
+                border_w,
+            );
+            let search_bar = build_search_bar(
+                theme,
+                &self.search,
+                self.search_hovered,
+                self.clear_search_hovered,
+                self.caret_visible,
+                inner_w,
+                s,
+                text,
+            );
+            let top_divider = build_divider(theme, s);
+            let body_slot = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    flex_grow: 1.0,
+                    flex_basis: Dimension::length(0.0),
+                    size: Size { width: Dimension::percent(1.0), height: Dimension::auto() },
+                    ..Default::default()
+                },
+                background: UiBackground::None,
+                hit_id: Some(HIT_BODY_SLOT),
+                content: UiContent::Container(Vec::new()),
             };
-            self.max_scroll = (content_bottom - rect.height).max(0.0);
+            let bottom_divider = build_divider(theme, s);
+            let footer = build_footer(theme, self.copied_feedback.is_some(), s);
 
-            if self.pending_scroll_to_selected {
-                self.pending_scroll_to_selected = false;
-                if let Some(&(_, row_hit_id)) = self.row_hit_ids.get(self.selected_idx) {
-                    if let Some(row_rect) = body_out
+            let root = UiNode {
+                style: Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    box_sizing: BoxSizing::BorderBox,
+                    size: Size { width: Dimension::length(w), height: Dimension::length(h) },
+                    border: uniform_rect(border_w),
+                    ..Default::default()
+                },
+                background: UiBackground::RoundedRect(rounded_style(
+                    theme.background,
+                    14.0 * s,
+                    border_w,
+                    theme.accent,
+                )),
+                hit_id: None,
+                content: UiContent::Container(vec![
+                    header,
+                    search_bar,
+                    top_divider,
+                    body_slot,
+                    bottom_divider,
+                    footer,
+                ]),
+            };
+
+            self.layout = compute_layout(&root, w, h, text);
+            if let Some(idx) = self
+                .layout
+                .hit_rects
+                .iter()
+                .position(|hr| hr.id == HIT_SEARCH_BOX)
+            {
+                self.search_box_rect = Some(self.layout.hit_rects.remove(idx).rect);
+            }
+            if let Some(idx) = self
+                .layout
+                .hit_rects
+                .iter()
+                .position(|hr| hr.id == HIT_CLEAR_SEARCH)
+            {
+                self.clear_search_rect = Some(self.layout.hit_rects.remove(idx).rect);
+            }
+            let extracted_body_rect = self
+                .layout
+                .hit_rects
+                .iter()
+                .position(|hr| hr.id == HIT_BODY_SLOT)
+                .map(|idx| self.layout.hit_rects.remove(idx).rect);
+
+            if let Some(rect) = extracted_body_rect {
+                let pad_x = 12.0 * s;
+                let pad_y = 10.0 * s;
+                let scrollbar_reserve = 8.0 * s;
+                let body_w = (rect.width - pad_x - (pad_x + scrollbar_reserve)).max(80.0 * s);
+
+                let body = if filtered.is_empty() {
+                    build_empty_state(theme, !self.search.is_empty(), rect.height, s)
+                } else {
+                    build_entries_list(
+                        theme,
+                        &filtered,
+                        self.selected_idx,
+                        self.copied_feedback.map(|(id, _)| id),
+                        &self.hovered_action,
+                        body_w,
+                        pad_x,
+                        pad_y,
+                        pad_x + scrollbar_reserve,
+                        s,
+                        border_w,
+                        &mut next_hit_id,
+                        &mut self.hit_map,
+                        &mut self.thumb_slots,
+                        &mut self.row_hit_ids,
+                        text,
+                    )
+                };
+
+                let mut body_out = compute_layout(
+                    &body,
+                    rect.width.max(1.0),
+                    BODY_UNBOUNDED_HEIGHT_LOGICAL * s,
+                    text,
+                );
+
+                // Remove thumbnail slot HitIds from `hit_rects` after recording their rects so
+                // clicking an image thumbnail always hits its parent row (`Select(id)`).
+                for &(slot_hit_id, entry_id) in &self.thumb_slots {
+                    if let Some(pos) = body_out
                         .hit_rects
                         .iter()
-                        .find(|hr| hr.id == row_hit_id)
-                        .map(|hr| hr.rect)
+                        .position(|hr| hr.id == slot_hit_id)
                     {
-                        let top_edge = (row_rect.y - pad_y).max(0.0);
-                        let bottom_edge = row_rect.y + row_rect.height + pad_y;
-                        if top_edge < self.scroll_y {
-                            self.scroll_y = top_edge;
-                        } else if bottom_edge > self.scroll_y + rect.height {
-                            self.scroll_y = (bottom_edge - rect.height).max(0.0);
+                        let slot_rect = body_out.hit_rects.remove(pos).rect;
+                        self.thumb_rects.insert(entry_id, slot_rect);
+                    }
+                }
+
+                let content_bottom = if filtered.is_empty() {
+                    rect.height
+                } else {
+                    layout_content_bottom(&body_out) + pad_y
+                };
+                self.max_scroll = (content_bottom - rect.height).max(0.0);
+
+                if self.pending_scroll_to_selected {
+                    self.pending_scroll_to_selected = false;
+                    if let Some(&(_, row_hit_id)) = self.row_hit_ids.get(self.selected_idx) {
+                        if let Some(row_rect) = body_out
+                            .hit_rects
+                            .iter()
+                            .find(|hr| hr.id == row_hit_id)
+                            .map(|hr| hr.rect)
+                        {
+                            let top_edge = (row_rect.y - pad_y).max(0.0);
+                            let bottom_edge = row_rect.y + row_rect.height + pad_y;
+                            if top_edge < self.scroll_y {
+                                self.scroll_y = top_edge;
+                            } else if bottom_edge > self.scroll_y + rect.height {
+                                self.scroll_y = (bottom_edge - rect.height).max(0.0);
+                            }
                         }
                     }
                 }
+
+                self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
+
+                let dy = rect.y - self.scroll_y;
+                body_out.apply_motion_transform(0.0, 0.0, rect.x, dy, 1.0, 1.0);
+                for thumb_rect in self.thumb_rects.values_mut() {
+                    thumb_rect.x += rect.x;
+                    thumb_rect.y += dy;
+                }
+
+                self.body_layout = body_out;
+                self.body_rect = Some(rect);
             }
-
-            self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
-
-            let dy = rect.y - self.scroll_y;
-            body_out.apply_motion_transform(0.0, 0.0, rect.x, dy, 1.0, 1.0);
-            for thumb_rect in self.thumb_rects.values_mut() {
-                thumb_rect.x += rect.x;
-                thumb_rect.y += dy;
+            if text.atlas().generation() == gen_before {
+                break;
             }
-
-            self.body_layout = body_out;
-            self.body_rect = Some(rect);
         }
 
         if self.max_scroll <= 0.0 {

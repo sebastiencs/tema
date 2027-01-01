@@ -342,6 +342,7 @@ impl LauncherView {
         }
         let anim_scale = 0.96 + 0.04 * t;
 
+        let gen_before_monograms = text.atlas().generation();
         let mut pending_monograms = Vec::new();
         for (slot_id, icon_name, monogram) in &self.icon_slots {
             let Some(rect) = self
@@ -367,23 +368,30 @@ impl LauncherView {
             }
 
             if !monogram.is_empty() {
-                let shaped = text.shape_line(
-                    monogram,
-                    &config.theme.font,
-                    (rect.height * 0.45).max(6.0),
-                    true,
-                    None,
-                );
+                let font_size = (rect.height * 0.45).max(6.0);
+                let shaped = text.shape_line(monogram, &config.theme.font, font_size, true, None);
                 let gx = rect.x + (rect.width - shaped.width) * 0.5;
                 let gy = rect.y + (rect.height - shaped.height) * 0.5;
-                pending_monograms.push((gx, gy, shaped));
+                pending_monograms.push((gx, gy, monogram.as_str(), font_size, shaped));
             }
         }
 
         if !pending_monograms.is_empty() {
+            if text.atlas().generation() != gen_before_monograms {
+                for _attempt in 0..4 {
+                    let gen_before = text.atlas().generation();
+                    for (_, _, monogram, font_size, shaped) in &mut pending_monograms {
+                        *shaped =
+                            text.shape_line(monogram, &config.theme.font, *font_size, true, None);
+                    }
+                    if text.atlas().generation() == gen_before {
+                        break;
+                    }
+                }
+            }
             renderer.sync_text_atlas(text);
             let color = fade_rgba(config.theme.secondary_text, t);
-            for (gx, gy, shaped) in &pending_monograms {
+            for (gx, gy, _, _, shaped) in &pending_monograms {
                 renderer.draw_text(*gx, *gy, shaped, color);
             }
         }
