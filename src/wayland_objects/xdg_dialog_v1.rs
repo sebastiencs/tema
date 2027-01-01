@@ -138,7 +138,11 @@ impl XdgDialogV1 {
             return;
         };
         if changed {
-            crate::ipc::mark_dirty(state, dispatcher);
+            crate::ipc::mark_dirty_topics(
+                state,
+                dispatcher,
+                crate::ipc::TopicMask::FOCUSED_WINDOW | crate::ipc::TopicMask::WINDOWS,
+            );
         }
     }
 }
@@ -648,11 +652,11 @@ mod tests {
         crate::capture::map_window(&mut fixture.state, &mut fixture.dispatcher, child_window);
         fixture.state.ipc_enabled = true;
         take_refreshes(&mut fixture);
-        fixture.state.ipc_dirty = false;
+        fixture.state.ipc_dirty_topics = crate::ipc::TopicMask::empty();
 
         assert!(fixture.unset_modal(40).is_ok());
         assert_eq!(take_refreshes(&mut fixture), 1);
-        fixture.state.ipc_dirty = false;
+        fixture.state.ipc_dirty_topics = crate::ipc::TopicMask::empty();
 
         assert!(fixture.unset_modal(40).is_ok());
         assert_eq!(take_refreshes(&mut fixture), 0);

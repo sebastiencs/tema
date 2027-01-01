@@ -412,11 +412,7 @@ impl IpcServer {
     }
 
     fn refresh(&mut self, state: &mut State, dispatcher: &mut Dispatcher) {
-        let mut dirty = std::mem::take(&mut state.ipc_dirty_topics);
-        if state.ipc_dirty && dirty.is_empty() {
-            dirty = TopicMask::ALL;
-        }
-        state.ipc_dirty = false;
+        let dirty = std::mem::take(&mut state.ipc_dirty_topics);
         let subscribed = self.subscribed_snapshot_mask();
         let to_check = dirty & subscribed;
         if to_check.is_empty() {
@@ -678,7 +674,7 @@ mod tests {
             .process(&mut fixture.state, IpcServerAction::Refresh, &mut fixture.dispatcher)
             .unwrap();
         assert!(sent_lines(&mut fixture.dispatcher, id).is_empty());
-        assert!(!fixture.state.ipc_dirty);
+        assert!(fixture.state.ipc_dirty_topics.is_empty());
     }
 
     #[test]
@@ -830,7 +826,7 @@ mod tests {
         assert_eq!(sent_lines(&mut dispatcher, all_id), vec![line.to_string()]);
         assert!(sent_lines(&mut dispatcher, focused_id).is_empty());
         assert_eq!(server.last, before);
-        assert!(!state.ipc_dirty);
+        assert!(state.ipc_dirty_topics.is_empty());
     }
 
     fn initial_bytes(state: &State) -> Vec<u8> {
@@ -1059,7 +1055,11 @@ mod tests {
             selected: 0,
             output: Some("DP-1".to_string()),
         });
-        crate::ipc::mark_dirty(&mut fixture.state, &mut fixture.dispatcher);
+        crate::ipc::mark_dirty_topics(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            super::TopicMask::WINDOW_SWITCHER,
+        );
         drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
         let active = snapshot::build(&fixture.state);
         assert_eq!(
@@ -1069,7 +1069,11 @@ mod tests {
         assert!(sent_lines(&mut fixture.dispatcher, all_id).is_empty());
 
         fixture.state.window_switcher = None;
-        crate::ipc::mark_dirty(&mut fixture.state, &mut fixture.dispatcher);
+        crate::ipc::mark_dirty_topics(
+            &mut fixture.state,
+            &mut fixture.dispatcher,
+            super::TopicMask::WINDOW_SWITCHER,
+        );
         drain(&mut fixture.state, &mut fixture.dispatcher, &mut server, &mut manager);
         let inactive = snapshot::build(&fixture.state);
         assert_eq!(
@@ -1363,12 +1367,12 @@ mod tests {
 
         insert_named_output(&mut state, "DP-1");
         state.night_light.enabled = true;
-        state.ipc_dirty = true;
+        state.ipc_dirty_topics |= super::TopicMask::OUTPUTS | super::TopicMask::NIGHT_LIGHT;
 
         server
             .process(&mut state, IpcServerAction::Refresh, &mut dispatcher)
             .unwrap();
-        assert!(!state.ipc_dirty);
+        assert!(state.ipc_dirty_topics.is_empty());
         assert_eq!(server.last, initial_last);
         assert_ne!(server.last, snapshot::build(&state));
 
@@ -1398,11 +1402,11 @@ mod tests {
         assert_eq!(server.last.keyboard_state, proto::KeyboardStateInfo::default());
 
         state.night_light.enabled = false;
-        state.ipc_dirty = true;
+        state.ipc_dirty_topics |= super::TopicMask::NIGHT_LIGHT;
         server
             .process(&mut state, IpcServerAction::Refresh, &mut dispatcher)
             .unwrap();
-        assert!(!state.ipc_dirty);
+        assert!(state.ipc_dirty_topics.is_empty());
         assert_eq!(
             sent_lines(&mut dispatcher, id),
             vec!["{\"event\":\"night_light\",\"enabled\":false,\"temperature\":3500,\"brightness\":1.0}\n"]

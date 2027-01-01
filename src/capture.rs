@@ -2747,7 +2747,13 @@ pub(crate) fn announce_toplevel(
         clients.insert(subscriber.client_id());
     }
     dispatch_deliver(dispatcher, clients);
-    crate::ipc::mark_dirty(state, dispatcher);
+    crate::ipc::mark_dirty_topics(
+        state,
+        dispatcher,
+        crate::ipc::TopicMask::FOCUSED_WINDOW
+            | crate::ipc::TopicMask::WINDOWS
+            | crate::ipc::TopicMask::WORKSPACES,
+    );
     key
 }
 
@@ -2836,7 +2842,14 @@ pub(crate) fn close_toplevel(state: &mut State, dispatcher: &mut Dispatcher, key
         .ext_frames
         .retain(|slot| slot.target != target);
     clients.extend(clear_parent_references(state, dispatcher, key));
-    crate::ipc::mark_dirty(state, dispatcher);
+    crate::ipc::mark_dirty_topics(
+        state,
+        dispatcher,
+        crate::ipc::TopicMask::FOCUSED_WINDOW
+            | crate::ipc::TopicMask::WINDOWS
+            | crate::ipc::TopicMask::WORKSPACES
+            | crate::ipc::TopicMask::ANR,
+    );
     dispatch_deliver(dispatcher, clients);
 }
 
@@ -2983,7 +2996,11 @@ pub(crate) fn note_window_state(
     };
     note_shell_state(state, dispatcher, key, maximized, fullscreen);
     // Unchanged bits still mark dirty. The snapshot diff sends nothing.
-    crate::ipc::mark_dirty(state, dispatcher);
+    crate::ipc::mark_dirty_topics(
+        state,
+        dispatcher,
+        crate::ipc::TopicMask::FOCUSED_WINDOW | crate::ipc::TopicMask::WINDOWS,
+    );
 }
 
 /// Copy the layout's maximized and fullscreen bits onto a window whose role publishes no configure.
@@ -3056,7 +3073,11 @@ fn apply_activated(state: &mut State, dispatcher: &mut Dispatcher, active: &[Top
         })
         .collect();
     if !changes.is_empty() {
-        crate::ipc::mark_dirty(state, dispatcher);
+        crate::ipc::mark_dirty_topics(
+            state,
+            dispatcher,
+            crate::ipc::TopicMask::FOCUSED_WINDOW | crate::ipc::TopicMask::WORKSPACES,
+        );
     }
     for (key, activated) in changes {
         let item = {
@@ -3710,7 +3731,13 @@ fn update_window_detail(
         }
         record.app_id = value.clone();
     }
-    crate::ipc::mark_dirty(state, dispatcher);
+    crate::ipc::mark_dirty_topics(
+        state,
+        dispatcher,
+        crate::ipc::TopicMask::FOCUSED_WINDOW
+            | crate::ipc::TopicMask::WINDOWS
+            | crate::ipc::TopicMask::ANR,
+    );
     let mut clients: BTreeSet<_> = state
         .capture
         .handles_for(key)
@@ -3918,7 +3945,11 @@ pub(crate) fn note_window_metadata(
     record.tag = tag;
     record.description = description;
     record.icon = icon;
-    crate::ipc::mark_dirty(state, dispatcher);
+    crate::ipc::mark_dirty_topics(
+        state,
+        dispatcher,
+        crate::ipc::TopicMask::FOCUSED_WINDOW | crate::ipc::TopicMask::WINDOWS,
+    );
 }
 
 /// One open foreign-toplevel record, for tests.

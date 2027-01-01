@@ -28,7 +28,7 @@ use crate::{
 use super::{
     proto::{self, Reply, Request, Response, Version, PROTOCOL_VERSION},
     server::IpcServerAction,
-    snapshot,
+    snapshot, TopicMask,
 };
 
 /// Bytes requested by each `ReadSome`.
@@ -290,7 +290,11 @@ impl IpcConnection {
                     None,
                 ) {
                     Ok((_, created_name)) => {
-                        dispatcher.dispatch(IpcServerAction::Refresh);
+                        super::mark_dirty_topics(
+                            state,
+                            dispatcher,
+                            TopicMask::OUTPUTS | TopicMask::WORKSPACES,
+                        );
                         Reply::Ok(Response::VirtualOutputCreated { name: created_name })
                     }
                     Err(msg) => Reply::Error(msg),
@@ -301,7 +305,14 @@ impl IpcConnection {
                 let reply =
                     match crate::virtual_output::remove_virtual_output(state, dispatcher, &name) {
                         Ok(()) => {
-                            dispatcher.dispatch(IpcServerAction::Refresh);
+                            super::mark_dirty_topics(
+                                state,
+                                dispatcher,
+                                TopicMask::OUTPUTS
+                                    | TopicMask::WORKSPACES
+                                    | TopicMask::WINDOWS
+                                    | TopicMask::FOCUSED_WINDOW,
+                            );
                             Reply::Ok(Response::Done)
                         }
                         Err(msg) => Reply::Error(msg),
@@ -311,7 +322,14 @@ impl IpcConnection {
             Ok(Request::SetOutputMirror { output, source }) => {
                 let reply = match state.set_output_mirror(&output, source.as_deref(), dispatcher) {
                     Ok(()) => {
-                        dispatcher.dispatch(IpcServerAction::Refresh);
+                        super::mark_dirty_topics(
+                            state,
+                            dispatcher,
+                            TopicMask::OUTPUTS
+                                | TopicMask::WORKSPACES
+                                | TopicMask::WINDOWS
+                                | TopicMask::FOCUSED_WINDOW,
+                        );
                         Reply::Ok(Response::Done)
                     }
                     Err(msg) => Reply::Error(msg),
@@ -681,7 +699,7 @@ mod tests {
     use super::{
         handle_line,
         proto::{self, Reply, Response},
-        snapshot, IpcConnection, IpcConnectionAction, IpcConnectionId, MAX_QUEUED,
+        snapshot, IpcConnection, IpcConnectionAction, IpcConnectionId, TopicMask, MAX_QUEUED,
     };
 
     use crate::{
@@ -1282,6 +1300,7 @@ mod tests {
             "{\"error\":\"malformed request\"}\n",
         );
 
+        state.ipc_enabled = true;
         let mut connection = open_connection();
         let mut dispatcher = Dispatcher::default();
         assert!(connection.ingest(
@@ -1299,6 +1318,7 @@ mod tests {
                 .as_slice(),
             [IpcServerAction::Refresh]
         ));
+        state.ipc_dirty_topics = TopicMask::empty();
         assert_eq!(state.outputs.iter().count(), 1);
 
         // Removing a nonexistent output returns an error without refreshing.
@@ -1366,6 +1386,7 @@ mod tests {
             backend, 2, 1920, 0, 1280, 720, "HDMI-A-1",
         ));
 
+        state.ipc_enabled = true;
         let mut connection = open_connection();
         let mut dispatcher = Dispatcher::default();
 
@@ -1404,6 +1425,7 @@ mod tests {
                 .as_slice(),
             [IpcServerAction::Refresh]
         ));
+        state.ipc_dirty_topics = TopicMask::empty();
         assert_eq!(state.outputs[hdmi].mirror_of.as_deref(), Some("DP-1"));
         assert_eq!(state.output_mirror_source(hdmi), Some(dp1));
 
@@ -1469,6 +1491,8 @@ mod tests {
         .unwrap();
         let _ = dispatcher.test_take_queued_actions::<IpcServerAction>();
         let _ = dispatcher.test_take_queued_actions::<crate::clients::ClientManagerAction>();
+        state.ipc_enabled = true;
+        state.ipc_dirty_topics = TopicMask::empty();
 
         let mut connection = open_connection();
 
@@ -1498,6 +1522,7 @@ mod tests {
                 .as_slice(),
             [IpcServerAction::Refresh]
         ));
+        state.ipc_dirty_topics = TopicMask::empty();
         assert!(dispatcher
             .test_take_queued_actions::<crate::clients::ClientManagerAction>()
             .iter()

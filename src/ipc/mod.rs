@@ -84,22 +84,11 @@ pub(crate) fn mark_dirty_topics(state: &mut State, dispatcher: &mut Dispatcher, 
     if !state.ipc_enabled || topics.is_empty() {
         return;
     }
-    // Temporary Phase 1 bridge so tests that reset `state.ipc_dirty = false`
-    // directly keep passing until Phase 2 removes `ipc_dirty: bool`.
-    if !state.ipc_dirty {
-        state.ipc_dirty_topics = TopicMask::empty();
-    }
     let was_empty = state.ipc_dirty_topics.is_empty();
     state.ipc_dirty_topics |= topics;
-    state.ipc_dirty = true;
     if was_empty {
         dispatcher.dispatch(IpcServerAction::Refresh);
     }
-}
-
-/// Coalesce every IPC-visible change in this runner turn into one [`IpcServerAction::Refresh`].
-pub(crate) fn mark_dirty(state: &mut State, dispatcher: &mut Dispatcher) {
-    mark_dirty_topics(state, dispatcher, TopicMask::ALL);
 }
 
 /// One `bell` event per window per 100 ms. `None` is a ring with no surface.
@@ -136,14 +125,17 @@ mod tests {
     fn mark_dirty_queues_one_refresh_until_the_flag_clears() {
         let mut state = crate::test_support::state_for_tests();
         let mut dispatcher = Dispatcher::default();
-        super::mark_dirty(&mut state, &mut dispatcher);
-        assert!(!state.ipc_dirty);
+        super::mark_dirty_topics(&mut state, &mut dispatcher, super::TopicMask::OUTPUTS);
+        assert!(state.ipc_dirty_topics.is_empty());
         assert_eq!(dispatcher.test_count_queued_action::<IpcServerAction>(|_| true), 0);
 
         state.ipc_enabled = true;
-        super::mark_dirty(&mut state, &mut dispatcher);
-        super::mark_dirty(&mut state, &mut dispatcher);
-        assert!(state.ipc_dirty);
+        super::mark_dirty_topics(&mut state, &mut dispatcher, super::TopicMask::OUTPUTS);
+        super::mark_dirty_topics(&mut state, &mut dispatcher, super::TopicMask::NIGHT_LIGHT);
+        assert_eq!(
+            state.ipc_dirty_topics,
+            super::TopicMask::OUTPUTS | super::TopicMask::NIGHT_LIGHT
+        );
         assert_eq!(
             dispatcher.test_count_queued_action::<IpcServerAction>(|action| {
                 matches!(action, IpcServerAction::Refresh)
@@ -151,8 +143,9 @@ mod tests {
             1
         );
 
-        state.ipc_dirty = false;
-        super::mark_dirty(&mut state, &mut dispatcher);
+        state.ipc_dirty_topics = super::TopicMask::empty();
+        super::mark_dirty_topics(&mut state, &mut dispatcher, super::TopicMask::FOCUSED_WINDOW);
+        assert_eq!(state.ipc_dirty_topics, super::TopicMask::FOCUSED_WINDOW);
         assert_eq!(
             dispatcher.test_count_queued_action::<IpcServerAction>(|action| {
                 matches!(action, IpcServerAction::Refresh)

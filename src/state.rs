@@ -1503,8 +1503,6 @@ pub struct State {
     pub(crate) xwayland_wire_scale: WireScale,
     pub seats: crate::seats::Seats,
     pub xkb: Xkb,
-    /// Set when a hook changed IPC state. Cleared when the IPC server handles `Refresh`.
-    pub ipc_dirty: bool,
     /// Snapshot topics marked dirty since the last IPC `Refresh`.
     pub(crate) ipc_dirty_topics: crate::ipc::TopicMask,
     /// False when the IPC socket failed to bind. Hooks then skip `Refresh`: the runner
@@ -1763,7 +1761,6 @@ impl State {
             xwayland_wire_scale: WireScale::ONE,
             seats: crate::seats::Seats::new(keyboard, xkb.create_keyboard_state()),
             xkb,
-            ipc_dirty: false,
             ipc_dirty_topics: crate::ipc::TopicMask::empty(),
             ipc_enabled: false,
             bell_last: BTreeMap::new(),
@@ -6887,7 +6884,7 @@ impl State {
     ) {
         self.night_light = crate::night_light::NightLightState::from_config(config);
         self.sync_night_light_outputs(dispatcher);
-        crate::ipc::mark_dirty(self, dispatcher);
+        crate::ipc::mark_dirty_topics(self, dispatcher, crate::ipc::TopicMask::NIGHT_LIGHT);
     }
 
     pub(crate) fn toggle_night_light(
@@ -6896,7 +6893,7 @@ impl State {
     ) -> bool {
         self.night_light.enabled = !self.night_light.enabled;
         self.sync_night_light_outputs(dispatcher);
-        crate::ipc::mark_dirty(self, dispatcher);
+        crate::ipc::mark_dirty_topics(self, dispatcher, crate::ipc::TopicMask::NIGHT_LIGHT);
         self.night_light.enabled
     }
 
@@ -6920,7 +6917,7 @@ impl State {
             self.night_light.brightness = brightness;
         }
         self.sync_night_light_outputs(dispatcher);
-        crate::ipc::mark_dirty(self, dispatcher);
+        crate::ipc::mark_dirty_topics(self, dispatcher, crate::ipc::TopicMask::NIGHT_LIGHT);
     }
 
     pub fn output_ids_for_drm(&self, drm_id: DrmId) -> Vec<OutputId> {

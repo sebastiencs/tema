@@ -182,7 +182,7 @@ pub(crate) fn open_or_step(
             let len = session.window_ids.len() as isize;
             session.selected = (session.selected as isize + delta).rem_euclid(len) as usize;
         }
-        ipc::mark_dirty(state, dispatcher);
+        ipc::mark_dirty_topics(state, dispatcher, ipc::TopicMask::WINDOW_SWITCHER);
         return;
     }
 
@@ -211,7 +211,7 @@ pub(crate) fn open_or_step(
         selected,
         output,
     });
-    ipc::mark_dirty(state, dispatcher);
+    ipc::mark_dirty_topics(state, dispatcher, ipc::TopicMask::WINDOW_SWITCHER);
 }
 
 pub(crate) fn toggle_other_workspaces(
@@ -235,12 +235,12 @@ pub(crate) fn toggle_other_workspaces(
     } else {
         return;
     }
-    ipc::mark_dirty(state, dispatcher);
+    ipc::mark_dirty_topics(state, dispatcher, ipc::TopicMask::WINDOW_SWITCHER);
 }
 
 pub(crate) fn cancel(state: &mut State, dispatcher: &mut Dispatcher) -> Option<SeatId> {
     let session = state.window_switcher.take()?;
-    ipc::mark_dirty(state, dispatcher);
+    ipc::mark_dirty_topics(state, dispatcher, ipc::TopicMask::WINDOW_SWITCHER);
     Some(session.seat)
 }
 
@@ -248,7 +248,7 @@ pub(crate) fn commit(state: &mut State, dispatcher: &mut Dispatcher) -> bool {
     let Some(session) = state.window_switcher.take() else {
         return false;
     };
-    ipc::mark_dirty(state, dispatcher);
+    ipc::mark_dirty_topics(state, dispatcher, ipc::TopicMask::WINDOW_SWITCHER);
     let prev_focused = state.focused_window_for_seat(session.seat);
     let Some(target) = session.selected_window() else {
         return false;
@@ -277,7 +277,7 @@ pub(crate) fn prune_unmapped_window(
     session.window_ids.remove(idx);
     if session.window_ids.is_empty() {
         state.window_switcher = None;
-        ipc::mark_dirty(state, dispatcher);
+        ipc::mark_dirty_topics(state, dispatcher, ipc::TopicMask::WINDOW_SWITCHER);
         return;
     }
     if idx < session.center_range.start {
@@ -288,7 +288,7 @@ pub(crate) fn prune_unmapped_window(
     }
     if !session.include_other_workspaces && session.center_range.is_empty() {
         state.window_switcher = None;
-        ipc::mark_dirty(state, dispatcher);
+        ipc::mark_dirty_topics(state, dispatcher, ipc::TopicMask::WINDOW_SWITCHER);
         return;
     }
     if idx < session.selected {
@@ -301,7 +301,7 @@ pub(crate) fn prune_unmapped_window(
     } else {
         session.selected = session.selected.min(session.window_ids.len() - 1);
     }
-    ipc::mark_dirty(state, dispatcher);
+    ipc::mark_dirty_topics(state, dispatcher, ipc::TopicMask::WINDOW_SWITCHER);
 }
 
 pub(crate) fn handle_key(

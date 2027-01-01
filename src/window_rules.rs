@@ -210,7 +210,13 @@ pub(crate) fn apply_workspace_layout_rule(
             crate::input::focus::refresh_pointer_focus_only(state, dispatcher, seat);
         }
         state.schedule_workspace_reconcile(dispatcher);
-        crate::ipc::mark_dirty(state, dispatcher);
+        crate::ipc::mark_dirty_topics(
+            state,
+            dispatcher,
+            crate::ipc::TopicMask::WORKSPACES
+                | crate::ipc::TopicMask::WINDOWS
+                | crate::ipc::TopicMask::FOCUSED_WINDOW,
+        );
     }
 }
 

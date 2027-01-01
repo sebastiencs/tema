@@ -32,7 +32,7 @@ pub(crate) fn set_output_power(
         output_id,
         powered: on,
     });
-    crate::ipc::mark_dirty(state, dispatcher);
+    crate::ipc::mark_dirty_topics(state, dispatcher, crate::ipc::TopicMask::OUTPUTS);
     if !on {
         crate::wayland_objects::ext_session_lock_v1::on_output_powered_off(
             state, output_id, dispatcher,

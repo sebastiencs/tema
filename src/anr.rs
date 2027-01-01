@@ -124,7 +124,7 @@ pub(crate) fn ping_window(
     };
     if state.anr.unresponsive.contains_key(&window) {
         if unsnoozed {
-            crate::ipc::mark_dirty(state, dispatcher);
+            crate::ipc::mark_dirty_topics(state, dispatcher, crate::ipc::TopicMask::ANR);
         }
         return;
     }
@@ -188,7 +188,7 @@ fn finish_pong(
         sync_timer(state, dispatcher);
     }
     if unresponsive_changed {
-        crate::ipc::mark_dirty(state, dispatcher);
+        crate::ipc::mark_dirty_topics(state, dispatcher, crate::ipc::TopicMask::ANR);
         sync_anr_pointer_cursors(state, dispatcher);
         request_all_outputs_redraw(state, dispatcher);
     }
@@ -284,7 +284,7 @@ pub(crate) fn on_timer_fired(state: &mut State, now: Instant, dispatcher: &mut D
     }
 
     if moved_any {
-        crate::ipc::mark_dirty(state, dispatcher);
+        crate::ipc::mark_dirty_topics(state, dispatcher, crate::ipc::TopicMask::ANR);
         sync_anr_pointer_cursors(state, dispatcher);
         request_all_outputs_redraw(state, dispatcher);
     }
@@ -315,7 +315,7 @@ pub(crate) fn wait_window(
         sync_timer(state, dispatcher);
     }
     if is_unresponsive {
-        crate::ipc::mark_dirty(state, dispatcher);
+        crate::ipc::mark_dirty_topics(state, dispatcher, crate::ipc::TopicMask::ANR);
     }
 }
 
@@ -367,7 +367,7 @@ pub(crate) fn kill_window(
         sync_anr_pointer_cursors(state, dispatcher);
         request_all_outputs_redraw(state, dispatcher);
     }
-    crate::ipc::mark_dirty(state, dispatcher);
+    crate::ipc::mark_dirty_topics(state, dispatcher, crate::ipc::TopicMask::ANR);
     true
 }
 
@@ -561,7 +561,7 @@ mod tests {
         let mut dispatcher4 = Dispatcher::default();
         on_timer_fired(&mut state, t0 + Duration::from_millis(5000), &mut dispatcher4);
         assert!(has_unresponsive(&state));
-        assert!(state.ipc_dirty);
+        assert!(state.ipc_dirty_topics.contains(crate::ipc::TopicMask::ANR));
         assert_eq!(
             active_unresponsive(&state),
             vec![AnrWindowInfo {
@@ -578,12 +578,12 @@ mod tests {
         }));
 
         // Wrong client or wrong serial does not clear unresponsive state.
-        state.ipc_dirty = false;
+        state.ipc_dirty_topics = crate::ipc::TopicMask::empty();
         let mut dispatcher5 = Dispatcher::default();
         on_wayland_pong(&mut state, ClientId::from_raw(99), serial, &mut dispatcher5);
         on_wayland_pong(&mut state, client_id, serial.wrapping_add(1), &mut dispatcher5);
         assert!(has_unresponsive(&state));
-        assert!(!state.ipc_dirty);
+        assert!(state.ipc_dirty_topics.is_empty());
 
         // Matching late pong via xdg_wm_base request handler clears unresponsive state.
         let client = Client::new_for_tests(client_id);
@@ -601,7 +601,7 @@ mod tests {
         .unwrap();
         assert!(!has_unresponsive(&state));
         assert!(active_unresponsive(&state).is_empty());
-        assert!(state.ipc_dirty);
+        assert!(state.ipc_dirty_topics.contains(crate::ipc::TopicMask::ANR));
     }
 
     #[test]
@@ -620,7 +620,7 @@ mod tests {
         assert!(has_unresponsive(&state));
         assert!(!active_unresponsive(&state)[0].snoozed);
 
-        state.ipc_dirty = false;
+        state.ipc_dirty_topics = crate::ipc::TopicMask::empty();
         let t1 = t0 + Duration::from_millis(6000);
         let mut wait_dispatcher = Dispatcher::default();
         wait_window(&mut state, window, t1, &mut wait_dispatcher);
@@ -628,21 +628,21 @@ mod tests {
         let active = active_unresponsive(&state);
         assert_eq!(active.len(), 1);
         assert!(active[0].snoozed);
-        assert!(state.ipc_dirty);
+        assert!(state.ipc_dirty_topics.contains(crate::ipc::TopicMask::ANR));
 
         // Snoozed for one timeout period (5000ms): ping_window does not unsnooze early.
-        state.ipc_dirty = false;
+        state.ipc_dirty_topics = crate::ipc::TopicMask::empty();
         let mut during_snooze = Dispatcher::default();
         ping_window(&mut state, window, t1 + Duration::from_millis(4999), &mut during_snooze);
         assert!(queued_pings(&during_snooze, client_id).is_empty());
         assert!(active_unresponsive(&state)[0].snoozed);
-        assert!(!state.ipc_dirty);
+        assert!(state.ipc_dirty_topics.is_empty());
 
         // Snooze expires at t1 + 5000ms: ping_window unsnoozes so the modal can re-open.
         let mut after_snooze = Dispatcher::default();
         ping_window(&mut state, window, t1 + Duration::from_millis(5000), &mut after_snooze);
         assert!(!active_unresponsive(&state)[0].snoozed);
-        assert!(state.ipc_dirty);
+        assert!(state.ipc_dirty_topics.contains(crate::ipc::TopicMask::ANR));
 
         // Late pong clears both unresponsive and snoozed state.
         wait_window(&mut state, window, t1 + Duration::from_millis(5100), &mut after_snooze);
@@ -802,7 +802,7 @@ mod tests {
             }]
         );
 
-        state.ipc_dirty = false;
+        state.ipc_dirty_topics = crate::ipc::TopicMask::empty();
         let mut kill_dispatcher = Dispatcher::default();
         assert!(kill_window(&mut state, window, &mut kill_dispatcher));
         assert!(kill_requested.get());
@@ -810,7 +810,7 @@ mod tests {
             matches!(action, ClientManagerAction::Close { id } if *id == xwayland_client)
         }));
         assert!(!has_unresponsive(&state));
-        assert!(state.ipc_dirty);
+        assert!(state.ipc_dirty_topics.contains(crate::ipc::TopicMask::ANR));
         assert!(!kill_window(&mut state, WindowId::for_tests(9999), &mut kill_dispatcher));
     }
 

@@ -3401,13 +3401,13 @@ pub fn reload_from_disk(
         Ok(next) => next,
         Err(err) => {
             state.config_errors = collect_reload_errors(&path, &state.xkb, &err);
-            crate::ipc::mark_dirty(state, dispatcher);
+            crate::ipc::mark_dirty_topics(state, dispatcher, crate::ipc::TopicMask::CONFIG_ERRORS);
             return Err(err);
         }
     };
     if !state.config_errors.is_empty() {
         state.config_errors.clear();
-        crate::ipc::mark_dirty(state, dispatcher);
+        crate::ipc::mark_dirty_topics(state, dispatcher, crate::ipc::TopicMask::CONFIG_ERRORS);
     }
     if path == default_config_path() {
         if let Some(snap) = last_good_snapshot_path() {
@@ -3543,7 +3543,11 @@ pub fn reload_from_disk(
                 for seat_id in state.seats.ids() {
                     state.seats[seat_id].keyboard = state.xkb.create_keyboard_state();
                 }
-                crate::ipc::mark_dirty(state, dispatcher);
+                crate::ipc::mark_dirty_topics(
+                    state,
+                    dispatcher,
+                    crate::ipc::TopicMask::KEYBOARD_STATE,
+                );
             }
             Err(err) => {
                 log::warn!(
@@ -3923,7 +3927,13 @@ pub fn execute_action_with_mods(
                                 }
                             }
                         }
-                        crate::ipc::mark_dirty(state, dispatcher);
+                        crate::ipc::mark_dirty_topics(
+                            state,
+                            dispatcher,
+                            crate::ipc::TopicMask::WORKSPACES
+                                | crate::ipc::TopicMask::WINDOWS
+                                | crate::ipc::TopicMask::FOCUSED_WINDOW,
+                        );
                     }
                 }
                 if let Some(root) = state.window_root_surface(window) {
@@ -4537,7 +4547,13 @@ pub(crate) fn toggle_monocle_workspace(
     }
     crate::input::focus::refresh_pointer_focus_only(state, dispatcher, seat);
     state.schedule_workspace_reconcile(dispatcher);
-    crate::ipc::mark_dirty(state, dispatcher);
+    crate::ipc::mark_dirty_topics(
+        state,
+        dispatcher,
+        crate::ipc::TopicMask::WORKSPACES
+            | crate::ipc::TopicMask::WINDOWS
+            | crate::ipc::TopicMask::FOCUSED_WINDOW,
+    );
 }
 
 /// Step `monocle_window` forward or backward around `workspace_id`'s stable
@@ -4594,7 +4610,13 @@ pub(crate) fn cycle_monocle_workspace(
         Some(crate::input::SurfaceFocus::new(target_root)),
     );
     crate::input::focus::refresh_pointer_focus_only(state, dispatcher, seat);
-    crate::ipc::mark_dirty(state, dispatcher);
+    crate::ipc::mark_dirty_topics(
+        state,
+        dispatcher,
+        crate::ipc::TopicMask::WORKSPACES
+            | crate::ipc::TopicMask::WINDOWS
+            | crate::ipc::TopicMask::FOCUSED_WINDOW,
+    );
 }
 
 enum FocusCycle {
@@ -9358,7 +9380,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        state.ipc_dirty = false;
+        state.ipc_dirty_topics = crate::ipc::TopicMask::empty();
         let mut dispatcher = Dispatcher::default();
         let changed =
             reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
@@ -10026,17 +10048,21 @@ mod tests {
         let err = reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding);
         assert!(err.is_err());
         assert!(!state.config_errors.is_empty());
-        assert!(state.ipc_dirty);
+        assert!(state
+            .ipc_dirty_topics
+            .contains(crate::ipc::TopicMask::CONFIG_ERRORS));
         assert_eq!(state.config.general.outer_gap, 10);
         assert_eq!(state.config.bindings.len(), 1);
 
         // Fix config.kdl and reload: returns Ok, clears config_errors, marks IPC dirty.
-        state.ipc_dirty = false;
+        state.ipc_dirty_topics = crate::ipc::TopicMask::empty();
         fs::write(&path, "general { outer-gap 20; }\nbinds { \"Super+Escape\" { quit; } }\n")
             .unwrap();
         reload_from_disk(&mut state, &mut dispatcher, ReloadTrigger::ManualBinding).unwrap();
         assert!(state.config_errors.is_empty());
-        assert!(state.ipc_dirty);
+        assert!(state
+            .ipc_dirty_topics
+            .contains(crate::ipc::TopicMask::CONFIG_ERRORS));
         assert_eq!(state.config.general.outer_gap, 20);
     }
 
@@ -10164,7 +10190,9 @@ mod tests {
             "expected >= 2 reload errors, got {:?}",
             state.config_errors
         );
-        assert!(state.ipc_dirty);
+        assert!(state
+            .ipc_dirty_topics
+            .contains(crate::ipc::TopicMask::CONFIG_ERRORS));
     }
 
     #[test]
