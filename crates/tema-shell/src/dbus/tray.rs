@@ -961,19 +961,12 @@ fn extract_icon_pixmap_entries(
             let [w_val, h_val, bytes_val] = fields.as_slice() else {
                 return None;
             };
-            let (Value::Int32(w), Value::Int32(h), Value::Array { items: byte_items, .. }) =
+            let (Value::Int32(w), Value::Int32(h), Value::Bytes(bytes)) =
                 (unwrap_value(w_val), unwrap_value(h_val), unwrap_value(bytes_val))
             else {
                 return None;
             };
-            let bytes: Option<Vec<u8>> = byte_items
-                .iter()
-                .map(|b| match unwrap_value(b) {
-                    Value::Byte(byte) => Some(*byte),
-                    _ => None,
-                })
-                .collect();
-            Some((*w, *h, bytes?))
+            Some((*w, *h, bytes.clone()))
         })
         .collect()
 }
@@ -1109,14 +1102,7 @@ mod tests {
             items: entries
                 .into_iter()
                 .map(|(w, h, bytes)| {
-                    Value::Struct(vec![
-                        Value::Int32(w),
-                        Value::Int32(h),
-                        Value::Array {
-                            elem_sig: "y".to_string(),
-                            items: bytes.into_iter().map(Value::Byte).collect(),
-                        },
-                    ])
+                    Value::Struct(vec![Value::Int32(w), Value::Int32(h), Value::Bytes(bytes)])
                 })
                 .collect(),
         }

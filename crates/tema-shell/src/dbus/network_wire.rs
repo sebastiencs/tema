@@ -166,10 +166,7 @@ pub(super) fn msg_add_and_activate_wifi(
         ("id".to_string(), Value::String(ssid.to_string())),
         ("type".to_string(), Value::String("802-11-wireless".to_string())),
     ];
-    let ssid_bytes = Value::Array {
-        elem_sig: "y".to_string(),
-        items: ssid.as_bytes().iter().copied().map(Value::Byte).collect(),
-    };
+    let ssid_bytes = Value::Bytes(ssid.as_bytes().to_vec());
     let wireless_entries = vec![
         ("ssid".to_string(), ssid_bytes),
         ("mode".to_string(), Value::String("infrastructure".to_string())),
@@ -242,20 +239,10 @@ pub(super) fn val_u32(v: &Value) -> Option<u32> {
 }
 
 pub(super) fn val_bytes(v: &Value) -> Option<Vec<u8>> {
-    let Value::Array { elem_sig, items } = unwrap_variant(v) else {
-        return None;
-    };
-    if elem_sig != "y" {
-        return None;
+    match unwrap_variant(v) {
+        Value::Bytes(bytes) => Some(bytes.clone()),
+        _ => None,
     }
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
-            Value::Byte(b) => out.push(*b),
-            _ => return None,
-        }
-    }
-    Some(out)
 }
 
 pub(super) fn val_dict_sv<'a>(v: &'a Value) -> Option<HashMap<&'a str, &'a Value>> {
@@ -623,10 +610,7 @@ mod tests {
     }
 
     fn bytes_val(bytes: &[u8]) -> Value {
-        Value::Array {
-            elem_sig: "y".to_string(),
-            items: bytes.iter().copied().map(Value::Byte).collect(),
-        }
+        Value::Bytes(bytes.to_vec())
     }
 
     #[test]

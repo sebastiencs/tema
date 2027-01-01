@@ -747,18 +747,11 @@ fn decode_image_data_value(v: &Value) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     };
 
-    let Value::Array { items, .. } = unwrap_value(&fields[6]) else {
+    let Value::Bytes(data) = unwrap_value(&fields[6]) else {
         return None;
     };
-    let data = items
-        .iter()
-        .map(|elem| match *unwrap_value(elem) {
-            Value::Byte(b) => Some(b),
-            _ => None,
-        })
-        .collect::<Option<Vec<u8>>>()?;
 
-    decode_image_data_hint(width, height, rowstride, has_alpha, bits_per_sample, channels, &data)
+    decode_image_data_hint(width, height, rowstride, has_alpha, bits_per_sample, channels, data)
 }
 
 fn load_icon_hint(raw: &str) -> Option<(u32, u32, Vec<u8>)> {
@@ -915,7 +908,6 @@ mod tests {
         channels: i32,
         bytes: &[u8],
     ) -> Value {
-        let items = bytes.iter().copied().map(Value::Byte).collect();
         Value::Struct(vec![
             Value::Int32(width),
             Value::Int32(height),
@@ -923,7 +915,7 @@ mod tests {
             Value::Boolean(has_alpha),
             Value::Int32(bits_per_sample),
             Value::Int32(channels),
-            Value::Array { elem_sig: "y".into(), items },
+            Value::Bytes(bytes.to_vec()),
         ])
     }
 

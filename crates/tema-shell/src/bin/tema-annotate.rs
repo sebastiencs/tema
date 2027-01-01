@@ -1415,19 +1415,13 @@ fn portal_save_file_dialog(dir: &Path, suggested_name: &str) -> Result<Option<Pa
         .add_match(&expected_rule, timeout)
         .map_err(|err| format!("subscribe Response: {err}"))?;
 
-    let mut folder_items: Vec<Value> = dir
-        .as_os_str()
-        .as_bytes()
-        .iter()
-        .copied()
-        .map(Value::Byte)
-        .collect();
-    folder_items.push(Value::Byte(0));
+    let mut folder_bytes = dir.as_os_str().as_bytes().to_vec();
+    folder_bytes.push(0);
 
     let options = Value::dict_sv(vec![
         ("handle_token".to_string(), Value::String(token)),
         ("current_name".to_string(), Value::String(suggested_name.to_string())),
-        ("current_folder".to_string(), Value::Array { elem_sig: "y".into(), items: folder_items }),
+        ("current_folder".to_string(), Value::Bytes(folder_bytes)),
     ]);
 
     let call = Message::method_call(

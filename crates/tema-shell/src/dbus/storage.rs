@@ -135,20 +135,10 @@ fn extract_u64(v: &Value) -> Option<u64> {
 }
 
 fn extract_bytes(v: &Value) -> Option<Vec<u8>> {
-    let Value::Array { elem_sig, items } = unwrap_variant(v) else {
-        return None;
-    };
-    if elem_sig != "y" {
-        return None;
+    match unwrap_variant(v) {
+        Value::Bytes(bytes) => Some(bytes.clone()),
+        _ => None,
     }
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
-            Value::Byte(b) => out.push(*b),
-            _ => return None,
-        }
-    }
-    Some(out)
 }
 
 fn extract_nul_terminated_str(v: &Value) -> Option<String> {
@@ -1235,13 +1225,7 @@ mod tests {
             vec![b"/run/media/alice/USB\0".to_vec(), b"/mnt/backup\0\0".to_vec(), b"\0".to_vec()];
         let val = Value::Array {
             elem_sig: "ay".to_string(),
-            items: raw
-                .into_iter()
-                .map(|bytes| Value::Array {
-                    elem_sig: "y".to_string(),
-                    items: bytes.into_iter().map(Value::Byte).collect(),
-                })
-                .collect(),
+            items: raw.into_iter().map(Value::Bytes).collect(),
         };
         let extracted = extract_byte_array_vec(&val);
         assert_eq!(
