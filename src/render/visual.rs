@@ -126,6 +126,75 @@ pub struct BlurVisualStyle {
     pub passes: u8,
 }
 
+pub const MAX_KAWASE_ITERATIONS: u8 = 4;
+
+/// A single downsample or upsample step in a [`DualKawasePlan`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DualKawasePass {
+    pub src_level: usize,
+    pub dst_level: usize,
+    pub is_up: bool,
+    pub dst_width: u32,
+    pub dst_height: u32,
+    /// `[0.5 / dst_width, 0.5 / dst_height]`
+    pub halfpixel: [f32; 2],
+    pub offset: f32,
+}
+
+/// Shared Dual Kawase pyramid dimensions and pass sequence for all render backends.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DualKawasePlan {
+    pub iterations: u8,
+    pub offset: f32,
+    /// `levels.len() == iterations as usize + 1`, `levels[0] == (width, height)`.
+    pub levels: Vec<(u32, u32)>,
+    /// `iterations` down passes (`0->1 .. N-1->N`) followed by `iterations` up passes (`N->N-1 .. 1->0`).
+    pub passes: Vec<DualKawasePass>,
+}
+
+impl DualKawasePlan {
+    /// Build a Dual Kawase pyramid and symmetric down/up pass plan for `width × height`.
+    /// Returns `None` when either dimension is zero.
+    pub fn new(width: u32, height: u32, style: BlurVisualStyle) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let iterations = style.passes.clamp(1, MAX_KAWASE_ITERATIONS);
+        let offset = (style.radius.max(1) as f32 * 0.5).clamp(1.0, 8.0);
+
+        let iter_count = usize::from(iterations);
+        let mut levels = Vec::with_capacity(iter_count + 1);
+        levels.push((width, height));
+        for _ in 0..iter_count {
+            let (prev_w, prev_h) = *levels.last().expect("levels starts with base dimensions");
+            levels.push((prev_w.div_ceil(2).max(1), prev_h.div_ceil(2).max(1)));
+        }
+
+        let mut passes = Vec::with_capacity(iter_count * 2);
+        let mut push_pass = |src_level: usize, dst_level: usize, is_up: bool| {
+            let (dst_width, dst_height) = levels[dst_level];
+            passes.push(DualKawasePass {
+                src_level,
+                dst_level,
+                is_up,
+                dst_width,
+                dst_height,
+                halfpixel: [0.5 / dst_width as f32, 0.5 / dst_height as f32],
+                offset,
+            });
+        };
+
+        for k in 0..iter_count {
+            push_pass(k, k + 1, false);
+        }
+        for k in (0..iter_count).rev() {
+            push_pass(k + 1, k, true);
+        }
+
+        Some(Self { iterations, offset, levels, passes })
+    }
+}
+
 /// Client blur in global compositor coordinates.
 ///
 /// Rects are clipped to the surface, sorted by `(y, x)`, non-overlapping, and
@@ -664,8 +733,8 @@ mod tests {
     use {
         super::{
             border_outer_radius, rounded_ring, shadow_geometry, BlurVisualStyle, BorderGradient,
-            BorderVisualStyle, RootSurfaceVisualState, RoundedRing, ShadowVisualStyle,
-            SurfaceEffectStyle, WindowClip,
+            BorderVisualStyle, DualKawasePass, DualKawasePlan, RootSurfaceVisualState, RoundedRing,
+            ShadowVisualStyle, SurfaceEffectStyle, WindowClip, MAX_KAWASE_ITERATIONS,
         },
         crate::{
             config::{RgbaColor, RoundingPower, ShadowPower},
@@ -1053,5 +1122,71 @@ mod tests {
         assert!(!covers(&corners.rects, 0, 0));
         assert!(covers(&corners.rects, -1, 10));
         assert!(covers(&corners.rects, 10, 10));
+    }
+
+    #[test]
+    fn dual_kawase_plan_builds_pyramid_and_symmetric_passes() {
+        let style = BlurVisualStyle { radius: 12, passes: 2 };
+        assert_eq!(DualKawasePlan::new(0, 10, style), None);
+        assert_eq!(DualKawasePlan::new(10, 0, style), None);
+
+        let plan = DualKawasePlan::new(100, 50, style).unwrap();
+        assert_eq!(plan.iterations, 2);
+        assert_eq!(plan.offset, 6.0);
+        assert_eq!(plan.levels, vec![(100, 50), (50, 25), (25, 13)]);
+        assert_eq!(
+            plan.passes,
+            vec![
+                DualKawasePass {
+                    src_level: 0,
+                    dst_level: 1,
+                    is_up: false,
+                    dst_width: 50,
+                    dst_height: 25,
+                    halfpixel: [0.5 / 50.0, 0.5 / 25.0],
+                    offset: 6.0,
+                },
+                DualKawasePass {
+                    src_level: 1,
+                    dst_level: 2,
+                    is_up: false,
+                    dst_width: 25,
+                    dst_height: 13,
+                    halfpixel: [0.5 / 25.0, 0.5 / 13.0],
+                    offset: 6.0,
+                },
+                DualKawasePass {
+                    src_level: 2,
+                    dst_level: 1,
+                    is_up: true,
+                    dst_width: 50,
+                    dst_height: 25,
+                    halfpixel: [0.5 / 50.0, 0.5 / 25.0],
+                    offset: 6.0,
+                },
+                DualKawasePass {
+                    src_level: 1,
+                    dst_level: 0,
+                    is_up: true,
+                    dst_width: 100,
+                    dst_height: 50,
+                    halfpixel: [0.5 / 100.0, 0.5 / 50.0],
+                    offset: 6.0,
+                },
+            ]
+        );
+
+        let tiny = DualKawasePlan::new(1, 1, BlurVisualStyle { radius: 0, passes: 0 }).unwrap();
+        assert_eq!(tiny.iterations, 1);
+        assert_eq!(tiny.offset, 1.0);
+        assert_eq!(tiny.levels, vec![(1, 1), (1, 1)]);
+        assert_eq!(tiny.passes.len(), 2);
+
+        let clamped_max =
+            DualKawasePlan::new(64, 64, BlurVisualStyle { radius: 100, passes: 10 }).unwrap();
+        assert_eq!(clamped_max.iterations, MAX_KAWASE_ITERATIONS);
+        assert_eq!(clamped_max.offset, 8.0);
+        assert_eq!(clamped_max.levels, vec![(64, 64), (32, 32), (16, 16), (8, 8), (4, 4)]);
+        assert_eq!(clamped_max.passes.len(), usize::from(MAX_KAWASE_ITERATIONS) * 2);
     }
 }

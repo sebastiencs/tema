@@ -32,6 +32,9 @@ pub(crate) use backend::{
     AsyncShmTransferId, AsyncShmUploadRequest,
 };
 
+#[allow(unused_imports)]
+pub use visual::{DualKawasePass, DualKawasePlan};
+
 pub use {
     backend::{
         FormatSupport, GpuSupersampleFrame, GraphicsApi, OffscreenTarget, RenderCompletion,
