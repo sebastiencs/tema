@@ -407,10 +407,6 @@ impl EGL {
 
 static EGL_INSTANCE: Mutex<Option<EGL>> = Mutex::new(None);
 
-pub fn init() -> Result<(), String> {
-    ensure_initialized_egl().map(|_| ())
-}
-
 pub(super) fn ensure_initialized_egl() -> Result<EGL, String> {
     let mut slot = EGL_INSTANCE.lock().expect("EGL init lock");
     if let Some(egl) = slot.as_ref() {

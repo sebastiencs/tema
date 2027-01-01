@@ -54,7 +54,6 @@ fn open_render_node() -> Option<OwnedFd> {
 }
 
 fn pair() -> Option<Pair> {
-    crate::render::gles::init().ok()?;
     let fd = open_render_node()?;
     let drm = DrmFd::from_owned(fd);
     let gbm = GbmDevice::new(&drm).ok()?;

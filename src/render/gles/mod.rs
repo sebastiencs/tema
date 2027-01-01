@@ -8,7 +8,7 @@ mod renderer;
 mod resources;
 mod sync;
 
-pub use {loader::init, renderer::GlesRenderer};
+pub use renderer::GlesRenderer;
 
 pub use crate::render::{RenderCompletion, TextureMask as RenderItemMask};
 
