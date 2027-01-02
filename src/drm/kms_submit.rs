@@ -873,6 +873,44 @@ pub(super) fn test_underlay_commit(
     ok
 }
 
+fn cursor_commit_in_fence_fd(
+    for_test_only: bool,
+    allow_in_fence: bool,
+    output_allows_in_fence: bool,
+    plane_has_in_fence_prop: bool,
+    cursor_fence_value: Option<i64>,
+) -> Option<i64> {
+    if for_test_only {
+        None
+    } else if allow_in_fence && output_allows_in_fence {
+        Some(cursor_fence_value.unwrap_or(-1))
+    } else {
+        plane_has_in_fence_prop.then_some(-1)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn underlay_primary_color_changing(
+    output_color_or_hdr_changing: bool,
+    has_color_pipeline: bool,
+    committed_primary_color_pipeline: bool,
+    is_yuv: bool,
+    committed_primary_is_yuv: bool,
+    committed_test_key: Option<UnderlayTestKey>,
+    color_encoding: Option<u64>,
+    color_range: Option<u64>,
+    color_pipeline_head: Option<ColoropId>,
+) -> bool {
+    output_color_or_hdr_changing
+        || (has_color_pipeline != committed_primary_color_pipeline)
+        || (is_yuv != committed_primary_is_yuv)
+        || committed_test_key.is_some_and(|prev| {
+            prev.primary_color_encoding != color_encoding
+                || prev.primary_color_range != color_range
+                || prev.primary_color_pipeline_head != color_pipeline_head
+        })
+}
+
 impl Drm {
     fn append_cursor_plane_changes(
         &self,
@@ -880,7 +918,17 @@ impl Drm {
         changes: &mut AtomicReq,
         cursor: Option<&CursorPlaneCandidate>,
     ) {
-        self.append_cursor_plane_changes_inner(drm_crtc_id, changes, cursor, false);
+        self.append_cursor_plane_changes_with_in_fence(drm_crtc_id, changes, cursor, true);
+    }
+
+    fn append_cursor_plane_changes_with_in_fence(
+        &self,
+        drm_crtc_id: u32,
+        changes: &mut AtomicReq,
+        cursor: Option<&CursorPlaneCandidate>,
+        allow_in_fence: bool,
+    ) {
+        self.append_cursor_plane_changes_inner(drm_crtc_id, changes, cursor, false, allow_in_fence);
     }
 
     pub(super) fn append_cursor_plane_changes_for_test(
@@ -889,7 +937,7 @@ impl Drm {
         changes: &mut AtomicReq,
         cursor: Option<&CursorPlaneCandidate>,
     ) {
-        self.append_cursor_plane_changes_inner(drm_crtc_id, changes, cursor, true);
+        self.append_cursor_plane_changes_inner(drm_crtc_id, changes, cursor, true, false);
     }
 
     fn append_cursor_plane_changes_inner(
@@ -898,6 +946,7 @@ impl Drm {
         changes: &mut AtomicReq,
         cursor: Option<&CursorPlaneCandidate>,
         for_test_only: bool,
+        allow_in_fence: bool,
     ) {
         let Some(output) = self.output(drm_crtc_id) else {
             return;
@@ -945,15 +994,13 @@ impl Drm {
                 },
             ),
         };
-        let in_fence_fd = if for_test_only {
-            None
-        } else {
-            Some(
-                cursor
-                    .map(|cursor| cursor_in_fence_value(&cursor.completion))
-                    .unwrap_or(-1),
-            )
-        };
+        let in_fence_fd = cursor_commit_in_fence_fd(
+            for_test_only,
+            allow_in_fence,
+            output.allow_in_fence_fd,
+            plane.in_fence_fd.is_some(),
+            cursor.map(|cursor| cursor_in_fence_value(&cursor.completion)),
+        );
         let hotspot = Some(cursor.map(|c| (c.hotspot_x, c.hotspot_y)).unwrap_or((0, 0)));
         stage_plane_commit(
             changes,
@@ -1349,6 +1396,14 @@ impl Drm {
                 .collect();
             let want_damage_clips =
                 primary_wants_damage_clips || overlay_wants.iter().any(|&wants| wants);
+            let cursor_has_in_fence = cursor_plane.as_ref().is_some_and(|c| {
+                !c.completion.used_blocking_fallback
+                    && c.completion.in_fence_fd.is_some()
+                    && output
+                        .in_use
+                        .cursor_plane()
+                        .is_some_and(|p| p.in_fence_fd.is_some())
+            });
             (
                 primary_wants_damage_clips,
                 overlay_wants,
@@ -1358,7 +1413,8 @@ impl Drm {
                         && render_completion.in_fence_fd.is_some())
                         || overlays.iter().any(|o| {
                             o.acquire_fence.is_some() && o.plane_props.in_fence_fd.is_some()
-                        })),
+                        })
+                        || cursor_has_in_fence),
                 pending_modeset,
                 crtc_commit,
                 detached_planes,
@@ -1492,6 +1548,7 @@ impl Drm {
             !cursor.completion.used_blocking_fallback && cursor.completion.in_fence_fd.is_some()
         });
         let mut waited_dropped_fence = false;
+        let mut waited_cursor_fence = false;
         let mut waited_overlay_fences = vec![false; overlays.len()];
         for attempt in render_commit_attempts(
             want_damage_clips,
@@ -1509,16 +1566,17 @@ impl Drm {
                         "render fence before a KMS commit without IN_FENCE_FD",
                     );
                 }
-                if wait_cursor {
-                    if let Some(fence) = cursor_plane
-                        .as_ref()
-                        .and_then(|cursor| cursor.completion.in_fence_fd.as_ref())
-                    {
-                        self.wait_fence_dup(
-                            fence,
-                            "cursor render fence before a KMS commit without IN_FENCE_FD",
-                        );
-                    }
+            }
+            if wait_cursor && !waited_cursor_fence {
+                waited_cursor_fence = true;
+                if let Some(fence) = cursor_plane
+                    .as_ref()
+                    .and_then(|cursor| cursor.completion.in_fence_fd.as_ref())
+                {
+                    self.wait_fence_dup(
+                        fence,
+                        "cursor render fence before a KMS commit without IN_FENCE_FD",
+                    );
                 }
             }
             for (idx, overlay) in overlays.iter().enumerate() {
@@ -1694,7 +1752,12 @@ impl Drm {
             for &(handle, fb_id, crtc_id) in &detached_overlay_planes {
                 stage_plane_commit(&mut changes, &PlaneCommit::Detach { handle, fb_id, crtc_id });
             }
-            self.append_cursor_plane_changes(drm_crtc_id, &mut changes, cursor_plane.as_ref());
+            self.append_cursor_plane_changes_with_in_fence(
+                drm_crtc_id,
+                &mut changes,
+                cursor_plane.as_ref(),
+                attempt.in_fence,
+            );
 
             let color_blobs = match self.append_output_color_changes(
                 drm_crtc_id,
@@ -2378,6 +2441,7 @@ impl Drm {
                 overlay.as_ref(),
                 "underlay overlay render fence after missing DRM output",
             );
+            self.wait_cursor_render_from(cursor_plane.take());
             return Err(UnderlaySubmitError::Commit(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "missing DRM output pipeline for underlay",
@@ -2396,6 +2460,7 @@ impl Drm {
                 overlay.as_ref(),
                 "underlay overlay render fence after missing overlay plane",
             );
+            self.wait_cursor_render_from(cursor_plane.take());
             return Err(UnderlaySubmitError::Commit(std::io::Error::other(
                 "missing underlay overlay plane",
             )));
@@ -2421,6 +2486,7 @@ impl Drm {
             && output.committed_overlay_planes.as_slice() == [overlay_plane_id];
 
         if primary.is_none() && overlay.is_none() {
+            self.wait_cursor_render_from(cursor_plane.take());
             return Err(UnderlaySubmitError::Commit(std::io::Error::other(
                 "underlay commit requires primary or overlay update",
             )));
@@ -2434,11 +2500,13 @@ impl Drm {
                 overlay.as_ref(),
                 "underlay overlay render fence after missing active primary underlay fb",
             );
+            self.wait_cursor_render_from(cursor_plane.take());
             return Err(UnderlaySubmitError::Commit(std::io::Error::other(
                 "overlay-only underlay requires active primary underlay fb",
             )));
         }
         if overlay.is_none() && !already_committed_on_this_overlay_plane {
+            self.wait_cursor_render_from(cursor_plane.take());
             return Err(UnderlaySubmitError::Commit(std::io::Error::other(
                 "underlay-only commit requires already-committed overlay plane",
             )));
@@ -2451,6 +2519,7 @@ impl Drm {
                     overlay.as_ref(),
                     "underlay overlay render fence after missing overlay render buffer",
                 );
+                self.wait_cursor_render_from(cursor_plane.take());
                 return Err(UnderlaySubmitError::Commit(std::io::Error::other(
                     "missing underlay overlay render buffer",
                 )));
@@ -2482,6 +2551,7 @@ impl Drm {
         let committed_primary_geometry = output.committed_primary_geometry;
         let committed_primary_color_pipeline = output.committed_primary_color_pipeline;
         let committed_primary_is_yuv = output.committed_primary_is_yuv;
+        let committed_underlay_test_key = output.committed_underlay_test_key;
         let committed_primary_blend_mode = output.committed_primary_blend_mode;
         let committed_overlay_blend_modes = output.committed_overlay_blend_modes.clone();
         let writes_content_type = output.content_type_update(now).is_some();
@@ -2508,9 +2578,17 @@ impl Drm {
         let (primary_geometry, primary_rects, want_primary_damage_clips) =
             if let Some(ref p) = primary {
                 let geom = underlay_primary_geometry(p.bounds, p.buffer_size);
-                let primary_color_or_hdr_changing = output_color_or_hdr_changing
-                    || (p.color_pipeline.is_some() != committed_primary_color_pipeline)
-                    || (p.color_encoding.is_some() != committed_primary_is_yuv);
+                let primary_color_or_hdr_changing = underlay_primary_color_changing(
+                    output_color_or_hdr_changing,
+                    p.color_pipeline.is_some(),
+                    committed_primary_color_pipeline,
+                    p.color_encoding.is_some(),
+                    committed_primary_is_yuv,
+                    committed_underlay_test_key,
+                    p.color_encoding,
+                    p.color_range,
+                    p.color_pipeline.as_ref().map(|cp| cp.head),
+                );
                 let rects = buffer_damage_to_mode_rects(
                     p.buffer_damage.as_ref(),
                     p.buffer_size.0,
@@ -2547,12 +2625,21 @@ impl Drm {
         };
 
         let want_damage_clips = want_primary_damage_clips || want_overlay_damage_clips;
+        let cursor_has_in_fence = cursor_plane.as_ref().is_some_and(|c| {
+            !c.completion.used_blocking_fallback
+                && c.completion.in_fence_fd.is_some()
+                && self
+                    .output(drm_crtc_id)
+                    .and_then(|o| o.in_use.cursor_plane())
+                    .is_some_and(|p| p.in_fence_fd.is_some())
+        });
         let want_in_fence = allow_in_fence_fd
             && ((primary_plane.in_fence_fd.is_some() && acquire_fence.as_fd().is_some())
                 || (overlay_plane.in_fence_fd.is_some()
                     && overlay
                         .as_ref()
-                        .is_some_and(|ov| ov.render_completion.in_fence_fd.is_some())));
+                        .is_some_and(|ov| ov.render_completion.in_fence_fd.is_some()))
+                || cursor_has_in_fence);
 
         let mut color_einval = OptionalColorEinval::default();
         let mut last_error = None;
@@ -2745,7 +2832,12 @@ impl Drm {
             for &(handle, fb_id, crtc_id) in &detached_overlay_planes {
                 stage_plane_commit(&mut changes, &PlaneCommit::Detach { handle, fb_id, crtc_id });
             }
-            self.append_cursor_plane_changes(drm_crtc_id, &mut changes, cursor_plane.as_ref());
+            self.append_cursor_plane_changes_with_in_fence(
+                drm_crtc_id,
+                &mut changes,
+                cursor_plane.as_ref(),
+                attempt.in_fence,
+            );
 
             let color_blobs = match self.append_output_color_changes(
                 drm_crtc_id,
@@ -4630,6 +4722,126 @@ mod tests {
             surf_a,
             geom_a,
             false,
+        ));
+    }
+
+    #[test]
+    fn cursor_commit_in_fence_fd_drops_raw_fd_when_in_fence_disabled() {
+        assert_eq!(cursor_commit_in_fence_fd(true, true, true, true, Some(42)), None);
+        assert_eq!(cursor_commit_in_fence_fd(false, true, true, true, Some(42)), Some(42));
+        assert_eq!(cursor_commit_in_fence_fd(false, true, true, true, None), Some(-1));
+        assert_eq!(cursor_commit_in_fence_fd(false, false, true, true, Some(42)), Some(-1));
+        assert_eq!(cursor_commit_in_fence_fd(false, false, true, false, Some(42)), None);
+        assert_eq!(cursor_commit_in_fence_fd(false, true, false, true, Some(42)), Some(-1));
+        assert_eq!(cursor_commit_in_fence_fd(false, true, false, false, Some(42)), None);
+    }
+
+    #[test]
+    fn underlay_primary_color_changing_detects_yuv_encoding_range_and_pipeline_head_switch() {
+        let overlay_a = PlaneId::new(100).unwrap();
+        let geom_a = underlay_primary_geometry(RectI::new(0, 0, 1920, 1080).unwrap(), (1920, 1080));
+        let color_a = ColoropId::new(500).unwrap();
+        let color_b = ColoropId::new(501).unwrap();
+
+        let committed = UnderlayTestKey {
+            overlay_plane_id: overlay_a,
+            primary_geometry: geom_a,
+            primary_fourcc: DrmFourcc::Nv12,
+            primary_modifier: super::super::Modifier::LINEAR,
+            primary_blend_mode: Some(0),
+            primary_color_encoding: Some(1),
+            primary_color_range: Some(1),
+            primary_color_pipeline_head: Some(color_a),
+            cursor_active: false,
+        };
+
+        assert!(!underlay_primary_color_changing(
+            false,
+            true,
+            true,
+            true,
+            true,
+            Some(committed),
+            Some(1),
+            Some(1),
+            Some(color_a),
+        ));
+        assert!(!underlay_primary_color_changing(
+            false,
+            true,
+            true,
+            true,
+            true,
+            None,
+            Some(1),
+            Some(1),
+            Some(color_a),
+        ));
+        assert!(underlay_primary_color_changing(
+            true,
+            true,
+            true,
+            true,
+            true,
+            Some(committed),
+            Some(1),
+            Some(1),
+            Some(color_a),
+        ));
+        assert!(underlay_primary_color_changing(
+            false,
+            false,
+            true,
+            true,
+            true,
+            Some(committed),
+            Some(1),
+            Some(1),
+            Some(color_a),
+        ));
+        assert!(underlay_primary_color_changing(
+            false,
+            true,
+            true,
+            false,
+            true,
+            Some(committed),
+            Some(1),
+            Some(1),
+            Some(color_a),
+        ));
+        assert!(underlay_primary_color_changing(
+            false,
+            true,
+            true,
+            true,
+            true,
+            Some(committed),
+            Some(2),
+            Some(1),
+            Some(color_a),
+        ));
+        assert!(underlay_primary_color_changing(
+            false,
+            true,
+            true,
+            true,
+            true,
+            Some(committed),
+            Some(1),
+            Some(0),
+            Some(color_a),
+        ));
+        assert!(underlay_primary_color_changing(
+            false,
+            true,
+            true,
+            true,
+            true,
+            Some(committed),
+            Some(1),
+            Some(1),
+            Some(color_b),
         ));
     }
 }

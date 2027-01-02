@@ -2025,16 +2025,15 @@ fn optional_plane_attempts(want_damage_clips: bool, want_in_fence: bool) -> Vec<
     attempts
 }
 
-/// A commit that omits the render fence must CPU-wait it first. The cursor
-/// plane still programs its own `IN_FENCE_FD` on that attempt, so its fence is
-/// waited as well.
+/// A commit that omits `IN_FENCE_FD` (`use_in_fence == false`) drops both the
+/// render/primary fence and the cursor `IN_FENCE_FD`, so each present fence
+/// must be CPU-waited independently before committing.
 fn dropped_in_fence_wait(
     use_in_fence: bool,
     render_fence_present: bool,
     cursor_fence_present: bool,
 ) -> (bool, bool) {
-    let wait_render = !use_in_fence && render_fence_present;
-    (wait_render, wait_render && cursor_fence_present)
+    (!use_in_fence && render_fence_present, !use_in_fence && cursor_fence_present)
 }
 
 fn rejected_explicit_kms_sync(want_in_fence: bool, use_in_fence: bool) -> bool {
@@ -12708,6 +12707,10 @@ impl DrmOutputModel {
                             .filter_map(|item| item.release_token.clone())
                             .collect()
                     };
+                    let had_damage_clips = drm
+                        .output(drm_crtc_id)
+                        .unwrap()
+                        .primary_supports_damage_clips();
                     match kms_submit::submit_underlay(
                         drm,
                         drm_crtc_id,
@@ -12731,15 +12734,20 @@ impl DrmOutputModel {
                                 let output = drm.output_mut(drm_crtc_id).unwrap();
                                 output.presentation_stats.fallback_reason = None;
                                 output.underlay_backoff.record_success(dmabuf_id);
-                                if output.primary_supports_damage_clips()
-                                    && (ul_candidate_committed || !was_underlay_active)
-                                {
+                                if output.primary_supports_damage_clips() {
+                                    if ul_candidate_committed || !was_underlay_active {
+                                        dispatcher.dispatch_to(
+                                            output_scheduler_id(self.output_id),
+                                            OutputSchedulerAction::ArmUnderlayIdleCollapse {
+                                                deadline: Instant::now()
+                                                    + UNDERLAY_IDLE_COLLAPSE_TIMEOUT,
+                                            },
+                                        );
+                                    }
+                                } else if had_damage_clips {
                                     dispatcher.dispatch_to(
                                         output_scheduler_id(self.output_id),
-                                        OutputSchedulerAction::ArmUnderlayIdleCollapse {
-                                            deadline: Instant::now()
-                                                + UNDERLAY_IDLE_COLLAPSE_TIMEOUT,
-                                        },
+                                        OutputSchedulerAction::CancelUnderlayIdleCollapse,
                                     );
                                 }
                             }
@@ -23717,7 +23725,7 @@ mod presentation_timing_tests {
         assert_eq!(attempts[waited_at[0]], (true, false));
 
         assert_eq!(dropped_in_fence_wait(false, true, false), (true, false));
-        assert_eq!(dropped_in_fence_wait(false, false, true), (false, false));
+        assert_eq!(dropped_in_fence_wait(false, false, true), (false, true));
         assert_eq!(dropped_in_fence_wait(true, true, true), (false, false));
 
         let without_fence = optional_plane_attempts(true, false);
