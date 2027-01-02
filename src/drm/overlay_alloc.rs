@@ -165,7 +165,16 @@ pub(super) fn allocate_overlay_planes(
     let Some((crtc, primary_props, overlay_planes)) = drm.output(drm_crtc_id).map(|output| {
         let crtc = output.in_use.crtc.handle;
         let primary_props = output.in_use.primary_plane().0.commit_props();
-        let overlays: Vec<Plane> = output.in_use.overlay_planes().cloned().collect();
+        let borrowed_cursor_handle = output
+            .in_use
+            .borrowed_cursor_overlay_plane()
+            .map(|p| p.handle);
+        let overlays: Vec<Plane> = output
+            .in_use
+            .overlay_planes()
+            .filter(|plane| Some(plane.handle) != borrowed_cursor_handle)
+            .cloned()
+            .collect();
         (crtc, primary_props, overlays)
     }) else {
         return Vec::new();

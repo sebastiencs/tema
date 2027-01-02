@@ -1780,6 +1780,37 @@ fn cursor_plane_commit_dimensions(fixed_cursor_size: (u32, u32)) -> (u64, u64, u
     (width as u64, height as u64, (width as u64) << 16, (height as u64) << 16)
 }
 
+fn cursor_plane_commit_geometry(
+    plane_kind: PlaneType,
+    cursor_x: i32,
+    cursor_y: i32,
+    fixed_cursor_size: (u32, u32),
+    crtc_bounds: RectI,
+) -> PrimaryPlaneGeometry {
+    let (crtc_width, crtc_height, src_width, src_height) = match plane_kind {
+        PlaneType::Overlay => {
+            let max_w =
+                u32::try_from(crtc_bounds.width.saturating_sub(cursor_x).max(0)).unwrap_or(0);
+            let max_h =
+                u32::try_from(crtc_bounds.height.saturating_sub(cursor_y).max(0)).unwrap_or(0);
+            let w = u64::from(fixed_cursor_size.0.min(max_w));
+            let h = u64::from(fixed_cursor_size.1.min(max_h));
+            (w, h, w << 16, h << 16)
+        }
+        PlaneType::Cursor | PlaneType::Primary => cursor_plane_commit_dimensions(fixed_cursor_size),
+    };
+    PrimaryPlaneGeometry {
+        crtc_x: cursor_x as u64,
+        crtc_y: cursor_y as u64,
+        crtc_width,
+        crtc_height,
+        src_x: 0,
+        src_y: 0,
+        src_width,
+        src_height,
+    }
+}
+
 fn parse_plane_size_hints(blob: &[u8]) -> Vec<(u32, u32)> {
     blob.chunks_exact(4)
         .filter_map(|chunk| {
@@ -2832,7 +2863,7 @@ impl DrmOutput {
 
     fn cursor_plane_is_ready(&self) -> bool {
         self.cursor_plane_supported
-            && self.in_use.cursor_plane().is_some()
+            && self.in_use.effective_cursor_plane().is_some()
             && matches!(self.cursor_plane_state, CursorPlaneState::Ready)
     }
 
@@ -3630,6 +3661,27 @@ impl ConnectorInUse {
 
     pub fn cursor_plane(&self) -> Option<&Plane> {
         self.cursor_plane_index.map(|index| &self.planes[index])
+    }
+
+    pub(super) fn borrowed_cursor_overlay_plane(&self) -> Option<&Plane> {
+        if self.cursor_plane_index.is_some() {
+            return None;
+        }
+        let primary_z = self.planes[self.primary_plane_index].zpos?;
+        self.overlay_planes()
+            .filter(|plane| {
+                plane.kind == PlaneType::Overlay
+                    && plane.zpos.is_some_and(|overlay_z| overlay_z > primary_z)
+                    && (plane.pixel_blend_mode.prop.is_none()
+                        || plane.pixel_blend_mode.premultiplied.is_some())
+                    && plane.formats.contains_key(&DrmFourcc::Argb8888)
+            })
+            .max_by_key(|plane| plane.zpos.unwrap_or(0))
+    }
+
+    pub(super) fn effective_cursor_plane(&self) -> Option<&Plane> {
+        self.cursor_plane()
+            .or_else(|| self.borrowed_cursor_overlay_plane())
     }
 
     pub(super) fn overlay_planes(&self) -> impl Iterator<Item = &Plane> {
@@ -5057,7 +5109,7 @@ impl Drm {
         for output in self.outputs.values() {
             crtcs.insert(output.in_use.crtc.handle);
             planes.insert(output.in_use.planes[output.in_use.primary_plane_index].handle);
-            if let Some(cursor) = output.in_use.cursor_plane() {
+            if let Some(cursor) = output.in_use.effective_cursor_plane() {
                 planes.insert(cursor.handle);
             }
         }
@@ -6889,7 +6941,7 @@ impl Drm {
             output.allow_in_fence_fd
                 && output
                     .in_use
-                    .cursor_plane()
+                    .effective_cursor_plane()
                     .is_some_and(|plane| plane.supports_explicit_sync())
         });
         cursor_render_sync_mode(self.renderer.capabilities().explicit_sync, plane_accepts_in_fence)
@@ -6969,7 +7021,7 @@ impl Drm {
     fn cursor_plane_format(&self, drm_crtc_id: u32) -> Result<PlaneFormat, &'static str> {
         let Some(plane) = self
             .output(drm_crtc_id)
-            .and_then(|output| output.in_use.cursor_plane())
+            .and_then(|output| output.in_use.effective_cursor_plane())
         else {
             log::debug!("Disabling hardware cursor: output has no ARGB8888 cursor plane");
             return Err("no ARGB8888 cursor plane");
@@ -7008,7 +7060,7 @@ impl Drm {
     fn cursor_plane_size_for_crtc(&self, drm_crtc_id: u32) -> (u32, u32) {
         let size_hints = self
             .output(drm_crtc_id)
-            .and_then(|output| output.in_use.cursor_plane())
+            .and_then(|output| output.in_use.effective_cursor_plane())
             .map(|plane| plane.size_hints.as_slice())
             .unwrap_or(&[]);
         select_cursor_plane_size(
@@ -27801,6 +27853,245 @@ mod crtc_assignment_tests {
                 .map(|p| p.handle),
             Some(ov_premultiplied.handle)
         );
+    }
+
+    #[test]
+    fn borrowed_cursor_overlay_plane_returns_none_when_dedicated_cursor_exists() {
+        use ConnectorState::Connected;
+
+        let (_, mut primary) = test_primary_plane(100);
+        primary.zpos = Some(1);
+        let (_, mut cursor) = test_typed_plane(200, PlaneType::Cursor, DrmFourcc::Argb8888, None);
+        cursor.zpos = Some(3);
+        let (_, mut overlay) = test_typed_plane(300, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        overlay.zpos = Some(2);
+
+        let (_, crtc) = test_crtc(40, 0, false, 100);
+        let (_, connector) = test_connector(7, Connected, &[40], None);
+
+        let in_use = ConnectorInUse {
+            crtc,
+            connector,
+            planes: vec![primary, cursor.clone(), overlay],
+            primary_plane_index: 0,
+            cursor_plane_index: Some(1),
+            overlay_plane_indices: vec![2],
+        };
+
+        assert!(in_use.borrowed_cursor_overlay_plane().is_none());
+        assert_eq!(in_use.effective_cursor_plane().map(|p| p.handle), Some(cursor.handle));
+    }
+
+    #[test]
+    fn borrowed_cursor_overlay_plane_selects_highest_zpos_argb8888_premultiplied_overlay() {
+        use ConnectorState::Connected;
+
+        let (_, mut primary) = test_primary_plane(100);
+        primary.zpos = Some(1);
+        let (_, mut ov_low) = test_typed_plane(301, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        ov_low.zpos = Some(2);
+        let (_, mut ov_high) = test_typed_plane(302, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        ov_high.zpos = Some(5);
+        ov_high.pixel_blend_mode = super::PixelBlendModeProps {
+            prop: Some(prop(970)),
+            premultiplied: Some(1),
+            none: Some(0),
+        };
+        let (_, mut ov_below_primary) =
+            test_typed_plane(303, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        ov_below_primary.zpos = Some(0);
+
+        let (_, crtc) = test_crtc(40, 0, false, 100);
+        let (_, connector) = test_connector(7, Connected, &[40], None);
+
+        let in_use = ConnectorInUse {
+            crtc,
+            connector,
+            planes: vec![primary, ov_low, ov_high.clone(), ov_below_primary],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+            overlay_plane_indices: vec![1, 2, 3],
+        };
+
+        assert_eq!(in_use.borrowed_cursor_overlay_plane().map(|p| p.handle), Some(ov_high.handle));
+        assert_eq!(in_use.effective_cursor_plane().map(|p| p.handle), Some(ov_high.handle));
+    }
+
+    #[test]
+    fn borrowed_cursor_overlay_plane_rejects_coverage_only_or_non_argb8888_overlay() {
+        use ConnectorState::Connected;
+
+        let (_, mut primary) = test_primary_plane(100);
+        primary.zpos = Some(1);
+
+        let (_, mut ov_coverage_only) =
+            test_typed_plane(301, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        ov_coverage_only.zpos = Some(2);
+        ov_coverage_only.pixel_blend_mode = super::PixelBlendModeProps {
+            prop: Some(prop(970)),
+            premultiplied: None,
+            none: Some(0),
+        };
+
+        let (_, mut ov_xrgb_only) =
+            test_typed_plane(302, PlaneType::Overlay, DrmFourcc::Xrgb8888, None);
+        ov_xrgb_only.zpos = Some(3);
+
+        let (_, mut ov_equal_z) =
+            test_typed_plane(303, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        ov_equal_z.zpos = Some(1);
+
+        let (_, ov_missing_z) =
+            test_typed_plane(304, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+
+        let (_, crtc) = test_crtc(40, 0, false, 100);
+        let (_, connector) = test_connector(7, Connected, &[40], None);
+
+        let in_use = ConnectorInUse {
+            crtc,
+            connector,
+            planes: vec![primary, ov_coverage_only, ov_xrgb_only, ov_equal_z, ov_missing_z],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+            overlay_plane_indices: vec![1, 2, 3, 4],
+        };
+
+        assert!(in_use.borrowed_cursor_overlay_plane().is_none());
+        assert!(in_use.effective_cursor_plane().is_none());
+    }
+
+    #[test]
+    fn cursor_plane_commit_geometry_clamps_overlay_at_right_and_bottom_edges_and_preserves_cursor_plane(
+    ) {
+        let crtc_bounds = crate::region::RectI::new(0, 0, 1920, 1080).unwrap();
+
+        // Overlay plane inside bounds keeps full cursor size.
+        let interior = super::cursor_plane_commit_geometry(
+            PlaneType::Overlay,
+            100,
+            200,
+            (64, 64),
+            crtc_bounds,
+        );
+        assert_eq!(
+            interior,
+            super::PrimaryPlaneGeometry {
+                crtc_x: 100,
+                crtc_y: 200,
+                crtc_width: 64,
+                crtc_height: 64,
+                src_x: 0,
+                src_y: 0,
+                src_width: 64 << 16,
+                src_height: 64 << 16,
+            }
+        );
+
+        // Overlay plane near right and bottom edges clamps CRTC and SRC dimensions.
+        let edge = super::cursor_plane_commit_geometry(
+            PlaneType::Overlay,
+            1900,
+            1060,
+            (64, 64),
+            crtc_bounds,
+        );
+        assert_eq!(
+            edge,
+            super::PrimaryPlaneGeometry {
+                crtc_x: 1900,
+                crtc_y: 1060,
+                crtc_width: 20,
+                crtc_height: 20,
+                src_x: 0,
+                src_y: 0,
+                src_width: 20 << 16,
+                src_height: 20 << 16,
+            }
+        );
+
+        // Overlay plane completely past right/bottom edge clamps to 0.
+        let past_edge = super::cursor_plane_commit_geometry(
+            PlaneType::Overlay,
+            1920,
+            1085,
+            (64, 64),
+            crtc_bounds,
+        );
+        assert_eq!(
+            past_edge,
+            super::PrimaryPlaneGeometry {
+                crtc_x: 1920,
+                crtc_y: 1085,
+                crtc_width: 0,
+                crtc_height: 0,
+                src_x: 0,
+                src_y: 0,
+                src_width: 0,
+                src_height: 0,
+            }
+        );
+
+        // Dedicated Cursor plane preserves fixed dimensions at edges.
+        let dedicated = super::cursor_plane_commit_geometry(
+            PlaneType::Cursor,
+            1900,
+            1060,
+            (64, 64),
+            crtc_bounds,
+        );
+        assert_eq!(
+            dedicated,
+            super::PrimaryPlaneGeometry {
+                crtc_x: 1900,
+                crtc_y: 1060,
+                crtc_width: 64,
+                crtc_height: 64,
+                src_x: 0,
+                src_y: 0,
+                src_width: 64 << 16,
+                src_height: 64 << 16,
+            }
+        );
+    }
+
+    #[test]
+    fn overlay_planes_to_detach_for_in_use_excludes_borrowed_cursor_overlay_plane() {
+        use ConnectorState::Connected;
+
+        let (_, mut primary) = test_primary_plane(100);
+        primary.zpos = Some(1);
+        let (_, mut ov_normal) =
+            test_typed_plane(301, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        ov_normal.zpos = Some(2);
+        let (_, mut ov_active) =
+            test_typed_plane(302, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        ov_active.zpos = Some(3);
+        let (_, mut ov_borrowed_cursor) =
+            test_typed_plane(303, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        ov_borrowed_cursor.zpos = Some(4);
+
+        let (_, crtc) = test_crtc(40, 0, false, 100);
+        let (_, connector) = test_connector(7, Connected, &[40], None);
+
+        let in_use = ConnectorInUse {
+            crtc,
+            connector,
+            planes: vec![primary, ov_normal.clone(), ov_active.clone(), ov_borrowed_cursor.clone()],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+            overlay_plane_indices: vec![1, 2, 3],
+        };
+
+        let borrowed = in_use.borrowed_cursor_overlay_plane().map(|p| p.handle);
+        assert_eq!(borrowed, Some(ov_borrowed_cursor.handle));
+
+        let committed = vec![ov_normal.handle, ov_active.handle, ov_borrowed_cursor.handle];
+        let active = vec![ov_active.handle];
+
+        let detach = super::kms_submit::overlay_planes_to_detach_for_in_use(
+            &in_use, &committed, &active, borrowed,
+        );
+        assert_eq!(detach, vec![(ov_normal.handle, ov_normal.fb_id, ov_normal.crtc_id)]);
     }
 }
 

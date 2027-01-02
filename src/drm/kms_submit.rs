@@ -7,7 +7,7 @@ use std::{
 use crate::{
     kms::{
         AtomicCommitFlags, AtomicReq, ColoropId, ConnectorId, CrtcId, DrmFourcc, FbId, ModeRect,
-        PlaneId, PropId,
+        PlaneId, PlaneType, PropId,
     },
     region::{DamageRegion, RectI},
     state::OutputId,
@@ -17,13 +17,13 @@ use crate::{
 
 use super::{
     color_pipeline::{stage_color_pipeline, PlannedColorPipeline},
-    cursor_in_fence_value, cursor_plane_commit_dimensions, dropped_in_fence_wait,
+    cursor_in_fence_value, cursor_plane_commit_geometry, dropped_in_fence_wait,
     einval_counts_as_content_type_rejection,
     overlay_alloc::PlannedOverlay,
     pending_modeset_scope, rejected_explicit_kms_sync, render_commit_attempts, retired_mode_blob,
-    stale_non_primary_planes, CursorPlaneCandidate, DirectScanoutCandidate, Drm, DrmFrameBuffer,
-    DrmOutput, ExternalScanoutFb, OptionalColorEinval, PendingModesetScope, Plane, ProgrammedHdr,
-    PropertyBlobGuard, RecordedEffectState, RenderSyncMode, SceneItemState,
+    stale_non_primary_planes, ConnectorInUse, CursorPlaneCandidate, DirectScanoutCandidate, Drm,
+    DrmFrameBuffer, DrmOutput, ExternalScanoutFb, OptionalColorEinval, PendingModesetScope, Plane,
+    ProgrammedHdr, PropertyBlobGuard, RecordedEffectState, RenderSyncMode, SceneItemState,
     SubmissionPresentationFeedback, SubmittedFrame, SubmittedFrameRegistration, SurfaceKey,
     UnderlayOverlayRedraw,
 };
@@ -246,7 +246,7 @@ fn set_active_planes(
         });
     }
     if has_cursor {
-        if let Some(cursor_plane) = output.in_use.cursor_plane() {
+        if let Some(cursor_plane) = output.in_use.effective_cursor_plane() {
             planes.push(tema_ipc::ActivePlaneInfo {
                 role: "cursor".to_string(),
                 id: cursor_plane.handle.raw(),
@@ -679,26 +679,44 @@ pub(super) fn stage_plane_commit(req: &mut AtomicReq, commit: &PlaneCommit) {
     }
 }
 
-fn overlay_planes_to_detach(
-    output: &DrmOutput,
-    active_overlays: &[PlannedOverlay],
+pub(super) fn overlay_planes_to_detach_for_in_use(
+    in_use: &ConnectorInUse,
+    committed_overlay_planes: &[PlaneId],
+    active_overlay_handles: &[PlaneId],
+    borrowed_cursor_plane: Option<PlaneId>,
 ) -> Vec<(PlaneId, PropId, PropId)> {
-    output
-        .committed_overlay_planes
+    committed_overlay_planes
         .iter()
         .filter(|handle| {
-            !active_overlays
-                .iter()
-                .any(|overlay| overlay.plane_props.handle == **handle)
+            Some(**handle) != borrowed_cursor_plane && !active_overlay_handles.contains(handle)
         })
         .filter_map(|handle| {
-            output
-                .in_use
+            in_use
                 .overlay_planes()
                 .find(|plane| plane.handle == *handle)
                 .map(|plane| (plane.handle, plane.fb_id, plane.crtc_id))
         })
         .collect()
+}
+
+fn overlay_planes_to_detach(
+    output: &DrmOutput,
+    active_overlays: &[PlannedOverlay],
+) -> Vec<(PlaneId, PropId, PropId)> {
+    let active_handles: Vec<PlaneId> = active_overlays
+        .iter()
+        .map(|overlay| overlay.plane_props.handle)
+        .collect();
+    let borrowed_cursor_plane = output
+        .in_use
+        .borrowed_cursor_overlay_plane()
+        .map(|plane| plane.handle);
+    overlay_planes_to_detach_for_in_use(
+        &output.in_use,
+        &output.committed_overlay_planes,
+        &active_handles,
+        borrowed_cursor_plane,
+    )
 }
 
 pub(super) fn fb_damage_clips_rects(
@@ -1003,12 +1021,10 @@ impl Drm {
         let Some(output) = self.output(drm_crtc_id) else {
             return;
         };
-        let Some(plane) = output.in_use.cursor_plane() else {
+        let Some(plane) = output.in_use.effective_cursor_plane() else {
             return;
         };
         let crtc = output.in_use.crtc.handle;
-        let (cursor_plane_width, cursor_plane_height, cursor_src_width, cursor_src_height) =
-            cursor_plane_commit_dimensions(self.cursor_plane_size_for_crtc(drm_crtc_id));
         let (fb, crtc_value, geometry) = match cursor {
             Some(cursor) => (
                 Some(
@@ -1020,16 +1036,13 @@ impl Drm {
                         .id(),
                 ),
                 Some(crtc),
-                PrimaryPlaneGeometry {
-                    crtc_x: cursor.x as u64,
-                    crtc_y: cursor.y as u64,
-                    crtc_width: cursor_plane_width,
-                    crtc_height: cursor_plane_height,
-                    src_x: 0,
-                    src_y: 0,
-                    src_width: cursor_src_width,
-                    src_height: cursor_src_height,
-                },
+                cursor_plane_commit_geometry(
+                    plane.kind,
+                    cursor.x,
+                    cursor.y,
+                    self.cursor_plane_size_for_crtc(drm_crtc_id),
+                    output.crtc_bounds(),
+                ),
             ),
             None => (
                 None,
@@ -1053,7 +1066,16 @@ impl Drm {
             plane.in_fence_fd.is_some(),
             cursor.map(|cursor| cursor_in_fence_value(&cursor.completion)),
         );
-        let hotspot = Some(cursor.map(|c| (c.hotspot_x, c.hotspot_y)).unwrap_or((0, 0)));
+        let hotspot = if plane.kind == PlaneType::Cursor {
+            Some(cursor.map(|c| (c.hotspot_x, c.hotspot_y)).unwrap_or((0, 0)))
+        } else {
+            None
+        };
+        let pixel_blend_mode = if plane.kind == PlaneType::Overlay && cursor.is_some() {
+            plane.pixel_blend_mode.premultiplied_value()
+        } else {
+            None
+        };
         stage_plane_commit(
             changes,
             &PlaneCommit::Attach {
@@ -1066,7 +1088,7 @@ impl Drm {
                 hotspot,
                 color_encoding: None,
                 color_range: None,
-                pixel_blend_mode: None,
+                pixel_blend_mode,
             },
         );
     }
@@ -1422,8 +1444,15 @@ impl Drm {
                     mode_blob_id: crtc_state.mode_blob_id,
                     link_status_good: output.in_use.connector.link_status_reset(),
                 });
+            let borrowed_cursor_handle = output
+                .in_use
+                .borrowed_cursor_overlay_plane()
+                .map(|p| p.handle);
             let detached_planes = if pending_modeset.is_some() {
                 stale_non_primary_planes(&output.in_use, crtc_commit.is_some())
+                    .into_iter()
+                    .filter(|(handle, _, _)| Some(*handle) != borrowed_cursor_handle)
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -1453,7 +1482,7 @@ impl Drm {
                     && c.completion.in_fence_fd.is_some()
                     && output
                         .in_use
-                        .cursor_plane()
+                        .effective_cursor_plane()
                         .is_some_and(|p| p.in_fence_fd.is_some())
             });
             (
@@ -3390,7 +3419,7 @@ pub(super) fn submit_cursor_only(
 ) -> std::io::Result<SubmittedFrameRegistration> {
     if !drm
         .output(drm_crtc_id)
-        .is_some_and(|output| output.in_use.cursor_plane().is_some())
+        .is_some_and(|output| output.in_use.effective_cursor_plane().is_some())
     {
         return Err(std::io::ErrorKind::Unsupported.into());
     }
@@ -3423,7 +3452,7 @@ pub(super) fn submit_cursor_only(
         .active_planes
         .retain(|p| p.role != "cursor");
     if cursor_plane.is_some() {
-        if let Some(cp) = output.in_use.cursor_plane() {
+        if let Some(cp) = output.in_use.effective_cursor_plane() {
             output
                 .presentation_stats
                 .active_planes
