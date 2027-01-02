@@ -556,8 +556,15 @@ fn blur_opaque_border_elision_keeps_minimum_damage(
                 let full2 = RectU { x: 0, y: 0, width: w2, height: h2 };
                 commit_window_expect_presented(ctx, win2, 0, &[full2])?;
 
+                // Mapping win2 tiles win1 into the left half and sends win1 a resize configure;
+                // resize and commit win1 so it exits pending-resize state before measuring win2.
+                ctx.wl.resize_window_buffers(win1, w2, h2)?;
+                win1.buffers[0].fill_rgba(COLOR_OPAQUE_WIN1)?;
+                let resized1 = RectU { x: 0, y: 0, width: w2, height: h2 };
+                commit_window_expect_presented(ctx, win1, 0, &[resized1])?;
+
                 // Flush the multi-buffer KMS swapchain ring with tiny 1x1 baseline commits so the
-                // initial full-window map damage does not linger in buffer_age history.
+                // initial full-window map/resize damage does not linger in buffer_age history.
                 let warmup = RectU { x: 0, y: 0, width: 1, height: 1 };
                 for _ in 0..2 {
                     commit_window_expect_presented(ctx, win2, 0, &[warmup])?;
