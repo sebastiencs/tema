@@ -143,14 +143,11 @@ pub fn send_feedback(
     scanout: &[ScanoutTranche],
     dispatcher: &mut ClientDispatcher,
 ) -> bool {
-    let source_devices = match feedback.target {
-        FeedbackTarget::Default => &table.default_devices,
-        FeedbackTarget::Surface(_) => &table.devices,
-    };
     let tranches: Vec<&DeviceTranche> = device_order
         .iter()
         .filter_map(|drm_id| {
-            source_devices
+            table
+                .devices
                 .iter()
                 .find(|device| device.drm_id == *drm_id && !device.indices.is_empty())
         })
@@ -852,8 +849,7 @@ mod tests {
     }
 
     #[test]
-    fn default_feedback_prefers_tiled_scanout_modifiers_while_surface_feedback_keeps_all_sampling()
-    {
+    fn default_and_surface_feedback_share_narrowed_tiled_scanout_modifiers() {
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
         let mut state = state_for_tests();
         let mut dispatcher = Dispatcher::default();
@@ -894,7 +890,7 @@ mod tests {
             .iter()
             .find(|event| event.opcode == 5)
             .expect("surface feedback sends tranche_formats");
-        assert_eq!(surface_formats.words[0], 6);
-        assert_eq!(decode_tranche_pairs(&table, surface_formats), vec![(1, 0), (1, 10), (1, 20)]);
+        assert_eq!(surface_formats.words[0], 4);
+        assert_eq!(decode_tranche_pairs(&table, surface_formats), vec![(1, 0), (1, 20)]);
     }
 }
