@@ -939,6 +939,25 @@ fn expand_sample_padding_for(
     padded
 }
 
+fn content_key_change_requires_full_damage(
+    current: &super::SceneItem,
+    previous: &super::SceneItemState,
+) -> bool {
+    if current.state.content_key == previous.content_key {
+        return false;
+    }
+    if matches!(current.state.key, super::SceneItemKey::Surface(_))
+        && matches!(
+            (&current.state.content_key, &previous.content_key),
+            (super::SceneItemContentKey::Buffer(_), super::SceneItemContentKey::Buffer(_))
+        )
+        && !current.damage.is_empty()
+    {
+        return false;
+    }
+    true
+}
+
 fn compute_history_damage_with_blurs(
     output_bounds: RectI,
     items: &[super::SceneItem],
@@ -967,7 +986,7 @@ fn compute_history_damage_with_blurs(
             return DamageRegion::from_rect(output_bounds);
         }
         if current.state.bounds != previous.bounds
-            || current.state.content_key != previous.content_key
+            || content_key_change_requires_full_damage(current, previous)
             || current.state.tex_transform != previous.tex_transform
             || current.state.alpha != previous.alpha
             || current.state.alpha_multiplier != previous.alpha_multiplier
@@ -1101,7 +1120,7 @@ pub(super) fn scene_change_damage(
             break;
         }
         if current.state.bounds != previous.bounds
-            || current.state.content_key != previous.content_key
+            || content_key_change_requires_full_damage(current, previous)
             || current.state.tex_transform != previous.tex_transform
             || current.state.alpha != previous.alpha
             || current.state.alpha_multiplier != previous.alpha_multiplier
@@ -5607,5 +5626,169 @@ mod tests {
             .render_damage
             .intersects_rect(RectI::new(0, 900, 50, 50).unwrap()));
         assert!(!pending4.content_changed);
+    }
+
+    #[test]
+    fn double_buffered_swap_with_subrect_damage_preserves_partial_damage() {
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        let out_bounds = RectI::new(0, 0, 800, 600).unwrap();
+        let win_bounds = RectI::new(0, 0, 400, 300).unwrap();
+        let sub_rect = RectI::new(50, 60, 16, 16).unwrap();
+        let untouched = RectI::new(0, 0, 40, 40).unwrap();
+        let make_frame = |buf_id: u32, damage: DamageRegion| {
+            let mut win =
+                item(1, win_bounds, u8::MAX, super::super::SceneItemMask::None, win_bounds);
+            win.state.content_key = super::super::SceneItemContentKey::Buffer(buffer_key(buf_id));
+            win.damage = damage;
+            let elements = vec![super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 0,
+            }];
+            (vec![win], elements)
+        };
+
+        let (items1, elems1) = make_frame(1, DamageRegion::from_rect(win_bounds));
+        let plan1 = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core,
+            items1,
+            Vec::new(),
+            elems1,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        submit_composited_and_flip(&mut core, plan1);
+
+        let (items2, elems2) = make_frame(2, DamageRegion::from_rect(sub_rect));
+        let plan2 = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core,
+            items2,
+            Vec::new(),
+            elems2,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(plan2.history_damage.covers_rect(sub_rect));
+        assert!(!plan2.history_damage.intersects_rect(untouched));
+    }
+
+    #[test]
+    fn double_buffered_swap_with_empty_damage_falls_back_to_full_bounds() {
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        let out_bounds = RectI::new(0, 0, 800, 600).unwrap();
+        let win_bounds = RectI::new(0, 0, 400, 300).unwrap();
+        let make_frame = |buf_id: u32, damage: DamageRegion| {
+            let mut win =
+                item(1, win_bounds, u8::MAX, super::super::SceneItemMask::None, win_bounds);
+            win.state.content_key = super::super::SceneItemContentKey::Buffer(buffer_key(buf_id));
+            win.damage = damage;
+            let elements = vec![super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 0,
+            }];
+            (vec![win], elements)
+        };
+
+        let (items1, elems1) = make_frame(1, DamageRegion::from_rect(win_bounds));
+        let plan1 = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core,
+            items1,
+            Vec::new(),
+            elems1,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        submit_composited_and_flip(&mut core, plan1);
+
+        let (items2, elems2) = make_frame(2, DamageRegion::new());
+        let plan2 = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core,
+            items2,
+            Vec::new(),
+            elems2,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(plan2.history_damage.covers_rect(win_bounds));
+    }
+
+    #[test]
+    fn named_cursor_content_key_change_still_damages_full_bounds() {
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        let out_bounds = RectI::new(0, 0, 800, 600).unwrap();
+        let cursor_bounds = RectI::new(100, 100, 32, 32).unwrap();
+        let sub_rect = RectI::new(104, 104, 4, 4).unwrap();
+        let make_frame = |fingerprint: u64, damage: DamageRegion| {
+            let mut cursor = cursor_item(cursor_bounds, fingerprint);
+            cursor.damage = damage;
+            let elements = vec![super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Overlay,
+                item_index: 0,
+            }];
+            (vec![cursor], elements)
+        };
+
+        let (items1, elems1) = make_frame(1, DamageRegion::from_rect(cursor_bounds));
+        let plan1 = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core,
+            items1,
+            Vec::new(),
+            elems1,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        submit_composited_and_flip(&mut core, plan1);
+
+        let (items2, elems2) = make_frame(2, DamageRegion::from_rect(sub_rect));
+        let plan2 = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core,
+            items2,
+            Vec::new(),
+            elems2,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(plan2.history_damage.covers_rect(cursor_bounds));
     }
 }
