@@ -4042,18 +4042,32 @@ mod tests {
         }
     }
 
-    fn make_dmabuf_buffer() -> std::rc::Rc<crate::buffer_content::BufferContent> {
-        let fd = std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+    fn make_dmabuf_buffer_with_format(
+        format: &'static super::super::Format,
+    ) -> std::rc::Rc<crate::buffer_content::BufferContent> {
+        let open_null = || std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let stride = 1280 * format.bpp.max(1);
+        let planes: Box<[crate::dmabuf::DmaBufPlane]> = match format.kind {
+            super::super::FormatKind::Yuv { planes: 2, .. } => Box::new([
+                crate::dmabuf::DmaBufPlane { offset: 0, stride, fd: open_null() },
+                crate::dmabuf::DmaBufPlane { offset: stride * 720, stride, fd: open_null() },
+            ]),
+            _ => Box::new([crate::dmabuf::DmaBufPlane { offset: 0, stride, fd: open_null() }]),
+        };
         let dmabuf = crate::dmabuf::DmaBuf {
             id: crate::dmabuf::DmaBufId::next(),
             width: 1280,
             height: 720,
-            format: super::super::XRGB8888,
+            format,
             modifier: super::super::Modifier::LINEAR,
-            planes: Box::new([crate::dmabuf::DmaBufPlane { offset: 0, stride: 1280 * 4, fd }]),
+            planes,
             sampling_device: None,
         };
         crate::buffer_content::BufferContent::new_dmabuf(dmabuf, false, false)
+    }
+
+    fn make_dmabuf_buffer() -> std::rc::Rc<crate::buffer_content::BufferContent> {
+        make_dmabuf_buffer_with_format(super::super::XRGB8888)
     }
 
     fn submit_underlay_and_flip(
@@ -6304,5 +6318,506 @@ mod tests {
         assert_eq!(plan.items[0].state.surface_key, Some(surface_key(1)));
         assert!(!plan.items[1].opaque);
         assert!(plan.items[1].opaque_region.is_empty());
+    }
+
+    #[test]
+    fn midstream_format_transitions_invalidate_underlay_and_collapse_on_translucent_argb() {
+        let out_bounds = RectI::new(0, 0, 1920, 1080).unwrap();
+        let underlay_bounds = RectI::new(100, 80, 1280, 720).unwrap();
+        let cutout_clip = clip(100, 80, 1280, 720, 12);
+        let identity = (surface_key(2), underlay_bounds);
+
+        let has_cutout = |elements: &[super::super::RecordedFrameElement]| {
+            elements.iter().any(|el| {
+                matches!(
+                    el,
+                    super::super::RecordedFrameElement::Effect {
+                        element: crate::render::EffectElement::TransparentCutout { .. },
+                        ..
+                    }
+                )
+            })
+        };
+
+        let make_scene =
+            |buf_id: u32,
+             rev: u64,
+             opaque: bool,
+             format: Option<&'static super::super::Format>,
+             representation: crate::color::ColorRepresentation| {
+                let mut wallpaper =
+                    item(1, out_bounds, u8::MAX, super::super::SceneItemMask::None, out_bounds);
+                wallpaper.damage.clear();
+                wallpaper.opaque = true;
+                wallpaper.opaque_region = DamageRegion::from_rect(out_bounds);
+
+                let mut win = item(
+                    2,
+                    underlay_bounds,
+                    u8::MAX,
+                    super::super::SceneItemMask::RoundedClip { clip: cutout_clip },
+                    underlay_bounds,
+                );
+                win.state.content_key =
+                    super::super::SceneItemContentKey::Buffer(buffer_key(buf_id));
+                win.state.representation = representation;
+                win.content_revision = rev;
+                win.opaque = opaque;
+                win.opaque_region = if opaque {
+                    DamageRegion::from_rect(underlay_bounds)
+                } else {
+                    DamageRegion::new()
+                };
+                win.fully_opaque_buffer = opaque;
+                win.underlay_candidate = opaque;
+                win.underlay_buffer = format.map(make_dmabuf_buffer_with_format);
+
+                let mut top_bar = item(
+                    3,
+                    RectI::new(0, 0, 1920, 32).unwrap(),
+                    u8::MAX,
+                    super::super::SceneItemMask::None,
+                    RectI::new(0, 0, 1920, 32).unwrap(),
+                );
+                top_bar.damage.clear();
+
+                let elements = vec![
+                    super::super::RecordedFrameElement::Texture {
+                        phase: crate::render::FramePhase::UnderWindow,
+                        item_index: 0,
+                    },
+                    super::super::RecordedFrameElement::Texture {
+                        phase: crate::render::FramePhase::Content,
+                        item_index: 1,
+                    },
+                    super::super::RecordedFrameElement::Texture {
+                        phase: crate::render::FramePhase::Overlay,
+                        item_index: 2,
+                    },
+                ];
+                (vec![wallpaper, win, top_bar], elements)
+            };
+
+        // 1. Warm an active underlay window with an opaque XRGB8888 dmabuf (age == Some(2)).
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        for buffer_index in [1usize, 0usize] {
+            let (items, elems) = make_scene(
+                10,
+                1,
+                true,
+                Some(super::super::XRGB8888),
+                crate::color::ColorRepresentation::default(),
+            );
+            let plan = build_frame_plan_with_core(
+                out_bounds,
+                out_bounds,
+                false,
+                &mut core,
+                items,
+                Vec::new(),
+                elems,
+                None,
+                false,
+                false,
+                false,
+                true,
+                false,
+            );
+            let pending = plan.underlay.as_ref().expect("warm XRGB8888 underlay");
+            submit_underlay_and_flip(
+                &mut core,
+                identity,
+                Some(&pending.overlay),
+                buffer_index,
+                plan.surface_revisions,
+            );
+        }
+        assert!(core.is_underlay_active());
+        assert_eq!(core.overlay_buffer_age(), Some(2));
+
+        // 2. Switch mid-stream to NV12: underlay stays active with candidate_committed == true.
+        let nv12_repr = crate::color::ColorRepresentation {
+            alpha_mode: None,
+            coefficients: Some(crate::color::Coefficients {
+                kind: crate::color::yuv::CoefficientKind::Bt709,
+                range: crate::color::yuv::VideoRange::Limited,
+            }),
+            chroma: Some(crate::color::ChromaSite::Type0),
+        };
+        let (items_nv12, elems_nv12) = make_scene(20, 2, true, Some(super::super::NV12), nv12_repr);
+        let plan_nv12 = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core,
+            items_nv12,
+            Vec::new(),
+            elems_nv12,
+            None,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        let pending_nv12 = plan_nv12
+            .underlay
+            .as_ref()
+            .expect("underlay stays active on NV12 switch");
+        assert!(pending_nv12.candidate_committed);
+        assert_eq!(pending_nv12.representation, nv12_repr);
+        submit_underlay_and_flip(
+            &mut core,
+            identity,
+            (!pending_nv12.overlay.render_damage.is_empty()).then_some(&pending_nv12.overlay),
+            1,
+            plan_nv12.surface_revisions,
+        );
+
+        // 3. Switch to translucent ARGB8888: underlay collapses, no TransparentCutout, full output damaged.
+        let (items_argb, elems_argb) =
+            make_scene(30, 3, false, None, crate::color::ColorRepresentation::default());
+        let plan_argb = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core,
+            items_argb,
+            Vec::new(),
+            elems_argb,
+            None,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(plan_argb.underlay.is_none());
+        assert!(!has_cutout(&plan_argb.frame_elements));
+        let mut remaining = DamageRegion::from_rect(out_bounds);
+        remaining.subtract_region(&plan_argb.damage);
+        assert!(remaining.is_empty());
+        submit_composited_and_flip(&mut core, plan_argb);
+        assert!(!core.is_underlay_active());
+
+        // 4. Switch back to opaque XRGB2101010: underlay re-enters cleanly with full overlay damage.
+        let (items_hdr, elems_hdr) = make_scene(
+            40,
+            4,
+            true,
+            Some(super::super::XRGB2101010),
+            crate::color::ColorRepresentation::default(),
+        );
+        let plan_hdr = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core,
+            items_hdr,
+            Vec::new(),
+            elems_hdr,
+            None,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        let pending_hdr = plan_hdr
+            .underlay
+            .as_ref()
+            .expect("underlay re-enters on opaque XRGB2101010");
+        assert!(pending_hdr.candidate_committed);
+        assert!(has_cutout(&pending_hdr.overlay.frame_elements));
+        assert_eq!(pending_hdr.overlay.render_damage.rects(), &[out_bounds]);
+    }
+
+    #[test]
+    fn rapid_direct_scanout_underlay_composited_transitions_preserve_damage_and_clear_cutout() {
+        let out_bounds = RectI::new(0, 0, 1920, 1080).unwrap();
+        let has_cutout = |elements: &[super::super::RecordedFrameElement]| {
+            elements.iter().any(|el| {
+                matches!(
+                    el,
+                    super::super::RecordedFrameElement::Effect {
+                        element: crate::render::EffectElement::TransparentCutout { .. },
+                        ..
+                    }
+                )
+            })
+        };
+
+        let make_fullscreen = |rev: u64| {
+            let mut win =
+                item(1, out_bounds, u8::MAX, super::super::SceneItemMask::None, out_bounds);
+            win.state.content_key =
+                super::super::SceneItemContentKey::Buffer(buffer_key(10 + rev as u32));
+            win.content_revision = rev;
+            win.opaque = true;
+            win.opaque_region = DamageRegion::from_rect(out_bounds);
+            win.fully_opaque_buffer = true;
+            win.scanout_candidate = true;
+            win.scanout_buffer = Some(make_dmabuf_buffer());
+            win.underlay_candidate = true;
+            win.underlay_buffer = Some(make_dmabuf_buffer());
+            win
+        };
+
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+
+        // Frame 1: Sole fullscreen opaque window -> DirectScanout.
+        let plan1 = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core,
+            vec![make_fullscreen(1)],
+            Vec::new(),
+            vec![super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 0,
+            }],
+            None,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(plan1.direct_scanout.is_some());
+        assert!(plan1.underlay.is_none());
+        let id1 = core.allocate_submission_id();
+        core.mark_frame_submitted(super::super::SubmittedFrame::DirectScanout {
+            submission: super::super::OutputSubmission {
+                id: id1,
+                output_id: None,
+                scene: plan1.scene,
+                in_frame_surfaces: plan1.in_frame_surfaces,
+                surface_revisions: plan1.surface_revisions,
+                presentation_feedbacks: plan1.presentation_feedbacks,
+                zero_copy: true,
+                effects: plan1.effects,
+                scene_build_duration: std::time::Duration::ZERO,
+                render_submit_duration: std::time::Duration::ZERO,
+                commit_duration: std::time::Duration::ZERO,
+                submitted_at: std::time::Instant::now(),
+                protected: plan1.protected,
+                async_flip: false,
+            },
+            scanout: super::super::ExternalScanoutFb::test_dummy(None),
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            cursor_release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id1).is_some());
+
+        // Frame 2: Add an overlay/bar item above it -> Underlay with TransparentCutout.
+        let top_bar = item(
+            2,
+            RectI::new(0, 0, 1920, 32).unwrap(),
+            u8::MAX,
+            super::super::SceneItemMask::None,
+            RectI::new(0, 0, 1920, 32).unwrap(),
+        );
+        let plan2 = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core,
+            vec![make_fullscreen(2), top_bar.clone()],
+            Vec::new(),
+            vec![
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 0,
+                },
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Overlay,
+                    item_index: 1,
+                },
+            ],
+            None,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(plan2.direct_scanout.is_none());
+        let pending2 = plan2.underlay.as_ref().expect("frame 2 underlay");
+        assert!(has_cutout(&pending2.overlay.frame_elements));
+        submit_underlay_and_flip(
+            &mut core,
+            (surface_key(1), out_bounds),
+            Some(&pending2.overlay),
+            1,
+            plan2.surface_revisions,
+        );
+
+        // Frame 3: Add SurfaceBlurBackdrop above it -> Composited, full output damaged, no TransparentCutout.
+        let blur_rect = RectI::new(200, 150, 200, 200).unwrap();
+        let plan3 = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core,
+            vec![make_fullscreen(3), top_bar],
+            Vec::new(),
+            vec![
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 0,
+                },
+                super::super::RecordedFrameElement::Effect {
+                    phase: crate::render::FramePhase::OverWindow,
+                    element: crate::render::EffectElement::SurfaceBlurBackdrop {
+                        region: crate::render::BlurRegion {
+                            bounds: blur_rect,
+                            rects: std::rc::Rc::from([blur_rect]),
+                        },
+                        style: crate::render::BlurVisualStyle { radius: 8, passes: 2 },
+                        alpha: u8::MAX,
+                    },
+                },
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Overlay,
+                    item_index: 1,
+                },
+            ],
+            None,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(plan3.underlay.is_none());
+        assert!(plan3.direct_scanout.is_none());
+        assert!(!has_cutout(&plan3.frame_elements));
+        let mut remaining = DamageRegion::from_rect(out_bounds);
+        remaining.subtract_region(&plan3.damage);
+        assert!(remaining.is_empty());
+        submit_composited_and_flip(&mut core, plan3);
+
+        // Frame 4: Remove bar + blur -> returns to DirectScanout cleanly.
+        let plan4 = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core,
+            vec![make_fullscreen(4)],
+            Vec::new(),
+            vec![super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 0,
+            }],
+            None,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(plan4.direct_scanout.is_some());
+        assert!(plan4.underlay.is_none());
+        assert_eq!(plan4.scanout_candidate, Some(surface_key(1)));
+    }
+
+    #[test]
+    fn cursor_hw_sw_hw_handoff_tracks_software_cursor_and_damages_old_position() {
+        let out_bounds = output_bounds();
+        let cursor_bounds = RectI::new(80, 40, 24, 24).unwrap();
+        let make_hw_cursor = || super::super::CursorPlaneCandidate {
+            x: cursor_bounds.x,
+            y: cursor_bounds.y,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            slot: 0,
+            completion: crate::render::RenderCompletion {
+                in_fence_fd: None,
+                used_blocking_fallback: false,
+            },
+        };
+
+        let make_scene = |bg_damaged: bool| {
+            let mut bg =
+                item(1, out_bounds, u8::MAX, super::super::SceneItemMask::None, out_bounds);
+            bg.opaque = true;
+            bg.opaque_region = DamageRegion::from_rect(out_bounds);
+            if !bg_damaged {
+                bg.damage.clear();
+            }
+            let sw_cursor = cursor_item(cursor_bounds, 11);
+            let elements = vec![super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 0,
+            }];
+            (vec![bg], vec![sw_cursor], elements)
+        };
+
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+
+        // Frame 1: hardware cursor active -> software cursor omitted from frame_elements.
+        let (items1, sw1, elems1) = make_scene(true);
+        let plan1 = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core,
+            items1,
+            sw1,
+            elems1,
+            Some(make_hw_cursor()),
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(plan1.frame_elements.len(), 1);
+        assert!(plan1
+            .items
+            .iter()
+            .all(|i| i.state.key != super::super::SceneItemKey::Cursor));
+        submit_composited_and_flip(&mut core, plan1);
+        assert!(!core.last_presented_has_software_cursor());
+
+        // Frame 2: hardware cursor unavailable -> software cursor incorporated and its bounds damaged.
+        let (items2, sw2, elems2) = make_scene(false);
+        let plan2 = build_frame_plan_with_core(
+            out_bounds, out_bounds, false, &mut core, items2, sw2, elems2, None, false, false,
+            false, false, false,
+        );
+        assert_eq!(plan2.frame_elements.len(), 2);
+        assert_eq!(plan2.items[1].state.key, super::super::SceneItemKey::Cursor);
+        assert!(plan2.damage.covers_rect(cursor_bounds));
+        submit_composited_and_flip(&mut core, plan2);
+        assert!(core.last_presented_has_software_cursor());
+
+        // Frame 3: hardware cursor returns -> software cursor omitted again and old SW bounds damaged.
+        let (items3, sw3, elems3) = make_scene(false);
+        let plan3 = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core,
+            items3,
+            sw3,
+            elems3,
+            Some(make_hw_cursor()),
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(plan3.frame_elements.len(), 1);
+        assert!(plan3
+            .items
+            .iter()
+            .all(|i| i.state.key != super::super::SceneItemKey::Cursor));
+        assert!(plan3.damage.covers_rect(cursor_bounds));
+        submit_composited_and_flip(&mut core, plan3);
+        assert!(!core.last_presented_has_software_cursor());
     }
 }
