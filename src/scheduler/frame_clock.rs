@@ -6,6 +6,10 @@ use std::{
 const DEFAULT_RENDER_BUDGET: Duration = Duration::from_millis(3);
 const DEFAULT_SUBMIT_BUDGET: Duration = Duration::from_millis(1);
 const DEFAULT_SAFETY_MARGIN: Duration = Duration::from_millis(1);
+const SAFETY_MARGIN_BUMP: Duration = Duration::from_micros(500);
+const SAFETY_MARGIN_DECAY_STEP: Duration = Duration::from_micros(100);
+const SAFETY_MARGIN_DECAY_STREAK: u32 = 300;
+const MAX_PACED_DISPATCH_LAG: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameClockMode {
@@ -128,12 +132,14 @@ pub struct FrameClock {
     work_requested_at: Option<Instant>,
     no_present_until: Option<Instant>,
     target_is_ready_now: bool,
+    target_is_vblank_paced: bool,
     timing_hints: TimingHints,
     render_budget: Duration,
     scene_build_budget: Duration,
     render_submit_budget: Duration,
     submit_budget: Duration,
     safety_margin: Duration,
+    on_time_present_streak: u32,
     missed_frames: u64,
     last_deadline_miss_ns: Option<i128>,
     composited_scene_build_history: RollingDurationHistory,
@@ -166,12 +172,14 @@ impl FrameClock {
             work_requested_at: None,
             no_present_until: None,
             target_is_ready_now: false,
+            target_is_vblank_paced: false,
             timing_hints: TimingHints::default(),
             render_budget: DEFAULT_RENDER_BUDGET,
             scene_build_budget: Duration::from_millis(1),
             render_submit_budget: Duration::from_millis(2),
             submit_budget: DEFAULT_SUBMIT_BUDGET,
             safety_margin: DEFAULT_SAFETY_MARGIN,
+            on_time_present_streak: 0,
             missed_frames: 0,
             last_deadline_miss_ns: None,
             composited_scene_build_history: RollingDurationHistory::new(),
@@ -198,6 +206,57 @@ impl FrameClock {
         self.recompute_targets();
     }
 
+    #[cfg(test)]
+    pub(super) fn request_frame_at(&mut self, reason: RequestFrameReason, at: Instant) {
+        self.pending_work = true;
+        self.work_requested_at.get_or_insert(at);
+        self.merge_reason(reason);
+        self.recompute_targets_at(at);
+    }
+
+    pub fn target_is_vblank_paced(&self) -> bool {
+        self.target_is_vblank_paced
+    }
+
+    pub fn observe_paced_present(&mut self, target_present: Instant, sample: &PresentSample) {
+        if self.mode != FrameClockMode::Fixed
+            || self.tearing
+            || self.last_present.is_none()
+            || !sample.flags.refresh_is_constant
+            || sample.flags.async_flip
+            || !sample.flags.kernel_timestamp
+        {
+            return;
+        }
+        let interval = self.nominal_interval();
+        let half_interval = interval / 2;
+        let max_margin = max(DEFAULT_SAFETY_MARGIN, half_interval);
+        let late_by = sample
+            .present_time
+            .saturating_duration_since(target_present);
+        if late_by >= half_interval {
+            self.missed_frames = self.missed_frames.saturating_add(1);
+            self.on_time_present_streak = 0;
+            self.safety_margin = self
+                .safety_margin
+                .saturating_add(SAFETY_MARGIN_BUMP)
+                .min(max_margin);
+            self.recompute_targets();
+        } else {
+            self.on_time_present_streak = self.on_time_present_streak.saturating_add(1);
+            if self.on_time_present_streak >= SAFETY_MARGIN_DECAY_STREAK {
+                self.on_time_present_streak = 0;
+                if self.safety_margin > DEFAULT_SAFETY_MARGIN {
+                    self.safety_margin = self
+                        .safety_margin
+                        .saturating_sub(SAFETY_MARGIN_DECAY_STEP)
+                        .max(DEFAULT_SAFETY_MARGIN);
+                    self.recompute_targets();
+                }
+            }
+        }
+    }
+
     pub fn consume_pending_work(&mut self) {
         self.pending_work = false;
         self.work_requested_at = None;
@@ -212,6 +271,8 @@ impl FrameClock {
             // A present from the old mode or refresh says nothing about the new one.
             self.last_present = None;
             self.no_present_until = None;
+            self.safety_margin = DEFAULT_SAFETY_MARGIN;
+            self.on_time_present_streak = 0;
         }
         self.mode = mode;
         if nominal_refresh_millihz > 0 {
@@ -432,6 +493,7 @@ impl FrameClock {
 
     fn recompute_targets_at(&mut self, now: Instant) {
         self.target_is_ready_now = false;
+        self.target_is_vblank_paced = false;
         if !self.pending_work {
             self.next_target_present = None;
             self.latest_render_start = None;
@@ -545,6 +607,17 @@ impl FrameClock {
         self.next_target_present = Some(target_present);
         self.latest_submit_or_commit = Some(latest_submit_or_commit);
         self.latest_render_start = Some(latest_render_start);
+        self.target_is_vblank_paced = matches!(self.mode, FrameClockMode::Fixed)
+            && !self.timing_hints.allow_immediate
+            && !self.timing_hints.wants_low_latency
+            && self.timing_hints.min_next_present.is_none()
+            && self.timing_hints.max_next_present.is_none()
+            && cadence == self.nominal_interval()
+            && last_present.flags.refresh_is_constant
+            && !last_present.flags.async_flip
+            && last_present.flags.kernel_timestamp
+            && req_now <= latest_render_start
+            && now.saturating_duration_since(latest_render_start) <= MAX_PACED_DISPATCH_LAG;
     }
 
     fn max_lead_for_cadence(cadence: Duration) -> Duration {
@@ -1222,5 +1295,300 @@ mod tests {
         // 0 Hz returns now.
         clock.nominal_refresh_millihz = 0;
         assert_eq!(clock.predict_next_present(base), base);
+    }
+
+    #[test]
+    fn target_is_vblank_paced_only_for_on_time_fixed_grid_requests() {
+        let base = Instant::now();
+        let interval = refresh_interval(60_000);
+        let target_present = base + interval;
+
+        // Bootstrap (last_present == None) -> false.
+        let mut clock = FrameClock::new();
+        clock.update_mode(FrameClockMode::Fixed, 60_000);
+        clock.request_frame_at(RequestFrameReason::Damage, base);
+        assert_eq!(clock.decide(base).disposition, ClockDisposition::RenderNow);
+        assert!(!clock.target_is_vblank_paced());
+        clock.consume_pending_work();
+
+        // Fixed mode after notify_presented(base) with on-time Damage / SurfaceCommit / Animation -> true.
+        clock.notify_presented(presented_at(base));
+        for reason in [
+            RequestFrameReason::Damage,
+            RequestFrameReason::SurfaceCommit,
+            RequestFrameReason::Animation,
+        ] {
+            clock.request_frame_at(reason, base + Duration::from_millis(1));
+            let expected_start = clock
+                .snapshot()
+                .latest_render_start
+                .expect("latest_render_start");
+            assert_eq!(clock.decide(expected_start).disposition, ClockDisposition::RenderNow);
+            assert!(clock.target_is_vblank_paced());
+            assert_eq!(
+                clock
+                    .decide(expected_start + Duration::from_micros(500))
+                    .disposition,
+                ClockDisposition::RenderNow
+            );
+            assert!(clock.target_is_vblank_paced());
+            clock.consume_pending_work();
+            assert!(!clock.target_is_vblank_paced());
+        }
+
+        // Late-arriving damage (requested after latest_render_start, before target_present) -> false.
+        clock.request_frame_at(
+            RequestFrameReason::Damage,
+            target_present - Duration::from_millis(1),
+        );
+        assert_eq!(
+            clock
+                .decide(target_present - Duration::from_millis(1))
+                .disposition,
+            ClockDisposition::RenderNow
+        );
+        assert!(!clock.target_is_vblank_paced());
+        clock.consume_pending_work();
+
+        // Dispatch/event-loop stall (> MAX_PACED_DISPATCH_LAG past latest_render_start) -> false.
+        clock.request_frame_at(RequestFrameReason::Damage, base + Duration::from_millis(1));
+        let expected_start = clock
+            .snapshot()
+            .latest_render_start
+            .expect("latest_render_start");
+        assert_eq!(
+            clock
+                .decide(expected_start + Duration::from_millis(2))
+                .disposition,
+            ClockDisposition::RenderNow
+        );
+        assert!(!clock.target_is_vblank_paced());
+        clock.consume_pending_work();
+
+        // last_present with async_flip: true -> false.
+        let mut async_sample = presented_at(base);
+        async_sample.flags.async_flip = true;
+        clock.notify_presented(async_sample);
+        clock.request_frame_at(RequestFrameReason::Damage, base + Duration::from_millis(1));
+        let expected_start = clock
+            .snapshot()
+            .latest_render_start
+            .expect("latest_render_start");
+        assert_eq!(clock.decide(expected_start).disposition, ClockDisposition::RenderNow);
+        assert!(!clock.target_is_vblank_paced());
+        clock.consume_pending_work();
+
+        // last_present with kernel_timestamp: false -> false.
+        let mut non_kernel_sample = presented_at(base);
+        non_kernel_sample.flags.kernel_timestamp = false;
+        clock.notify_presented(non_kernel_sample);
+        clock.request_frame_at(RequestFrameReason::Damage, base + Duration::from_millis(1));
+        let expected_start = clock
+            .snapshot()
+            .latest_render_start
+            .expect("latest_render_start");
+        assert_eq!(clock.decide(expected_start).disposition, ClockDisposition::RenderNow);
+        assert!(!clock.target_is_vblank_paced());
+        clock.consume_pending_work();
+
+        // Restore valid constant-refresh kernel-timestamp last_present.
+        clock.notify_presented(presented_at(base));
+
+        // Immediate/low-latency reasons -> false.
+        for reason in [
+            RequestFrameReason::Input,
+            RequestFrameReason::CursorOnly,
+            RequestFrameReason::ModeChange,
+            RequestFrameReason::RetryAfterPresent,
+            RequestFrameReason::Explicit,
+        ] {
+            clock.request_frame_at(reason, base + Duration::from_millis(1));
+            assert_eq!(
+                clock.decide(base + Duration::from_millis(1)).disposition,
+                ClockDisposition::RenderNow
+            );
+            assert!(!clock.target_is_vblank_paced());
+            clock.consume_pending_work();
+        }
+
+        // TimingHints with min_next_present or non-nominal cadence_hint -> false.
+        clock.request_frame_at(RequestFrameReason::Damage, base + Duration::from_millis(1));
+        clock.update_timing_hints(TimingHints {
+            min_next_present: Some(target_present),
+            ..TimingHints::default()
+        });
+        assert_eq!(
+            clock
+                .decide(target_present - Duration::from_millis(5))
+                .disposition,
+            ClockDisposition::RenderNow
+        );
+        assert!(!clock.target_is_vblank_paced());
+        clock.consume_pending_work();
+
+        clock.request_frame_at(RequestFrameReason::Damage, base + Duration::from_millis(1));
+        clock.update_timing_hints(TimingHints {
+            cadence_hint: Some(Duration::from_millis(8)),
+            ..TimingHints::default()
+        });
+        assert_eq!(
+            clock.decide(base + Duration::from_millis(4)).disposition,
+            ClockDisposition::RenderNow
+        );
+        assert!(!clock.target_is_vblank_paced());
+        clock.consume_pending_work();
+
+        // tearing == true -> false.
+        clock.set_tearing(true);
+        clock.request_frame_at(RequestFrameReason::Damage, base + Duration::from_millis(1));
+        assert_eq!(
+            clock.decide(base + Duration::from_millis(1)).disposition,
+            ClockDisposition::RenderNow
+        );
+        assert!(!clock.target_is_vblank_paced());
+        clock.consume_pending_work();
+        clock.set_tearing(false);
+
+        // Variable mode -> false.
+        clock.update_mode(FrameClockMode::Variable, 144_000);
+        clock.update_vrr_state(
+            Some(VrrRange { min_refresh_millihz: 48_000, max_refresh_millihz: 144_000 }),
+            true,
+        );
+        let mut vrr_sample = presented_at(base);
+        vrr_sample.flags.refresh_is_constant = false;
+        clock.notify_presented(vrr_sample);
+        clock.request_frame_at(RequestFrameReason::Damage, base + Duration::from_millis(1));
+        let vrr_start = clock
+            .snapshot()
+            .latest_render_start
+            .expect("latest_render_start");
+        assert_eq!(clock.decide(vrr_start).disposition, ClockDisposition::RenderNow);
+        assert!(!clock.target_is_vblank_paced());
+        clock.consume_pending_work();
+
+        // Passive mode -> false.
+        clock.update_mode(FrameClockMode::Passive, 60_000);
+        clock.request_frame_at(RequestFrameReason::Damage, base + Duration::from_millis(1));
+        assert_eq!(
+            clock.decide(base + Duration::from_millis(1)).disposition,
+            ClockDisposition::Skip
+        );
+        assert!(!clock.target_is_vblank_paced());
+        clock.consume_pending_work();
+    }
+
+    #[test]
+    fn observe_paced_present_bumps_safety_margin_on_late_present_and_caps_at_half_interval() {
+        let base = Instant::now();
+        let interval = refresh_interval(60_000);
+        let max_margin = max(DEFAULT_SAFETY_MARGIN, interval / 2);
+        let target = base + interval;
+
+        let mut clock = FrameClock::new();
+        clock.update_mode(FrameClockMode::Fixed, 60_000);
+        clock.notify_presented(presented_at(base));
+        clock.request_frame_at(RequestFrameReason::Damage, base + Duration::from_millis(1));
+        let initial_start = clock
+            .snapshot()
+            .latest_render_start
+            .expect("initial latest_render_start");
+        assert_eq!(clock.snapshot().safety_margin, DEFAULT_SAFETY_MARGIN);
+
+        let late_sample = presented_at(target + interval);
+        clock.observe_paced_present(target, &late_sample);
+        assert_eq!(clock.snapshot().safety_margin, Duration::from_micros(1500));
+        assert_eq!(clock.snapshot().missed_frames, 1);
+        let bumped_start = clock
+            .snapshot()
+            .latest_render_start
+            .expect("bumped latest_render_start");
+        assert_eq!(initial_start.duration_since(bumped_start), Duration::from_micros(500));
+
+        for _ in 0..30 {
+            clock.observe_paced_present(target, &late_sample);
+        }
+        assert_eq!(clock.snapshot().safety_margin, max_margin);
+        assert_eq!(max_margin, Duration::from_nanos(8_333_333));
+        let capped_start = clock
+            .snapshot()
+            .latest_render_start
+            .expect("capped latest_render_start");
+        assert_eq!(initial_start.duration_since(capped_start), max_margin - DEFAULT_SAFETY_MARGIN);
+    }
+
+    #[test]
+    fn observe_paced_present_ignores_small_vblank_jitter_and_decays_after_streak() {
+        let base = Instant::now();
+        let interval = refresh_interval(60_000);
+        let target = base + interval;
+
+        let mut clock = FrameClock::new();
+        clock.update_mode(FrameClockMode::Fixed, 60_000);
+        clock.notify_presented(presented_at(base));
+
+        // Bump once from 1ms to 1.5ms.
+        clock.observe_paced_present(target, &presented_at(target + interval));
+        assert_eq!(clock.snapshot().safety_margin, Duration::from_micros(1500));
+
+        // 299 on-time presents (including +400µs jitter) keep safety_margin at 1.5ms.
+        for i in 0..299 {
+            let sample_time = if i % 2 == 0 { target + Duration::from_micros(400) } else { target };
+            clock.observe_paced_present(target, &presented_at(sample_time));
+            assert_eq!(clock.snapshot().safety_margin, Duration::from_micros(1500));
+        }
+
+        // 300th on-time present decays safety_margin by 100µs to 1.4ms.
+        clock.observe_paced_present(target, &presented_at(target + Duration::from_micros(400)));
+        assert_eq!(clock.snapshot().safety_margin, Duration::from_micros(1400));
+
+        // Feed enough streaks to hit the floor and verify it never goes below DEFAULT_SAFETY_MARGIN.
+        for _ in 0..(SAFETY_MARGIN_DECAY_STREAK * 10) {
+            clock.observe_paced_present(target, &presented_at(target));
+        }
+        assert_eq!(clock.snapshot().safety_margin, DEFAULT_SAFETY_MARGIN);
+    }
+
+    #[test]
+    fn observe_paced_present_ignores_non_kernel_async_vrr_and_mode_change() {
+        let base = Instant::now();
+        let interval = refresh_interval(60_000);
+        let target = base + interval;
+
+        let mut clock = FrameClock::new();
+        clock.update_mode(FrameClockMode::Fixed, 60_000);
+        clock.notify_presented(presented_at(base));
+
+        let mut non_kernel = presented_at(target + interval);
+        non_kernel.flags.kernel_timestamp = false;
+        clock.observe_paced_present(target, &non_kernel);
+        assert_eq!(clock.snapshot().safety_margin, DEFAULT_SAFETY_MARGIN);
+        assert_eq!(clock.snapshot().missed_frames, 0);
+
+        let mut async_flip = presented_at(target + interval);
+        async_flip.flags.async_flip = true;
+        clock.observe_paced_present(target, &async_flip);
+        assert_eq!(clock.snapshot().safety_margin, DEFAULT_SAFETY_MARGIN);
+        assert_eq!(clock.snapshot().missed_frames, 0);
+
+        let mut non_constant = presented_at(target + interval);
+        non_constant.flags.refresh_is_constant = false;
+        clock.observe_paced_present(target, &non_constant);
+        assert_eq!(clock.snapshot().safety_margin, DEFAULT_SAFETY_MARGIN);
+        assert_eq!(clock.snapshot().missed_frames, 0);
+
+        // Bump once legitimately, then change refresh rate.
+        clock.observe_paced_present(target, &presented_at(target + interval));
+        assert_eq!(clock.snapshot().safety_margin, Duration::from_micros(1500));
+        assert_eq!(clock.snapshot().missed_frames, 1);
+
+        clock.update_mode(FrameClockMode::Fixed, 120_000);
+        assert_eq!(clock.snapshot().safety_margin, DEFAULT_SAFETY_MARGIN);
+        assert!(clock.snapshot().last_present.is_none());
+
+        // Stale late sample after mode/refresh change is ignored because last_present is None.
+        clock.observe_paced_present(target, &presented_at(target + interval));
+        assert_eq!(clock.snapshot().safety_margin, DEFAULT_SAFETY_MARGIN);
+        assert_eq!(clock.snapshot().missed_frames, 1);
     }
 }
