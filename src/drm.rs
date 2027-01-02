@@ -2215,14 +2215,14 @@ fn direct_scanout_blocked(pending_modeset: bool, protected: bool) -> bool {
 }
 
 pub(super) fn output_allows_underlay(
-    hdr_or_ten_bit: bool,
+    hdr_active: bool,
     pending_modeset: bool,
     protected: bool,
     live_workspace_transition: bool,
     supersample_active: bool,
     has_argb8888_overlay_plane: bool,
 ) -> bool {
-    !hdr_or_ten_bit
+    !hdr_active
         && !pending_modeset
         && !protected
         && !live_workspace_transition

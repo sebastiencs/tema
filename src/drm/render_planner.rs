@@ -72,17 +72,16 @@ pub(super) fn collect_output_render_plan(
     super::scale_scene_items(&mut software_cursor_items, output_scale);
     super::scale_recorded_frame_elements(&mut frame_elements, output_scale);
     let live_workspace_transition = state.output_has_live_workspace_transition(logical_output_id);
+    let output_is_hdr_tf = state.outputs.try_get(logical_output_id).is_some_and(|o| {
+        o.color_description.transfer_function() == crate::color::TransferFunction::St2084Pq
+    });
     let frame = {
         let drm = state.drm.get_mut(drm_id);
         let (underlay_allowed, output_underlay_block_reason) =
             drm.output(drm_crtc_id).map_or((false, None), |output| {
-                let hdr_or_ten_bit = output.desired_hdr.is_some()
-                    || matches!(output.programmed_hdr, Some(super::ProgrammedHdr::On(_)))
-                    || output
-                        .render_buffer()
-                        .bo
-                        .dmabuf()
-                        .is_some_and(|d| super::is_ten_bit_scanout_fourcc(d.format.drm));
+                let hdr_active = output_is_hdr_tf
+                    || output.desired_hdr.is_some()
+                    || matches!(output.programmed_hdr, Some(super::ProgrammedHdr::On(_)));
                 let supersample_active = output.gpu_supersample_size.is_some()
                     || output.output_bounds() != output.crtc_bounds();
                 let has_argb8888_overlay_plane = super::renderer_render_modifiers(
@@ -92,7 +91,7 @@ pub(super) fn collect_output_render_plan(
                 .is_some_and(|mods| output.in_use.underlay_overlay_plane(mods).is_some());
                 let pending_modeset = output.pending_modeset.is_some();
                 let allowed = super::output_allows_underlay(
-                    hdr_or_ten_bit,
+                    hdr_active,
                     pending_modeset,
                     false,
                     live_workspace_transition,
@@ -103,7 +102,7 @@ pub(super) fn collect_output_render_plan(
                     None
                 } else if pending_modeset {
                     Some("modeset")
-                } else if hdr_or_ten_bit {
+                } else if hdr_active {
                     Some("hdr")
                 } else if supersample_active {
                     Some("supersample")
