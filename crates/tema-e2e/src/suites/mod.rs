@@ -1,3 +1,4 @@
+pub mod color;
 pub mod damage;
 pub mod occlusion;
 
@@ -17,5 +18,6 @@ pub fn all_tests<'a>() -> Vec<TestCase<SuiteContext<'a>>> {
     let mut tests = Vec::new();
     tests.extend(damage::tests());
     tests.extend(occlusion::tests());
+    tests.extend(color::tests());
     tests
 }
