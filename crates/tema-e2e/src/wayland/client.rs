@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    os::fd::AsFd,
     time::{Duration, Instant},
 };
 
@@ -7,8 +8,9 @@ use anyhow::{bail, Context};
 
 use {
     super::{
+        dmabuf::GbmDmabuf,
         shm::{is_supported_capture_shm_format, shm_to_rgba, ShmPoolBuffer},
-        wire::{MsgBuilder, MsgReader, RawMessage, WaylandSocket, WL_DISPLAY_ID},
+        wire::{MsgBuilder, MsgReader, RawMessage, WaylandSocket, WireError, WL_DISPLAY_ID},
     },
     crate::oracle::{CapturedFrame, RectU},
 };
@@ -135,6 +137,7 @@ mod proto {
         pub mod req {
             pub const DESTROY: u16 = 0;
             pub const ATTACH: u16 = 1;
+            pub const SET_OPAQUE_REGION: u16 = 4;
             pub const COMMIT: u16 = 6;
             pub const SET_BUFFER_TRANSFORM: u16 = 7;
             pub const DAMAGE_BUFFER: u16 = 9;
@@ -148,6 +151,12 @@ mod proto {
             let mut b = MsgBuilder::new();
             b.u32(buffer_id).i32(x).i32(y);
             b.finish(surface_id, req::ATTACH)
+        }
+
+        pub fn set_opaque_region(surface_id: u32, region_id: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(region_id);
+            b.finish(surface_id, req::SET_OPAQUE_REGION)
         }
 
         pub fn commit(surface_id: u32) -> EncodedMessage {
@@ -930,6 +939,143 @@ mod proto {
             MsgBuilder::new().finish(id, req::DESTROY)
         }
     }
+
+    pub mod zwp_linux_dmabuf_v1 {
+        use super::*;
+
+        pub const INTERFACE: &str = "zwp_linux_dmabuf_v1";
+        pub mod req {
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 0;
+            pub const CREATE_PARAMS: u16 = 1;
+        }
+
+        pub fn create_params(dmabuf_id: u32, params_id: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(params_id);
+            b.finish(dmabuf_id, req::CREATE_PARAMS)
+        }
+    }
+
+    pub mod zwp_linux_buffer_params_v1 {
+        use super::*;
+
+        pub mod req {
+            pub const DESTROY: u16 = 0;
+            pub const ADD: u16 = 1;
+            pub const CREATE_IMMED: u16 = 3;
+        }
+        pub mod evt {
+            pub const FAILED: u16 = 1;
+        }
+
+        pub fn destroy(params_id: u32) -> EncodedMessage {
+            MsgBuilder::new().finish(params_id, req::DESTROY)
+        }
+
+        pub fn add(
+            params_id: u32,
+            fd: &impl AsFd,
+            plane_idx: u32,
+            offset: u32,
+            stride: u32,
+            modifier_hi: u32,
+            modifier_lo: u32,
+        ) -> Result<EncodedMessage, WireError> {
+            let mut b = MsgBuilder::new();
+            b.fd(fd)?;
+            b.u32(plane_idx)
+                .u32(offset)
+                .u32(stride)
+                .u32(modifier_hi)
+                .u32(modifier_lo);
+            Ok(b.finish(params_id, req::ADD))
+        }
+
+        pub fn create_immed(
+            params_id: u32,
+            buffer_id: u32,
+            width: i32,
+            height: i32,
+            format: u32,
+            flags: u32,
+        ) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(buffer_id)
+                .i32(width)
+                .i32(height)
+                .u32(format)
+                .u32(flags);
+            b.finish(params_id, req::CREATE_IMMED)
+        }
+    }
+
+    pub mod zwlr_virtual_pointer_manager_v1 {
+        use super::*;
+
+        pub const INTERFACE: &str = "zwlr_virtual_pointer_manager_v1";
+        pub mod req {
+            pub const CREATE_VIRTUAL_POINTER: u16 = 0;
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 1;
+            pub const CREATE_VIRTUAL_POINTER_WITH_OUTPUT: u16 = 2;
+        }
+
+        pub fn create_virtual_pointer(manager_id: u32, seat: u32, id: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(seat).u32(id);
+            b.finish(manager_id, req::CREATE_VIRTUAL_POINTER)
+        }
+
+        pub fn create_virtual_pointer_with_output(
+            manager_id: u32,
+            seat: u32,
+            output: u32,
+            id: u32,
+        ) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(seat).u32(output).u32(id);
+            b.finish(manager_id, req::CREATE_VIRTUAL_POINTER_WITH_OUTPUT)
+        }
+    }
+
+    pub mod zwlr_virtual_pointer_v1 {
+        use super::*;
+
+        pub mod req {
+            pub const MOTION: u16 = 0;
+            pub const MOTION_ABSOLUTE: u16 = 1;
+            pub const FRAME: u16 = 4;
+            pub const DESTROY: u16 = 8;
+        }
+
+        pub fn motion(vp_id: u32, time: u32, dx: f64, dy: f64) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(time).fixed_f64(dx).fixed_f64(dy);
+            b.finish(vp_id, req::MOTION)
+        }
+
+        pub fn motion_absolute(
+            vp_id: u32,
+            time: u32,
+            x: u32,
+            y: u32,
+            x_extent: u32,
+            y_extent: u32,
+        ) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(time).u32(x).u32(y).u32(x_extent).u32(y_extent);
+            b.finish(vp_id, req::MOTION_ABSOLUTE)
+        }
+
+        pub fn frame(vp_id: u32) -> EncodedMessage {
+            MsgBuilder::new().finish(vp_id, req::FRAME)
+        }
+
+        pub fn destroy(vp_id: u32) -> EncodedMessage {
+            MsgBuilder::new().finish(vp_id, req::DESTROY)
+        }
+    }
 }
 
 const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1021,6 +1167,18 @@ pub struct FractionalScaleHandle {
     pub surface_id: u32,
 }
 
+#[allow(dead_code)]
+pub struct DmabufWlBuffer {
+    pub buffer_id: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[allow(dead_code)]
+pub struct VirtualPointerHandle {
+    pub id: u32,
+}
+
 #[derive(Default)]
 struct PopupState {
     configured_rect: Option<(i32, i32, i32, i32)>,
@@ -1093,6 +1251,9 @@ pub struct WaylandTestClient {
     color_manager_id: Option<u32>,
     subcompositor_id: Option<u32>,
     fractional_scale_manager_id: Option<u32>,
+    dmabuf_id: Option<u32>,
+    virtual_pointer_manager_id: Option<u32>,
+    virtual_pointer_version: u32,
     outputs: Vec<OutputState>,
     callbacks: HashMap<u32, Option<u32>>,
     xdg_surfaces: HashMap<u32, XdgSurfaceState>,
@@ -1101,6 +1262,7 @@ pub struct WaylandTestClient {
     fractional_scales: HashMap<u32, Option<u32>>,
     layer_surfaces: HashMap<u32, LayerSurfaceState>,
     image_descriptions: HashMap<u32, ImageDescriptionState>,
+    dmabuf_params: HashMap<u32, bool>,
     feedbacks: HashMap<u32, Option<PresentResult>>,
     screencopy_frames: HashMap<u32, ScreencopyFrameState>,
 }
@@ -1134,6 +1296,9 @@ impl WaylandTestClient {
         let mut color_manager_id = None;
         let mut subcompositor_id = None;
         let mut fractional_scale_manager_id = None;
+        let mut dmabuf_id = None;
+        let mut virtual_pointer_manager_id = None;
+        let mut virtual_pointer_version = 0u32;
         let mut outputs = Vec::new();
 
         let deadline = Instant::now() + DEFAULT_SYNC_TIMEOUT;
@@ -1346,6 +1511,34 @@ impl WaylandTestClient {
                             ));
                             fractional_scale_manager_id = Some(id);
                         }
+                        proto::zwp_linux_dmabuf_v1::INTERFACE
+                            if dmabuf_id.is_none() && version >= 2 =>
+                        {
+                            let id = socket.alloc_id();
+                            socket.send(proto::wl_registry::bind(
+                                registry_id,
+                                name,
+                                iface,
+                                version.min(4),
+                                id,
+                            ));
+                            dmabuf_id = Some(id);
+                        }
+                        proto::zwlr_virtual_pointer_manager_v1::INTERFACE
+                            if virtual_pointer_manager_id.is_none() =>
+                        {
+                            let id = socket.alloc_id();
+                            let bound_ver = version.min(2);
+                            socket.send(proto::wl_registry::bind(
+                                registry_id,
+                                name,
+                                iface,
+                                bound_ver,
+                                id,
+                            ));
+                            virtual_pointer_manager_id = Some(id);
+                            virtual_pointer_version = bound_ver;
+                        }
                         _ => {}
                     }
                 } else if msg.object_id == sync1_id && msg.opcode == proto::wl_callback::evt::DONE {
@@ -1384,6 +1577,9 @@ impl WaylandTestClient {
             color_manager_id,
             subcompositor_id,
             fractional_scale_manager_id,
+            dmabuf_id,
+            virtual_pointer_manager_id,
+            virtual_pointer_version,
             outputs,
             callbacks: HashMap::new(),
             xdg_surfaces: HashMap::new(),
@@ -1392,6 +1588,7 @@ impl WaylandTestClient {
             fractional_scales: HashMap::new(),
             layer_surfaces: HashMap::new(),
             image_descriptions: HashMap::new(),
+            dmabuf_params: HashMap::new(),
             feedbacks: HashMap::new(),
             screencopy_frames: HashMap::new(),
         };
@@ -1495,6 +1692,225 @@ impl WaylandTestClient {
 
     pub fn has_fractional_scale(&self) -> bool {
         self.fractional_scale_manager_id.is_some()
+    }
+
+    pub fn has_dmabuf(&self) -> bool {
+        self.dmabuf_id.is_some()
+    }
+
+    pub fn has_virtual_pointer(&self) -> bool {
+        self.virtual_pointer_manager_id.is_some()
+    }
+
+    pub fn import_dmabuf(&mut self, buf: &GbmDmabuf) -> anyhow::Result<DmabufWlBuffer> {
+        let dmabuf_id = self
+            .dmabuf_id
+            .ok_or_else(|| anyhow::anyhow!("compositor lacks zwp_linux_dmabuf_v1"))?;
+        let width_i32 = i32::try_from(buf.width).context("dmabuf width exceeds i32")?;
+        let height_i32 = i32::try_from(buf.height).context("dmabuf height exceeds i32")?;
+
+        let params_id = self.socket.alloc_id();
+        let modifier_hi = (buf.modifier >> 32) as u32;
+        let modifier_lo = buf.modifier as u32;
+        let add_msg = match proto::zwp_linux_buffer_params_v1::add(
+            params_id,
+            &buf.fd,
+            0,
+            buf.offset,
+            buf.stride,
+            modifier_hi,
+            modifier_lo,
+        ) {
+            Ok(msg) => msg,
+            Err(err) => {
+                self.socket.recycle_id(params_id);
+                return Err(err.into());
+            }
+        };
+
+        let buffer_id = self.socket.alloc_id();
+        self.dmabuf_params.insert(params_id, false);
+
+        self.socket
+            .send(proto::zwp_linux_dmabuf_v1::create_params(dmabuf_id, params_id));
+        self.socket.send(add_msg);
+        self.socket
+            .send(proto::zwp_linux_buffer_params_v1::create_immed(
+                params_id, buffer_id, width_i32, height_i32, buf.fourcc, 0,
+            ));
+        self.socket
+            .send(proto::zwp_linux_buffer_params_v1::destroy(params_id));
+        if let Err(err) = self.socket.flush() {
+            self.dmabuf_params.remove(&params_id);
+            return Err(err.into());
+        }
+
+        let rt = self.roundtrip(DEFAULT_SYNC_TIMEOUT);
+        let failed = self.dmabuf_params.remove(&params_id).unwrap_or(false);
+        rt?;
+        if failed {
+            self.destroy_buffer(buffer_id)?;
+            bail!("compositor rejected dmabuf import");
+        }
+
+        Ok(DmabufWlBuffer { buffer_id, width: buf.width, height: buf.height })
+    }
+
+    pub fn destroy_dmabuf_buffer(&mut self, buf: DmabufWlBuffer) -> anyhow::Result<()> {
+        self.destroy_buffer(buf.buffer_id)
+    }
+
+    pub fn set_surface_opaque_region(
+        &mut self,
+        surface_id: u32,
+        rect: Option<RectU>,
+    ) -> anyhow::Result<()> {
+        match rect {
+            Some(r) => {
+                let x = i32::try_from(r.x).context("opaque rect x exceeds i32")?;
+                let y = i32::try_from(r.y).context("opaque rect y exceeds i32")?;
+                let width = i32::try_from(r.width).context("opaque rect width exceeds i32")?;
+                let height = i32::try_from(r.height).context("opaque rect height exceeds i32")?;
+
+                let region_id = self.socket.alloc_id();
+                self.socket
+                    .send(proto::wl_compositor::create_region(self.compositor_id, region_id));
+                self.socket
+                    .send(proto::wl_region::add(region_id, x, y, width, height));
+                self.socket
+                    .send(proto::wl_surface::set_opaque_region(surface_id, region_id));
+                self.socket.send(proto::wl_region::destroy(region_id));
+                self.socket.flush()?;
+            }
+            None => {
+                self.socket
+                    .send(proto::wl_surface::set_opaque_region(surface_id, 0));
+                self.socket.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn commit_surface_dmabuf(
+        &mut self,
+        surface_id: u32,
+        buf: &DmabufWlBuffer,
+        damage: &[RectU],
+        timeout: Duration,
+    ) -> anyhow::Result<PresentResult> {
+        self.commit_buffer_id_and_wait_presented(surface_id, buf.buffer_id, damage, timeout)
+    }
+
+    pub fn commit_buffer_id_without_wait(
+        &mut self,
+        surface_id: u32,
+        buffer_id: u32,
+        damage: &[RectU],
+    ) -> anyhow::Result<()> {
+        self.socket
+            .send(proto::wl_surface::attach(surface_id, buffer_id, 0, 0));
+        for r in damage {
+            self.socket.send(proto::wl_surface::damage_buffer(
+                surface_id,
+                r.x as i32,
+                r.y as i32,
+                r.width as i32,
+                r.height as i32,
+            ));
+        }
+        self.socket.send(proto::wl_surface::commit(surface_id));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn window_configured_size(&self, win: &TestWindow) -> Option<(u32, u32)> {
+        self.xdg_surfaces
+            .get(&win.xdg_surface_id)
+            .and_then(|s| s.pending_size)
+            .and_then(|(w, h)| if w > 0 && h > 0 { Some((w as u32, h as u32)) } else { None })
+    }
+
+    pub fn sync_window_configure(
+        &mut self,
+        win: &mut TestWindow,
+        timeout: Duration,
+    ) -> anyhow::Result<(u32, u32)> {
+        self.roundtrip(timeout)?;
+        let size = self
+            .window_configured_size(win)
+            .unwrap_or((win.buffers[0].width, win.buffers[0].height));
+        win.configured_size = Some(size);
+        Ok(size)
+    }
+
+    pub fn create_virtual_pointer_for_output(
+        &mut self,
+        output_name: Option<&str>,
+    ) -> anyhow::Result<VirtualPointerHandle> {
+        let manager_id = self
+            .virtual_pointer_manager_id
+            .ok_or_else(|| anyhow::anyhow!("compositor lacks zwlr_virtual_pointer_manager_v1"))?;
+        if self.virtual_pointer_version >= 2 {
+            if let Some(name) = output_name {
+                let output_id = self.resolve_output_id(name)?;
+                let id = self.socket.alloc_id();
+                self.socket.send(
+                    proto::zwlr_virtual_pointer_manager_v1::create_virtual_pointer_with_output(
+                        manager_id, 0, output_id, id,
+                    ),
+                );
+                self.socket.flush()?;
+                return Ok(VirtualPointerHandle { id });
+            }
+        }
+        let id = self.socket.alloc_id();
+        self.socket
+            .send(proto::zwlr_virtual_pointer_manager_v1::create_virtual_pointer(
+                manager_id, 0, id,
+            ));
+        self.socket.flush()?;
+        Ok(VirtualPointerHandle { id })
+    }
+
+    pub fn virtual_pointer_motion_absolute(
+        &mut self,
+        vp: &VirtualPointerHandle,
+        time_ms: u32,
+        x: u32,
+        y: u32,
+        x_extent: u32,
+        y_extent: u32,
+    ) -> anyhow::Result<()> {
+        self.socket
+            .send(proto::zwlr_virtual_pointer_v1::motion_absolute(
+                vp.id, time_ms, x, y, x_extent, y_extent,
+            ));
+        self.socket
+            .send(proto::zwlr_virtual_pointer_v1::frame(vp.id));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn virtual_pointer_motion(
+        &mut self,
+        vp: &VirtualPointerHandle,
+        time_ms: u32,
+        dx: f64,
+        dy: f64,
+    ) -> anyhow::Result<()> {
+        self.socket
+            .send(proto::zwlr_virtual_pointer_v1::motion(vp.id, time_ms, dx, dy));
+        self.socket
+            .send(proto::zwlr_virtual_pointer_v1::frame(vp.id));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn destroy_virtual_pointer(&mut self, vp: VirtualPointerHandle) -> anyhow::Result<()> {
+        self.socket
+            .send(proto::zwlr_virtual_pointer_v1::destroy(vp.id));
+        self.socket.flush()?;
+        Ok(())
     }
 
     pub fn alloc_shm_buffer(
@@ -2731,6 +3147,13 @@ impl WaylandTestClient {
             return Ok(());
         }
 
+        if let Some(failed) = self.dmabuf_params.get_mut(&msg.object_id) {
+            if msg.opcode == proto::zwp_linux_buffer_params_v1::evt::FAILED {
+                *failed = true;
+            }
+            return Ok(());
+        }
+
         if let Some(fb) = self.feedbacks.get_mut(&msg.object_id) {
             match msg.opcode {
                 proto::wp_presentation_feedback::evt::SYNC_OUTPUT => {}
@@ -2804,6 +3227,15 @@ mod tests {
         crate::wayland::shm::SHM_FORMAT_XRGB8888,
         std::{io::Write, os::unix::net::UnixStream, thread},
     };
+
+    fn decode_header(msg: &crate::wayland::wire::EncodedMessage) -> (u32, u16, usize) {
+        let object_id = u32::from_ne_bytes(msg.bytes[0..4].try_into().unwrap());
+        let word1 = u32::from_ne_bytes(msg.bytes[4..8].try_into().unwrap());
+        let len = (word1 >> 16) as usize;
+        let opcode = (word1 & 0xFFFF) as u16;
+        assert_eq!(msg.bytes.len(), len);
+        (object_id, opcode, len)
+    }
 
     #[test]
     fn client_handles_registry_window_presentation_viewport_fullscreen_and_screencopy() {
@@ -3383,15 +3815,6 @@ mod tests {
 
     #[test]
     fn proto_subsurface_and_popup_opcodes_encode_expected_headers() {
-        fn decode_header(msg: &crate::wayland::wire::EncodedMessage) -> (u32, u16, usize) {
-            let object_id = u32::from_ne_bytes(msg.bytes[0..4].try_into().unwrap());
-            let word1 = u32::from_ne_bytes(msg.bytes[4..8].try_into().unwrap());
-            let len = (word1 >> 16) as usize;
-            let opcode = (word1 & 0xFFFF) as u16;
-            assert_eq!(msg.bytes.len(), len);
-            (object_id, opcode, len)
-        }
-
         let m = proto::wl_subcompositor::get_subsurface(10, 11, 12, 13);
         assert_eq!(decode_header(&m), (10, proto::wl_subcompositor::req::GET_SUBSURFACE, 20));
         let mut r = MsgReader::new(&m.bytes[8..]);
@@ -3430,5 +3853,72 @@ mod tests {
         let mut r = MsgReader::new(&m.bytes[8..]);
         assert_eq!(r.u32().unwrap(), 61);
         assert_eq!(r.u32().unwrap(), 62);
+    }
+
+    #[test]
+    fn proto_dmabuf_and_virtual_pointer_opcodes_match_wire_spec() {
+        let m = proto::zwp_linux_dmabuf_v1::create_params(10, 11);
+        assert_eq!(decode_header(&m), (10, proto::zwp_linux_dmabuf_v1::req::CREATE_PARAMS, 12));
+        assert_eq!(proto::zwp_linux_dmabuf_v1::req::CREATE_PARAMS, 1);
+        assert_eq!(MsgReader::new(&m.bytes[8..]).u32().unwrap(), 11);
+
+        let m = proto::zwp_linux_buffer_params_v1::create_immed(11, 12, 1920, 1080, 0x3432_5241, 0);
+        assert_eq!(
+            decode_header(&m),
+            (11, proto::zwp_linux_buffer_params_v1::req::CREATE_IMMED, 28)
+        );
+        assert_eq!(proto::zwp_linux_buffer_params_v1::req::CREATE_IMMED, 3);
+        let mut r = MsgReader::new(&m.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 12);
+        assert_eq!(r.i32().unwrap(), 1920);
+        assert_eq!(r.i32().unwrap(), 1080);
+        assert_eq!(r.u32().unwrap(), 0x3432_5241);
+        assert_eq!(r.u32().unwrap(), 0);
+
+        let m = proto::wl_surface::set_opaque_region(20, 21);
+        assert_eq!(decode_header(&m), (20, proto::wl_surface::req::SET_OPAQUE_REGION, 12));
+        assert_eq!(proto::wl_surface::req::SET_OPAQUE_REGION, 4);
+        assert_eq!(MsgReader::new(&m.bytes[8..]).u32().unwrap(), 21);
+
+        let m = proto::zwlr_virtual_pointer_manager_v1::create_virtual_pointer_with_output(
+            30, 0, 31, 32,
+        );
+        assert_eq!(
+            decode_header(&m),
+            (
+                30,
+                proto::zwlr_virtual_pointer_manager_v1::req::CREATE_VIRTUAL_POINTER_WITH_OUTPUT,
+                20
+            )
+        );
+        assert_eq!(
+            proto::zwlr_virtual_pointer_manager_v1::req::CREATE_VIRTUAL_POINTER_WITH_OUTPUT,
+            2
+        );
+        let mut r = MsgReader::new(&m.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 0);
+        assert_eq!(r.u32().unwrap(), 31);
+        assert_eq!(r.u32().unwrap(), 32);
+
+        let m = proto::zwlr_virtual_pointer_v1::motion(40, 1234, -20.5, 15.25);
+        assert_eq!(decode_header(&m), (40, proto::zwlr_virtual_pointer_v1::req::MOTION, 20));
+        assert_eq!(proto::zwlr_virtual_pointer_v1::req::MOTION, 0);
+        let mut r = MsgReader::new(&m.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 1234);
+        assert!((r.fixed_f64().unwrap() - (-20.5)).abs() < 0.01);
+        assert!((r.fixed_f64().unwrap() - 15.25).abs() < 0.01);
+
+        let m = proto::zwlr_virtual_pointer_v1::motion_absolute(40, 5678, 960, 540, 1920, 1080);
+        assert_eq!(
+            decode_header(&m),
+            (40, proto::zwlr_virtual_pointer_v1::req::MOTION_ABSOLUTE, 28)
+        );
+        assert_eq!(proto::zwlr_virtual_pointer_v1::req::MOTION_ABSOLUTE, 1);
+        let mut r = MsgReader::new(&m.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 5678);
+        assert_eq!(r.u32().unwrap(), 960);
+        assert_eq!(r.u32().unwrap(), 540);
+        assert_eq!(r.u32().unwrap(), 1920);
+        assert_eq!(r.u32().unwrap(), 1080);
     }
 }
