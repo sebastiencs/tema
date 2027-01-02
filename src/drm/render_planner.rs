@@ -1129,24 +1129,49 @@ fn diagnose_underlay_rejection(
     if out_area <= 0 {
         return None;
     }
-    let item = items
+    if let Some(item) = items
         .iter()
         .filter(|item| item.underlay_candidate && item.state.surface_key.is_some())
         .max_by_key(|item| {
             (item.state.bounds.width.max(0) as i64)
                 .saturating_mul(item.state.bounds.height.max(0) as i64)
-        })?;
-    let area = (item.state.bounds.width as i64).saturating_mul(item.state.bounds.height as i64);
-    if area.saturating_mul(4) < out_area {
-        return Some("small");
-    }
-    if blurs
-        .iter()
-        .any(|&(_, padded)| padded.intersects(item.state.bounds))
+        })
     {
-        return Some("blur");
+        if !super::overlay_alloc::rect_contains_rect(output_bounds, item.state.bounds) {
+            return Some("offscreen");
+        }
+        let area = (item.state.bounds.width as i64).saturating_mul(item.state.bounds.height as i64);
+        if area.saturating_mul(4) < out_area {
+            return Some("small");
+        }
+        if underlay_cutout_for_item(item.state.bounds, &item.state.mask).is_none() {
+            return Some("cutout");
+        }
+        if blurs
+            .iter()
+            .any(|&(_, padded)| padded.intersects(item.state.bounds))
+        {
+            return Some("blur");
+        }
+        if item.underlay_buffer.is_none() {
+            return Some("modifier");
+        }
+        return None;
     }
-    None
+    let item = items
+        .iter()
+        .filter(|item| item.state.surface_key.is_some())
+        .max_by_key(|item| {
+            (item.state.bounds.width.max(0) as i64)
+                .saturating_mul(item.state.bounds.height.max(0) as i64)
+        })?;
+    if item.alpha != u8::MAX || item.alpha_multiplier != u32::MAX || !item.opaque {
+        return Some("translucent");
+    }
+    if item.color.is_some() {
+        return Some("color");
+    }
+    Some("no_dmabuf")
 }
 
 pub(super) fn split_scene_for_underlay(

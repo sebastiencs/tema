@@ -12493,6 +12493,9 @@ impl DrmOutputModel {
                         Some(buffer_size),
                     ) = (color_pipeline, ul_buffer.dmabuf(), resolved, buffer_size)
                     else {
+                        if underlay_fallback_reason.is_none() {
+                            underlay_fallback_reason = Some("resolve");
+                        }
                         break 'underlay;
                     };
                     let dmabuf_id = dmabuf.id;
