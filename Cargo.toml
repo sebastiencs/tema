@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/tema-dbus", "crates/tema-ipc", "crates/tema-runner", "crates/tema-shell"]
+members = [".", "crates/tema-dbus", "crates/tema-e2e", "crates/tema-ipc", "crates/tema-runner", "crates/tema-shell"]
 resolver = "2"
 
 [package]

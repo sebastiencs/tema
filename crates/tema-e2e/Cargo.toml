@@ -1,0 +1,15 @@
+[package]
+name = "tema-e2e"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+
+[dependencies]
+anyhow = "1.0"
+libc = "0.2"
+nix = { version = "0.31", features = ["fs", "poll", "signal", "socket", "uio"] }
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tema-ipc = { path = "../tema-ipc" }
+thiserror = "1.0"

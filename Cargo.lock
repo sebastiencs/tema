@@ -1729,6 +1729,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tema-e2e"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "nix",
+ "png",
+ "serde",
+ "serde_json",
+ "tema-ipc",
+ "thiserror",
+]
+
+[[package]]
 name = "tema-ipc"
 version = "0.1.0"
 dependencies = [
