@@ -13898,6 +13898,195 @@ mod tests {
     }
 
     #[test]
+    fn damage_buffer_maps_through_buffer_transform_and_viewport_crop_scale() {
+        let viewport = SurfaceViewport {
+            src: Some(transform::RectF { x: 10.0, y: 10.0, width: 40.0, height: 40.0 }),
+            dst: Some(SizeI { width: 80, height: 80 }),
+        };
+        let ideal = RectI { x: 20, y: 20, width: 8, height: 12 };
+        let full = RectI { x: 0, y: 0, width: 80, height: 80 };
+        let cases = [
+            // Transformed (20, 20, 4, 6) inside src=[10..50, 10..50] -> buffer space;
+            // RectI::from_f32_bounds rounds non-power-of-two f32 coordinates outward by <= 1px.
+            (
+                BufferTransform::Rotate90,
+                DamageRect { x: 20, y: 76, width: 6, height: 4 },
+                RectI { x: 19, y: 19, width: 10, height: 13 },
+            ),
+            (
+                BufferTransform::Rotate180,
+                DamageRect { x: 176, y: 74, width: 4, height: 6 },
+                RectI { x: 20, y: 19, width: 8, height: 13 },
+            ),
+            (
+                BufferTransform::Rotate270,
+                DamageRect { x: 174, y: 20, width: 6, height: 4 },
+                RectI { x: 19, y: 20, width: 9, height: 13 },
+            ),
+            (
+                BufferTransform::Flip,
+                DamageRect { x: 176, y: 20, width: 4, height: 6 },
+                RectI { x: 20, y: 19, width: 8, height: 13 },
+            ),
+        ];
+
+        for (buffer_transform, buf_damage, expected) in cases {
+            let mut commit = WireScaledCommit::new(WireScale::ONE);
+            commit.attach_buffer(9100, 200, 100);
+            commit.with_surface(|surface| {
+                surface.pending.buffer_transform = buffer_transform;
+                surface.pending.viewport = viewport;
+            });
+            commit.commit();
+            assert!(commit.stays_connected());
+            let rev1 = commit.surface.rref(&commit.state).content_revision();
+
+            commit.attach_buffer(9101, 200, 100);
+            commit.with_surface(|surface| {
+                surface.pending.damage_buffer.push(buf_damage);
+            });
+            commit.commit();
+            assert!(commit.stays_connected());
+
+            let surface = commit.surface.rref(&commit.state);
+            let damage = surface.damage_since_at_origin(Some(rev1), 0, 0);
+            assert!(!damage.is_empty());
+            assert_ne!(damage.rects(), &[full]);
+            assert_eq!(damage.rects(), &[expected]);
+            assert!(expected.x <= ideal.x && expected.x >= ideal.x - 1);
+            assert!(expected.y <= ideal.y && expected.y >= ideal.y - 1);
+            assert!(expected.x2() >= ideal.x2() && expected.x2() <= ideal.x2() + 1);
+            assert!(expected.y2() >= ideal.y2() && expected.y2() <= ideal.y2() + 1);
+        }
+    }
+
+    #[test]
+    fn damage_surface_maps_to_buffer_space_through_inverse_viewport_and_transform() {
+        let mut commit = WireScaledCommit::new(WireScale::ONE);
+        let viewport = SurfaceViewport {
+            src: Some(transform::RectF { x: 10.0, y: 10.0, width: 40.0, height: 40.0 }),
+            dst: Some(SizeI { width: 80, height: 80 }),
+        };
+        commit.attach_buffer(9100, 200, 100);
+        commit.with_surface(|surface| {
+            surface.pending.buffer_transform = BufferTransform::Rotate270;
+            surface.pending.viewport = viewport;
+        });
+        commit.commit();
+        assert!(commit.stays_connected());
+        let rev1 = commit.surface.rref(&commit.state).content_revision();
+
+        commit.attach_buffer(9101, 200, 100);
+        commit.with_surface(|surface| {
+            surface
+                .pending
+                .damage_surface
+                .push(DamageRect { x: 20, y: 20, width: 8, height: 12 });
+        });
+        commit.commit();
+        assert!(commit.stays_connected());
+
+        let buf_damage = commit
+            .surface
+            .rref(&commit.state)
+            .buffer_damage_since(Some(rev1))
+            .expect("partial buffer damage");
+        assert!(!buf_damage.is_empty());
+        assert_ne!(buf_damage.rects(), &[RectI { x: 0, y: 0, width: 200, height: 100 }]);
+        assert_eq!(buf_damage.rects(), &[RectI { x: 174, y: 20, width: 6, height: 4 }]);
+    }
+
+    #[test]
+    fn out_of_crop_damage_buffer_clips_to_empty_surface_damage() {
+        let mut commit = WireScaledCommit::new(WireScale::ONE);
+        let viewport = SurfaceViewport {
+            src: Some(transform::RectF { x: 20.0, y: 20.0, width: 40.0, height: 40.0 }),
+            dst: Some(SizeI { width: 80, height: 80 }),
+        };
+        commit.attach_buffer(9100, 200, 100);
+        commit.with_surface(|surface| {
+            surface.pending.buffer_transform = BufferTransform::Rotate90;
+            surface.pending.viewport = viewport;
+        });
+        commit.commit();
+        assert!(commit.stays_connected());
+        let rev1 = commit.surface.rref(&commit.state).content_revision();
+
+        // Under Rotate90 on 200x100, buffer rect (100, 10, 10, 10) maps to
+        // transformed [80..90, 100..110], completely outside src=[20..60, 20..60].
+        commit.attach_buffer(9101, 200, 100);
+        commit.with_surface(|surface| {
+            surface
+                .pending
+                .damage_buffer
+                .push(DamageRect { x: 100, y: 10, width: 10, height: 10 });
+        });
+        commit.commit();
+        assert!(commit.stays_connected());
+        assert!(commit
+            .surface
+            .rref(&commit.state)
+            .damage_since_at_origin(Some(rev1), 0, 0)
+            .is_empty());
+    }
+
+    #[test]
+    fn changing_buffer_transform_or_viewport_forces_full_surface_damage() {
+        let mut commit = WireScaledCommit::new(WireScale::ONE);
+        let viewport = SurfaceViewport {
+            src: Some(transform::RectF { x: 10.0, y: 10.0, width: 40.0, height: 40.0 }),
+            dst: Some(SizeI { width: 80, height: 80 }),
+        };
+        commit.attach_buffer(9100, 200, 100);
+        commit.with_surface(|surface| {
+            surface.pending.buffer_transform = BufferTransform::Rotate90;
+            surface.pending.viewport = viewport;
+        });
+        commit.commit();
+        assert!(commit.stays_connected());
+        let rev1 = commit.surface.rref(&commit.state).content_revision();
+
+        commit.with_surface(|surface| {
+            surface.pending.buffer_transform = BufferTransform::Rotate180;
+            surface
+                .pending
+                .damage_buffer
+                .push(DamageRect { x: 0, y: 0, width: 4, height: 4 });
+        });
+        commit.commit();
+        assert!(commit.stays_connected());
+        assert_eq!(
+            commit
+                .surface
+                .rref(&commit.state)
+                .damage_since_at_origin(Some(rev1), 0, 0)
+                .rects(),
+            &[RectI { x: 0, y: 0, width: 80, height: 80 }]
+        );
+        let rev2 = commit.surface.rref(&commit.state).content_revision();
+        assert!(rev2 > rev1);
+
+        commit.with_surface(|surface| {
+            surface.pending.viewport.src =
+                Some(transform::RectF { x: 14.0, y: 12.0, width: 40.0, height: 40.0 });
+            surface
+                .pending
+                .damage_buffer
+                .push(DamageRect { x: 0, y: 0, width: 4, height: 4 });
+        });
+        commit.commit();
+        assert!(commit.stays_connected());
+        assert_eq!(
+            commit
+                .surface
+                .rref(&commit.state)
+                .damage_since_at_origin(Some(rev2), 0, 0)
+                .rects(),
+            &[RectI { x: 0, y: 0, width: 80, height: 80 }]
+        );
+    }
+
+    #[test]
     fn on_commit_runs_decoration_revert_and_commit_tail_with_held_commit() {
         let mut state = state_for_tests();
         let backend = BackendOutputRef::new(DrmId::from(90usize));
