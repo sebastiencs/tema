@@ -2,6 +2,7 @@ mod cli;
 mod ipc;
 mod oracle;
 mod runner;
+mod wayland;
 
 use std::process::ExitCode;
 
