@@ -125,6 +125,8 @@ pub struct OutputScheduler {
     timer_updates: usize,
     watchdog_timeouts: u64,
     last_predicted_present: Option<Instant>,
+    pending_paced_target_present: Option<Instant>,
+    in_flight_paced_target_present: Option<Instant>,
     last_actual_present: Option<Instant>,
     last_present_error_ns: Option<i128>,
     mode_transition_count: u64,
@@ -239,6 +241,8 @@ impl OutputScheduler {
             timer_updates: 0,
             watchdog_timeouts: 0,
             last_predicted_present: None,
+            pending_paced_target_present: None,
+            in_flight_paced_target_present: None,
             last_actual_present: None,
             last_present_error_ns: None,
             mode_transition_count: 0,
@@ -278,9 +282,16 @@ impl OutputScheduler {
     fn sync_mode_from_state(&mut self, state: &State) {
         let previous_mode = self.clock.mode();
         let previous_refresh_is_constant = self.clock.refresh_is_constant();
+        let previous_refresh_millihz = self.clock.snapshot().nominal_refresh_millihz;
         if !self.session_active || !state.session_active {
             self.clock.update_mode(FrameClockMode::Passive, 60_000);
             self.clock.set_tearing(false);
+            if self.clock.mode() != previous_mode
+                || self.clock.snapshot().nominal_refresh_millihz != previous_refresh_millihz
+            {
+                self.pending_paced_target_present = None;
+                self.in_flight_paced_target_present = None;
+            }
             if previous_mode != FrameClockMode::Passive {
                 self.mode_transition_count = self.mode_transition_count.saturating_add(1);
                 log::debug!(
@@ -312,6 +323,12 @@ impl OutputScheduler {
             FrameClockMode::Fixed
         };
         self.clock.update_mode(mode, nominal_refresh_millihz);
+        if self.clock.mode() != previous_mode
+            || self.clock.snapshot().nominal_refresh_millihz != previous_refresh_millihz
+        {
+            self.pending_paced_target_present = None;
+            self.in_flight_paced_target_present = None;
+        }
         self.clock
             .update_vrr_state(vrr_range, vrr_capable && vrr_policy_enabled && vrr_range.is_some());
         let tearing = state
@@ -512,6 +529,8 @@ impl OutputScheduler {
             out.drr_refresh_millihz = None;
         }
         self.clock.update_mode(FrameClockMode::Passive, 60_000);
+        self.pending_paced_target_present = None;
+        self.in_flight_paced_target_present = None;
         let _ = self.set_expiration(None);
     }
 
@@ -572,6 +591,11 @@ impl OutputScheduler {
                 }
                 self.render_dispatched = true;
                 self.last_predicted_present = decision.target_present;
+                self.pending_paced_target_present = (decision.disposition
+                    == ClockDisposition::RenderNow
+                    && self.clock.target_is_vblank_paced())
+                .then_some(decision.target_present)
+                .flatten();
                 crate::drm::dispatch_output_render_frame(
                     state,
                     self.output_id,
@@ -589,10 +613,12 @@ impl OutputScheduler {
             RenderAttemptOutcome::Started => {
                 self.blocked_on_pipeline = false;
                 self.flip_watchdog_deadline = None;
+                self.in_flight_paced_target_present = self.pending_paced_target_present.take();
                 self.clock.consume_pending_work();
                 self.arm_from_clock(dispatcher);
             }
             RenderAttemptOutcome::PipelineBusy => {
+                self.pending_paced_target_present = None;
                 self.blocked_on_pipeline = true;
                 if self.flip_watchdog_deadline.is_none() {
                     self.flip_watchdog_deadline = Some(Instant::now() + FALLBACK_PIPELINE_WATCHDOG);
@@ -600,6 +626,7 @@ impl OutputScheduler {
                 self.arm_from_clock(dispatcher);
             }
             RenderAttemptOutcome::OutputUnavailable => {
+                self.pending_paced_target_present = None;
                 // Do NOT set blocked_on_pipeline = true when no flip is in flight, and
                 // unconditionally disarm timerfd so pending_work cannot spin at 1ns while
                 // waiting for Restored / ModeUpdated / Arm / RequestFrame.
@@ -610,6 +637,7 @@ impl OutputScheduler {
 
     fn on_pipeline_blocked(&mut self, dispatcher: &mut Dispatcher, watchdog_deadline: Instant) {
         self.render_dispatched = false;
+        self.pending_paced_target_present = None;
         self.blocked_on_pipeline = true;
         self.flip_watchdog_deadline = Some(watchdog_deadline);
         self.arm_from_clock(dispatcher);
@@ -651,7 +679,7 @@ impl OutputScheduler {
                     let err_us = self.last_present_error_ns.map(|ns| ns / 1000);
                     if let Some(timing) = sample.timing {
                         log::info!(
-                            "frame_timing {:?}: seq={} dt_us={} err_us={:?} path={:?} scene_us={} render_us={} commit_us={} submit_to_present_us={:?} budgets_us=({},{}) mode={:?} vrr={}",
+                            "frame_timing {:?}: seq={} dt_us={} err_us={:?} path={:?} scene_us={} render_us={} commit_us={} submit_to_present_us={:?} budgets_us=({},{}) safety_us={} mode={:?} vrr={}",
                             self.output_id,
                             sample.sequence,
                             dt_us,
@@ -663,18 +691,20 @@ impl OutputScheduler {
                             timing.submit_to_present.map(|d| d.as_micros()),
                             snap.render_budget.as_micros(),
                             snap.submit_budget.as_micros(),
+                            snap.safety_margin.as_micros(),
                             snap.mode,
                             snap.vrr_enabled,
                         );
                     } else {
                         log::info!(
-                            "frame_timing {:?}: seq={} dt_us={} err_us={:?} timing=none budgets_us=({},{}) mode={:?} vrr={}",
+                            "frame_timing {:?}: seq={} dt_us={} err_us={:?} timing=none budgets_us=({},{}) safety_us={} mode={:?} vrr={}",
                             self.output_id,
                             sample.sequence,
                             dt_us,
                             err_us,
                             snap.render_budget.as_micros(),
                             snap.submit_budget.as_micros(),
+                            snap.safety_margin.as_micros(),
                             snap.mode,
                             snap.vrr_enabled,
                         );
@@ -682,7 +712,7 @@ impl OutputScheduler {
                 }
                 if crate::logger::ENABLE_NOISY_LOG {
                     log::debug!(
-                        "output scheduler {:?}: presented sequence={} refresh_constant={} total_presented={} present_error_ns={:?} render_budget_us={} submit_budget_us={}",
+                        "output scheduler {:?}: presented sequence={} refresh_constant={} total_presented={} present_error_ns={:?} render_budget_us={} submit_budget_us={} safety_margin_us={}",
                         self.output_id,
                         sample.sequence,
                         sample.flags.refresh_is_constant,
@@ -690,15 +720,21 @@ impl OutputScheduler {
                         self.last_present_error_ns,
                         self.clock.snapshot().render_budget.as_micros(),
                         self.clock.snapshot().submit_budget.as_micros(),
+                        self.clock.snapshot().safety_margin.as_micros(),
                     );
+                }
+                if let Some(paced_target) = self.in_flight_paced_target_present.take() {
+                    self.clock.observe_paced_present(paced_target, &sample);
                 }
                 self.clock.notify_presented(sample);
                 self.record_passive_present(state, dispatcher, Instant::now());
             }
             FrameCompletionOutcome::MissedTarget => {
+                self.in_flight_paced_target_present = None;
                 self.clock.note_missed_frame();
             }
             FrameCompletionOutcome::Discarded => {
+                self.in_flight_paced_target_present = None;
                 self.discarded_frames = self.discarded_frames.saturating_add(1);
                 self.consecutive_discards = self.consecutive_discards.saturating_add(1);
                 if self.session_active {
@@ -713,6 +749,7 @@ impl OutputScheduler {
                 }
             }
             FrameCompletionOutcome::NoPresent => {
+                self.in_flight_paced_target_present = None;
                 self.consecutive_discards = 0;
                 self.retry_backoff_until = None;
                 self.clock.notify_no_present(Instant::now());
@@ -864,6 +901,7 @@ impl Model for OutputScheduler {
                     if cleared_stale_block {
                         self.blocked_on_pipeline = false;
                         self.flip_watchdog_deadline = None;
+                        self.in_flight_paced_target_present = None;
                     }
                     if !dispatcher.shutdown_requested()
                         && state.session_active
@@ -2984,5 +3022,267 @@ mod tests {
             )
             .unwrap();
         assert!(scheduler.drr_stepped_down);
+    }
+
+    fn test_constant_present_sample(
+        present_time: Instant,
+        sequence: u64,
+    ) -> crate::scheduler::frame_clock::PresentSample {
+        crate::scheduler::frame_clock::PresentSample {
+            present_time,
+            sequence,
+            flags: crate::scheduler::frame_clock::PresentFlags {
+                zero_copy: false,
+                refresh_is_constant: true,
+                async_flip: false,
+                kernel_timestamp: true,
+            },
+            timing: None,
+        }
+    }
+
+    #[test]
+    fn late_paced_present_widens_clock_safety_margin() {
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "test-output",
+        ));
+        let mut scheduler = OutputScheduler::new(output_id);
+        let mut dispatcher = Dispatcher::default();
+
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Start, &mut dispatcher)
+            .unwrap();
+
+        let base = Instant::now() - Duration::from_micros(12_000);
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage },
+                &mut dispatcher,
+            )
+            .unwrap();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RenderAttempted { outcome: RenderAttemptOutcome::Started },
+                &mut dispatcher,
+            )
+            .unwrap();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::FrameCompleted(FrameCompletionOutcome::Presented(
+                    test_constant_present_sample(base, 1),
+                )),
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        scheduler
+            .clock
+            .request_frame_at(RequestFrameReason::Damage, base + Duration::from_millis(1));
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Fired, &mut dispatcher)
+            .unwrap();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RenderAttempted { outcome: RenderAttemptOutcome::Started },
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        let predicted = scheduler
+            .snapshot()
+            .last_predicted_present
+            .expect("predicted present");
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::FrameCompleted(FrameCompletionOutcome::Presented(
+                    test_constant_present_sample(predicted + Duration::from_millis(17), 2),
+                )),
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        let snap = scheduler.snapshot();
+        assert_eq!(snap.clock.safety_margin, Duration::from_micros(1500));
+        assert_eq!(snap.clock.missed_frames, 1);
+    }
+
+    #[test]
+    fn immediate_input_present_does_not_widen_safety_margin() {
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "test-output",
+        ));
+        let mut scheduler = OutputScheduler::new(output_id);
+        let mut dispatcher = Dispatcher::default();
+
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Start, &mut dispatcher)
+            .unwrap();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage },
+                &mut dispatcher,
+            )
+            .unwrap();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RenderAttempted { outcome: RenderAttemptOutcome::Started },
+                &mut dispatcher,
+            )
+            .unwrap();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::FrameCompleted(FrameCompletionOutcome::Presented(
+                    test_constant_present_sample(Instant::now(), 1),
+                )),
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Input },
+                &mut dispatcher,
+            )
+            .unwrap();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RenderAttempted { outcome: RenderAttemptOutcome::Started },
+                &mut dispatcher,
+            )
+            .unwrap();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::FrameCompleted(FrameCompletionOutcome::Presented(
+                    test_constant_present_sample(Instant::now() + Duration::from_millis(15), 2),
+                )),
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        let snap = scheduler.snapshot();
+        assert_eq!(snap.clock.safety_margin, Duration::from_millis(1));
+        assert_eq!(snap.clock.missed_frames, 0);
+    }
+
+    #[test]
+    fn pipeline_busy_preserves_in_flight_paced_target() {
+        let mut state = state_for_tests();
+        let output_id = state.insert_output(test_output(
+            BackendOutputRef::new(DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            1920,
+            1080,
+            "test-output",
+        ));
+        let mut scheduler = OutputScheduler::new(output_id);
+        let mut dispatcher = Dispatcher::default();
+
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Start, &mut dispatcher)
+            .unwrap();
+
+        let base = Instant::now() - Duration::from_micros(12_000);
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RequestFrame { reason: RequestFrameReason::Damage },
+                &mut dispatcher,
+            )
+            .unwrap();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RenderAttempted { outcome: RenderAttemptOutcome::Started },
+                &mut dispatcher,
+            )
+            .unwrap();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::FrameCompleted(FrameCompletionOutcome::Presented(
+                    test_constant_present_sample(base, 1),
+                )),
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        scheduler
+            .clock
+            .request_frame_at(RequestFrameReason::Damage, base + Duration::from_millis(1));
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Fired, &mut dispatcher)
+            .unwrap();
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RenderAttempted { outcome: RenderAttemptOutcome::Started },
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        let predicted = scheduler
+            .snapshot()
+            .last_predicted_present
+            .expect("predicted present");
+        assert_eq!(scheduler.in_flight_paced_target_present, Some(predicted));
+
+        scheduler
+            .clock
+            .request_frame_at(RequestFrameReason::Damage, base + Duration::from_millis(1));
+        scheduler
+            .process(&mut state, OutputSchedulerAction::Fired, &mut dispatcher)
+            .unwrap();
+        assert!(scheduler.pending_paced_target_present.is_some());
+
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::RenderAttempted {
+                    outcome: RenderAttemptOutcome::PipelineBusy,
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(scheduler.pending_paced_target_present.is_none());
+        assert_eq!(scheduler.in_flight_paced_target_present, Some(predicted));
+
+        scheduler
+            .process(
+                &mut state,
+                OutputSchedulerAction::FrameCompleted(FrameCompletionOutcome::Presented(
+                    test_constant_present_sample(predicted + Duration::from_millis(17), 2),
+                )),
+                &mut dispatcher,
+            )
+            .unwrap();
+
+        assert_eq!(scheduler.snapshot().clock.safety_margin, Duration::from_micros(1500));
     }
 }
