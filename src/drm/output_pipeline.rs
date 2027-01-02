@@ -47,7 +47,7 @@ pub(super) struct OutputPipelineCore {
     rendered_buffer_present_id: [Option<u64>; 2],
     in_flight_frame: Option<SubmittedFrame>,
     displayed_external_fb: Option<ExternalScanoutFb>,
-    retiring_external_fb: Option<ExternalScanoutFb>,
+    retiring_external_fbs: Vec<ExternalScanoutFb>,
     displayed_overlay_fbs: Vec<ExternalScanoutFb>,
     retiring_overlay_fbs: Vec<ExternalScanoutFb>,
     displayed_cursor_slot: Option<usize>,
@@ -82,7 +82,10 @@ pub(super) struct OutputPipelineCore {
     overlay_present_count: u64,
     rendered_overlay_present_id: [Option<u64>; 2],
     overlay_damage_history: VecDeque<DamageRegion>,
-    overlay_force_full_redraw: bool,
+    overlay_full_redraw_generation: u64,
+    planned_overlay_full_redraw_generation: Option<u64>,
+    submitted_overlay_full_redraw_generation: Option<u64>,
+    completed_overlay_full_redraw_generation: u64,
     overlay_last_scene: Vec<SceneItemState>,
     overlay_last_effects: Vec<RecordedEffectState>,
     overlay_last_underlay: Option<(SurfaceKey, RectI)>,
@@ -462,7 +465,7 @@ impl OutputPipelineCore {
             rendered_buffer_present_id: [None, None],
             in_flight_frame: None,
             displayed_external_fb: None,
-            retiring_external_fb: None,
+            retiring_external_fbs: Vec::new(),
             displayed_overlay_fbs: Vec::new(),
             retiring_overlay_fbs: Vec::new(),
             displayed_cursor_slot: None,
@@ -491,7 +494,10 @@ impl OutputPipelineCore {
             overlay_present_count: 0,
             rendered_overlay_present_id: [None, None],
             overlay_damage_history: VecDeque::new(),
-            overlay_force_full_redraw: true,
+            overlay_full_redraw_generation: 1,
+            planned_overlay_full_redraw_generation: None,
+            submitted_overlay_full_redraw_generation: None,
+            completed_overlay_full_redraw_generation: 0,
             overlay_last_scene: Vec::new(),
             overlay_last_effects: Vec::new(),
             overlay_last_underlay: None,
@@ -516,7 +522,7 @@ impl OutputPipelineCore {
     }
 
     pub(super) fn overlay_buffer_age(&self) -> Option<usize> {
-        if self.overlay_force_full_redraw {
+        if self.overlay_force_full_redraw() {
             return None;
         }
         let last_presented = self.rendered_overlay_present_id[self.render_overlay_index]?;
@@ -532,7 +538,7 @@ impl OutputPipelineCore {
     }
 
     pub(super) fn overlay_force_full_redraw(&self) -> bool {
-        self.overlay_force_full_redraw
+        self.overlay_full_redraw_generation > self.completed_overlay_full_redraw_generation
     }
 
     pub(super) fn overlay_last_scene(&self) -> &[SceneItemState] {
@@ -581,7 +587,12 @@ impl OutputPipelineCore {
         self.overlay_present_count = 0;
         self.rendered_overlay_present_id = [None, None];
         self.overlay_damage_history.clear();
-        self.overlay_force_full_redraw = true;
+        self.overlay_full_redraw_generation = self
+            .overlay_full_redraw_generation
+            .max(self.completed_overlay_full_redraw_generation)
+            .saturating_add(1);
+        self.planned_overlay_full_redraw_generation = None;
+        self.submitted_overlay_full_redraw_generation = None;
         self.overlay_last_scene.clear();
         self.overlay_last_effects.clear();
         self.overlay_last_underlay = None;
@@ -645,7 +656,7 @@ impl OutputPipelineCore {
         match self.in_flight_frame.take() {
             Some(SubmittedFrame::Composited { cursor_slot, overlay_fbs, .. }) => {
                 if self.displayed_external_fb.is_none() {
-                    self.displayed_external_fb = self.retiring_external_fb.take();
+                    self.displayed_external_fb = self.retiring_external_fbs.pop();
                 }
                 if !overlay_fbs.is_empty() {
                     self.displayed_overlay_fbs = overlay_fbs;
@@ -688,7 +699,7 @@ impl OutputPipelineCore {
             Some(SubmittedFrame::ModeFastset { .. }) => {}
             None => {
                 if self.displayed_external_fb.is_none() {
-                    self.displayed_external_fb = self.retiring_external_fb.take();
+                    self.displayed_external_fb = self.retiring_external_fbs.pop();
                 }
                 if self.displayed_overlay_fbs.is_empty() {
                     self.displayed_overlay_fbs = std::mem::take(&mut self.retiring_overlay_fbs);
@@ -702,6 +713,8 @@ impl OutputPipelineCore {
         self.set_force_full_redraw(true);
         self.planned_full_redraw_generation = None;
         self.submitted_full_redraw_generation = None;
+        self.planned_overlay_full_redraw_generation = None;
+        self.submitted_overlay_full_redraw_generation = None;
         self.waiting_for_flip_since = None;
         self.submitted_damage_through = None;
         self.clear_primary_fb_tracking();
@@ -736,6 +749,7 @@ impl OutputPipelineCore {
         self.open_damage_generation = self.open_damage_generation.saturating_add(1);
         self.planned_damage_through = Some(through);
         self.planned_full_redraw_generation = Some(self.force_full_redraw_generation);
+        self.planned_overlay_full_redraw_generation = Some(self.overlay_full_redraw_generation);
         self.planned_primary_generation = Some(self.primary_invalidation_generation);
         region
     }
@@ -785,6 +799,7 @@ impl OutputPipelineCore {
     fn mark_frame_idle(&mut self) {
         self.phase = PipelinePhase::Idle;
         self.planned_full_redraw_generation = None;
+        self.planned_overlay_full_redraw_generation = None;
         self.planned_primary_generation = None;
         self.planned_scene_gen = None;
         self.planned_has_software_cursor = false;
@@ -812,7 +827,11 @@ impl OutputPipelineCore {
                 .primary_invalidation_generation
                 .saturating_add(1)
                 .max(self.completed_primary_generation.saturating_add(1));
-            self.overlay_force_full_redraw = true;
+            self.overlay_full_redraw_generation =
+                self.overlay_full_redraw_generation.saturating_add(1).max(
+                    self.completed_overlay_full_redraw_generation
+                        .saturating_add(1),
+                );
         } else {
             self.completed_full_redraw_generation = self.force_full_redraw_generation;
             self.completed_primary_generation = self.primary_invalidation_generation;
@@ -877,7 +896,7 @@ impl OutputPipelineCore {
 
     fn clear_external_scanout_fbs(&mut self) {
         self.displayed_external_fb = None;
-        self.retiring_external_fb = None;
+        self.retiring_external_fbs.clear();
         self.displayed_overlay_fbs.clear();
         self.retiring_overlay_fbs.clear();
         self.last_presented_protected = None;
@@ -940,21 +959,27 @@ impl OutputPipelineCore {
                 && self.planned_has_software_cursor;
         let retire_external_fb =
             !matches!(&frame, SubmittedFrame::Underlay { underlay_scanout: None, .. });
+        let has_overlay_redraw =
+            matches!(&frame, SubmittedFrame::Underlay { overlay_redraw: Some(_), .. });
         self.in_flight_frame = Some(frame);
         self.submitted_damage_through = self.planned_damage_through;
         self.submitted_full_redraw_generation = Some(
             self.planned_full_redraw_generation
                 .unwrap_or(self.force_full_redraw_generation),
         );
+        self.submitted_overlay_full_redraw_generation = has_overlay_redraw.then(|| {
+            self.planned_overlay_full_redraw_generation
+                .unwrap_or(self.overlay_full_redraw_generation)
+        });
         self.submitted_primary_generation = Some(
             self.planned_primary_generation
                 .unwrap_or(self.primary_invalidation_generation),
         );
         self.submitted_scene_gen = self.planned_scene_gen;
         if retire_external_fb {
-            self.retiring_external_fb = self.displayed_external_fb.take();
-        } else {
-            self.retiring_external_fb = None;
+            if let Some(fb) = self.displayed_external_fb.take() {
+                self.retiring_external_fbs.push(fb);
+            }
         }
         self.retiring_overlay_fbs = std::mem::take(&mut self.displayed_overlay_fbs);
         self.retiring_cursor_slot = self.displayed_cursor_slot.take();
@@ -1149,7 +1174,17 @@ impl OutputPipelineCore {
                     }
                     self.overlay_last_scene = scene;
                     self.overlay_last_effects = effects;
-                    self.overlay_force_full_redraw = false;
+                    if let Some(generation) = self.submitted_overlay_full_redraw_generation.take() {
+                        self.completed_overlay_full_redraw_generation = self
+                            .completed_overlay_full_redraw_generation
+                            .max(generation);
+                        if self
+                            .planned_overlay_full_redraw_generation
+                            .is_some_and(|planned| planned <= generation)
+                        {
+                            self.planned_overlay_full_redraw_generation = None;
+                        }
+                    }
                 }
                 Some(CompletedSubmission {
                     submission,
@@ -1188,7 +1223,7 @@ impl OutputPipelineCore {
             }
             None => None,
         };
-        self.retiring_external_fb = None;
+        self.retiring_external_fbs.clear();
         self.retiring_overlay_fbs.clear();
         self.retiring_cursor_slot = None;
         completed_submission
@@ -1200,12 +1235,14 @@ impl OutputPipelineCore {
         self.phase = PipelinePhase::Idle;
         self.waiting_for_flip_since = None;
         self.submitted_full_redraw_generation = None;
+        self.planned_overlay_full_redraw_generation = None;
+        self.submitted_overlay_full_redraw_generation = None;
         self.submitted_primary_generation = None;
         self.submitted_scene_gen = None;
         self.submitted_has_software_cursor = false;
         let Some(in_flight) = self.in_flight_frame.take() else {
             if self.displayed_external_fb.is_none() {
-                self.displayed_external_fb = self.retiring_external_fb.take();
+                self.displayed_external_fb = self.retiring_external_fbs.pop();
             }
             if self.displayed_overlay_fbs.is_empty() {
                 self.displayed_overlay_fbs = std::mem::take(&mut self.retiring_overlay_fbs);
@@ -1224,7 +1261,7 @@ impl OutputPipelineCore {
                 ..
             } => {
                 if self.displayed_external_fb.is_none() {
-                    self.displayed_external_fb = self.retiring_external_fb.take();
+                    self.displayed_external_fb = self.retiring_external_fbs.pop();
                 }
                 if !overlay_fbs.is_empty() {
                     self.displayed_overlay_fbs = overlay_fbs;
@@ -2830,7 +2867,7 @@ mod tests {
             release_tokens: Vec::new(),
         });
         assert!(core.displayed_external_fb.is_none());
-        assert!(core.retiring_external_fb.is_some());
+        assert!(!core.retiring_external_fbs.is_empty());
         assert!(queue.is_empty());
 
         let completed2 = core
@@ -2838,7 +2875,7 @@ mod tests {
             .expect("underlay-only flip must complete");
         assert_eq!(completed2.damage_blobs, vec![102]);
         assert!(core.displayed_external_fb.is_some());
-        assert!(core.retiring_external_fb.is_none());
+        assert!(core.retiring_external_fbs.is_empty());
         assert!(!core.last_presented_has_software_cursor());
         assert_eq!(core.overlay_displayed_buffer_index(), 1);
         assert_eq!(core.overlay_render_buffer_index(), 0);
@@ -2871,7 +2908,7 @@ mod tests {
             release_tokens: Vec::new(),
         });
         assert!(core.displayed_external_fb.is_some());
-        assert!(core.retiring_external_fb.is_none());
+        assert!(core.retiring_external_fbs.is_empty());
         assert_eq!(core.displayed_cursor_slot, None);
         assert_eq!(core.retiring_cursor_slot, Some(0));
         assert!(queue.is_empty());
@@ -3424,5 +3461,206 @@ mod tests {
         assert_eq!(core.displayed_external_fb_id(), None);
         assert!(core.finish_page_flip(id3).is_some());
         assert_eq!(core.displayed_external_fb_id(), None);
+    }
+
+    #[test]
+    fn overlay_force_full_redraw_survives_in_flight_underlay_flip() {
+        let mut core = OutputPipelineCore::new();
+        let identity = (test_surface_key(1), rect(0, 0, 100, 100));
+        assert!(core.overlay_force_full_redraw());
+
+        // 1. set_force_full_redraw(true) while flip 1 is in flight keeps overlay_force_full_redraw() true.
+        assert!(core.begin_render());
+        let _ = core.snapshot_pending_damage();
+        let id1 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: test_submission(id1),
+            underlay_identity: identity,
+            underlay_scanout: None,
+            overlay_redraw: Some(test_overlay_redraw(
+                1,
+                DamageRegion::from_rect(rect(0, 0, 10, 10)),
+            )),
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        core.set_force_full_redraw(true);
+        assert!(core.finish_page_flip(id1).is_some());
+        assert!(core.overlay_force_full_redraw());
+        assert_eq!(core.overlay_buffer_age(), None);
+
+        // 2. Underlay-only flip (overlay_redraw: None) does not clear overlay_force_full_redraw().
+        assert!(core.begin_render());
+        let _ = core.snapshot_pending_damage();
+        let id2 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: test_submission(id2),
+            underlay_identity: identity,
+            underlay_scanout: None,
+            overlay_redraw: None,
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id2).is_some());
+        assert!(core.overlay_force_full_redraw());
+
+        // 3. set_force_full_redraw(true) between snapshot_pending_damage and mark_frame_submitted survives flip 3.
+        assert!(core.begin_render());
+        let _ = core.snapshot_pending_damage();
+        core.set_force_full_redraw(true);
+        let id3 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: test_submission(id3),
+            underlay_identity: identity,
+            underlay_scanout: None,
+            overlay_redraw: Some(test_overlay_redraw(
+                0,
+                DamageRegion::from_rect(rect(0, 0, 10, 10)),
+            )),
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id3).is_some());
+        assert!(core.overlay_force_full_redraw());
+
+        // 4. Subsequent overlay redraw flip with no intervening invalidation clears it.
+        assert!(core.begin_render());
+        let _ = core.snapshot_pending_damage();
+        let id4 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: test_submission(id4),
+            underlay_identity: identity,
+            underlay_scanout: None,
+            overlay_redraw: Some(test_overlay_redraw(
+                1,
+                DamageRegion::from_rect(rect(0, 0, 10, 10)),
+            )),
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id4).is_some());
+        assert!(!core.overlay_force_full_redraw());
+    }
+
+    #[test]
+    fn retiring_external_fbs_survives_watchdog_discard_then_resubmit_until_flip_completes() {
+        let queue = crate::sync::BufferReleaseQueue::default();
+        let make_token = |buffer_id: u32| {
+            let buffer = crate::clients::Resolved::new(
+                crate::clients::ClientId::from_raw(1),
+                crate::protocol_generated::WlBufferId::from(buffer_id),
+                crate::state::ObjectId::from(buffer_id as usize),
+            );
+            (
+                buffer,
+                crate::sync::BufferReleaseToken::new(
+                    buffer,
+                    crate::sync::ReleasePoint::None,
+                    Vec::new(),
+                    queue.clone(),
+                ),
+            )
+        };
+
+        let mut core = OutputPipelineCore::new();
+        let mut dispatcher = crate::runner::Dispatcher::default();
+        let identity = (test_surface_key(1), rect(0, 0, 100, 100));
+
+        // 1. Frame 1 establishes fb1 as displayed_external_fb.
+        let (fb1_buf, fb1_token) = make_token(101);
+        assert!(core.begin_render());
+        let id1 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: test_submission(id1),
+            underlay_identity: identity,
+            underlay_scanout: Some(ExternalScanoutFb::test_dummy(Some(fb1_token))),
+            overlay_redraw: None,
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert!(core.finish_page_flip(id1).is_some());
+        assert!(queue.is_empty());
+
+        // 2. Frame 2 submits fb2 (moves fb1 into retiring_external_fbs), then watchdog discards it.
+        //    fb2 is parked in displayed_external_fb and fb1 stays pinned in retiring_external_fbs.
+        let (fb2_buf, fb2_token) = make_token(102);
+        assert!(core.begin_render());
+        let id2 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Underlay {
+            submission: test_submission(id2),
+            underlay_identity: identity,
+            underlay_scanout: Some(ExternalScanoutFb::test_dummy(Some(fb2_token))),
+            overlay_redraw: None,
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+        });
+        assert_eq!(core.retiring_external_fbs.len(), 1);
+        let _ = core.take_in_flight_presentation_feedbacks_for_discard();
+        assert!(core.displayed_external_fb.is_some());
+        assert_eq!(core.retiring_external_fbs.len(), 1);
+        assert!(queue.is_empty());
+
+        // 3. Modeset buffer replacement (restore_buffers_state) must not drop retiring_external_fbs.
+        core.restore_buffers_state(0);
+        assert_eq!(core.retiring_external_fbs.len(), 1);
+        assert!(queue.is_empty());
+
+        // 4. Resubmit Composited moves fb2 into retiring_external_fbs without overwriting fb1.
+        assert!(core.begin_render());
+        let id3 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: test_submission(id3),
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert!(core.displayed_external_fb.is_none());
+        assert_eq!(core.retiring_external_fbs.len(), 2);
+        assert!(queue.is_empty());
+
+        // 5. Even if frame 3 is discarded, fb2 is restored and fb1 stays in retiring_external_fbs.
+        let _ = core.take_in_flight_presentation_feedbacks_for_discard();
+        assert!(core.displayed_external_fb.is_some());
+        assert_eq!(core.retiring_external_fbs.len(), 1);
+        assert!(queue.is_empty());
+
+        // 6. Resubmit Composited and let the flip complete: both fb1 and fb2 are now released.
+        assert!(core.begin_render());
+        let id4 = core.allocate_submission_id();
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 1,
+            damage: DamageRegion::new(),
+            submission: test_submission(id4),
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert_eq!(core.retiring_external_fbs.len(), 2);
+        assert!(queue.is_empty());
+
+        assert!(core.finish_page_flip(id4).is_some());
+        assert!(core.retiring_external_fbs.is_empty());
+        assert!(core.displayed_external_fb.is_none());
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert_eq!(actions.len(), 2);
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            crate::clients::ClientAction::ReleaseBuffer { buffer } if *buffer == fb1_buf
+        )));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            crate::clients::ClientAction::ReleaseBuffer { buffer } if *buffer == fb2_buf
+        )));
     }
 }
