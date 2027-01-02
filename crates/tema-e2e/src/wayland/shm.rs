@@ -14,6 +14,13 @@ pub const SHM_FORMAT_ARGB8888: u32 = 0;
 pub const SHM_FORMAT_XRGB8888: u32 = 1;
 pub const SHM_FORMAT_ABGR8888: u32 = 0x3432_4241;
 pub const SHM_FORMAT_XBGR8888: u32 = 0x3432_4258;
+#[allow(dead_code)]
+pub const SHM_FORMAT_XRGB2101010: u32 = 0x3033_5258;
+
+#[allow(dead_code)]
+pub fn pack_xrgb2101010(r10: u32, g10: u32, b10: u32) -> [u8; 4] {
+    ((3u32 << 30) | ((r10 & 0x3ff) << 20) | ((g10 & 0x3ff) << 10) | (b10 & 0x3ff)).to_le_bytes()
+}
 
 const WL_SHM_CREATE_POOL: u16 = 0;
 const WL_SHM_POOL_CREATE_BUFFER: u16 = 0;
@@ -151,6 +158,20 @@ impl ShmPoolBuffer {
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: `self.ptr` remains mapped for `self.len` bytes until `Drop` with `&mut self`.
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    pub fn fill_raw_bytes(&mut self, mut pixel_fn: impl FnMut(u32, u32) -> [u8; 4]) {
+        let width = self.width;
+        let height = self.height;
+        let stride = self.stride as usize;
+        let bytes = self.as_bytes_mut();
+        for y in 0..height {
+            let row_off = (y as usize) * stride;
+            for x in 0..width {
+                let off = row_off + (x as usize) * 4;
+                bytes[off..off + 4].copy_from_slice(&pixel_fn(x, y));
+            }
+        }
     }
 
     pub fn fill_rgba(&mut self, rgba: [u8; 4]) -> anyhow::Result<()> {
@@ -317,5 +338,49 @@ mod tests {
                 10, 20, 30, 255, 40, 50, 60, 255,
             ]
         );
+    }
+
+    #[test]
+    fn pack_xrgb2101010_encodes_10bit_channels_in_le_order() {
+        assert_eq!(SHM_FORMAT_XRGB2101010, 808_669_784);
+        assert_eq!(pack_xrgb2101010(0, 0, 0), 0xc000_0000u32.to_le_bytes());
+        assert_eq!(pack_xrgb2101010(1023, 0, 0), 0xfff0_0000u32.to_le_bytes());
+        assert_eq!(pack_xrgb2101010(0, 1023, 0), 0xc00f_fc00u32.to_le_bytes());
+        assert_eq!(pack_xrgb2101010(0, 0, 1023), 0xc000_03ffu32.to_le_bytes());
+
+        // Verify masking to 10 bits and exact bit-packing.
+        let packed = pack_xrgb2101010(0x2aa, 0x155, 0x301);
+        let word = u32::from_le_bytes(packed);
+        assert_eq!(word >> 30, 3);
+        assert_eq!((word >> 20) & 0x3ff, 0x2aa);
+        assert_eq!((word >> 10) & 0x3ff, 0x155);
+        assert_eq!(word & 0x3ff, 0x301);
+    }
+
+    #[test]
+    fn fill_raw_bytes_writes_at_odd_stride_without_touching_padding() {
+        use std::os::unix::net::UnixStream;
+
+        let (client_sock, _server_sock) = UnixStream::pair().unwrap();
+        let mut sock = WaylandSocket::from_stream(client_sock);
+        let mut buf =
+            ShmPoolBuffer::create(&mut sock, 2, 3, 2, 3 * 4 + 12, SHM_FORMAT_XRGB8888).unwrap();
+        assert_eq!(buf.stride, 24);
+        assert_eq!(buf.as_bytes().len(), 48);
+
+        buf.fill_raw_bytes(|x, y| [(x as u8) + 1, (y as u8) + 10, 0xaa, 0x55]);
+        let bytes = buf.as_bytes();
+
+        for y in 0..2usize {
+            let row = y * 24;
+            for x in 0..3usize {
+                assert_eq!(
+                    &bytes[row + x * 4..row + x * 4 + 4],
+                    &[x as u8 + 1, y as u8 + 10, 0xaa, 0x55]
+                );
+            }
+            // Trailing 12 padding bytes remain zero.
+            assert_eq!(&bytes[row + 12..row + 24], &[0u8; 12]);
+        }
     }
 }

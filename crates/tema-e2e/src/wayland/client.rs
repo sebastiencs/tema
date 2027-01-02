@@ -78,12 +78,50 @@ mod proto {
         pub const INTERFACE: &str = "wl_compositor";
         pub mod req {
             pub const CREATE_SURFACE: u16 = 0;
+            pub const CREATE_REGION: u16 = 1;
         }
 
         pub fn create_surface(compositor_id: u32, surface_id: u32) -> EncodedMessage {
             let mut b = MsgBuilder::new();
             b.u32(surface_id);
             b.finish(compositor_id, req::CREATE_SURFACE)
+        }
+
+        pub fn create_region(compositor_id: u32, region_id: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(region_id);
+            b.finish(compositor_id, req::CREATE_REGION)
+        }
+    }
+
+    pub mod wl_region {
+        use super::*;
+
+        pub mod req {
+            pub const DESTROY: u16 = 0;
+            pub const ADD: u16 = 1;
+        }
+
+        pub fn destroy(region_id: u32) -> EncodedMessage {
+            MsgBuilder::new().finish(region_id, req::DESTROY)
+        }
+
+        pub fn add(region_id: u32, x: i32, y: i32, width: i32, height: i32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.i32(x).i32(y).i32(width).i32(height);
+            b.finish(region_id, req::ADD)
+        }
+    }
+
+    pub mod wl_buffer {
+        use super::*;
+
+        pub mod req {
+            pub const DESTROY: u16 = 0;
+        }
+
+        pub fn destroy(buffer_id: u32) -> EncodedMessage {
+            MsgBuilder::new().finish(buffer_id, req::DESTROY)
         }
     }
 
@@ -370,9 +408,358 @@ mod proto {
             MsgBuilder::new().finish(frame_id, req::DESTROY)
         }
     }
+
+    pub mod ext_background_effect_manager_v1 {
+        use super::*;
+
+        pub const INTERFACE: &str = "ext_background_effect_manager_v1";
+        pub mod req {
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 0;
+            pub const GET_BACKGROUND_EFFECT: u16 = 1;
+        }
+        #[allow(dead_code)]
+        pub mod evt {
+            pub const CAPABILITIES: u16 = 0;
+        }
+
+        pub fn get_background_effect(
+            manager_id: u32,
+            effect_surface_id: u32,
+            surface_id: u32,
+        ) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(effect_surface_id).u32(surface_id);
+            b.finish(manager_id, req::GET_BACKGROUND_EFFECT)
+        }
+    }
+
+    pub mod ext_background_effect_surface_v1 {
+        use super::*;
+
+        pub mod req {
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 0;
+            pub const SET_BLUR_REGION: u16 = 1;
+        }
+
+        pub fn set_blur_region(effect_surface_id: u32, region_id: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(region_id);
+            b.finish(effect_surface_id, req::SET_BLUR_REGION)
+        }
+    }
+
+    pub mod zwlr_layer_shell_v1 {
+        use super::*;
+
+        pub const INTERFACE: &str = "zwlr_layer_shell_v1";
+        pub mod req {
+            pub const GET_LAYER_SURFACE: u16 = 0;
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 1;
+        }
+
+        pub fn get_layer_surface(
+            layer_shell_id: u32,
+            layer_surface_id: u32,
+            surface_id: u32,
+            output_id: u32,
+            layer: u32,
+            namespace: &str,
+        ) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(layer_surface_id)
+                .u32(surface_id)
+                .u32(output_id)
+                .u32(layer)
+                .str(namespace);
+            b.finish(layer_shell_id, req::GET_LAYER_SURFACE)
+        }
+    }
+
+    pub mod zwlr_layer_surface_v1 {
+        use super::*;
+
+        pub mod req {
+            pub const SET_SIZE: u16 = 0;
+            pub const SET_ANCHOR: u16 = 1;
+            pub const SET_EXCLUSIVE_ZONE: u16 = 2;
+            pub const SET_MARGIN: u16 = 3;
+            pub const SET_KEYBOARD_INTERACTIVITY: u16 = 4;
+            pub const ACK_CONFIGURE: u16 = 6;
+            pub const DESTROY: u16 = 7;
+        }
+        pub mod evt {
+            pub const CONFIGURE: u16 = 0;
+            pub const CLOSED: u16 = 1;
+        }
+
+        pub fn set_size(layer_surface_id: u32, width: u32, height: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(width).u32(height);
+            b.finish(layer_surface_id, req::SET_SIZE)
+        }
+
+        pub fn set_anchor(layer_surface_id: u32, anchor: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(anchor);
+            b.finish(layer_surface_id, req::SET_ANCHOR)
+        }
+
+        pub fn set_exclusive_zone(layer_surface_id: u32, zone: i32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.i32(zone);
+            b.finish(layer_surface_id, req::SET_EXCLUSIVE_ZONE)
+        }
+
+        pub fn set_margin(
+            layer_surface_id: u32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+            left: i32,
+        ) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.i32(top).i32(right).i32(bottom).i32(left);
+            b.finish(layer_surface_id, req::SET_MARGIN)
+        }
+
+        pub fn set_keyboard_interactivity(layer_surface_id: u32, mode: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(mode);
+            b.finish(layer_surface_id, req::SET_KEYBOARD_INTERACTIVITY)
+        }
+
+        pub fn ack_configure(layer_surface_id: u32, serial: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(serial);
+            b.finish(layer_surface_id, req::ACK_CONFIGURE)
+        }
+
+        pub fn destroy(layer_surface_id: u32) -> EncodedMessage {
+            MsgBuilder::new().finish(layer_surface_id, req::DESTROY)
+        }
+    }
+
+    pub mod wp_single_pixel_buffer_manager_v1 {
+        use super::*;
+
+        pub const INTERFACE: &str = "wp_single_pixel_buffer_manager_v1";
+        pub mod req {
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 0;
+            pub const CREATE_U32_RGBA_BUFFER: u16 = 1;
+        }
+
+        pub fn create_u32_rgba_buffer(
+            manager_id: u32,
+            buffer_id: u32,
+            r: u32,
+            g: u32,
+            b: u32,
+            a: u32,
+        ) -> EncodedMessage {
+            let mut msg = MsgBuilder::new();
+            msg.u32(buffer_id).u32(r).u32(g).u32(b).u32(a);
+            msg.finish(manager_id, req::CREATE_U32_RGBA_BUFFER)
+        }
+    }
+
+    pub mod wp_alpha_modifier_v1 {
+        use super::*;
+
+        pub const INTERFACE: &str = "wp_alpha_modifier_v1";
+        pub mod req {
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 0;
+            pub const GET_SURFACE: u16 = 1;
+        }
+
+        pub fn get_surface(
+            manager_id: u32,
+            alpha_surface_id: u32,
+            surface_id: u32,
+        ) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(alpha_surface_id).u32(surface_id);
+            b.finish(manager_id, req::GET_SURFACE)
+        }
+    }
+
+    pub mod wp_alpha_modifier_surface_v1 {
+        use super::*;
+
+        pub mod req {
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 0;
+            pub const SET_MULTIPLIER: u16 = 1;
+        }
+
+        pub fn set_multiplier(alpha_surface_id: u32, factor: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(factor);
+            b.finish(alpha_surface_id, req::SET_MULTIPLIER)
+        }
+    }
+
+    pub mod wp_color_representation_manager_v1 {
+        use super::*;
+
+        pub const INTERFACE: &str = "wp_color_representation_manager_v1";
+        pub mod req {
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 0;
+            pub const GET_SURFACE: u16 = 1;
+        }
+        #[allow(dead_code)]
+        pub mod evt {
+            pub const SUPPORTED_ALPHA_MODE: u16 = 0;
+            pub const SUPPORTED_COEFFICIENTS_AND_RANGES: u16 = 1;
+            pub const DONE: u16 = 2;
+        }
+
+        pub fn get_surface(manager_id: u32, cr_surface_id: u32, surface_id: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(cr_surface_id).u32(surface_id);
+            b.finish(manager_id, req::GET_SURFACE)
+        }
+    }
+
+    pub mod wp_color_representation_surface_v1 {
+        use super::*;
+
+        pub mod req {
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 0;
+            pub const SET_ALPHA_MODE: u16 = 1;
+        }
+
+        pub fn set_alpha_mode(cr_surface_id: u32, alpha_mode: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(alpha_mode);
+            b.finish(cr_surface_id, req::SET_ALPHA_MODE)
+        }
+    }
+
+    pub mod wp_color_manager_v1 {
+        use super::*;
+
+        pub const INTERFACE: &str = "wp_color_manager_v1";
+        pub mod req {
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 0;
+            pub const GET_SURFACE: u16 = 2;
+            pub const CREATE_PARAMETRIC_CREATOR: u16 = 5;
+        }
+
+        pub fn get_surface(manager_id: u32, cm_surface_id: u32, surface_id: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(cm_surface_id).u32(surface_id);
+            b.finish(manager_id, req::GET_SURFACE)
+        }
+
+        pub fn create_parametric_creator(manager_id: u32, creator_id: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(creator_id);
+            b.finish(manager_id, req::CREATE_PARAMETRIC_CREATOR)
+        }
+    }
+
+    pub mod wp_image_description_creator_params_v1 {
+        use super::*;
+
+        pub mod req {
+            pub const CREATE: u16 = 0;
+            pub const SET_TF_NAMED: u16 = 1;
+            pub const SET_PRIMARIES_NAMED: u16 = 3;
+        }
+
+        pub fn create(creator_id: u32, img_desc_id: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(img_desc_id);
+            b.finish(creator_id, req::CREATE)
+        }
+
+        pub fn set_tf_named(creator_id: u32, tf: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(tf);
+            b.finish(creator_id, req::SET_TF_NAMED)
+        }
+
+        pub fn set_primaries_named(creator_id: u32, primaries: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(primaries);
+            b.finish(creator_id, req::SET_PRIMARIES_NAMED)
+        }
+    }
+
+    pub mod wp_image_description_v1 {
+        pub mod req {
+            pub const DESTROY: u16 = 0;
+        }
+        pub mod evt {
+            pub const FAILED: u16 = 0;
+            pub const READY: u16 = 1;
+        }
+    }
+
+    pub mod wp_color_management_surface_v1 {
+        use super::*;
+
+        pub mod req {
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 0;
+            pub const SET_IMAGE_DESCRIPTION: u16 = 1;
+        }
+
+        pub fn set_image_description(
+            cm_surface_id: u32,
+            img_desc_id: u32,
+            intent: u32,
+        ) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(img_desc_id).u32(intent);
+            b.finish(cm_surface_id, req::SET_IMAGE_DESCRIPTION)
+        }
+    }
 }
 
 const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[allow(dead_code)]
+pub const LAYER_BACKGROUND: u32 = 0;
+#[allow(dead_code)]
+pub const LAYER_BOTTOM: u32 = 1;
+#[allow(dead_code)]
+pub const LAYER_TOP: u32 = 2;
+#[allow(dead_code)]
+pub const LAYER_OVERLAY: u32 = 3;
+
+#[allow(dead_code)]
+pub const LAYER_ANCHOR_TOP: u32 = 1;
+#[allow(dead_code)]
+pub const LAYER_ANCHOR_BOTTOM: u32 = 2;
+#[allow(dead_code)]
+pub const LAYER_ANCHOR_LEFT: u32 = 4;
+#[allow(dead_code)]
+pub const LAYER_ANCHOR_RIGHT: u32 = 8;
+
+#[allow(dead_code)]
+pub const ALPHA_MODE_STRAIGHT: u32 = 2;
+
+#[allow(dead_code)]
+pub const TF_GAMMA22: u32 = 2;
+#[allow(dead_code)]
+pub const TF_ST2084_PQ: u32 = 11;
+
+#[allow(dead_code)]
+pub const PRIMARIES_BT2020: u32 = 6;
+#[allow(dead_code)]
+pub const PRIMARIES_DISPLAY_P3: u32 = 9;
+
+#[allow(dead_code)]
+pub const INTENT_PERCEPTUAL: u32 = 0;
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -389,6 +776,33 @@ pub struct TestWindow {
     pub viewport_id: Option<u32>,
     pub buffers: [ShmPoolBuffer; 2],
     pub configured_size: Option<(u32, u32)>,
+}
+
+#[allow(dead_code)]
+pub struct TestLayerSurface {
+    pub surface_id: u32,
+    pub layer_surface_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub buffers: [ShmPoolBuffer; 2],
+}
+
+#[derive(Debug, Default)]
+struct LayerSurfaceState {
+    configured_serial: Option<u32>,
+    configured_size: Option<(u32, u32)>,
+    closed: bool,
+}
+
+#[derive(Debug, Default)]
+enum ImageDescriptionState {
+    #[default]
+    Pending,
+    Ready(u32),
+    Failed {
+        cause: u32,
+        msg: String,
+    },
 }
 
 #[derive(Debug)]
@@ -431,10 +845,18 @@ pub struct WaylandTestClient {
     viewporter_id: u32,
     screencopy_manager_id: u32,
     screencopy_version: u32,
+    layer_shell_id: Option<u32>,
+    background_effect_manager_id: Option<u32>,
+    single_pixel_buffer_manager_id: Option<u32>,
+    alpha_modifier_id: Option<u32>,
+    color_representation_manager_id: Option<u32>,
+    color_manager_id: Option<u32>,
     outputs: Vec<OutputState>,
     callbacks: HashMap<u32, Option<u32>>,
     xdg_surfaces: HashMap<u32, XdgSurfaceState>,
     toplevel_to_xdg: HashMap<u32, u32>,
+    layer_surfaces: HashMap<u32, LayerSurfaceState>,
+    image_descriptions: HashMap<u32, ImageDescriptionState>,
     feedbacks: HashMap<u32, Option<PresentResult>>,
     screencopy_frames: HashMap<u32, ScreencopyFrameState>,
 }
@@ -460,6 +882,12 @@ impl WaylandTestClient {
         let mut viewporter_id = None;
         let mut screencopy_manager_id = None;
         let mut screencopy_version = 0u32;
+        let mut layer_shell_id = None;
+        let mut background_effect_manager_id = None;
+        let mut single_pixel_buffer_manager_id = None;
+        let mut alpha_modifier_id = None;
+        let mut color_representation_manager_id = None;
+        let mut color_manager_id = None;
         let mut outputs = Vec::new();
 
         let deadline = Instant::now() + DEFAULT_SYNC_TIMEOUT;
@@ -576,6 +1004,78 @@ impl WaylandTestClient {
                             ));
                             outputs.push(OutputState { id, name: None });
                         }
+                        proto::zwlr_layer_shell_v1::INTERFACE if layer_shell_id.is_none() => {
+                            let id = socket.alloc_id();
+                            socket.send(proto::wl_registry::bind(
+                                registry_id,
+                                name,
+                                iface,
+                                version.min(5),
+                                id,
+                            ));
+                            layer_shell_id = Some(id);
+                        }
+                        proto::ext_background_effect_manager_v1::INTERFACE
+                            if background_effect_manager_id.is_none() =>
+                        {
+                            let id = socket.alloc_id();
+                            socket.send(proto::wl_registry::bind(
+                                registry_id,
+                                name,
+                                iface,
+                                version.min(1),
+                                id,
+                            ));
+                            background_effect_manager_id = Some(id);
+                        }
+                        proto::wp_single_pixel_buffer_manager_v1::INTERFACE
+                            if single_pixel_buffer_manager_id.is_none() =>
+                        {
+                            let id = socket.alloc_id();
+                            socket.send(proto::wl_registry::bind(
+                                registry_id,
+                                name,
+                                iface,
+                                version.min(1),
+                                id,
+                            ));
+                            single_pixel_buffer_manager_id = Some(id);
+                        }
+                        proto::wp_alpha_modifier_v1::INTERFACE if alpha_modifier_id.is_none() => {
+                            let id = socket.alloc_id();
+                            socket.send(proto::wl_registry::bind(
+                                registry_id,
+                                name,
+                                iface,
+                                version.min(1),
+                                id,
+                            ));
+                            alpha_modifier_id = Some(id);
+                        }
+                        proto::wp_color_representation_manager_v1::INTERFACE
+                            if color_representation_manager_id.is_none() =>
+                        {
+                            let id = socket.alloc_id();
+                            socket.send(proto::wl_registry::bind(
+                                registry_id,
+                                name,
+                                iface,
+                                version.min(1),
+                                id,
+                            ));
+                            color_representation_manager_id = Some(id);
+                        }
+                        proto::wp_color_manager_v1::INTERFACE if color_manager_id.is_none() => {
+                            let id = socket.alloc_id();
+                            socket.send(proto::wl_registry::bind(
+                                registry_id,
+                                name,
+                                iface,
+                                version.min(1),
+                                id,
+                            ));
+                            color_manager_id = Some(id);
+                        }
                         _ => {}
                     }
                 } else if msg.object_id == sync1_id && msg.opcode == proto::wl_callback::evt::DONE {
@@ -606,10 +1106,18 @@ impl WaylandTestClient {
             viewporter_id,
             screencopy_manager_id,
             screencopy_version,
+            layer_shell_id,
+            background_effect_manager_id,
+            single_pixel_buffer_manager_id,
+            alpha_modifier_id,
+            color_representation_manager_id,
+            color_manager_id,
             outputs,
             callbacks: HashMap::new(),
             xdg_surfaces: HashMap::new(),
             toplevel_to_xdg: HashMap::new(),
+            layer_surfaces: HashMap::new(),
+            image_descriptions: HashMap::new(),
             feedbacks: HashMap::new(),
             screencopy_frames: HashMap::new(),
         };
@@ -703,26 +1211,59 @@ impl WaylandTestClient {
         Ok(())
     }
 
-    pub fn commit_and_wait_presented(
+    pub fn has_color_manager(&self) -> bool {
+        self.color_manager_id.is_some()
+    }
+
+    pub fn alloc_shm_buffer(
         &mut self,
-        win: &TestWindow,
-        buf_idx: usize,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: u32,
+    ) -> anyhow::Result<ShmPoolBuffer> {
+        let buf =
+            ShmPoolBuffer::create(&mut self.socket, self.shm_id, width, height, stride, format)?;
+        self.socket.flush()?;
+        Ok(buf)
+    }
+
+    pub fn destroy_shm_buffer(&mut self, buf: ShmPoolBuffer) -> anyhow::Result<()> {
+        buf.destroy(&mut self.socket);
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    fn resolve_output_id(&self, output_name: &str) -> anyhow::Result<u32> {
+        self.outputs
+            .iter()
+            .find(|o| o.name.as_deref() == Some(output_name))
+            .map(|o| o.id)
+            .ok_or_else(|| {
+                let known: Vec<&str> = self
+                    .outputs
+                    .iter()
+                    .filter_map(|o| o.name.as_deref())
+                    .collect();
+                anyhow::anyhow!("Wayland wl_output `{output_name}` not found (known: {known:?})")
+            })
+    }
+
+    pub fn commit_buffer_id_and_wait_presented(
+        &mut self,
+        surface_id: u32,
+        buffer_id: u32,
         damage: &[RectU],
         timeout: Duration,
     ) -> anyhow::Result<PresentResult> {
-        let buf = win
-            .buffers
-            .get(buf_idx)
-            .ok_or_else(|| anyhow::anyhow!("invalid buffer index {buf_idx}"))?;
-
         let feedback_id = self.socket.alloc_id();
         self.feedbacks.insert(feedback_id, None);
 
         self.socket
-            .send(proto::wl_surface::attach(win.surface_id, buf.buffer_id, 0, 0));
+            .send(proto::wl_surface::attach(surface_id, buffer_id, 0, 0));
         for r in damage {
             self.socket.send(proto::wl_surface::damage_buffer(
-                win.surface_id,
+                surface_id,
                 r.x as i32,
                 r.y as i32,
                 r.width as i32,
@@ -731,10 +1272,10 @@ impl WaylandTestClient {
         }
         self.socket.send(proto::wp_presentation::feedback(
             self.presentation_id,
-            win.surface_id,
+            surface_id,
             feedback_id,
         ));
-        self.socket.send(proto::wl_surface::commit(win.surface_id));
+        self.socket.send(proto::wl_surface::commit(surface_id));
         self.socket.flush()?;
 
         let wait_res =
@@ -742,6 +1283,21 @@ impl WaylandTestClient {
         let result = self.feedbacks.remove(&feedback_id).flatten();
         wait_res.context("timed out waiting for wp_presentation feedback")?;
         result.ok_or_else(|| anyhow::anyhow!("missing wp_presentation result"))
+    }
+
+    pub fn commit_and_wait_presented(
+        &mut self,
+        win: &TestWindow,
+        buf_idx: usize,
+        damage: &[RectU],
+        timeout: Duration,
+    ) -> anyhow::Result<PresentResult> {
+        let buf_id = win
+            .buffers
+            .get(buf_idx)
+            .ok_or_else(|| anyhow::anyhow!("invalid buffer index {buf_idx}"))?
+            .buffer_id;
+        self.commit_buffer_id_and_wait_presented(win.surface_id, buf_id, damage, timeout)
     }
 
     pub fn commit_without_wait(
@@ -901,24 +1457,356 @@ impl WaylandTestClient {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_layer_surface(
+        &mut self,
+        output_name: Option<&str>,
+        layer: u32,
+        anchor: u32,
+        width: u32,
+        height: u32,
+        margin: (i32, i32, i32, i32),
+        exclusive_zone: i32,
+        namespace: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<TestLayerSurface> {
+        let layer_shell_id = self
+            .layer_shell_id
+            .ok_or_else(|| anyhow::anyhow!("compositor lacks zwlr_layer_shell_v1"))?;
+        let output_id = match output_name {
+            Some(name) => self.resolve_output_id(name)?,
+            None => 0,
+        };
+
+        let surface_id = self.socket.alloc_id();
+        let layer_surface_id = self.socket.alloc_id();
+        self.layer_surfaces
+            .insert(layer_surface_id, LayerSurfaceState::default());
+
+        self.socket
+            .send(proto::wl_compositor::create_surface(self.compositor_id, surface_id));
+        self.socket
+            .send(proto::zwlr_layer_shell_v1::get_layer_surface(
+                layer_shell_id,
+                layer_surface_id,
+                surface_id,
+                output_id,
+                layer,
+                namespace,
+            ));
+        self.socket
+            .send(proto::zwlr_layer_surface_v1::set_size(layer_surface_id, width, height));
+        self.socket
+            .send(proto::zwlr_layer_surface_v1::set_anchor(layer_surface_id, anchor));
+        self.socket.send(proto::zwlr_layer_surface_v1::set_margin(
+            layer_surface_id,
+            margin.0,
+            margin.1,
+            margin.2,
+            margin.3,
+        ));
+        self.socket
+            .send(proto::zwlr_layer_surface_v1::set_exclusive_zone(
+                layer_surface_id,
+                exclusive_zone,
+            ));
+        self.socket
+            .send(proto::zwlr_layer_surface_v1::set_keyboard_interactivity(layer_surface_id, 0));
+        self.socket.send(proto::wl_surface::commit(surface_id));
+        self.socket.flush()?;
+
+        let wait_res = self.pump_until(timeout, |c| {
+            c.layer_surfaces
+                .get(&layer_surface_id)
+                .is_some_and(|s| s.configured_serial.is_some() || s.closed)
+        });
+        if let Err(err) = wait_res {
+            self.layer_surfaces.remove(&layer_surface_id);
+            self.socket
+                .send(proto::zwlr_layer_surface_v1::destroy(layer_surface_id));
+            self.socket.send(proto::wl_surface::destroy(surface_id));
+            let _ = self.socket.flush();
+            return Err(err).context("timed out waiting for zwlr_layer_surface_v1.configure");
+        }
+
+        let state = self.layer_surfaces.get(&layer_surface_id).unwrap();
+        if state.closed && state.configured_serial.is_none() {
+            self.layer_surfaces.remove(&layer_surface_id);
+            self.socket
+                .send(proto::zwlr_layer_surface_v1::destroy(layer_surface_id));
+            self.socket.send(proto::wl_surface::destroy(surface_id));
+            let _ = self.socket.flush();
+            bail!("zwlr_layer_surface_v1 closed before initial configure");
+        }
+        let serial = state.configured_serial.unwrap();
+        let (cfg_w, cfg_h) = state.configured_size.unwrap_or((0, 0));
+        self.socket
+            .send(proto::zwlr_layer_surface_v1::ack_configure(layer_surface_id, serial));
+
+        let alloc_w = if cfg_w > 0 { cfg_w } else { width };
+        let alloc_h = if cfg_h > 0 { cfg_h } else { height };
+        let buf0 = ShmPoolBuffer::create_argb8888(&mut self.socket, self.shm_id, alloc_w, alloc_h)?;
+        let buf1 = ShmPoolBuffer::create_argb8888(&mut self.socket, self.shm_id, alloc_w, alloc_h)?;
+        self.socket.flush()?;
+
+        Ok(TestLayerSurface {
+            surface_id,
+            layer_surface_id,
+            width: alloc_w,
+            height: alloc_h,
+            buffers: [buf0, buf1],
+        })
+    }
+
+    pub fn commit_layer_and_wait_presented(
+        &mut self,
+        layer: &TestLayerSurface,
+        buf_idx: usize,
+        damage: &[RectU],
+        timeout: Duration,
+    ) -> anyhow::Result<PresentResult> {
+        let buf_id = layer
+            .buffers
+            .get(buf_idx)
+            .ok_or_else(|| anyhow::anyhow!("invalid buffer index {buf_idx}"))?
+            .buffer_id;
+        self.commit_buffer_id_and_wait_presented(layer.surface_id, buf_id, damage, timeout)
+    }
+
+    pub fn destroy_layer_surface(&mut self, layer: TestLayerSurface) -> anyhow::Result<()> {
+        let TestLayerSurface { surface_id, layer_surface_id, buffers: [b0, b1], .. } = layer;
+        self.socket
+            .send(proto::zwlr_layer_surface_v1::destroy(layer_surface_id));
+        self.socket.send(proto::wl_surface::destroy(surface_id));
+        b0.destroy(&mut self.socket);
+        b1.destroy(&mut self.socket);
+
+        self.layer_surfaces.remove(&layer_surface_id);
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn set_surface_blur_region(&mut self, surface_id: u32, rect: RectU) -> anyhow::Result<u32> {
+        let manager_id = self
+            .background_effect_manager_id
+            .ok_or_else(|| anyhow::anyhow!("compositor lacks ext_background_effect_manager_v1"))?;
+        let effect_surface_id = self.socket.alloc_id();
+        let region_id = self.socket.alloc_id();
+
+        self.socket
+            .send(proto::ext_background_effect_manager_v1::get_background_effect(
+                manager_id,
+                effect_surface_id,
+                surface_id,
+            ));
+        self.socket
+            .send(proto::wl_compositor::create_region(self.compositor_id, region_id));
+        self.socket.send(proto::wl_region::add(
+            region_id,
+            i32::try_from(rect.x).context("blur rect x exceeds i32")?,
+            i32::try_from(rect.y).context("blur rect y exceeds i32")?,
+            i32::try_from(rect.width).context("blur rect width exceeds i32")?,
+            i32::try_from(rect.height).context("blur rect height exceeds i32")?,
+        ));
+        self.socket
+            .send(proto::ext_background_effect_surface_v1::set_blur_region(
+                effect_surface_id,
+                region_id,
+            ));
+        self.socket.send(proto::wl_region::destroy(region_id));
+        self.socket.flush()?;
+        Ok(effect_surface_id)
+    }
+
+    pub fn create_single_pixel_buffer(
+        &mut self,
+        r: u32,
+        g: u32,
+        b: u32,
+        a: u32,
+    ) -> anyhow::Result<u32> {
+        let manager_id = self
+            .single_pixel_buffer_manager_id
+            .ok_or_else(|| anyhow::anyhow!("compositor lacks wp_single_pixel_buffer_manager_v1"))?;
+        let buffer_id = self.socket.alloc_id();
+        self.socket
+            .send(proto::wp_single_pixel_buffer_manager_v1::create_u32_rgba_buffer(
+                manager_id, buffer_id, r, g, b, a,
+            ));
+        self.socket.flush()?;
+        Ok(buffer_id)
+    }
+
+    pub fn destroy_buffer(&mut self, buffer_id: u32) -> anyhow::Result<()> {
+        self.socket.send(proto::wl_buffer::destroy(buffer_id));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn create_viewport(&mut self, surface_id: u32) -> anyhow::Result<u32> {
+        let viewport_id = self.socket.alloc_id();
+        self.socket.send(proto::wp_viewporter::get_viewport(
+            self.viewporter_id,
+            viewport_id,
+            surface_id,
+        ));
+        self.socket.flush()?;
+        Ok(viewport_id)
+    }
+
+    pub fn set_viewport_destination(
+        &mut self,
+        viewport_id: u32,
+        width: i32,
+        height: i32,
+    ) -> anyhow::Result<()> {
+        self.socket
+            .send(proto::wp_viewport::set_destination(viewport_id, width, height));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn create_alpha_modifier_surface(&mut self, surface_id: u32) -> anyhow::Result<u32> {
+        let manager_id = self
+            .alpha_modifier_id
+            .ok_or_else(|| anyhow::anyhow!("compositor lacks wp_alpha_modifier_v1"))?;
+        let alpha_surface_id = self.socket.alloc_id();
+        self.socket.send(proto::wp_alpha_modifier_v1::get_surface(
+            manager_id,
+            alpha_surface_id,
+            surface_id,
+        ));
+        self.socket.flush()?;
+        Ok(alpha_surface_id)
+    }
+
+    pub fn set_alpha_multiplier(
+        &mut self,
+        alpha_surface_id: u32,
+        factor: u32,
+    ) -> anyhow::Result<()> {
+        self.socket
+            .send(proto::wp_alpha_modifier_surface_v1::set_multiplier(alpha_surface_id, factor));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn create_color_representation_surface(&mut self, surface_id: u32) -> anyhow::Result<u32> {
+        let manager_id = self.color_representation_manager_id.ok_or_else(|| {
+            anyhow::anyhow!("compositor lacks wp_color_representation_manager_v1")
+        })?;
+        let cr_surface_id = self.socket.alloc_id();
+        self.socket
+            .send(proto::wp_color_representation_manager_v1::get_surface(
+                manager_id,
+                cr_surface_id,
+                surface_id,
+            ));
+        self.socket.flush()?;
+        Ok(cr_surface_id)
+    }
+
+    pub fn set_alpha_mode(&mut self, cr_surface_id: u32, alpha_mode: u32) -> anyhow::Result<()> {
+        self.socket
+            .send(proto::wp_color_representation_surface_v1::set_alpha_mode(
+                cr_surface_id,
+                alpha_mode,
+            ));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn create_parametric_image_description(
+        &mut self,
+        primaries: u32,
+        tf: u32,
+        timeout: Duration,
+    ) -> anyhow::Result<u32> {
+        let manager_id = self
+            .color_manager_id
+            .ok_or_else(|| anyhow::anyhow!("compositor lacks wp_color_manager_v1"))?;
+        let creator_id = self.socket.alloc_id();
+        let img_desc_id = self.socket.alloc_id();
+        self.image_descriptions
+            .insert(img_desc_id, ImageDescriptionState::Pending);
+
+        self.socket
+            .send(proto::wp_color_manager_v1::create_parametric_creator(manager_id, creator_id));
+        self.socket
+            .send(proto::wp_image_description_creator_params_v1::set_primaries_named(
+                creator_id, primaries,
+            ));
+        self.socket
+            .send(proto::wp_image_description_creator_params_v1::set_tf_named(creator_id, tf));
+        self.socket
+            .send(proto::wp_image_description_creator_params_v1::create(creator_id, img_desc_id));
+        self.socket.flush()?;
+
+        let wait_res = self.pump_until(timeout, |c| {
+            !matches!(
+                c.image_descriptions.get(&img_desc_id),
+                Some(ImageDescriptionState::Pending) | None
+            )
+        });
+        let state = self.image_descriptions.remove(&img_desc_id);
+        if let Err(err) = wait_res {
+            let _ = self.destroy_object(img_desc_id, proto::wp_image_description_v1::req::DESTROY);
+            return Err(err).context("timed out waiting for wp_image_description_v1.ready");
+        }
+        match state {
+            Some(ImageDescriptionState::Ready(_identity)) => Ok(img_desc_id),
+            Some(ImageDescriptionState::Failed { cause, msg }) => {
+                let _ =
+                    self.destroy_object(img_desc_id, proto::wp_image_description_v1::req::DESTROY);
+                bail!("wp_image_description_v1 failed (cause {cause}): {msg}")
+            }
+            _ => bail!("missing wp_image_description_v1 state"),
+        }
+    }
+
+    pub fn create_color_management_surface(&mut self, surface_id: u32) -> anyhow::Result<u32> {
+        let manager_id = self
+            .color_manager_id
+            .ok_or_else(|| anyhow::anyhow!("compositor lacks wp_color_manager_v1"))?;
+        let cm_surface_id = self.socket.alloc_id();
+        self.socket.send(proto::wp_color_manager_v1::get_surface(
+            manager_id,
+            cm_surface_id,
+            surface_id,
+        ));
+        self.socket.flush()?;
+        Ok(cm_surface_id)
+    }
+
+    pub fn set_surface_image_description(
+        &mut self,
+        cm_surface_id: u32,
+        img_desc_id: u32,
+        intent: u32,
+    ) -> anyhow::Result<()> {
+        self.socket
+            .send(proto::wp_color_management_surface_v1::set_image_description(
+                cm_surface_id,
+                img_desc_id,
+                intent,
+            ));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn destroy_object(&mut self, id: u32, destroy_opcode: u16) -> anyhow::Result<()> {
+        self.socket
+            .send(MsgBuilder::new().finish(id, destroy_opcode));
+        self.socket.flush()?;
+        Ok(())
+    }
+
     pub fn capture_output(
         &mut self,
         output_name: &str,
         timeout: Duration,
     ) -> anyhow::Result<CapturedFrame> {
-        let output_id = self
-            .outputs
-            .iter()
-            .find(|o| o.name.as_deref() == Some(output_name))
-            .map(|o| o.id)
-            .ok_or_else(|| {
-                let known: Vec<&str> = self
-                    .outputs
-                    .iter()
-                    .filter_map(|o| o.name.as_deref())
-                    .collect();
-                anyhow::anyhow!("Wayland wl_output `{output_name}` not found (known: {known:?})")
-            })?;
+        let output_id = self.resolve_output_id(output_name)?;
 
         let frame_id = self.socket.alloc_id();
         self.screencopy_frames
@@ -1125,6 +2013,42 @@ impl WaylandTestClient {
                 self.socket
                     .send(proto::xdg_surface::ack_configure(msg.object_id, serial));
                 self.socket.flush()?;
+            }
+            return Ok(());
+        }
+
+        if let Some(state) = self.layer_surfaces.get_mut(&msg.object_id) {
+            match msg.opcode {
+                proto::zwlr_layer_surface_v1::evt::CONFIGURE => {
+                    let mut r = MsgReader::new(&msg.payload);
+                    let serial = r.u32()?;
+                    let width = r.u32()?;
+                    let height = r.u32()?;
+                    state.configured_serial = Some(serial);
+                    state.configured_size = Some((width, height));
+                }
+                proto::zwlr_layer_surface_v1::evt::CLOSED => {
+                    state.closed = true;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+
+        if let Some(desc) = self.image_descriptions.get_mut(&msg.object_id) {
+            match msg.opcode {
+                proto::wp_image_description_v1::evt::FAILED => {
+                    let mut r = MsgReader::new(&msg.payload);
+                    let cause = r.u32()?;
+                    let message = r.str()?.to_string();
+                    *desc = ImageDescriptionState::Failed { cause, msg: message };
+                }
+                proto::wp_image_description_v1::evt::READY => {
+                    let mut r = MsgReader::new(&msg.payload);
+                    let identity = r.u32()?;
+                    *desc = ImageDescriptionState::Ready(identity);
+                }
+                _ => {}
             }
             return Ok(());
         }
@@ -1494,6 +2418,288 @@ mod tests {
         assert_eq!(frame.rgba, vec![1, 2, 3, 255, 4, 5, 6, 255]);
 
         client.destroy_window(win).unwrap();
+        server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn client_handles_layer_surface_blur_region_and_color_manager_ready() {
+        use std::collections::VecDeque;
+
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+
+        let server_handle = thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_sock);
+            let mut queue: VecDeque<RawMessage> = VecDeque::new();
+            let mut next_msg = |server: &mut WaylandSocket| -> RawMessage {
+                while queue.is_empty() {
+                    for m in server.recv_msg_timeout(Duration::from_secs(2)).unwrap() {
+                        queue.push_back(m);
+                    }
+                }
+                queue.pop_front().unwrap()
+            };
+
+            // 1. Registry + sync1
+            let m0 = next_msg(&mut server);
+            let m1 = next_msg(&mut server);
+            let registry_id = MsgReader::new(&m0.payload).u32().unwrap();
+            let sync1_id = MsgReader::new(&m1.payload).u32().unwrap();
+
+            for (name, iface, ver) in [
+                (1u32, proto::wl_compositor::INTERFACE, 4u32),
+                (2, proto::wl_shm::INTERFACE, 1),
+                (3, proto::xdg_wm_base::INTERFACE, 1),
+                (4, proto::wp_presentation::INTERFACE, 1),
+                (5, proto::wp_viewporter::INTERFACE, 1),
+                (6, proto::zwlr_screencopy_manager_v1::INTERFACE, 3),
+                (7, proto::wl_output::INTERFACE, 4),
+                (8, proto::zwlr_layer_shell_v1::INTERFACE, 5),
+                (9, proto::ext_background_effect_manager_v1::INTERFACE, 1),
+                (10, proto::wp_single_pixel_buffer_manager_v1::INTERFACE, 1),
+                (11, proto::wp_alpha_modifier_v1::INTERFACE, 1),
+                (12, proto::wp_color_representation_manager_v1::INTERFACE, 1),
+                (13, proto::wp_color_manager_v1::INTERFACE, 3),
+            ] {
+                let mut b = MsgBuilder::new();
+                b.u32(name).str(iface).u32(ver);
+                server.send(b.finish(registry_id, proto::wl_registry::evt::GLOBAL));
+            }
+            let mut done1 = MsgBuilder::new();
+            done1.u32(0);
+            server.send(done1.finish(sync1_id, proto::wl_callback::evt::DONE));
+            server.flush().unwrap();
+
+            // 2. Expect binds; verify wp_color_manager_v1 is bound at v1 per D1.
+            let mut bound = HashMap::new();
+            let mut sync2_id = None;
+            while sync2_id.is_none() {
+                let m = next_msg(&mut server);
+                if m.object_id == registry_id && m.opcode == proto::wl_registry::req::BIND {
+                    let mut r = MsgReader::new(&m.payload);
+                    let _name = r.u32().unwrap();
+                    let iface = r.str().unwrap().to_string();
+                    let ver = r.u32().unwrap();
+                    let id = r.u32().unwrap();
+                    if iface == proto::wp_color_manager_v1::INTERFACE {
+                        assert_eq!(ver, 1, "wp_color_manager_v1 must bind at v1");
+                    }
+                    bound.insert(iface, id);
+                } else if m.object_id == WL_DISPLAY_ID && m.opcode == proto::wl_display::req::SYNC {
+                    sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                }
+            }
+            let output_id = bound[proto::wl_output::INTERFACE];
+            let mut name_evt = MsgBuilder::new();
+            name_evt.str("DP-1");
+            server.send(name_evt.finish(output_id, proto::wl_output::evt::NAME));
+            server.send(MsgBuilder::new().finish(output_id, proto::wl_output::evt::DONE));
+            let mut done2 = MsgBuilder::new();
+            done2.u32(0);
+            server.send(done2.finish(sync2_id.unwrap(), proto::wl_callback::evt::DONE));
+            server.flush().unwrap();
+
+            // 3. Expect create_layer_surface requests and initial commit
+            let mut surface_id = 0;
+            let mut layer_surface_id = 0;
+            let mut got_commit = false;
+            while !got_commit {
+                let m = next_msg(&mut server);
+                if m.object_id == bound[proto::wl_compositor::INTERFACE]
+                    && m.opcode == proto::wl_compositor::req::CREATE_SURFACE
+                {
+                    surface_id = MsgReader::new(&m.payload).u32().unwrap();
+                } else if m.object_id == bound[proto::zwlr_layer_shell_v1::INTERFACE]
+                    && m.opcode == proto::zwlr_layer_shell_v1::req::GET_LAYER_SURFACE
+                {
+                    let mut r = MsgReader::new(&m.payload);
+                    layer_surface_id = r.u32().unwrap();
+                    assert_eq!(r.u32().unwrap(), surface_id);
+                    assert_eq!(r.u32().unwrap(), output_id);
+                    assert_eq!(r.u32().unwrap(), LAYER_OVERLAY);
+                    assert_eq!(r.str().unwrap(), "e2e-layer");
+                } else if m.object_id == surface_id && m.opcode == proto::wl_surface::req::COMMIT {
+                    got_commit = true;
+                }
+            }
+
+            // Send configure(serial=77, 800, 600) for a 0x0 requested size.
+            let mut cfg = MsgBuilder::new();
+            cfg.u32(77).u32(800).u32(600);
+            server.send(cfg.finish(layer_surface_id, proto::zwlr_layer_surface_v1::evt::CONFIGURE));
+            server.flush().unwrap();
+
+            // 4. Expect ack_configure(77) and 2 SHM pool creations (800x600).
+            let mut got_ack = false;
+            let mut shm_pools = 0;
+            while !got_ack || shm_pools < 2 {
+                let m = next_msg(&mut server);
+                if m.object_id == layer_surface_id
+                    && m.opcode == proto::zwlr_layer_surface_v1::req::ACK_CONFIGURE
+                {
+                    assert_eq!(MsgReader::new(&m.payload).u32().unwrap(), 77);
+                    got_ack = true;
+                } else if m.object_id == bound[proto::wl_shm::INTERFACE] && m.opcode == 0 {
+                    let mut r = MsgReader::new(&m.payload);
+                    let _pool_id = r.u32().unwrap();
+                    let _fd = r.fd(server.inbound_fds_mut()).unwrap();
+                    assert_eq!(r.i32().unwrap(), 800 * 600 * 4);
+                    shm_pools += 1;
+                }
+            }
+
+            // 5. Expect set_surface_blur_region + destroy_object(effect_surface_id, 0)
+            let mut effect_surface_id = 0;
+            let mut region_id = 0;
+            let mut got_region_add = false;
+            let mut got_set_blur = false;
+            let mut got_region_destroy = false;
+            let mut got_effect_destroy = false;
+            while !got_effect_destroy {
+                let m = next_msg(&mut server);
+                if m.object_id == bound[proto::ext_background_effect_manager_v1::INTERFACE]
+                    && m.opcode
+                        == proto::ext_background_effect_manager_v1::req::GET_BACKGROUND_EFFECT
+                {
+                    let mut r = MsgReader::new(&m.payload);
+                    effect_surface_id = r.u32().unwrap();
+                    assert_eq!(r.u32().unwrap(), surface_id);
+                } else if m.object_id == bound[proto::wl_compositor::INTERFACE]
+                    && m.opcode == proto::wl_compositor::req::CREATE_REGION
+                {
+                    region_id = MsgReader::new(&m.payload).u32().unwrap();
+                } else if m.object_id == region_id && m.opcode == proto::wl_region::req::ADD {
+                    let mut r = MsgReader::new(&m.payload);
+                    assert_eq!(r.i32().unwrap(), 0);
+                    assert_eq!(r.i32().unwrap(), 0);
+                    assert_eq!(r.i32().unwrap(), 800);
+                    assert_eq!(r.i32().unwrap(), 600);
+                    got_region_add = true;
+                } else if m.object_id == effect_surface_id
+                    && m.opcode == proto::ext_background_effect_surface_v1::req::SET_BLUR_REGION
+                {
+                    assert_eq!(MsgReader::new(&m.payload).u32().unwrap(), region_id);
+                    got_set_blur = true;
+                } else if m.object_id == region_id && m.opcode == proto::wl_region::req::DESTROY {
+                    got_region_destroy = true;
+                } else if m.object_id == effect_surface_id
+                    && m.opcode == proto::ext_background_effect_surface_v1::req::DESTROY
+                {
+                    got_effect_destroy = true;
+                }
+            }
+            assert!(got_region_add && got_set_blur && got_region_destroy);
+
+            // 6. Expect parametric image description creation -> reply with Ready(42)
+            let mut creator_id = 0;
+            let mut img_desc_id = 0;
+            let mut got_primaries = false;
+            let mut got_tf = false;
+            while img_desc_id == 0 {
+                let m = next_msg(&mut server);
+                if m.object_id == bound[proto::wp_color_manager_v1::INTERFACE]
+                    && m.opcode == proto::wp_color_manager_v1::req::CREATE_PARAMETRIC_CREATOR
+                {
+                    creator_id = MsgReader::new(&m.payload).u32().unwrap();
+                } else if m.object_id == creator_id
+                    && m.opcode
+                        == proto::wp_image_description_creator_params_v1::req::SET_PRIMARIES_NAMED
+                {
+                    assert_eq!(MsgReader::new(&m.payload).u32().unwrap(), PRIMARIES_DISPLAY_P3);
+                    got_primaries = true;
+                } else if m.object_id == creator_id
+                    && m.opcode == proto::wp_image_description_creator_params_v1::req::SET_TF_NAMED
+                {
+                    assert_eq!(MsgReader::new(&m.payload).u32().unwrap(), TF_GAMMA22);
+                    got_tf = true;
+                } else if m.object_id == creator_id
+                    && m.opcode == proto::wp_image_description_creator_params_v1::req::CREATE
+                {
+                    img_desc_id = MsgReader::new(&m.payload).u32().unwrap();
+                }
+            }
+            assert!(got_primaries && got_tf);
+
+            let mut ready = MsgBuilder::new();
+            ready.u32(42);
+            server.send(ready.finish(img_desc_id, proto::wp_image_description_v1::evt::READY));
+            server.flush().unwrap();
+
+            // 7. Expect color management surface + set_image_description + destroys
+            let mut cm_surface_id = 0;
+            let mut got_set_desc = false;
+            let mut got_layer_destroy = false;
+            while !got_layer_destroy {
+                let m = next_msg(&mut server);
+                if m.object_id == bound[proto::wp_color_manager_v1::INTERFACE]
+                    && m.opcode == proto::wp_color_manager_v1::req::GET_SURFACE
+                {
+                    let mut r = MsgReader::new(&m.payload);
+                    cm_surface_id = r.u32().unwrap();
+                    assert_eq!(r.u32().unwrap(), surface_id);
+                } else if m.object_id == cm_surface_id
+                    && m.opcode == proto::wp_color_management_surface_v1::req::SET_IMAGE_DESCRIPTION
+                {
+                    let mut r = MsgReader::new(&m.payload);
+                    assert_eq!(r.u32().unwrap(), img_desc_id);
+                    assert_eq!(r.u32().unwrap(), INTENT_PERCEPTUAL);
+                    got_set_desc = true;
+                } else if m.object_id == layer_surface_id
+                    && m.opcode == proto::zwlr_layer_surface_v1::req::DESTROY
+                {
+                    got_layer_destroy = true;
+                }
+            }
+            assert!(got_set_desc);
+        });
+
+        let mut client =
+            WaylandTestClient::connect_with_socket(WaylandSocket::from_stream(client_sock))
+                .unwrap();
+        assert!(client.has_color_manager());
+
+        let layer = client
+            .create_layer_surface(
+                Some("DP-1"),
+                LAYER_OVERLAY,
+                15,
+                0,
+                0,
+                (0, 0, 0, 0),
+                -1,
+                "e2e-layer",
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(layer.width, 800);
+        assert_eq!(layer.height, 600);
+        assert_eq!(layer.buffers[0].width, 800);
+        assert_eq!(layer.buffers[0].height, 600);
+
+        let effect_id = client
+            .set_surface_blur_region(
+                layer.surface_id,
+                RectU { x: 0, y: 0, width: 800, height: 600 },
+            )
+            .unwrap();
+        client.destroy_object(effect_id, 0).unwrap();
+
+        let img_desc_id = client
+            .create_parametric_image_description(
+                PRIMARIES_DISPLAY_P3,
+                TF_GAMMA22,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        let cm_surf_id = client
+            .create_color_management_surface(layer.surface_id)
+            .unwrap();
+        client
+            .set_surface_image_description(cm_surf_id, img_desc_id, INTENT_PERCEPTUAL)
+            .unwrap();
+        client.destroy_object(img_desc_id, 0).unwrap();
+        client.destroy_object(cm_surf_id, 0).unwrap();
+        client.destroy_layer_surface(layer).unwrap();
+
         server_handle.join().unwrap();
     }
 }
