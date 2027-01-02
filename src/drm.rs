@@ -11070,9 +11070,24 @@ fn render_prepared_toplevels(
                 .map(|visual| visual.effects.opacity_alpha)
                 .unwrap_or(u8::MAX);
             let effect_start = elements.len();
-            push_root_surface_effect_elements(&mut elements, item.visual, FramePhase::UnderWindow);
-            push_root_surface_effect_elements(&mut elements, item.visual, FramePhase::OverWindow);
-            push_root_surface_effect_elements(&mut elements, item.visual, FramePhase::Overlay);
+            push_root_surface_effect_elements(
+                &mut elements,
+                item.visual,
+                FramePhase::UnderWindow,
+                false,
+            );
+            push_root_surface_effect_elements(
+                &mut elements,
+                item.visual,
+                FramePhase::OverWindow,
+                false,
+            );
+            push_root_surface_effect_elements(
+                &mut elements,
+                item.visual,
+                FramePhase::Overlay,
+                false,
+            );
             let mut window_effects = elements.split_off(effect_start);
             window_effects.retain(|element| {
                 !matches!(
@@ -16606,10 +16621,19 @@ fn push_scene_items_from_snapshots_with(
     }
 }
 
+fn window_border_ring_is_opaque(visual_state: &RootSurfaceVisualState) -> bool {
+    visual_state.border.is_some_and(|border| {
+        visual_state.border_alpha == u8::MAX
+            && border.gradient.start_color.is_opaque()
+            && border.gradient.end_color.is_opaque()
+    })
+}
+
 fn push_root_surface_effect_elements(
     frame_elements: &mut Vec<RecordedFrameElement>,
     visual_state: Option<RootSurfaceVisualState>,
     phase: FramePhase,
+    elide_opaque_border_blur: bool,
 ) {
     let Some(visual_state) = visual_state else {
         return;
@@ -16628,7 +16652,9 @@ fn push_root_surface_effect_elements(
     };
     let shadow_clip = visual_state.shadow_clip();
     let dim_clip = visual_state.frame_clip;
-    if phase == FramePhase::UnderWindow {
+    if phase == FramePhase::UnderWindow
+        && !(elide_opaque_border_blur && window_border_ring_is_opaque(&visual_state))
+    {
         if let Some(blur) = visual_state.effects.blur {
             frame_elements.push(RecordedFrameElement::Effect {
                 phase: FramePhase::UnderWindow,
@@ -17490,9 +17516,9 @@ fn split_closing_effects(
         return (None, Vec::new());
     };
     let mut recorded = Vec::new();
-    push_root_surface_effect_elements(&mut recorded, Some(visual), FramePhase::UnderWindow);
-    push_root_surface_effect_elements(&mut recorded, Some(visual), FramePhase::OverWindow);
-    push_root_surface_effect_elements(&mut recorded, Some(visual), FramePhase::Overlay);
+    push_root_surface_effect_elements(&mut recorded, Some(visual), FramePhase::UnderWindow, false);
+    push_root_surface_effect_elements(&mut recorded, Some(visual), FramePhase::OverWindow, false);
+    push_root_surface_effect_elements(&mut recorded, Some(visual), FramePhase::Overlay, false);
     let mut blur = None;
     let mut effects = Vec::new();
     for element in recorded {
@@ -18660,7 +18686,12 @@ fn render_composed_entry(
         .unwrap_or(false);
     let effect_start = frame_elements.len();
     if effects_on_output {
-        push_root_surface_effect_elements(frame_elements, visual_state, FramePhase::UnderWindow);
+        push_root_surface_effect_elements(
+            frame_elements,
+            visual_state,
+            FramePhase::UnderWindow,
+            motion.alpha == u8::MAX,
+        );
     }
     let mut snapshots = Vec::new();
     collect_surface_snapshots(state, root_surface, 0, 0, true, &mut snapshots);
@@ -18697,8 +18728,13 @@ fn render_composed_entry(
         mapping.content,
     );
     if effects_on_output {
-        push_root_surface_effect_elements(frame_elements, visual_state, FramePhase::OverWindow);
-        push_root_surface_effect_elements(frame_elements, visual_state, FramePhase::Overlay);
+        push_root_surface_effect_elements(
+            frame_elements,
+            visual_state,
+            FramePhase::OverWindow,
+            false,
+        );
+        push_root_surface_effect_elements(frame_elements, visual_state, FramePhase::Overlay, false);
     }
     if let Some(content) = mapping.content {
         scale_scene_items_into_visual_box(&mut items[item_start..], content, output_bounds);
@@ -22132,16 +22168,19 @@ mod render_recipe_tests {
             &mut frame_elements,
             Some(visual_state),
             FramePhase::UnderWindow,
+            false,
         );
         push_root_surface_effect_elements(
             &mut frame_elements,
             Some(visual_state),
             FramePhase::OverWindow,
+            false,
         );
         push_root_surface_effect_elements(
             &mut frame_elements,
             Some(visual_state),
             FramePhase::Overlay,
+            false,
         );
 
         assert!(frame_elements.iter().any(|effect| matches!(
@@ -22172,6 +22211,79 @@ mod render_recipe_tests {
                 element: EffectElement::DimOverlay { clip: overlay_clip, alpha }
             } if *overlay_clip == clip && *alpha == 44
         )));
+    }
+
+    #[test]
+    fn window_blur_backdrop_elision_respects_border_opacity_and_flag() {
+        let clip = RootSurfaceClip::new(
+            RectI::new(20, 30, 100, 80).unwrap(),
+            12,
+            crate::config::RoundingPower::DEFAULT,
+        );
+        let base_visual_state = RootSurfaceVisualState {
+            outer_rect: clip.outer_rect,
+            content_rect: RectI::new(26, 36, 88, 68).unwrap(),
+            clip: Some(WindowClip::Frame(clip)),
+            frame_clip: clip,
+            border: Some(BorderVisualStyle {
+                gradient: BorderGradient {
+                    start_color: crate::config::RgbaColor::new(10, 20, 30, 255).into(),
+                    end_color: crate::config::RgbaColor::new(40, 50, 60, 255).into(),
+                    angle_degrees: 90,
+                },
+            }),
+            border_alpha: u8::MAX,
+            shadow: None,
+            shadow_alpha: 0,
+            effects: SurfaceEffectStyle {
+                blur: Some(BlurVisualStyle { radius: 22, passes: 4 }),
+                opacity_alpha: u8::MAX,
+                dim_alpha: 0,
+            },
+        };
+        let has_window_blur = |visual_state: RootSurfaceVisualState, elide: bool| {
+            let mut frame_elements = Vec::new();
+            push_root_surface_effect_elements(
+                &mut frame_elements,
+                Some(visual_state),
+                FramePhase::UnderWindow,
+                elide,
+            );
+            frame_elements.iter().any(|effect| {
+                matches!(
+                    effect,
+                    RecordedFrameElement::Effect {
+                        phase: FramePhase::UnderWindow,
+                        element: EffectElement::WindowBlurBackdrop { .. }
+                    }
+                )
+            })
+        };
+
+        assert!(!has_window_blur(base_visual_state, true));
+        assert!(has_window_blur(base_visual_state, false));
+
+        let mut fading_border = base_visual_state;
+        fading_border.border_alpha = 200;
+        assert!(has_window_blur(fading_border, true));
+
+        let mut translucent_start = base_visual_state;
+        translucent_start
+            .border
+            .as_mut()
+            .unwrap()
+            .gradient
+            .start_color = crate::config::RgbaColor::new(10, 20, 30, 254).into();
+        assert!(has_window_blur(translucent_start, true));
+
+        let mut translucent_end = base_visual_state;
+        translucent_end.border.as_mut().unwrap().gradient.end_color =
+            crate::config::RgbaColor::new(40, 50, 60, 254).into();
+        assert!(has_window_blur(translucent_end, true));
+
+        let mut borderless = base_visual_state;
+        borderless.border = None;
+        assert!(has_window_blur(borderless, true));
     }
 
     #[test]
