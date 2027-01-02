@@ -609,7 +609,7 @@ impl<S: RunnerState> IoUringState<S> {
             match op {
                 Operation::Cancel { target, .. } => {
                     self.pending.clear_ignored_if_absent(target);
-                    if result != -libc::ENOENT {
+                    if result != -libc::ENOENT && result != -libc::EALREADY {
                         error!(
                             "io_uring async cancel failed target={:?} error_code={:?}",
                             target, result
@@ -619,7 +619,7 @@ impl<S: RunnerState> IoUringState<S> {
                 Operation::CancelAll { .. } => {}
                 Operation::PollRemove { target, .. } => {
                     self.pending.clear_ignored_if_absent(target);
-                    if result != -libc::ENOENT {
+                    if result != -libc::ENOENT && result != -libc::EALREADY {
                         error!(
                             "io_uring poll remove failed target={:?} error_code={:?}",
                             target, result

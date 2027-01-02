@@ -9,5 +9,6 @@ Type=simple
 Slice=session.slice
 SyslogIdentifier=tema
 Environment=RUST_LOG=info
+UnsetEnvironment=DISPLAY WAYLAND_DISPLAY
 SuccessExitStatus=129 130 143
 ExecStart=/usr/local/bin/tema
