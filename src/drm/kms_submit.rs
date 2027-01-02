@@ -58,6 +58,7 @@ impl PrimaryPlaneGeometry {
     }
 }
 
+#[cfg(test)]
 pub(super) fn primary_plane_geometry(width: u64, height: u64) -> PrimaryPlaneGeometry {
     primary_plane_geometry_scaled(width, height, width, height)
 }
@@ -83,17 +84,69 @@ pub(super) fn primary_plane_geometry_scaled(
 pub(super) fn underlay_primary_geometry(
     bounds: RectI,
     buffer_size: (u32, u32),
+    output_bounds: RectI,
+    crtc_bounds: RectI,
 ) -> PrimaryPlaneGeometry {
+    let (crtc_x, crtc_y, crtc_w, crtc_h) = if output_bounds == crtc_bounds
+        || output_bounds.width <= 0
+        || output_bounds.height <= 0
+        || crtc_bounds.width <= 0
+        || crtc_bounds.height <= 0
+    {
+        (
+            bounds.x.max(0) as u64,
+            bounds.y.max(0) as u64,
+            bounds.width.max(1) as u64,
+            bounds.height.max(1) as u64,
+        )
+    } else {
+        let out_w = i64::from(output_bounds.width);
+        let out_h = i64::from(output_bounds.height);
+        let crtc_w = i64::from(crtc_bounds.width);
+        let crtc_h = i64::from(crtc_bounds.height);
+        let rel_x0 = i64::from(bounds.x.saturating_sub(output_bounds.x)).clamp(0, out_w - 1);
+        let rel_y0 = i64::from(bounds.y.saturating_sub(output_bounds.y)).clamp(0, out_h - 1);
+        let rel_x1 = i64::from(
+            bounds
+                .x
+                .saturating_add(bounds.width)
+                .saturating_sub(output_bounds.x),
+        )
+        .clamp(rel_x0.saturating_add(1), out_w);
+        let rel_y1 = i64::from(
+            bounds
+                .y
+                .saturating_add(bounds.height)
+                .saturating_sub(output_bounds.y),
+        )
+        .clamp(rel_y0.saturating_add(1), out_h);
+        // Outward rounding (floor origin, ceil far edge) ensures Primary always covers
+        // the TransparentCutout hole in crtc_bounds with zero black-CRTC subpixel seam.
+        let x0 = ((rel_x0 * crtc_w) / out_w).clamp(0, crtc_w - 1);
+        let y0 = ((rel_y0 * crtc_h) / out_h).clamp(0, crtc_h - 1);
+        let x1 = ((rel_x1 * crtc_w + out_w - 1) / out_w).clamp(x0 + 1, crtc_w);
+        let y1 = ((rel_y1 * crtc_h + out_h - 1) / out_h).clamp(y0 + 1, crtc_h);
+        (x0 as u64, y0 as u64, (x1 - x0) as u64, (y1 - y0) as u64)
+    };
     PrimaryPlaneGeometry {
-        crtc_x: bounds.x as u64,
-        crtc_y: bounds.y as u64,
-        crtc_width: bounds.width as u64,
-        crtc_height: bounds.height as u64,
+        crtc_x,
+        crtc_y,
+        crtc_width: crtc_w,
+        crtc_height: crtc_h,
         src_x: 0,
         src_y: 0,
         src_width: u64::from(buffer_size.0) << 16,
         src_height: u64::from(buffer_size.1) << 16,
     }
+}
+
+fn underlay_overlay_geometry(output_bounds: RectI, crtc_bounds: RectI) -> PrimaryPlaneGeometry {
+    primary_plane_geometry_scaled(
+        u64::from(output_bounds.width.max(1) as u32),
+        u64::from(output_bounds.height.max(1) as u32),
+        u64::from(crtc_bounds.width.max(1) as u32),
+        u64::from(crtc_bounds.height.max(1) as u32),
+    )
 }
 
 /// Primary-plane geometry to stage for a composited `RenderBuffer` commit:
@@ -789,8 +842,7 @@ pub(super) fn test_underlay_commit(
     };
     let overlay_props = overlay_plane.commit_props();
     let crtc = output.in_use.crtc.handle;
-    let (mode_w, mode_h) = output.drm_mode.size();
-    let overlay_geometry = primary_plane_geometry(u64::from(mode_w), u64::from(mode_h));
+    let overlay_geometry = underlay_overlay_geometry(output.output_bounds(), output.crtc_bounds());
 
     let mut req = AtomicReq::new();
     let mut color_blob_guards = Vec::new();
@@ -2468,8 +2520,8 @@ impl Drm {
 
         let crtc = output.in_use.crtc.handle;
         let output_bounds = output.output_bounds();
-        let (mode_w, mode_h) = output.drm_mode.size();
-        let overlay_geometry = primary_plane_geometry(u64::from(mode_w), u64::from(mode_h));
+        let crtc_bounds = output.crtc_bounds();
+        let overlay_geometry = underlay_overlay_geometry(output_bounds, crtc_bounds);
         let overlay_desired_blend = overlay_plane.pixel_blend_mode_premultiplied;
         let overlay_buffer = output
             .pipeline
@@ -2577,7 +2629,8 @@ impl Drm {
 
         let (primary_geometry, primary_rects, want_primary_damage_clips) =
             if let Some(ref p) = primary {
-                let geom = underlay_primary_geometry(p.bounds, p.buffer_size);
+                let geom =
+                    underlay_primary_geometry(p.bounds, p.buffer_size, output_bounds, crtc_bounds);
                 let primary_color_or_hdr_changing = underlay_primary_color_changing(
                     output_color_or_hdr_changing,
                     p.color_pipeline.is_some(),
@@ -4505,8 +4558,9 @@ mod tests {
 
     #[test]
     fn underlay_primary_geometry_preserves_window_origin_and_scaled_src() {
+        let screen = RectI::new(0, 0, 1920, 1080).unwrap();
         let bounds = RectI::new(120, 48, 1280, 720).unwrap();
-        let geom = underlay_primary_geometry(bounds, (1920, 1080));
+        let geom = underlay_primary_geometry(bounds, (1920, 1080), screen, screen);
         assert_eq!(
             geom,
             PrimaryPlaneGeometry {
@@ -4523,11 +4577,123 @@ mod tests {
     }
 
     #[test]
+    fn underlay_primary_geometry_maps_hw_kms_bounds_with_outward_rounding() {
+        let output_bounds = RectI::new(0, 0, 3600, 2330).unwrap();
+        let crtc_bounds = RectI::new(0, 0, 2880, 1864).unwrap();
+
+        // Exact divisible coordinates (4/5 scale factor).
+        let exact = underlay_primary_geometry(
+            RectI::new(100, 50, 1600, 900).unwrap(),
+            (1920, 1080),
+            output_bounds,
+            crtc_bounds,
+        );
+        assert_eq!(
+            exact,
+            PrimaryPlaneGeometry {
+                crtc_x: 80,
+                crtc_y: 40,
+                crtc_width: 1280,
+                crtc_height: 720,
+                src_x: 0,
+                src_y: 0,
+                src_width: 1920 << 16,
+                src_height: 1080 << 16,
+            }
+        );
+
+        // Non-divisible coordinates: origin rounds down (floor) and far edge rounds up (ceil)
+        // so Primary always covers the TransparentCutout hole with zero subpixel seam.
+        let bounds = RectI::new(101, 51, 1601, 901).unwrap();
+        let rounded = underlay_primary_geometry(bounds, (1920, 1080), output_bounds, crtc_bounds);
+        assert_eq!(
+            rounded,
+            PrimaryPlaneGeometry {
+                crtc_x: 80,
+                crtc_y: 40,
+                crtc_width: 1282,
+                crtc_height: 722,
+                src_x: 0,
+                src_y: 0,
+                src_width: 1920 << 16,
+                src_height: 1080 << 16,
+            }
+        );
+        assert!(rounded.crtc_x * 3600 <= 101 * 2880);
+        assert!((rounded.crtc_x + rounded.crtc_width) * 3600 >= (101 + 1601) * 2880);
+        assert!(rounded.crtc_y * 2330 <= 51 * 1864);
+        assert!((rounded.crtc_y + rounded.crtc_height) * 2330 >= (51 + 901) * 1864);
+
+        // Full-output and right/bottom-edge bounds remain clamped inside crtc_bounds.
+        let full =
+            underlay_primary_geometry(output_bounds, (3600, 2330), output_bounds, crtc_bounds);
+        assert_eq!(full.crtc_x, 0);
+        assert_eq!(full.crtc_y, 0);
+        assert_eq!(full.crtc_width, 2880);
+        assert_eq!(full.crtc_height, 1864);
+
+        let edge = underlay_primary_geometry(
+            RectI::new(3599, 2329, 1, 1).unwrap(),
+            (64, 64),
+            output_bounds,
+            crtc_bounds,
+        );
+        assert!(edge.crtc_x + edge.crtc_width <= 2880);
+        assert!(edge.crtc_y + edge.crtc_height <= 1864);
+        assert!(edge.crtc_width >= 1);
+        assert!(edge.crtc_height >= 1);
+    }
+
+    #[test]
+    fn underlay_overlay_geometry_scales_output_bounds_to_crtc_bounds() {
+        let output_bounds = RectI::new(0, 0, 3600, 2330).unwrap();
+        let crtc_bounds = RectI::new(0, 0, 2880, 1864).unwrap();
+        assert_eq!(
+            underlay_overlay_geometry(output_bounds, crtc_bounds),
+            PrimaryPlaneGeometry {
+                crtc_x: 0,
+                crtc_y: 0,
+                crtc_width: 2880,
+                crtc_height: 1864,
+                src_x: 0,
+                src_y: 0,
+                src_width: 3600 << 16,
+                src_height: 2330 << 16,
+            }
+        );
+
+        assert_eq!(
+            underlay_overlay_geometry(crtc_bounds, crtc_bounds),
+            PrimaryPlaneGeometry {
+                crtc_x: 0,
+                crtc_y: 0,
+                crtc_width: 2880,
+                crtc_height: 1864,
+                src_x: 0,
+                src_y: 0,
+                src_width: 2880 << 16,
+                src_height: 1864 << 16,
+            }
+        );
+    }
+
+    #[test]
     fn underlay_needs_test_only_skips_steady_state_and_retests_on_change() {
         let overlay_a = PlaneId::new(100).unwrap();
         let overlay_b = PlaneId::new(101).unwrap();
-        let geom_a = underlay_primary_geometry(RectI::new(10, 20, 800, 600).unwrap(), (800, 600));
-        let geom_b = underlay_primary_geometry(RectI::new(12, 20, 800, 600).unwrap(), (800, 600));
+        let screen = RectI::new(0, 0, 1920, 1080).unwrap();
+        let geom_a = underlay_primary_geometry(
+            RectI::new(10, 20, 800, 600).unwrap(),
+            (800, 600),
+            screen,
+            screen,
+        );
+        let geom_b = underlay_primary_geometry(
+            RectI::new(12, 20, 800, 600).unwrap(),
+            (800, 600),
+            screen,
+            screen,
+        );
         let color_a = ColoropId::new(500).unwrap();
 
         let key_a = UnderlayTestKey {
@@ -4621,8 +4787,19 @@ mod tests {
             Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(1), ObjectId::from(1usize));
         let surf_b =
             Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(2), ObjectId::from(2usize));
-        let geom_a = underlay_primary_geometry(RectI::new(10, 20, 1280, 720).unwrap(), (1280, 720));
-        let geom_b = underlay_primary_geometry(RectI::new(12, 20, 1280, 720).unwrap(), (1280, 720));
+        let screen = RectI::new(0, 0, 1920, 1080).unwrap();
+        let geom_a = underlay_primary_geometry(
+            RectI::new(10, 20, 1280, 720).unwrap(),
+            (1280, 720),
+            screen,
+            screen,
+        );
+        let geom_b = underlay_primary_geometry(
+            RectI::new(12, 20, 1280, 720).unwrap(),
+            (1280, 720),
+            screen,
+            screen,
+        );
 
         // Steady-state Underlay succeeds.
         assert!(underlay_can_send_damage_clips(
@@ -4739,7 +4916,13 @@ mod tests {
     #[test]
     fn underlay_primary_color_changing_detects_yuv_encoding_range_and_pipeline_head_switch() {
         let overlay_a = PlaneId::new(100).unwrap();
-        let geom_a = underlay_primary_geometry(RectI::new(0, 0, 1920, 1080).unwrap(), (1920, 1080));
+        let screen = RectI::new(0, 0, 1920, 1080).unwrap();
+        let geom_a = underlay_primary_geometry(
+            RectI::new(0, 0, 1920, 1080).unwrap(),
+            (1920, 1080),
+            screen,
+            screen,
+        );
         let color_a = ColoropId::new(500).unwrap();
         let color_b = ColoropId::new(501).unwrap();
 

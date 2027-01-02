@@ -82,8 +82,7 @@ pub(super) fn collect_output_render_plan(
                 let hdr_active = output_is_hdr_tf
                     || output.desired_hdr.is_some()
                     || matches!(output.programmed_hdr, Some(super::ProgrammedHdr::On(_)));
-                let supersample_active = output.gpu_supersample_size.is_some()
-                    || output.output_bounds() != output.crtc_bounds();
+                let supersample_active = output.gpu_supersample_size.is_some();
                 let has_argb8888_overlay_plane = super::renderer_render_modifiers(
                     drm.renderer.as_ref(),
                     super::DrmFourcc::Argb8888,

@@ -7875,8 +7875,8 @@ impl Drm {
         let Some(output) = self.output(drm_crtc_id) else {
             return Ok(None);
         };
-        let (mode_w, mode_h) = output.drm_mode.size();
-        let fb_size = (u32::from(mode_w), u32::from(mode_h));
+        let bounds = output.output_bounds();
+        let fb_size = (bounds.width.max(1) as u32, bounds.height.max(1) as u32);
         if let Some(id) = output.pipeline.underlay_overlay_plane_id() {
             if output.pipeline.underlay_overlay_size() == Some(fb_size) {
                 return Ok(Some(id));
@@ -12517,8 +12517,13 @@ impl DrmOutputModel {
                             break 'underlay;
                         }
                     };
-                    let underlay_geometry =
-                        kms_submit::underlay_primary_geometry(ul_bounds, buffer_size);
+                    let crtc_bounds = drm.output(drm_crtc_id).unwrap().crtc_bounds();
+                    let underlay_geometry = kms_submit::underlay_primary_geometry(
+                        ul_bounds,
+                        buffer_size,
+                        output_bounds,
+                        crtc_bounds,
+                    );
                     let test_key = kms_submit::UnderlayTestKey {
                         overlay_plane_id,
                         primary_geometry: underlay_geometry,
