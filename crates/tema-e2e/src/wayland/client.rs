@@ -2040,6 +2040,7 @@ impl WaylandTestClient {
             bail!("compositor rejected dmabuf import");
         }
 
+        self.register_buffer(buffer_id);
         Ok(DmabufWlBuffer { buffer_id, width: buf.width, height: buf.height })
     }
 

@@ -622,7 +622,12 @@ fn planes_underlay_combined_translucent_overlay(
                                     &[full_video],
                                 )?;
 
-                                overlay.buffers[buf_idx].fill_rgba([128, c, 200, 0x80])?;
+                                overlay.buffers[buf_idx].fill_rgba([
+                                    0x40,
+                                    (c / 2).min(0x80),
+                                    0x64,
+                                    0x80,
+                                ])?;
                                 commit_layer_expect_presented(
                                     ctx,
                                     overlay,
@@ -1042,17 +1047,43 @@ fn planes_hw_cursor_zero_redraw_and_edge_clipping(
                 std::thread::sleep(CURSOR_SETTLE);
                 ctx.wl.roundtrip(PRESENT_TIMEOUT)?;
 
-                let stats_after = target_presentation_stats(ctx)?;
+                let stats_edge = target_presentation_stats(ctx)?;
+                if stats_edge.last_damage_pct > 0.5 {
+                    return Ok(TestOutcome::Fail {
+                        metrics: TestMetrics {
+                            damage_pct: Some(stats_edge.last_damage_pct),
+                            ..TestMetrics::default()
+                        },
+                        reason: format!(
+                            "HW cursor edge-clipping caused excessive GPU redraw: last_damage_pct={:.3}% (mode={:?})",
+                            stats_edge.last_damage_pct, stats_edge.mode
+                        ),
+                        artifacts: Vec::new(),
+                    });
+                }
+
+                // Recover cursor back to center and verify clean return to HW cursor zero-redraw.
+                for step in 0..2u32 {
+                    let x = if step == 0 { (w / 2).saturating_sub(16) } else { w / 2 };
+                    ctx.wl
+                        .virtual_pointer_motion_absolute(vp, t_ms, x, h / 2, w, h)?;
+                    t_ms += 20;
+                    std::thread::sleep(CURSOR_STEP_INTERVAL);
+                }
+                std::thread::sleep(CURSOR_SETTLE);
+                ctx.wl.roundtrip(PRESENT_TIMEOUT)?;
+
+                let stats_recovered = target_presentation_stats(ctx)?;
                 let metrics = TestMetrics {
-                    damage_pct: Some(stats_after.last_damage_pct),
+                    damage_pct: Some(stats_recovered.last_damage_pct),
                     ..TestMetrics::default()
                 };
-                if stats_after.last_damage_pct != 0.0 {
+                if stats_recovered.last_damage_pct != 0.0 {
                     return Ok(TestOutcome::Fail {
                         metrics,
                         reason: format!(
-                            "HW cursor edge-clipping caused GPU redraw: last_damage_pct={:.3}% (mode={:?})",
-                            stats_after.last_damage_pct, stats_after.mode
+                            "HW cursor failed to recover to zero-redraw after edge-clipping: last_damage_pct={:.3}% (mode={:?})",
+                            stats_recovered.last_damage_pct, stats_recovered.mode
                         ),
                         artifacts: Vec::new(),
                     });

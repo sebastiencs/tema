@@ -16,7 +16,7 @@ use {
 };
 
 const PRESENT_TIMEOUT: Duration = Duration::from_secs(3);
-const WARMUP_CLIENT_COUNT: usize = 2;
+const WARMUP_CLIENT_COUNT: usize = 3;
 const STRESS_CLIENT_COUNT: usize = 20;
 const WARMUP_SETTLE: Duration = Duration::from_millis(250);
 const FD_POLL_TIMEOUT: Duration = Duration::from_secs(2);

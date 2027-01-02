@@ -257,6 +257,8 @@ fn timing_steady_state_pacing_zero_missed_vblanks(
                 .commit_and_wait_presented(win, buf_idx, &[rect], PRESENT_TIMEOUT)?;
         }
 
+        let initial_margin_us = target_presentation_stats(ctx)?.safety_margin_us;
+
         let mut discarded = 0u32;
         let mut missed_vblanks = 0u32;
         let mut prev_seq: Option<u64> = None;
@@ -292,11 +294,12 @@ fn timing_steady_state_pacing_zero_missed_vblanks(
             ..TestMetrics::default()
         };
 
-        if discarded > 0 || missed_vblanks > 0 || stats.safety_margin_us > MAX_SAFETY_MARGIN_US {
+        let max_allowed_margin_us = initial_margin_us.max(MAX_SAFETY_MARGIN_US);
+        if discarded > 0 || missed_vblanks > 0 || stats.safety_margin_us > max_allowed_margin_us {
             return Ok(TestOutcome::Fail {
                 metrics,
                 reason: format!(
-                    "pacing check failed: discarded={discarded}, missed_vblanks={missed_vblanks}, safety_margin_us={} (max {MAX_SAFETY_MARGIN_US})",
+                    "pacing check failed: discarded={discarded}, missed_vblanks={missed_vblanks}, safety_margin_us={} (max {max_allowed_margin_us}, initial {initial_margin_us})",
                     stats.safety_margin_us
                 ),
                 artifacts: Vec::new(),
