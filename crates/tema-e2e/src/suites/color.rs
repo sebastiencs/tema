@@ -472,7 +472,7 @@ fn color_alpha_modifier_and_straight_zero_alpha_no_red_bleed(
         )?;
         expect_presented(bg_present)?;
 
-        let mut fg = ctx.wl.create_layer_surface(
+        fg_layer = Some(ctx.wl.create_layer_surface(
             Some(&ctx.target_output),
             LAYER_OVERLAY,
             0,
@@ -482,7 +482,8 @@ fn color_alpha_modifier_and_straight_zero_alpha_no_red_bleed(
             -1,
             "tema-e2e-color-alpha-fg",
             PRESENT_TIMEOUT,
-        )?;
+        )?);
+        let fg = fg_layer.as_mut().unwrap();
         fg.buffers[0].fill_raw_bytes(|_, _| [0, 0, 255, 0]);
 
         let cr_id = ctx.wl.create_color_representation_surface(fg.surface_id)?;
@@ -496,8 +497,7 @@ fn color_alpha_modifier_and_straight_zero_alpha_no_red_bleed(
         let fg_rect = RectU { x: 0, y: 0, width: fg.width, height: fg.height };
         let fg_present =
             ctx.wl
-                .commit_layer_and_wait_presented(&fg, 0, &[fg_rect], PRESENT_TIMEOUT)?;
-        fg_layer = Some(fg);
+                .commit_layer_and_wait_presented(fg, 0, &[fg_rect], PRESENT_TIMEOUT)?;
         expect_presented(fg_present)?;
 
         let (frame_a, frame_b, diff) = capture_two_pass(ctx)?;

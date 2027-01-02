@@ -556,6 +556,13 @@ fn blur_opaque_border_elision_keeps_minimum_damage(
                 let full2 = RectU { x: 0, y: 0, width: w2, height: h2 };
                 commit_window_expect_presented(ctx, win2, 0, &[full2])?;
 
+                // Flush the multi-buffer KMS swapchain ring with tiny 1x1 baseline commits so the
+                // initial full-window map damage does not linger in buffer_age history.
+                let warmup = RectU { x: 0, y: 0, width: 1, height: 1 };
+                for _ in 0..2 {
+                    commit_window_expect_presented(ctx, win2, 0, &[warmup])?;
+                }
+
                 let subrect = clamped_rect(w2, h2, 32, 32, 16, 16)?;
                 win2.buffers[0].fill_rect_rgba(subrect, COLOR_SUBRECT_ACCENT)?;
                 commit_window_expect_presented(ctx, win2, 0, &[subrect])?;
