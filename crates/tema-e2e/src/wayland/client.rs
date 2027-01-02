@@ -167,6 +167,71 @@ mod proto {
         }
     }
 
+    pub mod wl_subcompositor {
+        use super::*;
+
+        pub const INTERFACE: &str = "wl_subcompositor";
+        pub mod req {
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 0;
+            pub const GET_SUBSURFACE: u16 = 1;
+        }
+
+        pub fn get_subsurface(
+            subcompositor_id: u32,
+            id: u32,
+            surface: u32,
+            parent: u32,
+        ) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(id).u32(surface).u32(parent);
+            b.finish(subcompositor_id, req::GET_SUBSURFACE)
+        }
+    }
+
+    pub mod wl_subsurface {
+        use super::*;
+
+        pub mod req {
+            pub const DESTROY: u16 = 0;
+            pub const SET_POSITION: u16 = 1;
+            pub const PLACE_ABOVE: u16 = 2;
+            pub const PLACE_BELOW: u16 = 3;
+            pub const SET_SYNC: u16 = 4;
+            pub const SET_DESYNC: u16 = 5;
+        }
+
+        pub fn destroy(subsurface_id: u32) -> EncodedMessage {
+            MsgBuilder::new().finish(subsurface_id, req::DESTROY)
+        }
+
+        pub fn set_position(subsurface_id: u32, x: i32, y: i32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.i32(x).i32(y);
+            b.finish(subsurface_id, req::SET_POSITION)
+        }
+
+        pub fn place_above(subsurface_id: u32, sibling: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(sibling);
+            b.finish(subsurface_id, req::PLACE_ABOVE)
+        }
+
+        pub fn place_below(subsurface_id: u32, sibling: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(sibling);
+            b.finish(subsurface_id, req::PLACE_BELOW)
+        }
+
+        pub fn set_sync(subsurface_id: u32) -> EncodedMessage {
+            MsgBuilder::new().finish(subsurface_id, req::SET_SYNC)
+        }
+
+        pub fn set_desync(subsurface_id: u32) -> EncodedMessage {
+            MsgBuilder::new().finish(subsurface_id, req::SET_DESYNC)
+        }
+    }
+
     pub mod wl_output {
         pub const INTERFACE: &str = "wl_output";
         pub mod evt {
@@ -186,11 +251,18 @@ mod proto {
         pub mod req {
             #[allow(dead_code)]
             pub const DESTROY: u16 = 0;
+            pub const CREATE_POSITIONER: u16 = 1;
             pub const GET_XDG_SURFACE: u16 = 2;
             pub const PONG: u16 = 3;
         }
         pub mod evt {
             pub const PING: u16 = 0;
+        }
+
+        pub fn create_positioner(wm_base_id: u32, id: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(id);
+            b.finish(wm_base_id, req::CREATE_POSITIONER)
         }
 
         pub fn get_xdg_surface(
@@ -216,6 +288,7 @@ mod proto {
         pub mod req {
             pub const DESTROY: u16 = 0;
             pub const GET_TOPLEVEL: u16 = 1;
+            pub const GET_POPUP: u16 = 2;
             pub const ACK_CONFIGURE: u16 = 4;
         }
         pub mod evt {
@@ -232,10 +305,112 @@ mod proto {
             b.finish(xdg_surface_id, req::GET_TOPLEVEL)
         }
 
+        pub fn get_popup(
+            xdg_surface_id: u32,
+            id: u32,
+            parent: u32,
+            positioner: u32,
+        ) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(id).u32(parent).u32(positioner);
+            b.finish(xdg_surface_id, req::GET_POPUP)
+        }
+
         pub fn ack_configure(xdg_surface_id: u32, serial: u32) -> EncodedMessage {
             let mut b = MsgBuilder::new();
             b.u32(serial);
             b.finish(xdg_surface_id, req::ACK_CONFIGURE)
+        }
+    }
+
+    pub mod xdg_positioner {
+        use super::*;
+
+        pub const ANCHOR_TOP_LEFT: u32 = 5;
+        pub const GRAVITY_BOTTOM_RIGHT: u32 = 8;
+
+        pub mod req {
+            pub const DESTROY: u16 = 0;
+            pub const SET_SIZE: u16 = 1;
+            pub const SET_ANCHOR_RECT: u16 = 2;
+            pub const SET_ANCHOR: u16 = 3;
+            pub const SET_GRAVITY: u16 = 4;
+            #[allow(dead_code)]
+            pub const SET_CONSTRAINT_ADJUSTMENT: u16 = 5;
+            pub const SET_OFFSET: u16 = 6;
+        }
+
+        pub fn destroy(positioner_id: u32) -> EncodedMessage {
+            MsgBuilder::new().finish(positioner_id, req::DESTROY)
+        }
+
+        pub fn set_size(positioner_id: u32, w: i32, h: i32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.i32(w).i32(h);
+            b.finish(positioner_id, req::SET_SIZE)
+        }
+
+        pub fn set_anchor_rect(
+            positioner_id: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+        ) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.i32(x).i32(y).i32(w).i32(h);
+            b.finish(positioner_id, req::SET_ANCHOR_RECT)
+        }
+
+        pub fn set_anchor(positioner_id: u32, anchor: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(anchor);
+            b.finish(positioner_id, req::SET_ANCHOR)
+        }
+
+        pub fn set_gravity(positioner_id: u32, gravity: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(gravity);
+            b.finish(positioner_id, req::SET_GRAVITY)
+        }
+
+        #[allow(dead_code)]
+        pub fn set_constraint_adjustment(positioner_id: u32, adj: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(adj);
+            b.finish(positioner_id, req::SET_CONSTRAINT_ADJUSTMENT)
+        }
+
+        pub fn set_offset(positioner_id: u32, x: i32, y: i32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.i32(x).i32(y);
+            b.finish(positioner_id, req::SET_OFFSET)
+        }
+    }
+
+    pub mod xdg_popup {
+        use super::*;
+
+        pub mod req {
+            pub const DESTROY: u16 = 0;
+            #[allow(dead_code)]
+            pub const REPOSITION: u16 = 2;
+        }
+        pub mod evt {
+            pub const CONFIGURE: u16 = 0;
+            pub const POPUP_DONE: u16 = 1;
+            pub const REPOSITIONED: u16 = 2;
+        }
+
+        pub fn destroy(popup_id: u32) -> EncodedMessage {
+            MsgBuilder::new().finish(popup_id, req::DESTROY)
+        }
+
+        #[allow(dead_code)]
+        pub fn reposition(popup_id: u32, positioner: u32, token: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(positioner).u32(token);
+            b.finish(popup_id, req::REPOSITION)
         }
     }
 
@@ -723,6 +898,38 @@ mod proto {
             b.finish(cm_surface_id, req::SET_IMAGE_DESCRIPTION)
         }
     }
+
+    pub mod wp_fractional_scale_manager_v1 {
+        use super::*;
+
+        pub const INTERFACE: &str = "wp_fractional_scale_manager_v1";
+        pub mod req {
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 0;
+            pub const GET_FRACTIONAL_SCALE: u16 = 1;
+        }
+
+        pub fn get_fractional_scale(manager_id: u32, id: u32, surface: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(id).u32(surface);
+            b.finish(manager_id, req::GET_FRACTIONAL_SCALE)
+        }
+    }
+
+    pub mod wp_fractional_scale_v1 {
+        use super::*;
+
+        pub mod req {
+            pub const DESTROY: u16 = 0;
+        }
+        pub mod evt {
+            pub const PREFERRED_SCALE: u16 = 0;
+        }
+
+        pub fn destroy(id: u32) -> EncodedMessage {
+            MsgBuilder::new().finish(id, req::DESTROY)
+        }
+    }
 }
 
 const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
@@ -785,6 +992,39 @@ pub struct TestLayerSurface {
     pub width: u32,
     pub height: u32,
     pub buffers: [ShmPoolBuffer; 2],
+}
+
+#[allow(dead_code)]
+pub struct SubsurfaceHandle {
+    pub surface_id: u32,
+    pub subsurface_id: u32,
+    pub buffer: ShmPoolBuffer,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[allow(dead_code)]
+pub struct PopupHandle {
+    pub surface_id: u32,
+    pub xdg_surface_id: u32,
+    pub popup_id: u32,
+    pub buffer: ShmPoolBuffer,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[allow(dead_code)]
+pub struct FractionalScaleHandle {
+    pub id: u32,
+    pub surface_id: u32,
+}
+
+#[derive(Default)]
+struct PopupState {
+    configured_rect: Option<(i32, i32, i32, i32)>,
+    popup_done: bool,
 }
 
 #[derive(Debug, Default)]
@@ -851,10 +1091,14 @@ pub struct WaylandTestClient {
     alpha_modifier_id: Option<u32>,
     color_representation_manager_id: Option<u32>,
     color_manager_id: Option<u32>,
+    subcompositor_id: Option<u32>,
+    fractional_scale_manager_id: Option<u32>,
     outputs: Vec<OutputState>,
     callbacks: HashMap<u32, Option<u32>>,
     xdg_surfaces: HashMap<u32, XdgSurfaceState>,
     toplevel_to_xdg: HashMap<u32, u32>,
+    popups: HashMap<u32, PopupState>,
+    fractional_scales: HashMap<u32, Option<u32>>,
     layer_surfaces: HashMap<u32, LayerSurfaceState>,
     image_descriptions: HashMap<u32, ImageDescriptionState>,
     feedbacks: HashMap<u32, Option<PresentResult>>,
@@ -888,6 +1132,8 @@ impl WaylandTestClient {
         let mut alpha_modifier_id = None;
         let mut color_representation_manager_id = None;
         let mut color_manager_id = None;
+        let mut subcompositor_id = None;
+        let mut fractional_scale_manager_id = None;
         let mut outputs = Vec::new();
 
         let deadline = Instant::now() + DEFAULT_SYNC_TIMEOUT;
@@ -951,7 +1197,7 @@ impl WaylandTestClient {
                                 registry_id,
                                 name,
                                 iface,
-                                version.min(1),
+                                version.min(3),
                                 id,
                             ));
                             xdg_wm_base_id = Some(id);
@@ -1076,6 +1322,30 @@ impl WaylandTestClient {
                             ));
                             color_manager_id = Some(id);
                         }
+                        proto::wl_subcompositor::INTERFACE if subcompositor_id.is_none() => {
+                            let id = socket.alloc_id();
+                            socket.send(proto::wl_registry::bind(
+                                registry_id,
+                                name,
+                                iface,
+                                version.min(1),
+                                id,
+                            ));
+                            subcompositor_id = Some(id);
+                        }
+                        proto::wp_fractional_scale_manager_v1::INTERFACE
+                            if fractional_scale_manager_id.is_none() =>
+                        {
+                            let id = socket.alloc_id();
+                            socket.send(proto::wl_registry::bind(
+                                registry_id,
+                                name,
+                                iface,
+                                version.min(1),
+                                id,
+                            ));
+                            fractional_scale_manager_id = Some(id);
+                        }
                         _ => {}
                     }
                 } else if msg.object_id == sync1_id && msg.opcode == proto::wl_callback::evt::DONE {
@@ -1112,10 +1382,14 @@ impl WaylandTestClient {
             alpha_modifier_id,
             color_representation_manager_id,
             color_manager_id,
+            subcompositor_id,
+            fractional_scale_manager_id,
             outputs,
             callbacks: HashMap::new(),
             xdg_surfaces: HashMap::new(),
             toplevel_to_xdg: HashMap::new(),
+            popups: HashMap::new(),
+            fractional_scales: HashMap::new(),
             layer_surfaces: HashMap::new(),
             image_descriptions: HashMap::new(),
             feedbacks: HashMap::new(),
@@ -1213,6 +1487,14 @@ impl WaylandTestClient {
 
     pub fn has_color_manager(&self) -> bool {
         self.color_manager_id.is_some()
+    }
+
+    pub fn has_subcompositor(&self) -> bool {
+        self.subcompositor_id.is_some()
+    }
+
+    pub fn has_fractional_scale(&self) -> bool {
+        self.fractional_scale_manager_id.is_some()
     }
 
     pub fn alloc_shm_buffer(
@@ -1801,6 +2083,372 @@ impl WaylandTestClient {
         Ok(())
     }
 
+    fn commit_and_maybe_wait_presented(
+        &mut self,
+        surface_id: u32,
+        wait_presented: bool,
+    ) -> anyhow::Result<Option<PresentResult>> {
+        if !wait_presented {
+            self.socket.send(proto::wl_surface::commit(surface_id));
+            self.socket.flush()?;
+            return Ok(None);
+        }
+
+        let feedback_id = self.socket.alloc_id();
+        self.feedbacks.insert(feedback_id, None);
+        self.socket.send(proto::wp_presentation::feedback(
+            self.presentation_id,
+            surface_id,
+            feedback_id,
+        ));
+        self.socket.send(proto::wl_surface::commit(surface_id));
+        self.socket.flush()?;
+
+        let wait_res = self.pump_until(DEFAULT_SYNC_TIMEOUT, |c| {
+            matches!(c.feedbacks.get(&feedback_id), Some(Some(_)))
+        });
+        let result = self.feedbacks.remove(&feedback_id).flatten();
+        wait_res.context("timed out waiting for wp_presentation feedback")?;
+        result
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("missing wp_presentation result"))
+    }
+
+    pub fn create_subsurface(
+        &mut self,
+        parent_surface_id: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        initial_rgba: [u8; 4],
+    ) -> anyhow::Result<SubsurfaceHandle> {
+        let subcompositor_id = self
+            .subcompositor_id
+            .ok_or_else(|| anyhow::anyhow!("compositor lacks wl_subcompositor"))?;
+        let surface_id = self.socket.alloc_id();
+        let subsurface_id = self.socket.alloc_id();
+
+        self.socket
+            .send(proto::wl_compositor::create_surface(self.compositor_id, surface_id));
+        self.socket.send(proto::wl_subcompositor::get_subsurface(
+            subcompositor_id,
+            subsurface_id,
+            surface_id,
+            parent_surface_id,
+        ));
+        self.socket
+            .send(proto::wl_subsurface::set_position(subsurface_id, x, y));
+
+        let mut buffer =
+            ShmPoolBuffer::create_argb8888(&mut self.socket, self.shm_id, width, height)?;
+        buffer.fill_rgba(initial_rgba)?;
+
+        self.socket
+            .send(proto::wl_surface::attach(surface_id, buffer.buffer_id, 0, 0));
+        self.socket.send(proto::wl_surface::damage_buffer(
+            surface_id,
+            0,
+            0,
+            width as i32,
+            height as i32,
+        ));
+        self.socket.send(proto::wl_surface::commit(surface_id));
+        self.socket.flush()?;
+
+        Ok(SubsurfaceHandle { surface_id, subsurface_id, buffer, width, height })
+    }
+
+    pub fn subsurface_set_position(
+        &mut self,
+        sub: &SubsurfaceHandle,
+        x: i32,
+        y: i32,
+    ) -> anyhow::Result<()> {
+        self.socket
+            .send(proto::wl_subsurface::set_position(sub.subsurface_id, x, y));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn subsurface_place_above(
+        &mut self,
+        sub: &SubsurfaceHandle,
+        sibling_surface_id: u32,
+    ) -> anyhow::Result<()> {
+        self.socket
+            .send(proto::wl_subsurface::place_above(sub.subsurface_id, sibling_surface_id));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn subsurface_place_below(
+        &mut self,
+        sub: &SubsurfaceHandle,
+        sibling_surface_id: u32,
+    ) -> anyhow::Result<()> {
+        self.socket
+            .send(proto::wl_subsurface::place_below(sub.subsurface_id, sibling_surface_id));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn subsurface_set_sync(&mut self, sub: &SubsurfaceHandle) -> anyhow::Result<()> {
+        self.socket
+            .send(proto::wl_subsurface::set_sync(sub.subsurface_id));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn subsurface_set_desync(&mut self, sub: &SubsurfaceHandle) -> anyhow::Result<()> {
+        self.socket
+            .send(proto::wl_subsurface::set_desync(sub.subsurface_id));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn commit_subsurface(
+        &mut self,
+        sub: &mut SubsurfaceHandle,
+        rgba: [u8; 4],
+        wait_presented: bool,
+    ) -> anyhow::Result<Option<PresentResult>> {
+        sub.buffer.fill_rgba(rgba)?;
+        self.socket
+            .send(proto::wl_surface::attach(sub.surface_id, sub.buffer.buffer_id, 0, 0));
+        self.socket.send(proto::wl_surface::damage_buffer(
+            sub.surface_id,
+            0,
+            0,
+            sub.width as i32,
+            sub.height as i32,
+        ));
+        self.commit_and_maybe_wait_presented(sub.surface_id, wait_presented)
+    }
+
+    pub fn commit_surface_no_buffer(
+        &mut self,
+        surface_id: u32,
+        wait_presented: bool,
+    ) -> anyhow::Result<Option<PresentResult>> {
+        self.commit_and_maybe_wait_presented(surface_id, wait_presented)
+    }
+
+    pub fn destroy_subsurface(&mut self, sub: SubsurfaceHandle) -> anyhow::Result<()> {
+        let SubsurfaceHandle { surface_id, subsurface_id, buffer, .. } = sub;
+        self.socket
+            .send(proto::wl_subsurface::destroy(subsurface_id));
+        self.socket.send(proto::wl_surface::destroy(surface_id));
+        buffer.destroy(&mut self.socket);
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn create_popup(
+        &mut self,
+        parent_xdg_surface_id: u32,
+        anchor_rect: (i32, i32, i32, i32),
+        size: (i32, i32),
+        offset: (i32, i32),
+        initial_rgba: [u8; 4],
+    ) -> anyhow::Result<PopupHandle> {
+        let positioner_id = self.socket.alloc_id();
+        self.socket
+            .send(proto::xdg_wm_base::create_positioner(self.xdg_wm_base_id, positioner_id));
+        self.socket
+            .send(proto::xdg_positioner::set_size(positioner_id, size.0, size.1));
+        self.socket.send(proto::xdg_positioner::set_anchor_rect(
+            positioner_id,
+            anchor_rect.0,
+            anchor_rect.1,
+            anchor_rect.2,
+            anchor_rect.3,
+        ));
+        self.socket.send(proto::xdg_positioner::set_anchor(
+            positioner_id,
+            proto::xdg_positioner::ANCHOR_TOP_LEFT,
+        ));
+        self.socket.send(proto::xdg_positioner::set_gravity(
+            positioner_id,
+            proto::xdg_positioner::GRAVITY_BOTTOM_RIGHT,
+        ));
+        self.socket
+            .send(proto::xdg_positioner::set_offset(positioner_id, offset.0, offset.1));
+
+        let surface_id = self.socket.alloc_id();
+        let xdg_surface_id = self.socket.alloc_id();
+        let popup_id = self.socket.alloc_id();
+
+        self.socket
+            .send(proto::wl_compositor::create_surface(self.compositor_id, surface_id));
+        self.socket.send(proto::xdg_wm_base::get_xdg_surface(
+            self.xdg_wm_base_id,
+            xdg_surface_id,
+            surface_id,
+        ));
+        self.socket.send(proto::xdg_surface::get_popup(
+            xdg_surface_id,
+            popup_id,
+            parent_xdg_surface_id,
+            positioner_id,
+        ));
+        self.socket
+            .send(proto::xdg_positioner::destroy(positioner_id));
+
+        self.xdg_surfaces
+            .insert(xdg_surface_id, XdgSurfaceState::default());
+        self.popups.insert(popup_id, PopupState::default());
+
+        self.socket.send(proto::wl_surface::commit(surface_id));
+        self.socket.flush()?;
+
+        self.pump_until(DEFAULT_SYNC_TIMEOUT, |c| {
+            c.xdg_surfaces
+                .get(&xdg_surface_id)
+                .is_some_and(|s| s.configured_serial.is_some())
+        })
+        .context("timed out waiting for popup xdg_surface.configure")?;
+
+        let (px, py, pw, ph) = self
+            .popups
+            .get(&popup_id)
+            .and_then(|p| p.configured_rect)
+            .unwrap_or((offset.0, offset.1, size.0, size.1));
+        let w = pw.max(1) as u32;
+        let h = ph.max(1) as u32;
+
+        let mut buffer = ShmPoolBuffer::create_argb8888(&mut self.socket, self.shm_id, w, h)?;
+        buffer.fill_rgba(initial_rgba)?;
+
+        self.commit_buffer_id_and_wait_presented(
+            surface_id,
+            buffer.buffer_id,
+            &[RectU { x: 0, y: 0, width: w, height: h }],
+            DEFAULT_SYNC_TIMEOUT,
+        )?;
+
+        Ok(PopupHandle {
+            surface_id,
+            xdg_surface_id,
+            popup_id,
+            buffer,
+            x: px,
+            y: py,
+            width: w,
+            height: h,
+        })
+    }
+
+    pub fn popup_is_done(&self, popup: &PopupHandle) -> bool {
+        self.popups
+            .get(&popup.popup_id)
+            .is_some_and(|p| p.popup_done)
+    }
+
+    pub fn wait_popup_done(
+        &mut self,
+        popup: &PopupHandle,
+        timeout: Duration,
+    ) -> anyhow::Result<bool> {
+        if self.popup_is_done(popup) {
+            return Ok(true);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            match self.socket.recv_msg_timeout(remaining) {
+                Ok(msgs) => {
+                    for msg in msgs {
+                        self.dispatch_message(msg)?;
+                    }
+                    if self.popup_is_done(popup) {
+                        return Ok(true);
+                    }
+                }
+                Err(super::wire::WireError::Io(ref e))
+                    if e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    pub fn destroy_popup(&mut self, popup: PopupHandle) -> anyhow::Result<()> {
+        let PopupHandle { surface_id, xdg_surface_id, popup_id, buffer, .. } = popup;
+        self.socket.send(proto::xdg_popup::destroy(popup_id));
+        self.socket
+            .send(proto::xdg_surface::destroy(xdg_surface_id));
+        self.socket.send(proto::wl_surface::destroy(surface_id));
+        buffer.destroy(&mut self.socket);
+        self.popups.remove(&popup_id);
+        self.xdg_surfaces.remove(&xdg_surface_id);
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn unmap_window(&mut self, win: &TestWindow) -> anyhow::Result<()> {
+        self.socket
+            .send(proto::wl_surface::attach(win.surface_id, 0, 0, 0));
+        self.socket.send(proto::wl_surface::commit(win.surface_id));
+        self.socket.flush()?;
+        self.roundtrip(DEFAULT_SYNC_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn create_fractional_scale(
+        &mut self,
+        surface_id: u32,
+    ) -> anyhow::Result<FractionalScaleHandle> {
+        let manager_id = self
+            .fractional_scale_manager_id
+            .ok_or_else(|| anyhow::anyhow!("compositor lacks wp_fractional_scale_manager_v1"))?;
+        let id = self.socket.alloc_id();
+        self.fractional_scales.insert(id, None);
+        self.socket
+            .send(proto::wp_fractional_scale_manager_v1::get_fractional_scale(
+                manager_id, id, surface_id,
+            ));
+        self.roundtrip(DEFAULT_SYNC_TIMEOUT)?;
+        Ok(FractionalScaleHandle { id, surface_id })
+    }
+
+    pub fn fractional_scale_v120(&self, handle: &FractionalScaleHandle) -> Option<u32> {
+        self.fractional_scales.get(&handle.id).copied().flatten()
+    }
+
+    pub fn wait_fractional_scale(
+        &mut self,
+        handle: &FractionalScaleHandle,
+        timeout: Duration,
+    ) -> anyhow::Result<u32> {
+        self.pump_until(timeout, |c| {
+            c.fractional_scales
+                .get(&handle.id)
+                .copied()
+                .flatten()
+                .is_some()
+        })
+        .context("timed out waiting for wp_fractional_scale_v1.preferred_scale")?;
+        self.fractional_scale_v120(handle)
+            .ok_or_else(|| anyhow::anyhow!("missing wp_fractional_scale_v1 preferred_scale"))
+    }
+
+    pub fn destroy_fractional_scale(
+        &mut self,
+        handle: FractionalScaleHandle,
+    ) -> anyhow::Result<()> {
+        self.socket
+            .send(proto::wp_fractional_scale_v1::destroy(handle.id));
+        self.fractional_scales.remove(&handle.id);
+        self.socket.flush()?;
+        Ok(())
+    }
+
     pub fn capture_output(
         &mut self,
         output_name: &str,
@@ -2013,6 +2661,36 @@ impl WaylandTestClient {
                 self.socket
                     .send(proto::xdg_surface::ack_configure(msg.object_id, serial));
                 self.socket.flush()?;
+            }
+            return Ok(());
+        }
+
+        if let Some(popup) = self.popups.get_mut(&msg.object_id) {
+            match msg.opcode {
+                proto::xdg_popup::evt::CONFIGURE => {
+                    let mut r = MsgReader::new(&msg.payload);
+                    let x = r.i32()?;
+                    let y = r.i32()?;
+                    let w = r.i32()?;
+                    let h = r.i32()?;
+                    popup.configured_rect = Some((x, y, w, h));
+                }
+                proto::xdg_popup::evt::POPUP_DONE => {
+                    popup.popup_done = true;
+                }
+                proto::xdg_popup::evt::REPOSITIONED => {
+                    let mut r = MsgReader::new(&msg.payload);
+                    let _token = r.u32()?;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+
+        if let Some(scale) = self.fractional_scales.get_mut(&msg.object_id) {
+            if msg.opcode == proto::wp_fractional_scale_v1::evt::PREFERRED_SCALE {
+                let mut r = MsgReader::new(&msg.payload);
+                *scale = Some(r.u32()?);
             }
             return Ok(());
         }
@@ -2701,5 +3379,56 @@ mod tests {
         client.destroy_layer_surface(layer).unwrap();
 
         server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn proto_subsurface_and_popup_opcodes_encode_expected_headers() {
+        fn decode_header(msg: &crate::wayland::wire::EncodedMessage) -> (u32, u16, usize) {
+            let object_id = u32::from_ne_bytes(msg.bytes[0..4].try_into().unwrap());
+            let word1 = u32::from_ne_bytes(msg.bytes[4..8].try_into().unwrap());
+            let len = (word1 >> 16) as usize;
+            let opcode = (word1 & 0xFFFF) as u16;
+            assert_eq!(msg.bytes.len(), len);
+            (object_id, opcode, len)
+        }
+
+        let m = proto::wl_subcompositor::get_subsurface(10, 11, 12, 13);
+        assert_eq!(decode_header(&m), (10, proto::wl_subcompositor::req::GET_SUBSURFACE, 20));
+        let mut r = MsgReader::new(&m.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 11);
+        assert_eq!(r.u32().unwrap(), 12);
+        assert_eq!(r.u32().unwrap(), 13);
+
+        let m = proto::wl_subsurface::place_above(20, 21);
+        assert_eq!(decode_header(&m), (20, proto::wl_subsurface::req::PLACE_ABOVE, 12));
+        assert_eq!(MsgReader::new(&m.bytes[8..]).u32().unwrap(), 21);
+
+        let m = proto::xdg_wm_base::create_positioner(30, 31);
+        assert_eq!(decode_header(&m), (30, proto::xdg_wm_base::req::CREATE_POSITIONER, 12));
+        assert_eq!(MsgReader::new(&m.bytes[8..]).u32().unwrap(), 31);
+
+        let m = proto::xdg_surface::get_popup(40, 41, 42, 43);
+        assert_eq!(decode_header(&m), (40, proto::xdg_surface::req::GET_POPUP, 20));
+        let mut r = MsgReader::new(&m.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 41);
+        assert_eq!(r.u32().unwrap(), 42);
+        assert_eq!(r.u32().unwrap(), 43);
+
+        let m = proto::xdg_positioner::set_anchor_rect(50, -5, 10, 200, 150);
+        assert_eq!(decode_header(&m), (50, proto::xdg_positioner::req::SET_ANCHOR_RECT, 24));
+        let mut r = MsgReader::new(&m.bytes[8..]);
+        assert_eq!(r.i32().unwrap(), -5);
+        assert_eq!(r.i32().unwrap(), 10);
+        assert_eq!(r.i32().unwrap(), 200);
+        assert_eq!(r.i32().unwrap(), 150);
+
+        let m = proto::wp_fractional_scale_manager_v1::get_fractional_scale(60, 61, 62);
+        assert_eq!(
+            decode_header(&m),
+            (60, proto::wp_fractional_scale_manager_v1::req::GET_FRACTIONAL_SCALE, 16)
+        );
+        let mut r = MsgReader::new(&m.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 61);
+        assert_eq!(r.u32().unwrap(), 62);
     }
 }
