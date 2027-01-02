@@ -751,6 +751,16 @@ impl Resolved<XdgSurfaceId> {
             self.ref_mut(state).initial_commit_complete = true;
         }
         if role_changes.reset_on_unmap {
+            let popups: Vec<_> = self
+                .rref(state)
+                .popup_children()
+                .iter()
+                .copied()
+                .filter(|popup| popup.exists(state))
+                .collect();
+            if !popups.is_empty() {
+                client.dismiss_popup_ids(state, dispatcher, popups, None);
+            }
             if let RoleObject::Toplevel(id) = role_object {
                 id.ref_mut(state).reset_on_unmap();
             }
@@ -2925,6 +2935,16 @@ pub mod xdg_toplevel {
                             );
                         }
                         this.ref_mut(state).decoration_object = None;
+                    }
+                    let popups: Vec<_> = xdg_surface
+                        .rref(state)
+                        .popup_children()
+                        .iter()
+                        .copied()
+                        .filter(|popup| popup.exists(state))
+                        .collect();
+                    if !popups.is_empty() {
+                        client.dismiss_popup_ids(state, dispatcher, popups, None);
                     }
                     xdg_surface.destroy_toplevel_role(state, this);
                     client.delete_id(
@@ -5569,6 +5589,567 @@ mod tests {
             }
         });
         errors
+    }
+
+    /// The `(object_id, opcode)` of every wire event queued for the client in emission order.
+    fn queued_sent_events(dispatcher: &Dispatcher) -> Vec<(u32, u32)> {
+        let mut events = Vec::new();
+        dispatcher.test_for_each_sent_event(|event| {
+            let buffer = &event.buffer;
+            if buffer.len() >= 8 {
+                let object_id = u32::from_ne_bytes(buffer[0..4].try_into().unwrap());
+                let opcode = u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) & 0xffff;
+                events.push((object_id, opcode));
+            }
+        });
+        events
+    }
+
+    fn insert_roled_xdg_surface(
+        state: &mut State,
+        client: &mut Client,
+        dispatcher: &mut Dispatcher,
+        wl_id: u32,
+        xdg_id: u32,
+        wm_base: Resolved<XdgWmBaseId>,
+    ) -> (Resolved<WlSurfaceId>, Resolved<XdgSurfaceId>) {
+        let (wl_surface, _) = client
+            .insert_object(state, WlSurface::new(WlSurfaceId::from(wl_id), client.client_id(), 6));
+        {
+            let mut cd = client.test_dispatcher(dispatcher);
+            wl_surface
+                .ref_mut(state)
+                .set_role(Role::XdgSurface, &mut cd)
+                .unwrap();
+        }
+        state.register_root_surface(wl_surface);
+        let (xdg_surface, _) = client.insert_object(
+            state,
+            XdgSurface::new(XdgSurfaceId::from(xdg_id), wm_base, wl_surface, 7),
+        );
+        wl_surface.ref_mut(state).set_xdg_surface_impl(xdg_surface);
+        (wl_surface, xdg_surface)
+    }
+
+    fn insert_complete_positioner(
+        state: &mut State,
+        client: &mut Client,
+        dispatcher: &mut Dispatcher,
+        pos_id: u32,
+    ) -> Resolved<crate::protocol_generated::XdgPositionerId> {
+        use std::collections::VecDeque;
+
+        use crate::{
+            clients::{Arguments, RawRequest},
+            protocol_generated::XdgPositionerId,
+            wayland_objects::xdg_positioner::XdgPositioner,
+        };
+
+        let (positioner, _) =
+            client.insert_object(state, XdgPositioner::new(XdgPositionerId::from(pos_id)));
+        let mut cd = client.test_dispatcher(dispatcher);
+        cd.set_requester_object_id_for_tests(pos_id.into());
+        client
+            .dispatch_request_for_tests(
+                positioner.wayland_id(),
+                state,
+                RawRequest {
+                    object_id: pos_id,
+                    request_id: 1,
+                    arguments: Arguments::from_words(VecDeque::from([100, 50])),
+                    fds: None,
+                },
+                &mut cd,
+            )
+            .unwrap();
+        client
+            .dispatch_request_for_tests(
+                positioner.wayland_id(),
+                state,
+                RawRequest {
+                    object_id: pos_id,
+                    request_id: 2,
+                    arguments: Arguments::from_words(VecDeque::from([0, 0, 10, 10])),
+                    fds: None,
+                },
+                &mut cd,
+            )
+            .unwrap();
+        positioner
+    }
+
+    fn map_xdg_surface_via_commit(
+        state: &mut State,
+        client: &mut Client,
+        dispatcher: &mut Dispatcher,
+        wl_surface: Resolved<WlSurfaceId>,
+        xdg_surface: Resolved<XdgSurfaceId>,
+        width: i32,
+        height: i32,
+    ) {
+        use std::collections::VecDeque;
+
+        use crate::clients::{Arguments, RawRequest};
+
+        let wl_wire: u32 = wl_surface.wayland_id().into();
+        {
+            let mut cd = client.test_dispatcher(dispatcher);
+            cd.set_requester_object_id_for_tests(wl_wire.into());
+            client
+                .dispatch_request_for_tests(
+                    wl_surface.wayland_id(),
+                    state,
+                    RawRequest {
+                        object_id: wl_wire,
+                        request_id: 6,
+                        arguments: Arguments::from_words(VecDeque::new()),
+                        fds: None,
+                    },
+                    &mut cd,
+                )
+                .unwrap();
+        }
+        let serial = xdg_surface
+            .rref(state)
+            .pending_configures
+            .back()
+            .expect("initial commit should queue configure")
+            .serial;
+        let xdg_wire: u32 = xdg_surface.wayland_id().into();
+        {
+            let mut cd = client.test_dispatcher(dispatcher);
+            cd.set_requester_object_id_for_tests(xdg_wire.into());
+            client
+                .dispatch_request_for_tests(
+                    xdg_surface.wayland_id(),
+                    state,
+                    RawRequest {
+                        object_id: xdg_wire,
+                        request_id: 4,
+                        arguments: Arguments::from_words(VecDeque::from([serial])),
+                        fds: None,
+                    },
+                    &mut cd,
+                )
+                .unwrap();
+        }
+        crate::wayland_objects::wl_surface::test_commit_new_buffer(
+            client, state, dispatcher, wl_surface, width, height,
+        );
+        assert!(wl_surface.rref(state).has_committed_buffer());
+    }
+
+    fn dispatch_get_popup(
+        state: &mut State,
+        client: &mut Client,
+        dispatcher: &mut Dispatcher,
+        popup_xdg: Resolved<XdgSurfaceId>,
+        popup_id: u32,
+        parent_xdg_wire: u32,
+        positioner_wire: u32,
+    ) -> Resolved<XdgPopupId> {
+        use std::collections::VecDeque;
+
+        use crate::clients::{Arguments, RawRequest};
+
+        let xdg_wire: u32 = popup_xdg.wayland_id().into();
+        let mut cd = client.test_dispatcher(dispatcher);
+        cd.set_requester_object_id_for_tests(xdg_wire.into());
+        client
+            .dispatch_request_for_tests(
+                popup_xdg.wayland_id(),
+                state,
+                RawRequest {
+                    object_id: xdg_wire,
+                    request_id: 2,
+                    arguments: Arguments::from_words(VecDeque::from([
+                        popup_id,
+                        parent_xdg_wire,
+                        positioner_wire,
+                    ])),
+                    fds: None,
+                },
+                &mut cd,
+            )
+            .unwrap();
+        drop(cd);
+        client.resolve(XdgPopupId::from(popup_id), state).unwrap()
+    }
+
+    #[test]
+    fn destroying_parent_layer_surface_recursively_dismisses_nested_popup_chain() {
+        use std::collections::VecDeque;
+
+        use crate::clients::{Arguments, RawRequest};
+
+        let mut state = state_for_tests();
+        state.insert_output(test_output_drm0_wh(1920, 1080));
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        let wm_base =
+            Resolved::new(client.client_id(), XdgWmBaseId::from(2), ObjectId::from(2usize));
+
+        let (layer_wl, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(WlSurfaceId::from(10), client.client_id(), 6),
+        );
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            layer_wl
+                .ref_mut(&mut state)
+                .set_role(Role::LayerSurface, &mut cd)
+                .unwrap();
+        }
+        state.register_root_surface(layer_wl);
+        let (layer, _) = client.insert_object(
+            &mut state,
+            ZwlrLayerSurfaceV1::new(
+                ZwlrLayerSurfaceV1Id::from(11),
+                Resolved::new(
+                    client.client_id(),
+                    ZwlrLayerShellV1Id::from(3),
+                    ObjectId::from(3usize),
+                ),
+                4,
+                layer_wl,
+                None,
+                LayerShellLayer::Overlay,
+                "panel".to_string(),
+            ),
+        );
+        state.register_layer_surface_object(layer);
+        layer_wl.ref_mut(&mut state).set_layer_surface_impl(layer);
+        layer_wl
+            .ref_mut(&mut state)
+            .test_map(ObjectId::from(900usize), 0, 0, 200, 40);
+
+        let pos = insert_complete_positioner(&mut state, &mut client, &mut dispatcher, 20);
+        let pos_wire: u32 = pos.wayland_id().into();
+
+        let (popup1_wl, popup1_xdg) =
+            insert_roled_xdg_surface(&mut state, &mut client, &mut dispatcher, 12, 13, wm_base);
+        let popup1 = dispatch_get_popup(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            popup1_xdg,
+            31,
+            0,
+            pos_wire,
+        );
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            cd.set_requester_object_id_for_tests(11.into());
+            client
+                .dispatch_request_for_tests(
+                    layer.wayland_id(),
+                    &mut state,
+                    RawRequest {
+                        object_id: 11,
+                        request_id: 5,
+                        arguments: Arguments::from_words(VecDeque::from([31])),
+                        fds: None,
+                    },
+                    &mut cd,
+                )
+                .unwrap();
+        }
+        map_xdg_surface_via_commit(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            popup1_wl,
+            popup1_xdg,
+            100,
+            50,
+        );
+
+        let (popup2_wl, popup2_xdg) =
+            insert_roled_xdg_surface(&mut state, &mut client, &mut dispatcher, 14, 15, wm_base);
+        let popup2 = dispatch_get_popup(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            popup2_xdg,
+            32,
+            13,
+            pos_wire,
+        );
+        map_xdg_surface_via_commit(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            popup2_wl,
+            popup2_xdg,
+            100,
+            50,
+        );
+
+        // Destroy zwlr_layer_surface_v1 (opcode 7).
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            cd.set_requester_object_id_for_tests(11.into());
+            client
+                .dispatch_request_for_tests(
+                    layer.wayland_id(),
+                    &mut state,
+                    RawRequest {
+                        object_id: 11,
+                        request_id: 7,
+                        arguments: Arguments::from_words(VecDeque::new()),
+                        fds: None,
+                    },
+                    &mut cd,
+                )
+                .unwrap();
+        }
+
+        assert!(queued_protocol_errors(&dispatcher).is_empty());
+        assert!(!client.contains_object(ZwlrLayerSurfaceV1Id::from(11), &state));
+        assert_eq!(popup2.rref(&state).parent_surface(), None);
+        assert_eq!(popup1.rref(&state).parent_layer_surface(), None);
+        assert!(!popup2_wl.rref(&state).has_committed_buffer());
+        assert!(!popup1_wl.rref(&state).has_committed_buffer());
+
+        let popup_dones: Vec<_> = queued_sent_events(&dispatcher)
+            .into_iter()
+            .filter(|(id, opcode)| (*id == 31 || *id == 32) && *opcode == 1)
+            .collect();
+        assert_eq!(popup_dones, vec![(32, 1), (31, 1)]);
+    }
+
+    #[test]
+    fn destroying_non_topmost_nested_popup_raises_not_the_topmost_popup() {
+        use std::collections::VecDeque;
+
+        use crate::clients::{Arguments, RawRequest};
+
+        let mut state = state_for_tests();
+        state.insert_output(test_output_drm0_wh(1920, 1080));
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut dispatcher = Dispatcher::default();
+        let wm_base =
+            Resolved::new(client.client_id(), XdgWmBaseId::from(2), ObjectId::from(2usize));
+
+        let (_, root_xdg) =
+            insert_roled_xdg_surface(&mut state, &mut client, &mut dispatcher, 10, 11, wm_base);
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            cd.set_requester_object_id_for_tests(11.into());
+            client
+                .dispatch_request_for_tests(
+                    root_xdg.wayland_id(),
+                    &mut state,
+                    RawRequest {
+                        object_id: 11,
+                        request_id: 1,
+                        arguments: Arguments::from_words(VecDeque::from([30])),
+                        fds: None,
+                    },
+                    &mut cd,
+                )
+                .unwrap();
+        }
+        let pos = insert_complete_positioner(&mut state, &mut client, &mut dispatcher, 20);
+        let pos_wire: u32 = pos.wayland_id().into();
+
+        let (_, popup1_xdg) =
+            insert_roled_xdg_surface(&mut state, &mut client, &mut dispatcher, 12, 13, wm_base);
+        let popup1 = dispatch_get_popup(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            popup1_xdg,
+            31,
+            11,
+            pos_wire,
+        );
+
+        let (_, popup2_xdg) =
+            insert_roled_xdg_surface(&mut state, &mut client, &mut dispatcher, 14, 15, wm_base);
+        let _popup2 = dispatch_get_popup(
+            &mut state,
+            &mut client,
+            &mut dispatcher,
+            popup2_xdg,
+            32,
+            13,
+            pos_wire,
+        );
+
+        // Send xdg_popup.destroy (opcode 0) on non-topmost popup1 while popup2 is alive.
+        {
+            let mut cd = client.test_dispatcher(&mut dispatcher);
+            cd.set_requester_object_id_for_tests(31.into());
+            client
+                .dispatch_request_for_tests(
+                    popup1.wayland_id(),
+                    &mut state,
+                    RawRequest {
+                        object_id: 31,
+                        request_id: 0,
+                        arguments: Arguments::from_words(VecDeque::new()),
+                        fds: None,
+                    },
+                    &mut cd,
+                )
+                .unwrap();
+        }
+
+        assert_eq!(
+            queued_protocol_errors(&dispatcher),
+            vec![(2, xdg_wm_base::Error::NotTheTopmostPopup as u32)]
+        );
+        assert!(client.resolve(XdgPopupId::from(31), &state).is_some());
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn setup_mapped_toplevel_with_nested_popups(
+        state: &mut State,
+        client: &mut Client,
+        dispatcher: &mut Dispatcher,
+        wm_base: Resolved<XdgWmBaseId>,
+    ) -> (
+        Resolved<WlSurfaceId>,
+        Resolved<XdgToplevelId>,
+        Resolved<WlSurfaceId>,
+        Resolved<XdgPopupId>,
+        Resolved<WlSurfaceId>,
+        Resolved<XdgPopupId>,
+    ) {
+        use std::collections::VecDeque;
+
+        use crate::clients::{Arguments, RawRequest};
+
+        let (root_wl, root_xdg) =
+            insert_roled_xdg_surface(state, client, dispatcher, 10, 11, wm_base);
+        {
+            let mut cd = client.test_dispatcher(dispatcher);
+            cd.set_requester_object_id_for_tests(11.into());
+            client
+                .dispatch_request_for_tests(
+                    root_xdg.wayland_id(),
+                    state,
+                    RawRequest {
+                        object_id: 11,
+                        request_id: 1,
+                        arguments: Arguments::from_words(VecDeque::from([30])),
+                        fds: None,
+                    },
+                    &mut cd,
+                )
+                .unwrap();
+        }
+        let toplevel = client.resolve(XdgToplevelId::from(30), state).unwrap();
+        map_xdg_surface_via_commit(state, client, dispatcher, root_wl, root_xdg, 200, 150);
+
+        let pos = insert_complete_positioner(state, client, dispatcher, 20);
+        let pos_wire: u32 = pos.wayland_id().into();
+
+        let (popup1_wl, popup1_xdg) =
+            insert_roled_xdg_surface(state, client, dispatcher, 12, 13, wm_base);
+        let popup1 = dispatch_get_popup(state, client, dispatcher, popup1_xdg, 31, 11, pos_wire);
+        map_xdg_surface_via_commit(state, client, dispatcher, popup1_wl, popup1_xdg, 100, 50);
+
+        let (popup2_wl, popup2_xdg) =
+            insert_roled_xdg_surface(state, client, dispatcher, 14, 15, wm_base);
+        let popup2 = dispatch_get_popup(state, client, dispatcher, popup2_xdg, 32, 13, pos_wire);
+        map_xdg_surface_via_commit(state, client, dispatcher, popup2_wl, popup2_xdg, 100, 50);
+
+        (root_wl, toplevel, popup1_wl, popup1, popup2_wl, popup2)
+    }
+
+    #[test]
+    fn parent_unmap_and_toplevel_destroy_dismiss_open_nested_popups() {
+        use std::collections::VecDeque;
+
+        use crate::clients::{Arguments, RawRequest};
+
+        // Sub-case A: unmapping a mapped toplevel via null-buffer commit dismisses nested popups.
+        {
+            let mut state = state_for_tests();
+            state.insert_output(test_output_drm0_wh(1920, 1080));
+            let mut client = Client::new_for_tests(ClientId::from_raw(1));
+            let mut dispatcher = Dispatcher::default();
+            let wm_base =
+                Resolved::new(client.client_id(), XdgWmBaseId::from(2), ObjectId::from(2usize));
+
+            let (root_wl, _toplevel, popup1_wl, popup1, popup2_wl, popup2) =
+                setup_mapped_toplevel_with_nested_popups(
+                    &mut state,
+                    &mut client,
+                    &mut dispatcher,
+                    wm_base,
+                );
+
+            crate::wayland_objects::wl_surface::test_commit_null_buffer(
+                &mut client,
+                &mut state,
+                &mut dispatcher,
+                root_wl,
+            );
+
+            assert!(queued_protocol_errors(&dispatcher).is_empty());
+            assert_eq!(popup2.rref(&state).parent_surface(), None);
+            assert_eq!(popup1.rref(&state).parent_surface(), None);
+            assert!(!popup2_wl.rref(&state).has_committed_buffer());
+            assert!(!popup1_wl.rref(&state).has_committed_buffer());
+
+            let popup_dones: Vec<_> = queued_sent_events(&dispatcher)
+                .into_iter()
+                .filter(|(id, opcode)| (*id == 31 || *id == 32) && *opcode == 1)
+                .collect();
+            assert_eq!(popup_dones, vec![(32, 1), (31, 1)]);
+        }
+
+        // Sub-case B: xdg_toplevel.destroy dismisses open nested popups.
+        {
+            let mut state = state_for_tests();
+            state.insert_output(test_output_drm0_wh(1920, 1080));
+            let mut client = Client::new_for_tests(ClientId::from_raw(1));
+            let mut dispatcher = Dispatcher::default();
+            let wm_base =
+                Resolved::new(client.client_id(), XdgWmBaseId::from(2), ObjectId::from(2usize));
+
+            let (_root_wl, toplevel, popup1_wl, popup1, popup2_wl, popup2) =
+                setup_mapped_toplevel_with_nested_popups(
+                    &mut state,
+                    &mut client,
+                    &mut dispatcher,
+                    wm_base,
+                );
+
+            // Destroy xdg_toplevel (opcode 0).
+            {
+                let mut cd = client.test_dispatcher(&mut dispatcher);
+                cd.set_requester_object_id_for_tests(30.into());
+                client
+                    .dispatch_request_for_tests(
+                        toplevel.wayland_id(),
+                        &mut state,
+                        RawRequest {
+                            object_id: 30,
+                            request_id: 0,
+                            arguments: Arguments::from_words(VecDeque::new()),
+                            fds: None,
+                        },
+                        &mut cd,
+                    )
+                    .unwrap();
+            }
+
+            assert!(queued_protocol_errors(&dispatcher).is_empty());
+            assert_eq!(popup2.rref(&state).parent_surface(), None);
+            assert_eq!(popup1.rref(&state).parent_surface(), None);
+            assert!(!popup2_wl.rref(&state).has_committed_buffer());
+            assert!(!popup1_wl.rref(&state).has_committed_buffer());
+
+            let popup_dones: Vec<_> = queued_sent_events(&dispatcher)
+                .into_iter()
+                .filter(|(id, opcode)| (*id == 31 || *id == 32) && *opcode == 1)
+                .collect();
+            assert_eq!(popup_dones, vec![(32, 1), (31, 1)]);
+        }
     }
 
     #[test]

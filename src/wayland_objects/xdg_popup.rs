@@ -341,42 +341,37 @@ impl WaylandObject for XdgPopup {
                     let popup = this.rref(state);
                     (popup.xdg_surface, popup.live_parent(state))
                 };
-                match live_parent {
-                    PopupParent::XdgSurface(parent_surface_id) => {
-                        let not_topmost = {
+                let has_child_popups = xdg_surface.try_ref(state).is_some_and(|surface| {
+                    surface
+                        .popup_children()
+                        .iter()
+                        .any(|child| child.exists(state))
+                });
+                let not_topmost = has_child_popups
+                    || match live_parent {
+                        PopupParent::XdgSurface(parent_surface_id) => {
                             let parent_surface = parent_surface_id.rref(state);
                             parent_surface.has_popup_child(this)
                                 && !parent_surface.is_topmost_popup(this)
-                        };
-                        if not_topmost {
-                            let popup = this.rref(state);
-                            popup.send_wm_base_error(
-                                xdg_surface.rref(state),
-                                client,
-                                dispatcher,
-                                xdg_wm_base::Error::NotTheTopmostPopup,
-                                "xdg_popup.destroy requires the topmost popup",
-                            );
-                            return Ok(());
                         }
-                    }
-                    PopupParent::LayerSurface(parent_surface_id) => {
-                        let not_topmost = {
+                        PopupParent::LayerSurface(parent_surface_id) => {
                             let parent_surface = parent_surface_id.rref(state);
                             parent_surface.has_popup_child(this)
                                 && !parent_surface.is_topmost_popup(this)
-                        };
-                        if not_topmost {
-                            this.rref(state).send_error(
-                                client,
-                                dispatcher,
-                                xdg_popup::Error::InvalidGrab,
-                                "xdg_popup.destroy requires the topmost popup",
-                            );
-                            return Ok(());
                         }
+                        PopupParent::None | PopupParent::Gone => false,
+                    };
+                if not_topmost {
+                    if let Some(xdg_surface_ref) = xdg_surface.try_ref(state) {
+                        this.rref(state).send_wm_base_error(
+                            xdg_surface_ref,
+                            client,
+                            dispatcher,
+                            xdg_wm_base::Error::NotTheTopmostPopup,
+                            "xdg_popup.destroy requires the topmost popup",
+                        );
                     }
-                    PopupParent::None | PopupParent::Gone => {}
+                    return Ok(());
                 }
                 let popup_wl = xdg_surface
                     .try_ref(state)

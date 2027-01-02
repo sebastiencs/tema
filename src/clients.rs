@@ -2039,6 +2039,25 @@ impl Client {
                 continue;
             }
 
+            let xdg_surface_id = popup.rref(state).xdg_surface();
+            let nested_popups: Vec<_> = if xdg_surface_id.exists(state) {
+                xdg_surface_id
+                    .rref(state)
+                    .popup_children()
+                    .iter()
+                    .copied()
+                    .filter(|child| child.exists(state))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !nested_popups.is_empty() {
+                self.dismiss_popup_ids(state, dispatcher, nested_popups, None);
+            }
+            if !popup.exists(state) {
+                continue;
+            }
+
             crate::seat::remove_popup_grab(state, dispatcher, popup, None);
 
             let (xdg_surface_id, parent_surface_id, parent_layer_surface) = {
@@ -2072,6 +2091,7 @@ impl Client {
                 }
             }
 
+            popup.ref_mut(state).parent_destroyed();
             popup.ref_mut(state).dismiss(dispatcher);
         }
     }
