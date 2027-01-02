@@ -2820,6 +2820,7 @@ impl WlSurface {
     fn committed_damage_region(
         &self,
         payload: &SurfaceCommitPayload,
+        newly_mapped_or_resized: bool,
         buffer_changed: bool,
         mapping_changed: bool,
         multiplier_changed: bool,
@@ -2845,11 +2846,14 @@ impl WlSurface {
             }
             return DamageRegion::new();
         }
-        if buffer_changed
+        if newly_mapped_or_resized
             || mapping_changed
             || multiplier_changed
             || color_changed
             || representation_changed
+            || (buffer_changed
+                && payload.damage_buffer.is_empty()
+                && payload.damage_surface.is_empty())
         {
             return Self::full_damage_for_logical_size(logical_size);
         }
@@ -3717,6 +3721,15 @@ impl WlSurface {
         next: MappedBufferState,
         release_queue: BufferReleaseQueue,
     ) {
+        let next_size = SizeI { width: next.width, height: next.height };
+        let same_mapped_size =
+            self.on_screen.buffer.is_some() && self.on_screen.logical_size == Some(next_size);
+        let prev_damage_history = if same_mapped_size {
+            std::mem::take(&mut self.on_screen.damage_history)
+        } else {
+            VecDeque::new()
+        };
+        let prev_evicted_rev = self.on_screen.damage_history_evicted_revision;
         let mut frame_callbacks = std::mem::take(&mut self.on_screen.frame_callbacks);
         frame_callbacks.extend(next.frame_callbacks.iter().copied());
         self.retire_current();
@@ -3727,8 +3740,12 @@ impl WlSurface {
             release_queue,
         ));
         let rev = self.next_content_revision();
-        let initial_damage =
-            Self::full_damage_for_logical_size(SizeI { width: next.width, height: next.height });
+        let (damage, damage_history, damage_history_evicted_revision) = if same_mapped_size {
+            (DamageRegion::new(), prev_damage_history, prev_evicted_rev)
+        } else {
+            let initial_damage = Self::full_damage_for_logical_size(next_size);
+            (initial_damage.clone(), VecDeque::from([(rev, initial_damage)]), rev.saturating_sub(1))
+        };
         let opaque_region_clipped = RectI::new(0, 0, next.width, next.height)
             .map(|local_bounds| {
                 next.opaque_region
@@ -3749,11 +3766,11 @@ impl WlSurface {
             blur_region: next.blur_region,
             color: next.color,
             representation: next.representation,
-            logical_size: Some(SizeI { width: next.width, height: next.height }),
+            logical_size: Some(next_size),
             sample_transform: next.tex_transform,
-            damage: initial_damage.clone(),
-            damage_history: VecDeque::from([(rev, initial_damage)]),
-            damage_history_evicted_revision: rev.saturating_sub(1),
+            damage,
+            damage_history,
+            damage_history_evicted_revision,
             frame_callbacks,
             presentation_feedbacks: next.presentation_feedbacks,
             input_region: next.input_region,
@@ -4233,8 +4250,11 @@ impl Resolved<WlSurfaceId> {
         payload: &SurfaceCommitPayload,
         tail: &mut CommitTail,
     ) -> bool {
+        let buffer_attached = matches!(payload.buffer, Some(Some(_)));
         let (
             rev_before,
+            was_mapped,
+            previous_logical_size,
             changes,
             multiplier_changed,
             color_changed,
@@ -4244,6 +4264,8 @@ impl Resolved<WlSurfaceId> {
         ) = {
             let s = self.ref_mut(state);
             let rev_before = s.content_revision();
+            let was_mapped = s.on_screen.buffer.is_some();
+            let previous_logical_size = s.on_screen.logical_size;
             let changes = s.get_changes_for_payload(payload);
             let multiplier_changed = payload.alpha_multiplier != s.on_screen.alpha_multiplier;
             let color_changed = surface_color_changed(&s.on_screen.color, &payload.color);
@@ -4252,6 +4274,8 @@ impl Resolved<WlSurfaceId> {
             let previous_feedbacks = std::mem::take(&mut s.on_screen.presentation_feedbacks);
             (
                 rev_before,
+                was_mapped,
+                previous_logical_size,
                 changes,
                 multiplier_changed,
                 color_changed,
@@ -4387,35 +4411,46 @@ impl Resolved<WlSurfaceId> {
             s.on_screen.opaque_region = payload.opaque_region.clone();
             s.refresh_cached_opaque_region();
             s.on_screen.wire_inputs = payload.wire_inputs.clone();
+            let newly_mapped_or_resized =
+                !was_mapped || previous_logical_size != s.on_screen.logical_size;
             let committed_damage = s.committed_damage_region(
                 payload,
+                newly_mapped_or_resized,
                 changes.buffer_changed,
                 changes.mapping_changed,
                 multiplier_changed,
                 color_changed,
                 representation_changed,
             );
-            if !committed_damage.is_empty() {
-                s.on_screen.damage = committed_damage.clone();
-            }
-            if !matches!(payload.buffer, Some(Some(_)))
-                && s.on_screen.logical_size.is_some()
-                && (changes.buffer_changed
-                    || changes.mapping_changed
-                    || !committed_damage.is_empty())
-            {
-                s.on_screen.content_revision = s.next_content_revision();
-                s.on_screen
-                    .damage_history
-                    .push_back((s.on_screen.content_revision, committed_damage.clone()));
-                while s.on_screen.damage_history.len() > SURFACE_DAMAGE_HISTORY_CAP {
-                    if let Some((evicted_rev, _)) = s.on_screen.damage_history.pop_front() {
-                        s.on_screen.damage_history_evicted_revision =
-                            s.on_screen.damage_history_evicted_revision.max(evicted_rev);
-                    }
+            if buffer_attached {
+                if !newly_mapped_or_resized {
+                    s.on_screen.damage = committed_damage.clone();
+                    s.on_screen
+                        .damage_history
+                        .push_back((s.on_screen.content_revision, committed_damage.clone()));
+                }
+            } else {
+                if !committed_damage.is_empty() {
+                    s.on_screen.damage = committed_damage.clone();
+                }
+                if s.on_screen.logical_size.is_some()
+                    && (changes.buffer_changed
+                        || changes.mapping_changed
+                        || !committed_damage.is_empty())
+                {
+                    s.on_screen.content_revision = s.next_content_revision();
+                    s.on_screen
+                        .damage_history
+                        .push_back((s.on_screen.content_revision, committed_damage.clone()));
                 }
             }
-            s.record_shm_commit(payload, matches!(payload.buffer, Some(Some(_))));
+            while s.on_screen.damage_history.len() > SURFACE_DAMAGE_HISTORY_CAP {
+                if let Some((evicted_rev, _)) = s.on_screen.damage_history.pop_front() {
+                    s.on_screen.damage_history_evicted_revision =
+                        s.on_screen.damage_history_evicted_revision.max(evicted_rev);
+                }
+            }
+            s.record_shm_commit(payload, buffer_attached);
             if s.content_revision() != rev_before {
                 if let Some(buffer) = s.on_screen.buffer.as_ref() {
                     let rev = s.content_revision();
@@ -13467,6 +13502,111 @@ mod tests {
                 .damage_since_at_origin(Some(prev_rev - 1), 0, 0)
                 .rects(),
             &[RectI { x: 0, y: 0, width: 100, height: 80 }]
+        );
+    }
+
+    #[test]
+    fn buffer_attach_with_explicit_damage_preserves_subrect_in_damage_history() {
+        let mut commit = WireScaledCommit::new(WireScale::ONE);
+        commit.attach_buffer(9100, 200, 100);
+        commit.commit();
+        let rev1 = commit.surface.rref(&commit.state).content_revision();
+
+        // New wl_buffer, same 200x100 logical size, with explicit sub-rect damage_buffer.
+        commit.attach_buffer(9101, 200, 100);
+        commit.with_surface(|surface| {
+            surface
+                .pending
+                .damage_buffer
+                .push(DamageRect { x: 10, y: 20, width: 16, height: 16 });
+        });
+        commit.commit();
+        let rev2 = commit.surface.rref(&commit.state).content_revision();
+        assert!(rev2 > rev1);
+        {
+            let surface = commit.surface.rref(&commit.state);
+            assert_eq!(
+                surface.damage_since_at_origin(Some(rev1), 0, 0).rects(),
+                &[RectI { x: 10, y: 20, width: 16, height: 16 }]
+            );
+            assert_eq!(
+                surface.on_screen.damage.rects(),
+                &[RectI { x: 10, y: 20, width: 16, height: 16 }]
+            );
+        }
+
+        // Re-attaching the same wl_buffer (9101) with a different sub-rect damage_buffer.
+        let same_buffer = commit
+            .surface
+            .rref(&commit.state)
+            .on_screen
+            .buffer
+            .clone()
+            .expect("buffer mapped");
+        commit.with_surface(|surface| {
+            surface.pending.buffer = Some(Some(same_buffer));
+            surface
+                .pending
+                .damage_buffer
+                .push(DamageRect { x: 40, y: 50, width: 8, height: 8 });
+        });
+        commit.commit();
+        let rev3 = commit.surface.rref(&commit.state).content_revision();
+        assert!(rev3 > rev2);
+        let surface = commit.surface.rref(&commit.state);
+        assert_eq!(
+            surface.damage_since_at_origin(Some(rev2), 0, 0).rects(),
+            &[RectI { x: 40, y: 50, width: 8, height: 8 }]
+        );
+        assert_eq!(
+            surface.on_screen.damage.rects(),
+            &[RectI { x: 40, y: 50, width: 8, height: 8 }]
+        );
+    }
+
+    #[test]
+    fn buffer_attach_without_explicit_damage_falls_back_to_full_damage() {
+        let mut commit = WireScaledCommit::new(WireScale::ONE);
+        commit.attach_buffer(9100, 200, 100);
+        commit.commit();
+        let rev1 = commit.surface.rref(&commit.state).content_revision();
+
+        commit.attach_buffer(9101, 200, 100);
+        commit.commit();
+        let surface = commit.surface.rref(&commit.state);
+        assert_eq!(
+            surface.damage_since_at_origin(Some(rev1), 0, 0).rects(),
+            &[RectI { x: 0, y: 0, width: 200, height: 100 }]
+        );
+        assert_eq!(
+            surface.on_screen.damage.rects(),
+            &[RectI { x: 0, y: 0, width: 200, height: 100 }]
+        );
+    }
+
+    #[test]
+    fn buffer_attach_with_resize_falls_back_to_full_damage() {
+        let mut commit = WireScaledCommit::new(WireScale::ONE);
+        commit.attach_buffer(9100, 200, 100);
+        commit.commit();
+        let rev1 = commit.surface.rref(&commit.state).content_revision();
+
+        commit.attach_buffer(9101, 300, 150);
+        commit.with_surface(|surface| {
+            surface
+                .pending
+                .damage_buffer
+                .push(DamageRect { x: 10, y: 20, width: 16, height: 16 });
+        });
+        commit.commit();
+        let surface = commit.surface.rref(&commit.state);
+        assert_eq!(
+            surface.damage_since_at_origin(Some(rev1), 0, 0).rects(),
+            &[RectI { x: 0, y: 0, width: 300, height: 150 }]
+        );
+        assert_eq!(
+            surface.on_screen.damage.rects(),
+            &[RectI { x: 0, y: 0, width: 300, height: 150 }]
         );
     }
 
