@@ -211,8 +211,13 @@ pub(super) fn build_frame_plan_with_core(
     );
     for item in &mut items {
         if item.opaque {
-            clip_opaque_region_for_mask(&mut item.opaque_region, &item.state.mask);
-            item.opaque = !item.opaque_region.is_empty();
+            if item.alpha < u8::MAX || item.alpha_multiplier < u32::MAX {
+                item.opaque = false;
+                item.opaque_region.clear();
+            } else {
+                clip_opaque_region_for_mask(&mut item.opaque_region, &item.state.mask);
+                item.opaque = !item.opaque_region.is_empty();
+            }
         }
     }
     let culled_presentation_feedbacks =
@@ -5790,5 +5795,514 @@ mod tests {
             false,
         );
         assert!(plan2.history_damage.covers_rect(cursor_bounds));
+    }
+
+    #[test]
+    fn underlay_exit_back_to_composited_clears_cutout_and_damages_full_output() {
+        let out_bounds = RectI::new(0, 0, 1920, 1080).unwrap();
+        let underlay_bounds = RectI::new(100, 80, 1280, 720).unwrap();
+        let cutout_clip = clip(100, 80, 1280, 720, 12);
+        let identity = (surface_key(2), underlay_bounds);
+
+        let make_scene = |with_blur_above: bool| {
+            let mut wallpaper =
+                item(1, out_bounds, u8::MAX, super::super::SceneItemMask::None, out_bounds);
+            wallpaper.damage.clear();
+            wallpaper.opaque = true;
+            wallpaper.opaque_region = DamageRegion::from_rect(out_bounds);
+
+            let mut underlay_win = item(
+                2,
+                underlay_bounds,
+                u8::MAX,
+                super::super::SceneItemMask::RoundedClip { clip: cutout_clip },
+                underlay_bounds,
+            );
+            underlay_win.state.content_key =
+                super::super::SceneItemContentKey::Buffer(buffer_key(10));
+            underlay_win.content_revision = 1;
+            underlay_win.damage.clear();
+            underlay_win.underlay_candidate = true;
+            underlay_win.underlay_buffer = Some(make_dmabuf_buffer());
+            underlay_win.opaque = true;
+            underlay_win.opaque_region = DamageRegion::from_rect(underlay_bounds);
+
+            let mut top_bar = item(
+                3,
+                RectI::new(0, 0, 1920, 32).unwrap(),
+                u8::MAX,
+                super::super::SceneItemMask::None,
+                RectI::new(0, 0, 1920, 32).unwrap(),
+            );
+            top_bar.damage.clear();
+
+            let mut elements = vec![
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::UnderWindow,
+                    item_index: 0,
+                },
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 1,
+                },
+            ];
+            if with_blur_above {
+                let blur_rect = RectI::new(200, 150, 200, 200).unwrap();
+                elements.push(super::super::RecordedFrameElement::Effect {
+                    phase: crate::render::FramePhase::OverWindow,
+                    element: crate::render::EffectElement::SurfaceBlurBackdrop {
+                        region: crate::render::BlurRegion {
+                            bounds: blur_rect,
+                            rects: std::rc::Rc::from([blur_rect]),
+                        },
+                        style: crate::render::BlurVisualStyle { radius: 8, passes: 2 },
+                        alpha: u8::MAX,
+                    },
+                });
+            }
+            elements.push(super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Overlay,
+                item_index: 2,
+            });
+
+            (vec![wallpaper, underlay_win, top_bar], elements)
+        };
+
+        let warm_underlay = || {
+            let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+            for buffer_index in [1usize, 0usize] {
+                let (items, elems) = make_scene(false);
+                let plan = build_frame_plan_with_core(
+                    out_bounds,
+                    out_bounds,
+                    false,
+                    &mut core,
+                    items,
+                    Vec::new(),
+                    elems,
+                    None,
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                );
+                let pending = plan.underlay.as_ref().expect("warm underlay");
+                submit_underlay_and_flip(
+                    &mut core,
+                    identity,
+                    Some(&pending.overlay),
+                    buffer_index,
+                    vec![(surface_key(2), 1)],
+                );
+            }
+            assert!(core.is_underlay_active());
+            assert_eq!(core.overlay_buffer_age(), Some(2));
+            core
+        };
+
+        let assert_composited_exit = |plan: &super::super::FramePlan| {
+            assert!(plan.underlay.is_none());
+            assert!(!plan.frame_elements.iter().any(|el| matches!(
+                el,
+                super::super::RecordedFrameElement::Effect {
+                    element: crate::render::EffectElement::TransparentCutout { .. },
+                    ..
+                }
+            )));
+            let mut remaining = DamageRegion::from_rect(out_bounds);
+            remaining.subtract_region(&plan.damage);
+            assert!(remaining.is_empty());
+        };
+
+        // Sub-case 1: underlay_allowed = false forces clean composited exit.
+        let mut core_disallowed = warm_underlay();
+        let (items_a, elems_a) = make_scene(false);
+        let plan_a = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core_disallowed,
+            items_a,
+            Vec::new(),
+            elems_a,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_composited_exit(&plan_a);
+
+        // Sub-case 2: SurfaceBlurBackdrop above underlay with underlay_allowed = true forces exit.
+        let mut core_blur = warm_underlay();
+        let (items_b, elems_b) = make_scene(true);
+        let plan_b = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core_blur,
+            items_b,
+            Vec::new(),
+            elems_b,
+            None,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert_composited_exit(&plan_b);
+    }
+
+    #[test]
+    fn underlay_switch_between_windows_invalidates_overlay_for_new_cutout() {
+        let out_bounds = output_bounds();
+        let rect_a = RectI::new(10, 10, 80, 80).unwrap();
+        let rect_b = RectI::new(110, 10, 80, 80).unwrap();
+        let clip_a = clip(10, 10, 80, 80, 0);
+        let clip_b = clip(110, 10, 80, 80, 0);
+
+        let make_scene = |win_b_has_buffer: bool| {
+            let mut wallpaper =
+                item(1, out_bounds, u8::MAX, super::super::SceneItemMask::None, out_bounds);
+            wallpaper.damage.clear();
+            wallpaper.opaque = true;
+            wallpaper.opaque_region = DamageRegion::from_rect(out_bounds);
+
+            let mut win_a = item(10, rect_a, u8::MAX, super::super::SceneItemMask::None, rect_a);
+            win_a.state.content_key = super::super::SceneItemContentKey::Buffer(buffer_key(10));
+            win_a.content_revision = 1;
+            win_a.damage.clear();
+            win_a.underlay_candidate = true;
+            win_a.underlay_buffer = Some(make_dmabuf_buffer());
+            win_a.opaque = true;
+            win_a.opaque_region = DamageRegion::from_rect(rect_a);
+
+            let mut win_b = item(11, rect_b, u8::MAX, super::super::SceneItemMask::None, rect_b);
+            win_b.state.content_key = super::super::SceneItemContentKey::Buffer(buffer_key(11));
+            win_b.content_revision = 1;
+            win_b.damage.clear();
+            win_b.underlay_candidate = true;
+            win_b.underlay_buffer = win_b_has_buffer.then(make_dmabuf_buffer);
+            win_b.opaque = true;
+            win_b.opaque_region = DamageRegion::from_rect(rect_b);
+
+            let elements = vec![
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::UnderWindow,
+                    item_index: 0,
+                },
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 1,
+                },
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 2,
+                },
+            ];
+            (vec![wallpaper, win_a, win_b], elements)
+        };
+
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        for buffer_index in [1usize, 0usize] {
+            let (items, elems) = make_scene(false);
+            let plan = build_frame_plan_with_core(
+                out_bounds,
+                out_bounds,
+                false,
+                &mut core,
+                items,
+                Vec::new(),
+                elems,
+                None,
+                false,
+                false,
+                false,
+                true,
+                false,
+            );
+            let pending = plan.underlay.as_ref().expect("win_a underlay");
+            assert_eq!(pending.surface_key, surface_key(10));
+            submit_underlay_and_flip(
+                &mut core,
+                (surface_key(10), rect_a),
+                Some(&pending.overlay),
+                buffer_index,
+                vec![(surface_key(10), 1), (surface_key(11), 1)],
+            );
+        }
+        assert!(core.is_underlay_active());
+        assert_eq!(core.overlay_buffer_age(), Some(2));
+
+        core.set_underlay_preempt_surface(Some(surface_key(11)));
+        let (items_switch, elems_switch) = make_scene(true);
+        let plan_switch = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core,
+            items_switch,
+            Vec::new(),
+            elems_switch,
+            None,
+            false,
+            false,
+            false,
+            true,
+            false,
+        );
+        let Some(underlay) = plan_switch.underlay else {
+            panic!("expected win_b underlay on preempt switch");
+        };
+        assert_eq!(underlay.surface_key, surface_key(11));
+        let cutouts: Vec<_> = underlay
+            .overlay
+            .frame_elements
+            .iter()
+            .filter_map(|el| match el {
+                super::super::RecordedFrameElement::Effect {
+                    element: crate::render::EffectElement::TransparentCutout { clip, .. },
+                    ..
+                } => Some(*clip),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cutouts, vec![clip_b]);
+        assert!(!cutouts.contains(&clip_a));
+        assert!(underlay.overlay.render_damage.covers_rect(rect_a));
+        assert!(underlay.overlay.render_damage.covers_rect(rect_b));
+    }
+
+    #[test]
+    fn blur_damage_at_all_four_screen_edges_clamps_to_output_bounds() {
+        let out_bounds = output_bounds();
+        let blur_style = crate::render::BlurVisualStyle { radius: 8, passes: 2 };
+        let tl_rect = RectI::new(0, 0, 20, 20).unwrap();
+        let br_rect = RectI::new(out_bounds.width - 20, out_bounds.height - 20, 20, 20).unwrap();
+
+        let make_scene = |backdrop_damage: Option<RectI>| {
+            let mut backdrop =
+                item(1, out_bounds, u8::MAX, super::super::SceneItemMask::None, out_bounds);
+            backdrop.damage = backdrop_damage
+                .map(DamageRegion::from_rect)
+                .unwrap_or_default();
+
+            let elements = vec![
+                super::super::RecordedFrameElement::Texture {
+                    phase: crate::render::FramePhase::Content,
+                    item_index: 0,
+                },
+                super::super::RecordedFrameElement::Effect {
+                    phase: crate::render::FramePhase::Content,
+                    element: crate::render::EffectElement::SurfaceBlurBackdrop {
+                        region: crate::render::BlurRegion {
+                            bounds: tl_rect,
+                            rects: std::rc::Rc::from([tl_rect]),
+                        },
+                        style: blur_style,
+                        alpha: u8::MAX,
+                    },
+                },
+                super::super::RecordedFrameElement::Effect {
+                    phase: crate::render::FramePhase::Content,
+                    element: crate::render::EffectElement::SurfaceBlurBackdrop {
+                        region: crate::render::BlurRegion {
+                            bounds: br_rect,
+                            rects: std::rc::Rc::from([br_rect]),
+                        },
+                        style: blur_style,
+                        alpha: u8::MAX,
+                    },
+                },
+            ];
+            (vec![backdrop], elements)
+        };
+
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        for _ in 0..2 {
+            let (items, elems) = make_scene(None);
+            let plan = build_frame_plan_with_core(
+                out_bounds,
+                out_bounds,
+                false,
+                &mut core,
+                items,
+                Vec::new(),
+                elems,
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+            );
+            submit_composited_and_flip(&mut core, plan);
+        }
+
+        for corner_damage in [
+            RectI::new(2, 2, 4, 4).unwrap(),
+            RectI::new(out_bounds.width - 6, out_bounds.height - 6, 4, 4).unwrap(),
+        ] {
+            let (items, elems) = make_scene(Some(corner_damage));
+            let plan = build_frame_plan_with_core(
+                out_bounds,
+                out_bounds,
+                false,
+                &mut core,
+                items,
+                Vec::new(),
+                elems,
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+            );
+            assert!(!plan.damage.is_empty());
+            for rect in plan.damage.rects() {
+                assert!(rect.x >= 0);
+                assert!(rect.y >= 0);
+                assert!(rect.x + rect.width <= out_bounds.width);
+                assert!(rect.y + rect.height <= out_bounds.height);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_radius_or_zero_passes_blur_uses_clamped_minimum_halo() {
+        let out_bounds = output_bounds();
+        let blur_rect = RectI::new(80, 30, 40, 40).unwrap();
+
+        let run_case = |style: crate::render::BlurVisualStyle, backdrop_damage: RectI| {
+            let make_scene = |damage: Option<RectI>| {
+                let mut backdrop =
+                    item(1, out_bounds, u8::MAX, super::super::SceneItemMask::None, out_bounds);
+                backdrop.damage = damage.map(DamageRegion::from_rect).unwrap_or_default();
+
+                let elements = vec![
+                    super::super::RecordedFrameElement::Texture {
+                        phase: crate::render::FramePhase::Content,
+                        item_index: 0,
+                    },
+                    super::super::RecordedFrameElement::Effect {
+                        phase: crate::render::FramePhase::Content,
+                        element: crate::render::EffectElement::SurfaceBlurBackdrop {
+                            region: crate::render::BlurRegion {
+                                bounds: blur_rect,
+                                rects: std::rc::Rc::from([blur_rect]),
+                            },
+                            style,
+                            alpha: u8::MAX,
+                        },
+                    },
+                ];
+                (vec![backdrop], elements)
+            };
+
+            let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+            for _ in 0..2 {
+                let (items, elems) = make_scene(None);
+                let plan = build_frame_plan_with_core(
+                    out_bounds,
+                    out_bounds,
+                    false,
+                    &mut core,
+                    items,
+                    Vec::new(),
+                    elems,
+                    None,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                );
+                submit_composited_and_flip(&mut core, plan);
+            }
+
+            let (items, elems) = make_scene(Some(backdrop_damage));
+            build_frame_plan_with_core(
+                out_bounds,
+                out_bounds,
+                false,
+                &mut core,
+                items,
+                Vec::new(),
+                elems,
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+            )
+        };
+
+        // radius: 0, passes: 2 -> clamped halo = 1 * 2 * 4 = 8px (padded x: 72..128, y: 22..78).
+        let zero_radius_style = crate::render::BlurVisualStyle { radius: 0, passes: 2 };
+        let inside_8px = run_case(zero_radius_style, RectI::new(70, 20, 10, 10).unwrap());
+        assert!(inside_8px.damage.covers_rect(blur_rect));
+        let outside_8px = run_case(zero_radius_style, RectI::new(60, 20, 10, 10).unwrap());
+        assert!(!outside_8px.damage.intersects_rect(blur_rect));
+
+        // radius: 8, passes: 0 -> clamped halo = 8 * 1 * 4 = 32px (padded x: 48..152, y: 0..100).
+        let zero_passes_style = crate::render::BlurVisualStyle { radius: 8, passes: 0 };
+        let inside_32px = run_case(zero_passes_style, RectI::new(50, 40, 10, 10).unwrap());
+        assert!(inside_32px.damage.covers_rect(blur_rect));
+        let outside_32px = run_case(zero_passes_style, RectI::new(20, 40, 10, 10).unwrap());
+        assert!(!outside_32px.damage.intersects_rect(blur_rect));
+    }
+
+    #[test]
+    fn opaque_item_with_alpha_multiplier_below_max_does_not_occlude_backdrop() {
+        let out_bounds = output_bounds();
+        let mut wallpaper =
+            item(1, out_bounds, u8::MAX, super::super::SceneItemMask::None, out_bounds);
+        wallpaper.opaque = true;
+        wallpaper.opaque_region = DamageRegion::from_rect(out_bounds);
+
+        let mut faded_overlay =
+            item(2, out_bounds, u8::MAX, super::super::SceneItemMask::None, out_bounds);
+        faded_overlay.opaque = true;
+        faded_overlay.opaque_region = DamageRegion::from_rect(out_bounds);
+        faded_overlay.alpha_multiplier = u32::MAX / 2;
+
+        let elements = vec![
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::UnderWindow,
+                item_index: 0,
+            },
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 1,
+            },
+        ];
+
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+        let plan = build_frame_plan_with_core(
+            out_bounds,
+            out_bounds,
+            false,
+            &mut core,
+            vec![wallpaper, faded_overlay],
+            Vec::new(),
+            elements,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+
+        assert_eq!(plan.items.len(), 2);
+        assert_eq!(plan.frame_elements.len(), 2);
+        assert_eq!(plan.items[0].state.surface_key, Some(surface_key(1)));
+        assert!(!plan.items[1].opaque);
+        assert!(plan.items[1].opaque_region.is_empty());
     }
 }
