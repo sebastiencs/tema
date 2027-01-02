@@ -178,7 +178,7 @@ fn build_scale_kdl(target_output: &str, req_scale: f64) -> String {
     let escaped_output = target_output.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
         "animations {{ global enabled=#false }}\n\
-         output \"{escaped_output}\" {{ scale {req_scale} }}\n"
+         output \"{escaped_output}\" {{ scale {req_scale}; supersample-2x \"off\" }}\n"
     )
 }
 
@@ -797,7 +797,10 @@ mod tests {
     #[test]
     fn build_scale_kdl_preserves_fractional_precision_and_disables_animations() {
         let kdl = build_scale_kdl("DP-1", 1.25);
-        assert_eq!(kdl, "animations { global enabled=#false }\noutput \"DP-1\" { scale 1.25 }\n");
+        assert_eq!(
+            kdl,
+            "animations { global enabled=#false }\noutput \"DP-1\" { scale 1.25; supersample-2x \"off\" }\n"
+        );
         assert!(build_scale_kdl("DP-1", 1.75).contains("scale 1.75"));
     }
 }
