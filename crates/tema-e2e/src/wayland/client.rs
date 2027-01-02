@@ -1,5 +1,6 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    os::fd::AsFd,
     time::{Duration, Instant},
 };
 
@@ -118,6 +119,9 @@ mod proto {
 
         pub mod req {
             pub const DESTROY: u16 = 0;
+        }
+        pub mod evt {
+            pub const RELEASE: u16 = 0;
         }
 
         pub fn destroy(buffer_id: u32) -> EncodedMessage {
@@ -930,6 +934,187 @@ mod proto {
             MsgBuilder::new().finish(id, req::DESTROY)
         }
     }
+
+    pub mod wp_tearing_control_manager_v1 {
+        use super::*;
+
+        pub const INTERFACE: &str = "wp_tearing_control_manager_v1";
+        pub mod req {
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 0;
+            pub const GET_TEARING_CONTROL: u16 = 1;
+        }
+
+        pub fn get_tearing_control(manager_id: u32, id: u32, surface: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(id).u32(surface);
+            b.finish(manager_id, req::GET_TEARING_CONTROL)
+        }
+    }
+
+    pub mod wp_tearing_control_v1 {
+        use super::*;
+
+        #[allow(dead_code)]
+        pub const HINT_VSYNC: u32 = 0;
+        #[allow(dead_code)]
+        pub const HINT_ASYNC: u32 = 1;
+
+        pub mod req {
+            pub const SET_PRESENTATION_HINT: u16 = 0;
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 1;
+        }
+
+        pub fn set_presentation_hint(ctrl_id: u32, hint: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(hint);
+            b.finish(ctrl_id, req::SET_PRESENTATION_HINT)
+        }
+    }
+
+    pub mod wp_fifo_manager_v1 {
+        use super::*;
+
+        pub const INTERFACE: &str = "wp_fifo_manager_v1";
+        pub mod req {
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 0;
+            pub const GET_FIFO: u16 = 1;
+        }
+
+        pub fn get_fifo(manager_id: u32, id: u32, surface: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(id).u32(surface);
+            b.finish(manager_id, req::GET_FIFO)
+        }
+    }
+
+    pub mod wp_fifo_v1 {
+        use super::*;
+
+        pub mod req {
+            pub const SET_BARRIER: u16 = 0;
+            pub const WAIT_BARRIER: u16 = 1;
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 2;
+        }
+
+        pub fn set_barrier(fifo_id: u32) -> EncodedMessage {
+            MsgBuilder::new().finish(fifo_id, req::SET_BARRIER)
+        }
+
+        pub fn wait_barrier(fifo_id: u32) -> EncodedMessage {
+            MsgBuilder::new().finish(fifo_id, req::WAIT_BARRIER)
+        }
+    }
+
+    pub mod wp_commit_timing_manager_v1 {
+        use super::*;
+
+        pub const INTERFACE: &str = "wp_commit_timing_manager_v1";
+        pub mod req {
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 0;
+            pub const GET_TIMER: u16 = 1;
+        }
+
+        pub fn get_timer(manager_id: u32, id: u32, surface: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(id).u32(surface);
+            b.finish(manager_id, req::GET_TIMER)
+        }
+    }
+
+    pub mod wp_commit_timer_v1 {
+        use super::*;
+
+        pub mod req {
+            pub const SET_TIMESTAMP: u16 = 0;
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 1;
+        }
+
+        pub fn set_timestamp(
+            timer_id: u32,
+            tv_sec_hi: u32,
+            tv_sec_lo: u32,
+            tv_nsec: u32,
+        ) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(tv_sec_hi).u32(tv_sec_lo).u32(tv_nsec);
+            b.finish(timer_id, req::SET_TIMESTAMP)
+        }
+    }
+
+    pub mod wp_linux_drm_syncobj_manager_v1 {
+        use super::*;
+
+        pub const INTERFACE: &str = "wp_linux_drm_syncobj_manager_v1";
+        pub mod req {
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 0;
+            pub const GET_SURFACE: u16 = 1;
+            pub const IMPORT_TIMELINE: u16 = 2;
+        }
+
+        pub fn get_surface(manager_id: u32, id: u32, surface: u32) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(id).u32(surface);
+            b.finish(manager_id, req::GET_SURFACE)
+        }
+
+        pub fn import_timeline(
+            manager_id: u32,
+            id: u32,
+            fd: &impl AsFd,
+        ) -> Result<EncodedMessage, crate::wayland::wire::WireError> {
+            let mut b = MsgBuilder::new();
+            b.u32(id);
+            b.fd(fd)?;
+            Ok(b.finish(manager_id, req::IMPORT_TIMELINE))
+        }
+    }
+
+    pub mod wp_linux_drm_syncobj_timeline_v1 {
+        #[allow(dead_code)]
+        pub mod req {
+            pub const DESTROY: u16 = 0;
+        }
+    }
+
+    pub mod wp_linux_drm_syncobj_surface_v1 {
+        use super::*;
+
+        pub mod req {
+            #[allow(dead_code)]
+            pub const DESTROY: u16 = 0;
+            pub const SET_ACQUIRE_POINT: u16 = 1;
+            pub const SET_RELEASE_POINT: u16 = 2;
+        }
+
+        pub fn set_acquire_point(
+            sync_surf_id: u32,
+            timeline: u32,
+            point_hi: u32,
+            point_lo: u32,
+        ) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(timeline).u32(point_hi).u32(point_lo);
+            b.finish(sync_surf_id, req::SET_ACQUIRE_POINT)
+        }
+
+        pub fn set_release_point(
+            sync_surf_id: u32,
+            timeline: u32,
+            point_hi: u32,
+            point_lo: u32,
+        ) -> EncodedMessage {
+            let mut b = MsgBuilder::new();
+            b.u32(timeline).u32(point_hi).u32(point_lo);
+            b.finish(sync_surf_id, req::SET_RELEASE_POINT)
+        }
+    }
 }
 
 const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
@@ -967,6 +1152,11 @@ pub const PRIMARIES_DISPLAY_P3: u32 = 9;
 
 #[allow(dead_code)]
 pub const INTENT_PERCEPTUAL: u32 = 0;
+
+#[allow(dead_code)]
+pub const TEARING_HINT_VSYNC: u32 = proto::wp_tearing_control_v1::HINT_VSYNC;
+#[allow(dead_code)]
+pub const TEARING_HINT_ASYNC: u32 = proto::wp_tearing_control_v1::HINT_ASYNC;
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1093,6 +1283,10 @@ pub struct WaylandTestClient {
     color_manager_id: Option<u32>,
     subcompositor_id: Option<u32>,
     fractional_scale_manager_id: Option<u32>,
+    tearing_control_manager_id: Option<u32>,
+    fifo_manager_id: Option<u32>,
+    commit_timing_manager_id: Option<u32>,
+    syncobj_manager_id: Option<u32>,
     outputs: Vec<OutputState>,
     callbacks: HashMap<u32, Option<u32>>,
     xdg_surfaces: HashMap<u32, XdgSurfaceState>,
@@ -1103,6 +1297,8 @@ pub struct WaylandTestClient {
     image_descriptions: HashMap<u32, ImageDescriptionState>,
     feedbacks: HashMap<u32, Option<PresentResult>>,
     screencopy_frames: HashMap<u32, ScreencopyFrameState>,
+    tracked_buffers: HashSet<u32>,
+    released_buffers: HashSet<u32>,
 }
 
 #[allow(dead_code)]
@@ -1134,6 +1330,10 @@ impl WaylandTestClient {
         let mut color_manager_id = None;
         let mut subcompositor_id = None;
         let mut fractional_scale_manager_id = None;
+        let mut tearing_control_manager_id = None;
+        let mut fifo_manager_id = None;
+        let mut commit_timing_manager_id = None;
+        let mut syncobj_manager_id = None;
         let mut outputs = Vec::new();
 
         let deadline = Instant::now() + DEFAULT_SYNC_TIMEOUT;
@@ -1346,6 +1546,56 @@ impl WaylandTestClient {
                             ));
                             fractional_scale_manager_id = Some(id);
                         }
+                        proto::wp_tearing_control_manager_v1::INTERFACE
+                            if tearing_control_manager_id.is_none() =>
+                        {
+                            let id = socket.alloc_id();
+                            socket.send(proto::wl_registry::bind(
+                                registry_id,
+                                name,
+                                iface,
+                                version.min(1),
+                                id,
+                            ));
+                            tearing_control_manager_id = Some(id);
+                        }
+                        proto::wp_fifo_manager_v1::INTERFACE if fifo_manager_id.is_none() => {
+                            let id = socket.alloc_id();
+                            socket.send(proto::wl_registry::bind(
+                                registry_id,
+                                name,
+                                iface,
+                                version.min(1),
+                                id,
+                            ));
+                            fifo_manager_id = Some(id);
+                        }
+                        proto::wp_commit_timing_manager_v1::INTERFACE
+                            if commit_timing_manager_id.is_none() =>
+                        {
+                            let id = socket.alloc_id();
+                            socket.send(proto::wl_registry::bind(
+                                registry_id,
+                                name,
+                                iface,
+                                version.min(1),
+                                id,
+                            ));
+                            commit_timing_manager_id = Some(id);
+                        }
+                        proto::wp_linux_drm_syncobj_manager_v1::INTERFACE
+                            if syncobj_manager_id.is_none() =>
+                        {
+                            let id = socket.alloc_id();
+                            socket.send(proto::wl_registry::bind(
+                                registry_id,
+                                name,
+                                iface,
+                                version.min(1),
+                                id,
+                            ));
+                            syncobj_manager_id = Some(id);
+                        }
                         _ => {}
                     }
                 } else if msg.object_id == sync1_id && msg.opcode == proto::wl_callback::evt::DONE {
@@ -1384,6 +1634,10 @@ impl WaylandTestClient {
             color_manager_id,
             subcompositor_id,
             fractional_scale_manager_id,
+            tearing_control_manager_id,
+            fifo_manager_id,
+            commit_timing_manager_id,
+            syncobj_manager_id,
             outputs,
             callbacks: HashMap::new(),
             xdg_surfaces: HashMap::new(),
@@ -1394,6 +1648,8 @@ impl WaylandTestClient {
             image_descriptions: HashMap::new(),
             feedbacks: HashMap::new(),
             screencopy_frames: HashMap::new(),
+            tracked_buffers: HashSet::new(),
+            released_buffers: HashSet::new(),
         };
 
         // Second roundtrip so bound wl_output globals deliver their `name` events.
@@ -1457,6 +1713,8 @@ impl WaylandTestClient {
         let (alloc_w, alloc_h) = configured_size.unwrap_or((width, height));
         let buf0 = ShmPoolBuffer::create_argb8888(&mut self.socket, self.shm_id, alloc_w, alloc_h)?;
         let buf1 = ShmPoolBuffer::create_argb8888(&mut self.socket, self.shm_id, alloc_w, alloc_h)?;
+        self.register_buffer(buf0.buffer_id);
+        self.register_buffer(buf1.buffer_id);
 
         Ok(TestWindow {
             surface_id,
@@ -1476,9 +1734,13 @@ impl WaylandTestClient {
     ) -> anyhow::Result<()> {
         let new_b0 = ShmPoolBuffer::create_argb8888(&mut self.socket, self.shm_id, width, height)?;
         let new_b1 = ShmPoolBuffer::create_argb8888(&mut self.socket, self.shm_id, width, height)?;
+        self.register_buffer(new_b0.buffer_id);
+        self.register_buffer(new_b1.buffer_id);
 
         let old_b0 = std::mem::replace(&mut win.buffers[0], new_b0);
         let old_b1 = std::mem::replace(&mut win.buffers[1], new_b1);
+        self.unregister_buffer(old_b0.buffer_id);
+        self.unregister_buffer(old_b1.buffer_id);
         old_b0.destroy(&mut self.socket);
         old_b1.destroy(&mut self.socket);
         self.socket.flush()?;
@@ -1497,6 +1759,32 @@ impl WaylandTestClient {
         self.fractional_scale_manager_id.is_some()
     }
 
+    pub fn has_tearing_control(&self) -> bool {
+        self.tearing_control_manager_id.is_some()
+    }
+
+    pub fn has_fifo(&self) -> bool {
+        self.fifo_manager_id.is_some()
+    }
+
+    pub fn has_commit_timing(&self) -> bool {
+        self.commit_timing_manager_id.is_some()
+    }
+
+    pub fn has_syncobj(&self) -> bool {
+        self.syncobj_manager_id.is_some()
+    }
+
+    fn register_buffer(&mut self, buffer_id: u32) {
+        self.released_buffers.remove(&buffer_id);
+        self.tracked_buffers.insert(buffer_id);
+    }
+
+    fn unregister_buffer(&mut self, buffer_id: u32) {
+        self.tracked_buffers.remove(&buffer_id);
+        self.released_buffers.remove(&buffer_id);
+    }
+
     pub fn alloc_shm_buffer(
         &mut self,
         width: u32,
@@ -1506,11 +1794,13 @@ impl WaylandTestClient {
     ) -> anyhow::Result<ShmPoolBuffer> {
         let buf =
             ShmPoolBuffer::create(&mut self.socket, self.shm_id, width, height, stride, format)?;
+        self.register_buffer(buf.buffer_id);
         self.socket.flush()?;
         Ok(buf)
     }
 
     pub fn destroy_shm_buffer(&mut self, buf: ShmPoolBuffer) -> anyhow::Result<()> {
+        self.unregister_buffer(buf.buffer_id);
         buf.destroy(&mut self.socket);
         self.socket.flush()?;
         Ok(())
@@ -1531,13 +1821,12 @@ impl WaylandTestClient {
             })
     }
 
-    pub fn commit_buffer_id_and_wait_presented(
+    pub fn commit_surface_buffer_no_wait(
         &mut self,
         surface_id: u32,
         buffer_id: u32,
         damage: &[RectU],
-        timeout: Duration,
-    ) -> anyhow::Result<PresentResult> {
+    ) -> anyhow::Result<u32> {
         let feedback_id = self.socket.alloc_id();
         self.feedbacks.insert(feedback_id, None);
 
@@ -1559,12 +1848,38 @@ impl WaylandTestClient {
         ));
         self.socket.send(proto::wl_surface::commit(surface_id));
         self.socket.flush()?;
+        Ok(feedback_id)
+    }
 
+    pub fn poll_feedback(&mut self, feedback_id: u32) -> anyhow::Result<Option<PresentResult>> {
+        self.drain_nonblocking()?;
+        if matches!(self.feedbacks.get(&feedback_id), Some(Some(_))) {
+            return Ok(self.feedbacks.remove(&feedback_id).flatten());
+        }
+        Ok(None)
+    }
+
+    pub fn wait_feedback(
+        &mut self,
+        feedback_id: u32,
+        timeout: Duration,
+    ) -> anyhow::Result<PresentResult> {
         let wait_res =
             self.pump_until(timeout, |c| matches!(c.feedbacks.get(&feedback_id), Some(Some(_))));
         let result = self.feedbacks.remove(&feedback_id).flatten();
         wait_res.context("timed out waiting for wp_presentation feedback")?;
         result.ok_or_else(|| anyhow::anyhow!("missing wp_presentation result"))
+    }
+
+    pub fn commit_buffer_id_and_wait_presented(
+        &mut self,
+        surface_id: u32,
+        buffer_id: u32,
+        damage: &[RectU],
+        timeout: Duration,
+    ) -> anyhow::Result<PresentResult> {
+        let feedback_id = self.commit_surface_buffer_no_wait(surface_id, buffer_id, damage)?;
+        self.wait_feedback(feedback_id, timeout)
     }
 
     pub fn commit_and_wait_presented(
@@ -1730,6 +2045,8 @@ impl WaylandTestClient {
         self.socket
             .send(proto::xdg_surface::destroy(xdg_surface_id));
         self.socket.send(proto::wl_surface::destroy(surface_id));
+        self.unregister_buffer(b0.buffer_id);
+        self.unregister_buffer(b1.buffer_id);
         b0.destroy(&mut self.socket);
         b1.destroy(&mut self.socket);
 
@@ -1829,6 +2146,8 @@ impl WaylandTestClient {
         let alloc_h = if cfg_h > 0 { cfg_h } else { height };
         let buf0 = ShmPoolBuffer::create_argb8888(&mut self.socket, self.shm_id, alloc_w, alloc_h)?;
         let buf1 = ShmPoolBuffer::create_argb8888(&mut self.socket, self.shm_id, alloc_w, alloc_h)?;
+        self.register_buffer(buf0.buffer_id);
+        self.register_buffer(buf1.buffer_id);
         self.socket.flush()?;
 
         Ok(TestLayerSurface {
@@ -1860,6 +2179,8 @@ impl WaylandTestClient {
         self.socket
             .send(proto::zwlr_layer_surface_v1::destroy(layer_surface_id));
         self.socket.send(proto::wl_surface::destroy(surface_id));
+        self.unregister_buffer(b0.buffer_id);
+        self.unregister_buffer(b1.buffer_id);
         b0.destroy(&mut self.socket);
         b1.destroy(&mut self.socket);
 
@@ -1915,11 +2236,13 @@ impl WaylandTestClient {
             .send(proto::wp_single_pixel_buffer_manager_v1::create_u32_rgba_buffer(
                 manager_id, buffer_id, r, g, b, a,
             ));
+        self.register_buffer(buffer_id);
         self.socket.flush()?;
         Ok(buffer_id)
     }
 
     pub fn destroy_buffer(&mut self, buffer_id: u32) -> anyhow::Result<()> {
+        self.unregister_buffer(buffer_id);
         self.socket.send(proto::wl_buffer::destroy(buffer_id));
         self.socket.flush()?;
         Ok(())
@@ -2142,6 +2465,7 @@ impl WaylandTestClient {
 
         let mut buffer =
             ShmPoolBuffer::create_argb8888(&mut self.socket, self.shm_id, width, height)?;
+        self.register_buffer(buffer.buffer_id);
         buffer.fill_rgba(initial_rgba)?;
 
         self.socket
@@ -2239,6 +2563,7 @@ impl WaylandTestClient {
         self.socket
             .send(proto::wl_subsurface::destroy(subsurface_id));
         self.socket.send(proto::wl_surface::destroy(surface_id));
+        self.unregister_buffer(buffer.buffer_id);
         buffer.destroy(&mut self.socket);
         self.socket.flush()?;
         Ok(())
@@ -2318,6 +2643,7 @@ impl WaylandTestClient {
         let h = ph.max(1) as u32;
 
         let mut buffer = ShmPoolBuffer::create_argb8888(&mut self.socket, self.shm_id, w, h)?;
+        self.register_buffer(buffer.buffer_id);
         buffer.fill_rgba(initial_rgba)?;
 
         self.commit_buffer_id_and_wait_presented(
@@ -2384,6 +2710,7 @@ impl WaylandTestClient {
         self.socket
             .send(proto::xdg_surface::destroy(xdg_surface_id));
         self.socket.send(proto::wl_surface::destroy(surface_id));
+        self.unregister_buffer(buffer.buffer_id);
         buffer.destroy(&mut self.socket);
         self.popups.remove(&popup_id);
         self.xdg_surfaces.remove(&xdg_surface_id);
@@ -2445,6 +2772,181 @@ impl WaylandTestClient {
         self.socket
             .send(proto::wp_fractional_scale_v1::destroy(handle.id));
         self.fractional_scales.remove(&handle.id);
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn clear_buffer_released(&mut self, buffer_id: u32) {
+        self.released_buffers.remove(&buffer_id);
+    }
+
+    pub fn buffer_is_released(&self, buffer_id: u32) -> bool {
+        self.released_buffers.contains(&buffer_id)
+    }
+
+    pub fn wait_buffer_released(
+        &mut self,
+        buffer_id: u32,
+        timeout: Duration,
+    ) -> anyhow::Result<bool> {
+        if self.buffer_is_released(buffer_id) {
+            return Ok(true);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            match self.socket.recv_msg_timeout(remaining) {
+                Ok(msgs) => {
+                    for msg in msgs {
+                        self.dispatch_message(msg)?;
+                    }
+                    if self.buffer_is_released(buffer_id) {
+                        return Ok(true);
+                    }
+                }
+                Err(super::wire::WireError::Io(ref e))
+                    if e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    pub fn create_tearing_control(&mut self, surface_id: u32) -> anyhow::Result<u32> {
+        let manager_id = self
+            .tearing_control_manager_id
+            .ok_or_else(|| anyhow::anyhow!("compositor lacks wp_tearing_control_manager_v1"))?;
+        let ctrl_id = self.socket.alloc_id();
+        self.socket
+            .send(proto::wp_tearing_control_manager_v1::get_tearing_control(
+                manager_id, ctrl_id, surface_id,
+            ));
+        self.socket.flush()?;
+        Ok(ctrl_id)
+    }
+
+    pub fn set_tearing_hint(&mut self, ctrl_id: u32, hint: u32) -> anyhow::Result<()> {
+        self.socket
+            .send(proto::wp_tearing_control_v1::set_presentation_hint(ctrl_id, hint));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn create_fifo(&mut self, surface_id: u32) -> anyhow::Result<u32> {
+        let manager_id = self
+            .fifo_manager_id
+            .ok_or_else(|| anyhow::anyhow!("compositor lacks wp_fifo_manager_v1"))?;
+        let fifo_id = self.socket.alloc_id();
+        self.socket
+            .send(proto::wp_fifo_manager_v1::get_fifo(manager_id, fifo_id, surface_id));
+        self.socket.flush()?;
+        Ok(fifo_id)
+    }
+
+    pub fn fifo_set_barrier(&mut self, fifo_id: u32) -> anyhow::Result<()> {
+        self.socket.send(proto::wp_fifo_v1::set_barrier(fifo_id));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn fifo_wait_barrier(&mut self, fifo_id: u32) -> anyhow::Result<()> {
+        self.socket.send(proto::wp_fifo_v1::wait_barrier(fifo_id));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn create_commit_timer(&mut self, surface_id: u32) -> anyhow::Result<u32> {
+        let manager_id = self
+            .commit_timing_manager_id
+            .ok_or_else(|| anyhow::anyhow!("compositor lacks wp_commit_timing_manager_v1"))?;
+        let timer_id = self.socket.alloc_id();
+        self.socket
+            .send(proto::wp_commit_timing_manager_v1::get_timer(manager_id, timer_id, surface_id));
+        self.socket.flush()?;
+        Ok(timer_id)
+    }
+
+    pub fn commit_timer_set_timestamp(
+        &mut self,
+        timer_id: u32,
+        tv_sec: u64,
+        tv_nsec: u32,
+    ) -> anyhow::Result<()> {
+        let tv_sec_hi = (tv_sec >> 32) as u32;
+        let tv_sec_lo = tv_sec as u32;
+        self.socket.send(proto::wp_commit_timer_v1::set_timestamp(
+            timer_id, tv_sec_hi, tv_sec_lo, tv_nsec,
+        ));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn create_syncobj_surface(&mut self, surface_id: u32) -> anyhow::Result<u32> {
+        let manager_id = self
+            .syncobj_manager_id
+            .ok_or_else(|| anyhow::anyhow!("compositor lacks wp_linux_drm_syncobj_manager_v1"))?;
+        let sync_surf_id = self.socket.alloc_id();
+        self.socket
+            .send(proto::wp_linux_drm_syncobj_manager_v1::get_surface(
+                manager_id,
+                sync_surf_id,
+                surface_id,
+            ));
+        self.socket.flush()?;
+        Ok(sync_surf_id)
+    }
+
+    pub fn import_syncobj_timeline(&mut self, fd: &impl AsFd) -> anyhow::Result<u32> {
+        let manager_id = self
+            .syncobj_manager_id
+            .ok_or_else(|| anyhow::anyhow!("compositor lacks wp_linux_drm_syncobj_manager_v1"))?;
+        let timeline_id = self.socket.alloc_id();
+        let msg =
+            proto::wp_linux_drm_syncobj_manager_v1::import_timeline(manager_id, timeline_id, fd)?;
+        self.socket.send(msg);
+        self.socket.flush()?;
+        Ok(timeline_id)
+    }
+
+    pub fn syncobj_set_acquire_point(
+        &mut self,
+        sync_surf_id: u32,
+        timeline_id: u32,
+        point: u64,
+    ) -> anyhow::Result<()> {
+        let point_hi = (point >> 32) as u32;
+        let point_lo = point as u32;
+        self.socket
+            .send(proto::wp_linux_drm_syncobj_surface_v1::set_acquire_point(
+                sync_surf_id,
+                timeline_id,
+                point_hi,
+                point_lo,
+            ));
+        self.socket.flush()?;
+        Ok(())
+    }
+
+    pub fn syncobj_set_release_point(
+        &mut self,
+        sync_surf_id: u32,
+        timeline_id: u32,
+        point: u64,
+    ) -> anyhow::Result<()> {
+        let point_hi = (point >> 32) as u32;
+        let point_lo = point as u32;
+        self.socket
+            .send(proto::wp_linux_drm_syncobj_surface_v1::set_release_point(
+                sync_surf_id,
+                timeline_id,
+                point_hi,
+                point_lo,
+            ));
         self.socket.flush()?;
         Ok(())
     }
@@ -2620,6 +3122,13 @@ impl WaylandTestClient {
             if msg.opcode == proto::wl_callback::evt::DONE {
                 let mut r = MsgReader::new(&msg.payload);
                 *cb = Some(r.u32()?);
+            }
+            return Ok(());
+        }
+
+        if self.tracked_buffers.contains(&msg.object_id) {
+            if msg.opcode == proto::wl_buffer::evt::RELEASE {
+                self.released_buffers.insert(msg.object_id);
             }
             return Ok(());
         }
@@ -3430,5 +3939,197 @@ mod tests {
         let mut r = MsgReader::new(&m.bytes[8..]);
         assert_eq!(r.u32().unwrap(), 61);
         assert_eq!(r.u32().unwrap(), 62);
+    }
+
+    #[test]
+    fn proto_timing_and_syncobj_opcodes_match_wire_spec() {
+        fn decode_header(msg: &crate::wayland::wire::EncodedMessage) -> (u32, u16, usize) {
+            let object_id = u32::from_ne_bytes(msg.bytes[0..4].try_into().unwrap());
+            let word1 = u32::from_ne_bytes(msg.bytes[4..8].try_into().unwrap());
+            let len = (word1 >> 16) as usize;
+            let opcode = (word1 & 0xFFFF) as u16;
+            assert_eq!(msg.bytes.len(), len);
+            (object_id, opcode, len)
+        }
+
+        // wp_tearing_control_manager_v1 / wp_tearing_control_v1
+        let m = proto::wp_tearing_control_manager_v1::get_tearing_control(10, 11, 12);
+        assert_eq!(
+            decode_header(&m),
+            (10, proto::wp_tearing_control_manager_v1::req::GET_TEARING_CONTROL, 16)
+        );
+        let mut r = MsgReader::new(&m.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 11);
+        assert_eq!(r.u32().unwrap(), 12);
+
+        let m = proto::wp_tearing_control_v1::set_presentation_hint(11, TEARING_HINT_ASYNC);
+        assert_eq!(
+            decode_header(&m),
+            (11, proto::wp_tearing_control_v1::req::SET_PRESENTATION_HINT, 12)
+        );
+        assert_eq!(MsgReader::new(&m.bytes[8..]).u32().unwrap(), TEARING_HINT_ASYNC);
+
+        // wp_fifo_manager_v1 / wp_fifo_v1
+        let m = proto::wp_fifo_manager_v1::get_fifo(20, 21, 22);
+        assert_eq!(decode_header(&m), (20, proto::wp_fifo_manager_v1::req::GET_FIFO, 16));
+        let mut r = MsgReader::new(&m.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 21);
+        assert_eq!(r.u32().unwrap(), 22);
+
+        let m = proto::wp_fifo_v1::set_barrier(21);
+        assert_eq!(decode_header(&m), (21, proto::wp_fifo_v1::req::SET_BARRIER, 8));
+
+        let m = proto::wp_fifo_v1::wait_barrier(21);
+        assert_eq!(decode_header(&m), (21, proto::wp_fifo_v1::req::WAIT_BARRIER, 8));
+
+        // wp_commit_timing_manager_v1 / wp_commit_timer_v1
+        let m = proto::wp_commit_timing_manager_v1::get_timer(30, 31, 32);
+        assert_eq!(decode_header(&m), (30, proto::wp_commit_timing_manager_v1::req::GET_TIMER, 16));
+        let mut r = MsgReader::new(&m.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 31);
+        assert_eq!(r.u32().unwrap(), 32);
+
+        let m = proto::wp_commit_timer_v1::set_timestamp(31, 0x1234_5678, 0x9abc_def0, 500_000_000);
+        assert_eq!(decode_header(&m), (31, proto::wp_commit_timer_v1::req::SET_TIMESTAMP, 20));
+        let mut r = MsgReader::new(&m.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 0x1234_5678);
+        assert_eq!(r.u32().unwrap(), 0x9abc_def0);
+        assert_eq!(r.u32().unwrap(), 500_000_000);
+
+        // wp_linux_drm_syncobj_manager_v1 / wp_linux_drm_syncobj_surface_v1
+        let m = proto::wp_linux_drm_syncobj_manager_v1::get_surface(40, 41, 42);
+        assert_eq!(
+            decode_header(&m),
+            (40, proto::wp_linux_drm_syncobj_manager_v1::req::GET_SURFACE, 16)
+        );
+        let mut r = MsgReader::new(&m.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 41);
+        assert_eq!(r.u32().unwrap(), 42);
+
+        let (fd_sock, _) = UnixStream::pair().unwrap();
+        let m = proto::wp_linux_drm_syncobj_manager_v1::import_timeline(40, 43, &fd_sock).unwrap();
+        assert_eq!(
+            decode_header(&m),
+            (40, proto::wp_linux_drm_syncobj_manager_v1::req::IMPORT_TIMELINE, 12)
+        );
+        assert_eq!(MsgReader::new(&m.bytes[8..]).u32().unwrap(), 43);
+        assert_eq!(m.fds.len(), 1);
+
+        let m = proto::wp_linux_drm_syncobj_surface_v1::set_acquire_point(41, 43, 0x11, 0x22);
+        assert_eq!(
+            decode_header(&m),
+            (41, proto::wp_linux_drm_syncobj_surface_v1::req::SET_ACQUIRE_POINT, 20)
+        );
+        let mut r = MsgReader::new(&m.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 43);
+        assert_eq!(r.u32().unwrap(), 0x11);
+        assert_eq!(r.u32().unwrap(), 0x22);
+
+        let m = proto::wp_linux_drm_syncobj_surface_v1::set_release_point(41, 43, 0x33, 0x44);
+        assert_eq!(
+            decode_header(&m),
+            (41, proto::wp_linux_drm_syncobj_surface_v1::req::SET_RELEASE_POINT, 20)
+        );
+        let mut r = MsgReader::new(&m.bytes[8..]);
+        assert_eq!(r.u32().unwrap(), 43);
+        assert_eq!(r.u32().unwrap(), 0x33);
+        assert_eq!(r.u32().unwrap(), 0x44);
+    }
+
+    #[test]
+    fn client_tracks_wl_buffer_release_and_clears_on_destroy() {
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+
+        let server_handle = thread::spawn(move || {
+            let mut server = WaylandSocket::from_stream(server_sock);
+
+            let msgs = server.recv_msg_timeout(Duration::from_secs(2)).unwrap();
+            let registry_id = MsgReader::new(&msgs[0].payload).u32().unwrap();
+            let sync1_id = MsgReader::new(&msgs[1].payload).u32().unwrap();
+
+            for (name, iface, ver) in [
+                (1u32, proto::wl_compositor::INTERFACE, 4u32),
+                (2, proto::wl_shm::INTERFACE, 1),
+                (3, proto::xdg_wm_base::INTERFACE, 1),
+                (4, proto::wp_presentation::INTERFACE, 1),
+                (5, proto::wp_viewporter::INTERFACE, 1),
+                (6, proto::zwlr_screencopy_manager_v1::INTERFACE, 3),
+                (7, proto::wp_single_pixel_buffer_manager_v1::INTERFACE, 1),
+            ] {
+                let mut b = MsgBuilder::new();
+                b.u32(name).str(iface).u32(ver);
+                server.send(b.finish(registry_id, proto::wl_registry::evt::GLOBAL));
+            }
+            let mut done1 = MsgBuilder::new();
+            done1.u32(0);
+            server.send(done1.finish(sync1_id, proto::wl_callback::evt::DONE));
+            server.flush().unwrap();
+
+            let mut bound = HashMap::new();
+            let mut sync2_id = None;
+            while sync2_id.is_none() {
+                for m in server.recv_msg_timeout(Duration::from_secs(2)).unwrap() {
+                    if m.object_id == registry_id && m.opcode == proto::wl_registry::req::BIND {
+                        let mut r = MsgReader::new(&m.payload);
+                        let _name = r.u32().unwrap();
+                        let iface = r.str().unwrap().to_string();
+                        let _ver = r.u32().unwrap();
+                        let id = r.u32().unwrap();
+                        bound.insert(iface, id);
+                    } else if m.object_id == WL_DISPLAY_ID
+                        && m.opcode == proto::wl_display::req::SYNC
+                    {
+                        sync2_id = Some(MsgReader::new(&m.payload).u32().unwrap());
+                    }
+                }
+            }
+            let mut done2 = MsgBuilder::new();
+            done2.u32(0);
+            server.send(done2.finish(sync2_id.unwrap(), proto::wl_callback::evt::DONE));
+            server.flush().unwrap();
+
+            // Wait for create_u32_rgba_buffer, then send wl_buffer.release on it.
+            let mut buf_id = 0;
+            while buf_id == 0 {
+                for m in server.recv_msg_timeout(Duration::from_secs(2)).unwrap() {
+                    if m.object_id == bound[proto::wp_single_pixel_buffer_manager_v1::INTERFACE]
+                        && m.opcode
+                            == proto::wp_single_pixel_buffer_manager_v1::req::CREATE_U32_RGBA_BUFFER
+                    {
+                        buf_id = MsgReader::new(&m.payload).u32().unwrap();
+                    }
+                }
+            }
+            server.send(MsgBuilder::new().finish(buf_id, proto::wl_buffer::evt::RELEASE));
+            server.flush().unwrap();
+
+            // Wait for wl_buffer.destroy.
+            let mut destroyed = false;
+            while !destroyed {
+                for m in server.recv_msg_timeout(Duration::from_secs(2)).unwrap() {
+                    if m.object_id == buf_id && m.opcode == proto::wl_buffer::req::DESTROY {
+                        destroyed = true;
+                    }
+                }
+            }
+        });
+
+        let mut client =
+            WaylandTestClient::connect_with_socket(WaylandSocket::from_stream(client_sock))
+                .unwrap();
+        let buf_id = client
+            .create_single_pixel_buffer(0, 0, 0, u32::MAX)
+            .unwrap();
+        assert!(!client.buffer_is_released(buf_id));
+        assert!(client
+            .wait_buffer_released(buf_id, Duration::from_secs(2))
+            .unwrap());
+        assert!(client.buffer_is_released(buf_id));
+        client.clear_buffer_released(buf_id);
+        assert!(!client.buffer_is_released(buf_id));
+        client.destroy_buffer(buf_id).unwrap();
+        assert!(!client.tracked_buffers.contains(&buf_id));
+
+        server_handle.join().unwrap();
     }
 }
