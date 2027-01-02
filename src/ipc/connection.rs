@@ -375,6 +375,58 @@ impl IpcConnection {
                 };
                 self.enqueue_or_close(&proto::encode_line(&reply))
             }
+            Ok(Request::ForceFullRedraw { output }) => {
+                let reply = match crate::output_power::outputs_by_name(state, output.as_deref()) {
+                    Ok(_) => {
+                        dispatcher.dispatch(IpcServerAction::ForceFullRedraw { output });
+                        Reply::Ok(Response::Done)
+                    }
+                    Err(error) => Reply::Error(error),
+                };
+                self.enqueue_or_close(&proto::encode_line(&reply))
+            }
+            Ok(Request::FocusOutput { output }) => {
+                let reply = match crate::output_power::outputs_by_name(state, Some(&output)) {
+                    Ok(ids) => match ids.into_iter().next() {
+                        Some(output_id) if state.output_bounds(output_id).is_some() => {
+                            dispatcher.dispatch(IpcServerAction::FocusOutput { output });
+                            Reply::Ok(Response::Done)
+                        }
+                        _ => Reply::Error(format!(
+                            "output `{output}` is mirrored and cannot be focused"
+                        )),
+                    },
+                    Err(error) => Reply::Error(error),
+                };
+                self.enqueue_or_close(&proto::encode_line(&reply))
+            }
+            Ok(Request::SetConfigOverride { kdl }) => {
+                let reply = match kdl {
+                    Some(kdl) => match crate::config::RuntimeConfig::parse_from_str(
+                        state.config.path().to_path_buf(),
+                        state.config.included_paths().to_vec(),
+                        &kdl,
+                        &state.xkb,
+                    ) {
+                        Ok(cfg) => {
+                            dispatcher.dispatch(IpcServerAction::SetConfigOverride {
+                                id: self.id,
+                                config: Some(Box::new(cfg)),
+                            });
+                            Reply::Ok(Response::Done)
+                        }
+                        Err(error) => Reply::Error(error.to_string()),
+                    },
+                    None => {
+                        dispatcher.dispatch(IpcServerAction::SetConfigOverride {
+                            id: self.id,
+                            config: None,
+                        });
+                        Reply::Ok(Response::Done)
+                    }
+                };
+                self.enqueue_or_close(&proto::encode_line(&reply))
+            }
             Ok(request) => {
                 self.enqueue_or_close(&proto::encode_line(&handle_request(state, request)))
             }
@@ -1791,5 +1843,124 @@ mod tests {
         expected.extend(proto::encode_line(&proto::Event::PresentationStats(expected_snap)));
         expected.extend(proto::encode_line(&proto::Event::Workspaces { workspaces: vec![] }));
         assert_eq!(queued, expected);
+    }
+
+    #[test]
+    fn force_full_redraw_focus_output_and_set_config_override_validate_and_dispatch() {
+        let mut state = state_for_tests();
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"force_full_redraw"}"#)),
+            "{\"error\":\"force_full_redraw needs a connection\"}\n"
+        );
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"focus_output","output":"DP-1"}"#)),
+            "{\"error\":\"focus_output needs a connection\"}\n"
+        );
+        assert_eq!(
+            text(&handle_line(&state, r#"{"request":"set_config_override"}"#)),
+            "{\"error\":\"set_config_override needs a connection\"}\n"
+        );
+
+        let backend = crate::state::BackendOutputRef::new(crate::state::DrmId::from(0usize));
+        state.insert_output(crate::test_support::test_output(backend, 1, 0, 0, 1920, 1080, "DP-1"));
+        let mut mirrored =
+            crate::test_support::test_output(backend, 2, 1920, 0, 1280, 720, "HDMI-A-1");
+        mirrored.mirror_of = Some("DP-1".to_string());
+        state.insert_output(mirrored);
+
+        let mut connection = open_connection();
+        let mut dispatcher = Dispatcher::default();
+
+        // Unknown output fails for ForceFullRedraw and FocusOutput.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"force_full_redraw\",\"output\":\"NOPE\"}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"error\":\"no output named `NOPE`\"}\n");
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        // Valid ForceFullRedraw dispatches.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"force_full_redraw\",\"output\":\"DP-1\"}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::ForceFullRedraw { output: Some(o) }] if o == "DP-1"
+        ));
+
+        // Mirrored output is rejected by FocusOutput.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"focus_output\",\"output\":\"HDMI-A-1\"}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(
+            text(&connection.take_queued()),
+            "{\"error\":\"output `HDMI-A-1` is mirrored and cannot be focused\"}\n"
+        );
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        // Non-mirrored output dispatches FocusOutput.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"focus_output\",\"output\":\"DP-1\"}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::FocusOutput { output }] if output == "DP-1"
+        ));
+
+        // Invalid KDL returns an error and dispatches nothing.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"set_config_override\",\"kdl\":\"not { valid\"}\n",
+            &mut dispatcher,
+        ));
+        assert!(text(&connection.take_queued()).starts_with("{\"error\":"));
+        assert!(dispatcher
+            .test_take_queued_actions::<IpcServerAction>()
+            .is_empty());
+
+        // Valid KDL and null clear both dispatch SetConfigOverride.
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"set_config_override\",\"kdl\":\"decorations { rounding 20 }\"}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::SetConfigOverride { id, config: Some(cfg) }]
+                if *id == connection.id && cfg.decorations.rounding == 20
+        ));
+
+        assert!(connection.ingest(
+            &mut state,
+            b"{\"request\":\"set_config_override\"}\n",
+            &mut dispatcher,
+        ));
+        assert_eq!(text(&connection.take_queued()), "{\"ok\":\"done\"}\n");
+        assert!(matches!(
+            dispatcher
+                .test_take_queued_actions::<IpcServerAction>()
+                .as_slice(),
+            [IpcServerAction::SetConfigOverride { id, config: None }] if *id == connection.id
+        ));
     }
 }

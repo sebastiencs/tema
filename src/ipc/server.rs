@@ -66,6 +66,8 @@ pub(crate) struct IpcServer {
     limit_warned: bool,
     stats_timer: Option<TimerFd>,
     stats_timer_ring_id: Option<RingId>,
+    config_override_owner: Option<IpcConnectionId>,
+    config_override_base: Option<crate::config::RuntimeConfig>,
 }
 
 #[derive(Debug)]
@@ -142,6 +144,17 @@ pub(crate) enum IpcServerAction {
     PresentationStatsTick {
         id: RingId,
     },
+    ForceFullRedraw {
+        output: Option<String>,
+    },
+    FocusOutput {
+        output: String,
+    },
+    SetConfigOverride {
+        id: IpcConnectionId,
+        config: Option<Box<crate::config::RuntimeConfig>>,
+    },
+    ClearConfigOverride,
     Stop,
 }
 
@@ -180,6 +193,8 @@ impl IpcServer {
             limit_warned: false,
             stats_timer: None,
             stats_timer_ring_id: None,
+            config_override_owner: None,
+            config_override_base: None,
         })
     }
 
@@ -298,6 +313,17 @@ impl Model for IpcServer {
                     self.limit_warned = false;
                 }
                 self.sync_presentation_stats_timer(dispatcher);
+                if self.config_override_owner == Some(id) {
+                    self.config_override_owner = None;
+                    if let Some(base) = self.config_override_base.take() {
+                        crate::config::apply_runtime_config(
+                            state,
+                            dispatcher,
+                            base,
+                            crate::config::ReloadTrigger::IpcOverride,
+                        );
+                    }
+                }
             }
             IpcServerAction::Subscribed { id, topics } => {
                 if self.connections.contains(&id) {
@@ -405,6 +431,77 @@ impl Model for IpcServer {
                     );
                     self.sync_presentation_stats_timer(dispatcher);
                 }
+            }
+            IpcServerAction::ForceFullRedraw { output } => {
+                if let Ok(output_ids) =
+                    crate::output_power::outputs_by_name(state, output.as_deref())
+                {
+                    for &output_id in &output_ids {
+                        state.force_output_redraw(output_id);
+                    }
+                    crate::drm::request_outputs(state, output_ids, dispatcher);
+                }
+            }
+            IpcServerAction::FocusOutput { output } => {
+                let Some(output_id) = crate::output_power::outputs_by_name(state, Some(&output))
+                    .ok()
+                    .and_then(|v| v.into_iter().next())
+                else {
+                    return Ok(());
+                };
+                let Some(bounds) = state.output_bounds(output_id) else {
+                    return Ok(());
+                };
+                let prev_output = state.active_output_id_for_seat(crate::seats::SeatId::SEAT0);
+                let center = (
+                    bounds.x as f64 + bounds.width as f64 / 2.0,
+                    bounds.y as f64 + bounds.height as f64 / 2.0,
+                );
+                state.seats[crate::seats::SeatId::SEAT0].set_pointer_position(center);
+                crate::input::focus::refresh_pointer_focus(
+                    state,
+                    dispatcher,
+                    crate::seats::SeatId::SEAT0,
+                    crate::utils::monotonic_time_msec(),
+                    true,
+                );
+                let mut redraw_outputs = vec![output_id];
+                if let Some(prev) = prev_output.filter(|&prev| prev != output_id) {
+                    redraw_outputs.push(prev);
+                }
+                crate::drm::request_outputs(state, redraw_outputs, dispatcher);
+                super::mark_dirty_topics(
+                    state,
+                    dispatcher,
+                    TopicMask::OUTPUTS | TopicMask::WORKSPACES | TopicMask::FOCUSED_WINDOW,
+                );
+            }
+            IpcServerAction::SetConfigOverride { id, config: Some(next) } => {
+                if self.config_override_base.is_none() {
+                    self.config_override_base = Some(state.config.clone());
+                }
+                self.config_override_owner = Some(id);
+                crate::config::apply_runtime_config(
+                    state,
+                    dispatcher,
+                    *next,
+                    crate::config::ReloadTrigger::IpcOverride,
+                );
+            }
+            IpcServerAction::SetConfigOverride { id: _, config: None } => {
+                self.config_override_owner = None;
+                if let Some(base) = self.config_override_base.take() {
+                    crate::config::apply_runtime_config(
+                        state,
+                        dispatcher,
+                        base,
+                        crate::config::ReloadTrigger::IpcOverride,
+                    );
+                }
+            }
+            IpcServerAction::ClearConfigOverride => {
+                self.config_override_owner = None;
+                self.config_override_base = None;
             }
             IpcServerAction::Stop => {
                 state.ipc_enabled = false;
@@ -1755,5 +1852,181 @@ mod tests {
             actions.as_slice(),
             [IoUringAction::Cancel { target }] if *target == third_ring_id
         ));
+    }
+
+    #[test]
+    fn set_config_override_applies_in_ram_and_auto_reverts_on_connection_close() {
+        let dir = TempDir::new();
+        let mut server = IpcServer::bind(dir.path.join("ipc")).unwrap();
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let base_config = state.config.clone();
+        let base_rounding = base_config.decorations.rounding;
+
+        let conn1 = IpcConnectionId::from(1);
+        let conn2 = IpcConnectionId::from(2);
+        server.connections.insert(conn1);
+        server.connections.insert(conn2);
+
+        let override_cfg = crate::config::RuntimeConfig::parse_from_str(
+            base_config.path().to_path_buf(),
+            base_config.included_paths().to_vec(),
+            "decorations { rounding 42 }",
+            &state.xkb,
+        )
+        .unwrap();
+        assert_ne!(override_cfg.decorations.rounding, base_rounding);
+
+        server
+            .process(
+                &mut state,
+                IpcServerAction::SetConfigOverride {
+                    id: conn1,
+                    config: Some(Box::new(override_cfg)),
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(state.config.decorations.rounding, 42);
+        assert_eq!(server.config_override_owner, Some(conn1));
+        assert_eq!(server.config_override_base.as_ref(), Some(&base_config));
+
+        // Closing a non-owner connection leaves the override active.
+        server
+            .process(&mut state, IpcServerAction::ConnectionClosed { id: conn2 }, &mut dispatcher)
+            .unwrap();
+        assert_eq!(state.config.decorations.rounding, 42);
+        assert_eq!(server.config_override_owner, Some(conn1));
+
+        // Closing the owner connection reverts state.config to the exact saved base config.
+        server
+            .process(&mut state, IpcServerAction::ConnectionClosed { id: conn1 }, &mut dispatcher)
+            .unwrap();
+        assert_eq!(state.config, base_config);
+        assert_eq!(server.config_override_owner, None);
+        assert!(server.config_override_base.is_none());
+    }
+
+    #[test]
+    fn set_config_override_none_and_clear_on_disk_reload() {
+        let dir = TempDir::new();
+        let mut server = IpcServer::bind(dir.path.join("ipc")).unwrap();
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let base_config = state.config.clone();
+
+        let conn1 = IpcConnectionId::from(1);
+        server.connections.insert(conn1);
+
+        let override_cfg = crate::config::RuntimeConfig::parse_from_str(
+            base_config.path().to_path_buf(),
+            base_config.included_paths().to_vec(),
+            "effects { blur { enabled #false } }",
+            &state.xkb,
+        )
+        .unwrap();
+        let expected_blur = override_cfg.effects.blur;
+
+        server
+            .process(
+                &mut state,
+                IpcServerAction::SetConfigOverride {
+                    id: conn1,
+                    config: Some(Box::new(override_cfg.clone())),
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(state.config.effects.blur, expected_blur);
+        assert!(server.config_override_base.is_some());
+
+        // Sending config: None reverts immediately and clears config_override_base.
+        server
+            .process(
+                &mut state,
+                IpcServerAction::SetConfigOverride { id: conn1, config: None },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(state.config, base_config);
+        assert_eq!(server.config_override_owner, None);
+        assert!(server.config_override_base.is_none());
+
+        // Apply override again, then ClearConfigOverride (as dispatched by reload_from_disk)
+        // followed by ConnectionClosed { id: conn1 }: ConnectionClosed must NOT revert state.config.
+        server
+            .process(
+                &mut state,
+                IpcServerAction::SetConfigOverride {
+                    id: conn1,
+                    config: Some(Box::new(override_cfg)),
+                },
+                &mut dispatcher,
+            )
+            .unwrap();
+        let reloaded_cfg = crate::config::RuntimeConfig::parse_from_str(
+            base_config.path().to_path_buf(),
+            base_config.included_paths().to_vec(),
+            "decorations { rounding 17 }",
+            &state.xkb,
+        )
+        .unwrap();
+        crate::config::apply_runtime_config(
+            &mut state,
+            &mut dispatcher,
+            reloaded_cfg.clone(),
+            crate::config::ReloadTrigger::ManualBinding,
+        );
+        server
+            .process(&mut state, IpcServerAction::ClearConfigOverride, &mut dispatcher)
+            .unwrap();
+        assert_eq!(server.config_override_owner, None);
+        assert!(server.config_override_base.is_none());
+
+        server
+            .process(&mut state, IpcServerAction::ConnectionClosed { id: conn1 }, &mut dispatcher)
+            .unwrap();
+        assert_eq!(state.config, reloaded_cfg);
+    }
+
+    #[test]
+    fn focus_output_moves_seat0_pointer_to_target_output_center_and_force_full_redraw_marks_dirty()
+    {
+        let dir = TempDir::new();
+        let mut server = IpcServer::bind(dir.path.join("ipc")).unwrap();
+        let mut state = state_for_tests();
+        state.ipc_enabled = true;
+        let mut dispatcher = Dispatcher::default();
+
+        let backend = BackendOutputRef::new(DrmId::from(0usize));
+        let out1 = state.insert_output(test_output(backend, 1, 0, 0, 1000, 800, "out-1"));
+        let out2 = state.insert_output(test_output(backend, 2, 1000, 0, 1200, 600, "out-2"));
+        assert_eq!(state.active_output_id_for_seat(crate::seats::SeatId::SEAT0), Some(out1));
+
+        server
+            .process(
+                &mut state,
+                IpcServerAction::FocusOutput { output: "out-2".to_string() },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert_eq!(state.active_output_id_for_seat(crate::seats::SeatId::SEAT0), Some(out2));
+        assert_eq!(state.seats[crate::seats::SeatId::SEAT0].pointer_position(), (1600.0, 300.0));
+        let _ = dispatcher.test_take_queued_actions::<crate::scheduler::OutputSchedulerAction>();
+
+        let dirty_before = state.outputs[out2].scene_dirty_gen();
+        server
+            .process(
+                &mut state,
+                IpcServerAction::ForceFullRedraw { output: Some("out-2".to_string()) },
+                &mut dispatcher,
+            )
+            .unwrap();
+        assert!(state.outputs[out2].scene_dirty_gen() > dirty_before);
+        let sched_actions =
+            dispatcher.test_take_queued_actions::<crate::scheduler::OutputSchedulerAction>();
+        assert!(sched_actions.iter().any(|action| {
+            matches!(action, crate::scheduler::OutputSchedulerAction::RequestFrame { .. })
+        }));
     }
 }

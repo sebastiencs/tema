@@ -2651,6 +2651,18 @@ impl RuntimeConfig {
             .map(|binding| binding.action.clone())
     }
 
+    pub(crate) fn parse_from_str(
+        path: PathBuf,
+        included_paths: Vec<PathBuf>,
+        input: &str,
+        xkb: &Xkb,
+    ) -> anyhow::Result<Self> {
+        let parsed: ConfigFile = crate::kdl_config::parse_config_file(input)?;
+        let mut config = Self::compile(path, parsed, xkb)?;
+        config.included_paths = included_paths;
+        Ok(config)
+    }
+
     #[cfg(test)]
     pub(crate) fn parse_for_test(input: &str, xkb: &Xkb) -> anyhow::Result<Self> {
         let parsed: ConfigFile = crate::kdl_config::parse_config_file(input)?;
@@ -3376,6 +3388,7 @@ impl Model for ConfigWatcher {
 pub enum ReloadTrigger {
     ManualBinding,
     AutomaticWatch,
+    IpcOverride,
 }
 
 fn collect_reload_errors(path: &Path, xkb: &Xkb, strict_err: &anyhow::Error) -> Vec<String> {
@@ -3400,7 +3413,7 @@ pub fn reload_from_disk(
     trigger: ReloadTrigger,
 ) -> anyhow::Result<bool> {
     let path = state.config.path().to_path_buf();
-    let mut next = match RuntimeConfig::reload_from_path(&path, &state.xkb) {
+    let next = match RuntimeConfig::reload_from_path(&path, &state.xkb) {
         Ok(next) => next,
         Err(err) => {
             state.config_errors = collect_reload_errors(&path, &state.xkb, &err);
@@ -3429,6 +3442,20 @@ pub fn reload_from_disk(
             }
         }
     }
+    let changed = apply_runtime_config(state, dispatcher, next, trigger);
+    if state.ipc_enabled {
+        dispatcher.dispatch(crate::ipc::IpcServerAction::ClearConfigOverride);
+    }
+    Ok(changed)
+}
+
+pub(crate) fn apply_runtime_config(
+    state: &mut State,
+    dispatcher: &mut Dispatcher,
+    mut next: RuntimeConfig,
+    trigger: ReloadTrigger,
+) -> bool {
+    let path = next.path().to_path_buf();
     if next.general.renderer != state.config.general.renderer {
         log::warn!(
             "general.renderer is {requested} in {path} and the running renderer is {running}; restart the compositor to change it",
@@ -3603,9 +3630,10 @@ pub fn reload_from_disk(
     let trigger = match trigger {
         ReloadTrigger::ManualBinding => "manual binding",
         ReloadTrigger::AutomaticWatch => "file watch",
+        ReloadTrigger::IpcOverride => "ipc override",
     };
     log::info!("reloaded config from {} via {}", path.display(), trigger);
-    Ok(changed)
+    changed
 }
 
 pub fn dispatch_cursor_environment(general: &GeneralConfig, dispatcher: &mut Dispatcher) {
