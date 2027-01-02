@@ -2,6 +2,7 @@ pub mod blur;
 pub mod color;
 pub mod damage;
 pub mod occlusion;
+pub mod planes;
 pub mod protocol;
 pub mod stress;
 pub mod timing;
@@ -24,6 +25,7 @@ pub fn all_tests<'a>() -> Vec<TestCase<SuiteContext<'a>>> {
     tests.extend(occlusion::tests());
     tests.extend(blur::tests());
     tests.extend(color::tests());
+    tests.extend(planes::tests());
     tests.extend(protocol::tests());
     tests.extend(timing::tests());
     tests.extend(stress::tests());
