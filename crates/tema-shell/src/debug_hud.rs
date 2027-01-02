@@ -460,6 +460,7 @@ mod tests {
                 },
             ],
             frametimes_ms: vec![8.3, 8.4, 8.2],
+            safety_margin_us: 0,
         }
     }
 

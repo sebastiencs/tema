@@ -2525,6 +2525,8 @@ Workspace 2 (active, focused)
                 hw_cursor: true,
                 hw_cursor_disabled_reason: None,
                 vrr_enabled: false,
+                vrr_capable: false,
+                has_underlay_overlay_plane: false,
             }],
         };
 
@@ -2606,6 +2608,7 @@ Workspace 2 (active, focused)
                     format: "AR24".to_string(),
                 }],
                 frametimes_ms: vec![8.33],
+                safety_margin_us: 0,
             }],
         };
 

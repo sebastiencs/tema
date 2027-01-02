@@ -904,6 +904,7 @@ impl OutputPresentationTracker {
         refresh_hz: f32,
         sync_mode: tema_ipc::SyncMode,
         fb_damage_clips: bool,
+        safety_margin_us: u32,
     ) -> tema_ipc::OutputPresentationStats {
         let window_start = now_ns.saturating_sub(PRESENTATION_FPS_WINDOW_NS);
         let mut window_count = 0usize;
@@ -949,6 +950,7 @@ impl OutputPresentationTracker {
                 )
                 .map(|s| s.frametime_ms)
                 .collect(),
+            safety_margin_us,
         }
     }
 }
@@ -5388,6 +5390,18 @@ impl Drm {
             .unwrap_or((false, None))
     }
 
+    pub(crate) fn output_has_underlay_overlay_plane(&self, crtc_id: u32) -> bool {
+        let Some(output) = self.output(crtc_id) else {
+            return false;
+        };
+        let Some(argb_mods) =
+            renderer_render_modifiers(self.renderer.as_ref(), DrmFourcc::Argb8888)
+        else {
+            return false;
+        };
+        output.in_use.underlay_overlay_plane(argb_mods).is_some()
+    }
+
     pub(crate) fn take_scanout_feedback_dirty(&mut self) -> bool {
         let dirty = self.scanout_feedback_dirty;
         self.scanout_feedback_dirty = false;
@@ -9648,13 +9662,21 @@ pub(crate) fn build_system_info(state: &State) -> tema_ipc::SystemInfo {
         .outputs
         .iter()
         .map(|(_, output)| {
-            let (hw_cursor, hw_cursor_disabled_reason) = match output.backend {
+            let (hw_cursor, hw_cursor_disabled_reason, has_underlay_overlay_plane) = match output
+                .backend
+            {
                 OutputBackend::Drm { drm_id, crtc_id } => state
                     .drm
                     .try_get(drm_id)
-                    .map(|drm| drm.output_cursor_info(crtc_id))
-                    .unwrap_or((false, None)),
-                OutputBackend::Virtual { .. } => (false, Some("virtual output".to_string())),
+                    .map(|drm| {
+                        let (hw_cursor, hw_cursor_disabled_reason) =
+                            drm.output_cursor_info(crtc_id);
+                        let has_underlay_overlay_plane =
+                            drm.output_has_underlay_overlay_plane(crtc_id);
+                        (hw_cursor, hw_cursor_disabled_reason, has_underlay_overlay_plane)
+                    })
+                    .unwrap_or((false, None, false)),
+                OutputBackend::Virtual { .. } => (false, Some("virtual output".to_string()), false),
             };
             tema_ipc::OutputSummary {
                 name: output.name.clone(),
@@ -9667,6 +9689,8 @@ pub(crate) fn build_system_info(state: &State) -> tema_ipc::SystemInfo {
                 hw_cursor,
                 hw_cursor_disabled_reason,
                 vrr_enabled: output.vrr_enabled,
+                vrr_capable: output.vrr_capable,
+                has_underlay_overlay_plane,
             }
         })
         .collect();
@@ -9685,7 +9709,7 @@ pub(crate) fn build_presentation_stats(state: &State) -> tema_ipc::PresentationS
     let mut outputs: Vec<tema_ipc::OutputPresentationStats> = state
         .outputs
         .iter()
-        .filter_map(|(_, output)| {
+        .filter_map(|(output_id, output)| {
             if !output.enabled {
                 return None;
             }
@@ -9708,12 +9732,16 @@ pub(crate) fn build_presentation_stats(state: &State) -> tema_ipc::PresentationS
                 tema_ipc::SyncMode::Vsync
             };
             let fb_damage_clips = drm_output.primary_supports_damage_clips();
+            let safety_margin_us = state.frame_scheduler.get(&output_id).map_or(0, |snap| {
+                u32::try_from(snap.clock.safety_margin.as_micros()).unwrap_or(u32::MAX)
+            });
             Some(drm_output.presentation_stats.snapshot(
                 output.name.clone(),
                 now_ns,
                 refresh_hz,
                 sync_mode,
                 fb_damage_clips,
+                safety_margin_us,
             ))
         })
         .collect();
@@ -31950,6 +31978,7 @@ mod tests {
             60.0,
             tema_ipc::SyncMode::Vsync,
             true,
+            1_000,
         );
         assert_eq!(active.output, "DP-1");
         assert_eq!(active.fps, 4.0);
@@ -31958,6 +31987,7 @@ mod tests {
         assert_eq!(active.underlay_flip, None);
         assert!((active.last_damage_pct - 12.5).abs() < 1e-4);
         assert!(active.fb_damage_clips);
+        assert_eq!(active.safety_margin_us, 1_000);
         assert_eq!(active.frametimes_ms.len(), 4);
         assert_eq!(active.frametimes_ms[0], 0.0);
         assert!((active.frametimes_ms[1] - 16.666_667).abs() < 0.01);
@@ -31969,9 +31999,11 @@ mod tests {
             60.0,
             tema_ipc::SyncMode::Vsync,
             true,
+            1_500,
         );
         assert_eq!(idle.fps, 0.0);
         assert_eq!(idle.zero_copy_pct, 0);
+        assert_eq!(idle.safety_margin_us, 1_500);
 
         // If the last flip is zero-copy and then goes idle, zero_copy_pct falls back to 100%.
         let mut zc_tracker = super::OutputPresentationTracker::default();
@@ -31992,10 +32024,12 @@ mod tests {
             120.0,
             tema_ipc::SyncMode::Async,
             false,
+            0,
         );
         assert_eq!(zc_idle.fps, 0.0);
         assert_eq!(zc_idle.zero_copy_pct, 100);
         assert_eq!(zc_idle.sync_mode, tema_ipc::SyncMode::Async);
+        assert_eq!(zc_idle.safety_margin_us, 0);
     }
 
     #[test]
@@ -32021,7 +32055,7 @@ mod tests {
         }
         let now_ns = tracker.samples.back().unwrap().presented_at_ns;
         let snap =
-            tracker.snapshot("eDP-1".to_string(), now_ns, 120.0, tema_ipc::SyncMode::Drr, true);
+            tracker.snapshot("eDP-1".to_string(), now_ns, 120.0, tema_ipc::SyncMode::Drr, true, 0);
         assert_eq!(snap.fps, 120.0);
         assert_eq!(snap.frametimes_ms.len(), 60);
         // Sparkline emits newest 60 samples (indices 60..120): i=60 -> 6.0 ms, i=119 -> 8.0 ms.

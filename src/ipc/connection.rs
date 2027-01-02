@@ -553,6 +553,13 @@ fn handle_request(state: &State, request: Request) -> Reply {
         Request::PresentationStats => {
             Reply::Ok(Response::PresentationStats(snapshot::presentation_stats(state)))
         }
+        Request::ForceFullRedraw { .. } => {
+            Reply::Error("force_full_redraw needs a connection".to_string())
+        }
+        Request::FocusOutput { .. } => Reply::Error("focus_output needs a connection".to_string()),
+        Request::SetConfigOverride { .. } => {
+            Reply::Error("set_config_override needs a connection".to_string())
+        }
     }
 }
 
@@ -621,7 +628,10 @@ fn request_error(line: &str) -> String {
         | "unregister_global_shortcuts"
         | "toggle_monocle"
         | "cycle_monocle"
-        | "presentation_stats" => "malformed request".to_string(),
+        | "presentation_stats"
+        | "force_full_redraw"
+        | "focus_output"
+        | "set_config_override" => "malformed request".to_string(),
         other => format!("unknown request `{other}`"),
     }
 }

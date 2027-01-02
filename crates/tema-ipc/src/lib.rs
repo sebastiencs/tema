@@ -122,6 +122,17 @@ pub enum Request {
         reverse: bool,
     },
     PresentationStats,
+    ForceFullRedraw {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
+    FocusOutput {
+        output: String,
+    },
+    SetConfigOverride {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kdl: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +282,8 @@ pub struct OutputPresentationStats {
     pub fb_damage_clips: bool,
     pub active_planes: Vec<ActivePlaneInfo>,
     pub frametimes_ms: Vec<f32>, // newest-last, up to 60 samples
+    #[serde(default)]
+    pub safety_margin_us: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -574,6 +587,10 @@ pub struct OutputSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hw_cursor_disabled_reason: Option<String>,
     pub vrr_enabled: bool,
+    #[serde(default)]
+    pub vrr_capable: bool,
+    #[serde(default)]
+    pub has_underlay_overlay_plane: bool,
 }
 
 pub fn format_system_info(info: &SystemInfo) -> String {
@@ -1770,6 +1787,8 @@ mod tests {
                     hw_cursor: false,
                     hw_cursor_disabled_reason: Some("no ARGB8888 cursor plane".to_string()),
                     vrr_enabled: true,
+                    vrr_capable: true,
+                    has_underlay_overlay_plane: false,
                 },
                 OutputSummary {
                     name: "DP-1".to_string(),
@@ -1782,6 +1801,8 @@ mod tests {
                     hw_cursor: false,
                     hw_cursor_disabled_reason: None,
                     vrr_enabled: false,
+                    vrr_capable: false,
+                    has_underlay_overlay_plane: false,
                 },
             ],
         };
@@ -1843,6 +1864,8 @@ mod tests {
                 hw_cursor: false,
                 hw_cursor_disabled_reason: Some("no ARGB8888 cursor plane".to_string()),
                 vrr_enabled: true,
+                vrr_capable: true,
+                has_underlay_overlay_plane: false,
             }],
         };
 
@@ -1858,7 +1881,7 @@ mod tests {
                 r#""skipped_drm_devices":[{"devnode":"/dev/dri/card0","driver":"drm_aurora","reason":"render-only, no KMS"}],"#,
                 r#""outputs":[{"name":"eDP-1","width":3024,"height":1964,"refresh_mhz":120000,"#,
                 r#""scale":2.0,"enabled":true,"supersample":"hw-kms (5760x3240 -> 3840x2160)","#,
-                r#""hw_cursor":false,"hw_cursor_disabled_reason":"no ARGB8888 cursor plane","vrr_enabled":true}]}}}"#,
+                r#""hw_cursor":false,"hw_cursor_disabled_reason":"no ARGB8888 cursor plane","vrr_enabled":true,"vrr_capable":true,"has_underlay_overlay_plane":false}]}}}"#,
             ),
         );
     }
@@ -1909,6 +1932,7 @@ mod tests {
                         },
                     ],
                     frametimes_ms: vec![16.5, 16.75],
+                    safety_margin_us: 1000,
                 },
                 OutputPresentationStats {
                     output: "DP-1".to_string(),
@@ -1926,6 +1950,7 @@ mod tests {
                     fb_damage_clips: false,
                     active_planes: Vec::new(),
                     frametimes_ms: Vec::new(),
+                    safety_margin_us: 1500,
                 },
             ],
         };
@@ -1955,5 +1980,82 @@ mod tests {
                 "  planes:  none\n",
             )
         );
+    }
+
+    #[test]
+    fn m0_testability_requests_and_fields_roundtrip() {
+        assert_json(
+            &Request::ForceFullRedraw { output: None },
+            r#"{"request":"force_full_redraw"}"#,
+        );
+        assert_json(
+            &Request::ForceFullRedraw { output: Some("DP-1".into()) },
+            r#"{"request":"force_full_redraw","output":"DP-1"}"#,
+        );
+        assert_json(
+            &Request::FocusOutput { output: "DP-1".into() },
+            r#"{"request":"focus_output","output":"DP-1"}"#,
+        );
+        assert_json(
+            &Request::SetConfigOverride { kdl: None },
+            r#"{"request":"set_config_override"}"#,
+        );
+        assert_json(
+            &Request::SetConfigOverride { kdl: Some("decorations { rounding 0 }".into()) },
+            r#"{"request":"set_config_override","kdl":"decorations { rounding 0 }"}"#,
+        );
+
+        let summary = OutputSummary {
+            name: "DP-1".to_string(),
+            width: 2560,
+            height: 1440,
+            refresh_mhz: 120_000,
+            scale: 1.0,
+            enabled: true,
+            supersample: None,
+            hw_cursor: true,
+            hw_cursor_disabled_reason: None,
+            vrr_enabled: true,
+            vrr_capable: true,
+            has_underlay_overlay_plane: true,
+        };
+        assert_json(
+            &summary,
+            r#"{"name":"DP-1","width":2560,"height":1440,"refresh_mhz":120000,"scale":1.0,"enabled":true,"hw_cursor":true,"vrr_enabled":true,"vrr_capable":true,"has_underlay_overlay_plane":true}"#,
+        );
+
+        let legacy_summary: OutputSummary = serde_json::from_str(
+            r#"{"name":"DP-1","width":2560,"height":1440,"refresh_mhz":120000,"scale":1.0,"enabled":true,"hw_cursor":true,"vrr_enabled":false}"#,
+        )
+        .unwrap();
+        assert!(!legacy_summary.vrr_capable);
+        assert!(!legacy_summary.has_underlay_overlay_plane);
+
+        let stats = OutputPresentationStats {
+            output: "DP-1".to_string(),
+            mode: PresentationMode::Composited,
+            underlay_flip: None,
+            fallback_reason: None,
+            fps: 120.0,
+            zero_copy_pct: 0,
+            refresh_hz: 120.0,
+            sync_mode: SyncMode::Vsync,
+            build_ms: 0.2,
+            gpu_ms: 0.5,
+            kms_ms: 0.3,
+            last_damage_pct: 10.0,
+            fb_damage_clips: false,
+            active_planes: Vec::new(),
+            frametimes_ms: Vec::new(),
+            safety_margin_us: 1500,
+        };
+        let json = serde_json::to_string(&stats).unwrap();
+        assert_eq!(serde_json::from_str::<OutputPresentationStats>(&json).unwrap(), stats);
+
+        let legacy_stats: OutputPresentationStats = serde_json::from_str(
+            r#"{"output":"DP-1","mode":"composited","underlay_flip":null,"fallback_reason":null,"fps":120.0,"zero_copy_pct":0,"refresh_hz":120.0,"sync_mode":"vsync","build_ms":0.2,"gpu_ms":0.5,"kms_ms":0.3,"last_damage_pct":10.0,"fb_damage_clips":false,"active_planes":[],"frametimes_ms":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_stats.safety_margin_us, 0);
     }
 }
