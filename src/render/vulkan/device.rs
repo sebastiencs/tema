@@ -1160,6 +1160,35 @@ fn render_node_dev_from_drm_properties(
     Some(nix::sys::stat::makedev(render_major as u64, render_minor as u64))
 }
 
+fn is_display_only_primary_node(node_major: u64, node_minor: u64) -> bool {
+    if node_minor >= 128 {
+        return false;
+    }
+    let drm_dir = format!("/sys/dev/char/{node_major}:{node_minor}/device/drm");
+    let Ok(entries) = std::fs::read_dir(&drm_dir) else {
+        return false;
+    };
+    let mut saw_entry = false;
+    for entry in entries.flatten() {
+        saw_entry = true;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("renderD"))
+        {
+            return false;
+        }
+    }
+    saw_entry
+}
+
+fn select_split_kms_fallback_index(
+    display_only_primary: bool,
+    hardware_render_count: usize,
+) -> Option<usize> {
+    (display_only_primary && hardware_render_count == 1).then_some(0)
+}
+
 fn find_physical_device(
     instance: &VulkanInstance,
     node_major: u64,
@@ -1167,6 +1196,7 @@ fn find_physical_device(
 ) -> Result<(vk::PhysicalDevice, Option<libc::dev_t>), String> {
     let devices = unsafe { instance.instance.enumerate_physical_devices() }
         .map_err(|error| format!("failed to enumerate vulkan physical devices: {error}"))?;
+    let mut hardware_render_candidates: Vec<(vk::PhysicalDevice, libc::dev_t, String)> = Vec::new();
     for physical in devices {
         let extensions = device_extension_names(instance, physical)?;
         if !extensions
@@ -1186,6 +1216,12 @@ fn find_physical_device(
         let name = unsafe { CStr::from_ptr(properties.properties.device_name.as_ptr()) }
             .to_string_lossy()
             .into_owned();
+        let device_type = properties.properties.device_type;
+        let render_node_dev = render_node_dev_from_drm_properties(
+            drm_properties.has_render,
+            drm_properties.render_major,
+            drm_properties.render_minor,
+        );
         let matches_primary = same_node(
             drm_properties.has_primary,
             drm_properties.primary_major,
@@ -1201,14 +1237,27 @@ fn find_physical_device(
             node_minor,
         );
         if matches_primary || matches_render {
-            let render_node_dev = render_node_dev_from_drm_properties(
-                drm_properties.has_render,
-                drm_properties.render_major,
-                drm_properties.render_minor,
-            );
             log::info!("vulkan device {name} matches drm {node_major}:{node_minor}");
             return Ok((physical, render_node_dev));
         }
+        if device_type != vk::PhysicalDeviceType::CPU {
+            if let Some(dev) = render_node_dev {
+                hardware_render_candidates.push((physical, dev, name));
+            }
+        }
+    }
+    if let Some(idx) = select_split_kms_fallback_index(
+        is_display_only_primary_node(node_major, node_minor),
+        hardware_render_candidates.len(),
+    ) {
+        let (physical, render_node_dev, name) = &hardware_render_candidates[idx];
+        log::info!(
+            "vulkan device {name} selected as split-KMS render fallback for display-only drm \
+             {node_major}:{node_minor} (render {}:{})",
+            nix::sys::stat::major(*render_node_dev),
+            nix::sys::stat::minor(*render_node_dev),
+        );
+        return Ok((*physical, Some(*render_node_dev)));
     }
     Err(format!("no vulkan physical device matches drm node {node_major}:{node_minor}"))
 }
@@ -1366,7 +1415,10 @@ fn require_xrgb8888(formats: &FormatSet) -> Result<(), String> {
 mod tests {
     use ash::vk;
 
-    use super::{render_node_dev_from_drm_properties, same_node, select_transfer_queue_family};
+    use super::{
+        render_node_dev_from_drm_properties, same_node, select_split_kms_fallback_index,
+        select_transfer_queue_family,
+    };
 
     fn queue_family(flags: vk::QueueFlags, queue_count: u32) -> vk::QueueFamilyProperties {
         vk::QueueFamilyProperties::default()
@@ -1428,6 +1480,14 @@ mod tests {
             render_node_dev_from_drm_properties(vk::TRUE, 226, 128),
             Some(nix::sys::stat::makedev(226, 128))
         );
+    }
+
+    #[test]
+    fn split_kms_fallback_requires_display_only_primary_and_unique_hw_gpu() {
+        assert_eq!(select_split_kms_fallback_index(true, 1), Some(0));
+        assert_eq!(select_split_kms_fallback_index(false, 1), None);
+        assert_eq!(select_split_kms_fallback_index(true, 0), None);
+        assert_eq!(select_split_kms_fallback_index(true, 2), None);
     }
 }
 
