@@ -86,6 +86,17 @@ impl WaylandObject for WlSubsurface {
         }
         match request {
             Destroy => {
+                use crate::wayland_objects::wl_display::WlDisplay;
+                let role_is_live = this.rref(state).role_is_live(state);
+                if !role_is_live {
+                    client.delete_id(
+                        &WlDisplay::default(),
+                        state,
+                        dispatcher,
+                        this.wayland_id().into(),
+                    );
+                    return Ok(());
+                }
                 let (child_surface, parent) = {
                     let s = this.rref(state);
                     (s.surface, s.parent)
@@ -103,7 +114,6 @@ impl WaylandObject for WlSubsurface {
                     state.mark_root_geometry_dirty_for_surface(root_surface);
                 }
                 state.mark_root_geometry_dirty_for_surface(child_surface);
-                use crate::wayland_objects::wl_display::WlDisplay;
                 client.delete_id(
                     &WlDisplay::default(),
                     state,

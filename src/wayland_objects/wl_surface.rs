@@ -1262,6 +1262,7 @@ impl WlSurface {
     pub fn clear_syncobj_surface_object(&mut self, object: Resolved<WpLinuxDrmSyncobjSurfaceV1Id>) {
         if self.syncobj_surface_object == Some(object) {
             self.syncobj_surface_object = None;
+            self.pending.sync = SurfaceSyncState::default();
         }
     }
 
@@ -5304,7 +5305,9 @@ impl Resolved<WlSurfaceId> {
         dispatcher: &mut ClientDispatcher,
     ) {
         let update = {
-            let s = self.rref(state);
+            let Some(s) = self.try_ref(state) else {
+                return;
+            };
             if s.sync_mode() != Some(SubsurfaceSyncMode::Desync)
                 || s.parent_behaves_synchronized(state)
             {
@@ -5312,12 +5315,18 @@ impl Resolved<WlSurfaceId> {
             }
             self.ref_mut(state).cached_update.take()
         };
-        let Some(update) = update else {
-            return;
-        };
-        let mut tail = CommitTail::default();
-        commit_queue::submit(self, client, state, dispatcher, update, &mut tail);
-        tail.drain(state, dispatcher);
+        if let Some(update) = update {
+            let mut tail = CommitTail::default();
+            commit_queue::submit(self, client, state, dispatcher, update, &mut tail);
+            tail.drain(state, dispatcher);
+        }
+        let children = self
+            .try_ref(state)
+            .map(|s| s.child_surface_ids())
+            .unwrap_or_default();
+        for child in children {
+            child.submit_cached_if_parent_desynchronized(client, state, dispatcher);
+        }
     }
 
     fn detach_subsurface_tree(
@@ -11977,6 +11986,219 @@ mod tests {
     }
 
     #[test]
+    fn set_desync_on_parent_flushes_stranded_desync_grandchild_cached_update() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let (_parent, child) = synchronized_child_of_root_parent(&mut client, &mut state);
+        let grandchild = synchronized_grandchild(&mut client, &mut state, child);
+        // Set grandchild to desync while child remains sync.
+        subsurface_request(&mut client, &mut state, &mut dispatcher, WlSubsurfaceId::from(62), 5);
+
+        let (sync_grandchild, _) = client
+            .insert_object(&mut state, WlSurface::new(WlSurfaceId::from(4), client.client_id(), 6));
+        let sync_subsurface = insert_client_subsurface_object(
+            &mut client,
+            &mut state,
+            WlSubsurfaceId::from(63),
+            sync_grandchild,
+            child,
+        );
+        child.ref_mut(&mut state).add_pending_child(sync_grandchild);
+        sync_grandchild
+            .ref_mut(&mut state)
+            .assign_subsurface(sync_subsurface, child);
+
+        insert_request_buffer(&mut client, &mut state, 20);
+        insert_request_buffer(&mut client, &mut state, 21);
+
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(3),
+            1,
+            &[20, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(3), 6, &[]);
+
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(4),
+            1,
+            &[21, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(4), 6, &[]);
+
+        assert_eq!(grandchild.rref(&state).test_applied_update_seq(), 0);
+        assert!(grandchild.rref(&state).cached_update.is_some());
+        assert_eq!(sync_grandchild.rref(&state).test_applied_update_seq(), 0);
+        assert!(sync_grandchild.rref(&state).cached_update.is_some());
+
+        // wl_subsurface.set_desync on child without committing child.
+        subsurface_request(&mut client, &mut state, &mut dispatcher, WlSubsurfaceId::from(61), 5);
+
+        assert_eq!(grandchild.rref(&state).test_applied_update_seq(), 1);
+        assert!(grandchild.rref(&state).cached_update.is_none());
+        assert!(grandchild.rref(&state).on_screen.buffer.is_some());
+
+        assert_eq!(sync_grandchild.rref(&state).test_applied_update_seq(), 0);
+        assert!(sync_grandchild.rref(&state).cached_update.is_some());
+        assert!(sync_grandchild.rref(&state).on_screen.buffer.is_none());
+    }
+
+    #[test]
+    fn defunct_subsurface_destroy_does_not_clobber_reused_role() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let (_parent, child) = synchronized_child_of_root_parent(&mut client, &mut state);
+        let old_subsurface = client.resolve(WlSubsurfaceId::from(61), &state).unwrap();
+
+        // Destroy parent, making old_subsurface defunct while preserving child.
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 0, &[]);
+        assert!(old_subsurface.exists(&state));
+        assert_eq!(child.rref(&state).role(), Role::None);
+        assert!(child.rref(&state).subsurface_object().is_none());
+
+        // Reuse child under a new parent2 and map it.
+        let parent2 = insert_plain_root(&mut client, &mut state, 10);
+        let new_subsurface = insert_client_subsurface_object(
+            &mut client,
+            &mut state,
+            WlSubsurfaceId::from(62),
+            child,
+            parent2,
+        );
+        state.unregister_root_surface(child);
+        child
+            .ref_mut(&mut state)
+            .assign_subsurface(new_subsurface, parent2);
+        parent2.ref_mut(&mut state).add_pending_child(child);
+
+        insert_request_buffer(&mut client, &mut state, 20);
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(2),
+            1,
+            &[20, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(2), 6, &[]);
+        commit_surface(&mut client, &mut state, &mut dispatcher, parent2);
+        assert!(child.rref(&state).on_screen.buffer.is_some());
+
+        // Destroy the old defunct wl_subsurface: child must remain mapped with new role.
+        destroy_subsurface(&mut client, &mut state, &mut dispatcher, WlSubsurfaceId::from(61));
+        assert!(!old_subsurface.exists(&state));
+        assert!(delete_id_was_sent(&dispatcher, 61));
+        assert!(child.rref(&state).on_screen.buffer.is_some());
+        assert_eq!(child.rref(&state).role(), Role::Subsurface);
+        assert_eq!(child.rref(&state).subsurface_object(), Some(new_subsurface));
+        assert_eq!(child.rref(&state).parent_surface(), Some(&parent2));
+        assert!(parent2
+            .rref(&state)
+            .current_stack()
+            .contains(&super::StackEntry::Child(child)));
+    }
+
+    #[test]
+    fn place_above_without_buffer_attach_restacks_on_parent_commit() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let (parent, child_a) = synchronized_child_of_root_parent(&mut client, &mut state);
+        let (child_b, _) = client
+            .insert_object(&mut state, WlSurface::new(WlSurfaceId::from(3), client.client_id(), 6));
+        let subsurface_b = insert_client_subsurface_object(
+            &mut client,
+            &mut state,
+            WlSubsurfaceId::from(62),
+            child_b,
+            parent,
+        );
+        parent.ref_mut(&mut state).add_pending_child(child_b);
+        child_b
+            .ref_mut(&mut state)
+            .assign_subsurface(subsurface_b, parent);
+
+        insert_request_buffer(&mut client, &mut state, 20);
+        insert_request_buffer(&mut client, &mut state, 21);
+        insert_request_buffer(&mut client, &mut state, 22);
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(2),
+            1,
+            &[21, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(2), 6, &[]);
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(3),
+            1,
+            &[22, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(3), 6, &[]);
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(1),
+            1,
+            &[20, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
+
+        assert_eq!(
+            parent.rref(&state).current_stack(),
+            &[
+                super::StackEntry::Parent,
+                super::StackEntry::Child(child_a),
+                super::StackEntry::Child(child_b),
+            ]
+        );
+
+        // wl_subsurface.place_above(child_b) on child_a (opcode 2).
+        let mut event = RawEvent::new(WlSubsurfaceId::from(61).into(), 2, 1);
+        event.id(WlSurfaceId::from(3));
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            client_dispatcher.set_requester_object_id_for_tests(WlSubsurfaceId::from(61).into());
+            client
+                .dispatch_request_for_tests(
+                    WlSubsurfaceId::from(61),
+                    &mut state,
+                    raw_request_from_event(event),
+                    &mut client_dispatcher,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            parent.rref(&state).current_stack(),
+            &[
+                super::StackEntry::Parent,
+                super::StackEntry::Child(child_a),
+                super::StackEntry::Child(child_b),
+            ]
+        );
+
+        // Commit parent with NO new buffer attach.
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
+        assert_eq!(
+            parent.rref(&state).current_stack(),
+            &[
+                super::StackEntry::Parent,
+                super::StackEntry::Child(child_b),
+                super::StackEntry::Child(child_a),
+            ]
+        );
+    }
+
+    #[test]
     fn destroyed_child_in_a_parent_update_is_discarded_and_released() {
         let mut state = state_for_tests();
         let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
@@ -12630,6 +12852,89 @@ mod tests {
             .unwrap();
         assert_eq!(surface.rref(&state).test_queue_len(), 0);
         assert_eq!(surface.rref(&state).test_applied_update_seq(), 1);
+    }
+
+    #[test]
+    fn syncobj_surface_destroy_unsets_pending_acquire_and_release_points() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let surface = insert_plain_root(&mut client, &mut state, 1);
+        let (syncobj, _) = client.insert_object(
+            &mut state,
+            WpLinuxDrmSyncobjSurfaceV1::new(WpLinuxDrmSyncobjSurfaceV1Id::from(30), surface),
+        );
+        surface
+            .ref_mut(&mut state)
+            .set_syncobj_surface_object(syncobj)
+            .unwrap();
+        let (read, _write) = acquire_pipe();
+        surface.ref_mut(&mut state).pending.sync.acquire =
+            crate::sync::AcquireSync::SyncFile(std::rc::Rc::new(read));
+
+        {
+            let mut client_dispatcher = client.test_dispatcher(&mut dispatcher);
+            client_dispatcher
+                .set_requester_object_id_for_tests(WpLinuxDrmSyncobjSurfaceV1Id::from(30).into());
+            client
+                .dispatch_request_for_tests(
+                    WpLinuxDrmSyncobjSurfaceV1Id::from(30),
+                    &mut state,
+                    raw_request_from_event(RawEvent::new(
+                        WpLinuxDrmSyncobjSurfaceV1Id::from(30).into(),
+                        0,
+                        0,
+                    )),
+                    &mut client_dispatcher,
+                )
+                .unwrap();
+        }
+
+        assert!(!syncobj.exists(&state));
+        assert!(surface.rref(&state).syncobj_surface_object.is_none());
+        assert!(surface.rref(&state).pending.sync.acquire.is_none());
+        assert!(surface.rref(&state).pending.sync.release.is_none());
+
+        // Subsequent empty wl_surface.commit succeeds immediately without stale sync state.
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(1), 6, &[]);
+        assert!(!dispatcher.test_has_queued_action(|action: &ClientManagerAction| {
+            matches!(action, ClientManagerAction::Close { .. })
+        }));
+        assert_eq!(surface.rref(&state).test_queue_len(), 0);
+        assert_eq!(surface.rref(&state).test_applied_update_seq(), 1);
+        assert!(surface.rref(&state).acquire_waiter.is_none());
+    }
+
+    #[test]
+    fn unsignaled_acquire_point_on_surface_a_does_not_stall_surface_b() {
+        let mut state = state_for_tests();
+        let (mut client, mut dispatcher) = test_client_and_dispatcher(9);
+        let surface_a = insert_plain_root(&mut client, &mut state, 1);
+        let surface_b = insert_plain_root(&mut client, &mut state, 2);
+        let (read, _write) = acquire_pipe();
+        let update_a = acquire_gated_update(&client, &mut state, 90, 1, read);
+        surface_a.test_enqueue(&mut state, update_a);
+        flush_queued_commits(&mut client, &mut state, &mut dispatcher);
+        assert_eq!(surface_a.rref(&state).test_queue_len(), 1);
+        assert_eq!(surface_a.rref(&state).test_applied_update_seq(), 0);
+        assert!(surface_a.rref(&state).acquire_waiter.is_some());
+
+        insert_request_buffer(&mut client, &mut state, 21);
+        surface_request(
+            &mut client,
+            &mut state,
+            &mut dispatcher,
+            WlSurfaceId::from(2),
+            1,
+            &[21, 0, 0],
+        );
+        surface_request(&mut client, &mut state, &mut dispatcher, WlSurfaceId::from(2), 6, &[]);
+
+        assert_eq!(surface_b.rref(&state).test_queue_len(), 0);
+        assert_eq!(surface_b.rref(&state).test_applied_update_seq(), 1);
+        assert!(surface_b.rref(&state).on_screen.buffer.is_some());
+        assert_eq!(surface_a.rref(&state).test_queue_len(), 1);
+        assert_eq!(surface_a.rref(&state).test_applied_update_seq(), 0);
+        assert!(surface_a.rref(&state).on_screen.buffer.is_none());
     }
 
     /// A captured update that shows SHM buffer `buffer_id` and waits for the
