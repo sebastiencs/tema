@@ -1588,6 +1588,58 @@ mod tests {
     }
 
     #[test]
+    fn accumulate_damage_from_age_falls_back_to_full_output_when_age_exceeds_history() {
+        let output_bounds = rect(0, 0, 100, 100);
+        let small_damage = DamageRegion::from_rect(rect(10, 10, 12, 12));
+        let mut core = OutputPipelineCore {
+            force_full_redraw_generation: 0,
+            completed_full_redraw_generation: 0,
+            present_count: 2,
+            rendered_buffer_present_id: [Some(1), None],
+            ..Default::default()
+        };
+        core.damage_history
+            .push_front(DamageRegion::from_rect(rect(20, 20, 8, 8)));
+        assert_eq!(core.buffer_age(), Some(2));
+        assert!(!core.force_full_redraw());
+
+        core.damage_history.clear();
+        let accumulated = core.accumulate_damage_from_age(small_damage, output_bounds);
+        let mut expected = DamageRegion::from_rect(output_bounds);
+        expected.subtract_region(&accumulated);
+        assert!(expected.is_empty());
+    }
+
+    #[test]
+    fn stale_finish_page_flip_after_quiesce_is_ignored_without_corrupting_state() {
+        let mut core = OutputPipelineCore {
+            phase: PipelinePhase::Idle,
+            next_submission_id: 1,
+            ..Default::default()
+        };
+        assert!(core.begin_render());
+        core.mark_frame_submitted(SubmittedFrame::Composited {
+            buffer_index: 0,
+            damage: DamageRegion::new(),
+            submission: test_submission(1),
+            damage_blobs: vec![42],
+            cursor_slot: None,
+            release_tokens: Vec::new(),
+            overlay_fbs: Vec::new(),
+        });
+        assert_eq!(core.phase(), PipelinePhase::WaitingForFlip);
+
+        let (feedbacks, damage_blobs) = core.quiesce();
+        assert!(feedbacks.is_empty());
+        assert_eq!(damage_blobs, vec![42]);
+        assert_eq!(core.phase(), PipelinePhase::Idle);
+
+        assert!(core.finish_page_flip(1).is_none());
+        assert_eq!(core.phase(), PipelinePhase::Idle);
+        assert_eq!(core.in_flight_submission_id(), None);
+    }
+
+    #[test]
     fn discard_in_flight_preserves_displayed_cursor_slot_from_in_flight_and_retiring() {
         let mut with_in_flight_slot =
             OutputPipelineCore { displayed_cursor_slot: Some(0), ..Default::default() };

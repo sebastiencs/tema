@@ -1858,27 +1858,44 @@ fn cursor_plane_commit_geometry(
     fixed_cursor_size: (u32, u32),
     crtc_bounds: RectI,
 ) -> PrimaryPlaneGeometry {
-    let (crtc_width, crtc_height, src_width, src_height) = match plane_kind {
+    match plane_kind {
         PlaneType::Overlay => {
-            let max_w =
-                u32::try_from(crtc_bounds.width.saturating_sub(cursor_x).max(0)).unwrap_or(0);
+            let clip_left = u32::try_from(cursor_x.saturating_neg().max(0)).unwrap_or(u32::MAX);
+            let clip_top = u32::try_from(cursor_y.saturating_neg().max(0)).unwrap_or(u32::MAX);
+            let crtc_x = cursor_x.max(0);
+            let crtc_y = cursor_y.max(0);
+            let avail_w = fixed_cursor_size.0.saturating_sub(clip_left);
+            let avail_h = fixed_cursor_size.1.saturating_sub(clip_top);
+            let max_w = u32::try_from(crtc_bounds.width.saturating_sub(crtc_x).max(0)).unwrap_or(0);
             let max_h =
-                u32::try_from(crtc_bounds.height.saturating_sub(cursor_y).max(0)).unwrap_or(0);
-            let w = u64::from(fixed_cursor_size.0.min(max_w));
-            let h = u64::from(fixed_cursor_size.1.min(max_h));
-            (w, h, w << 16, h << 16)
+                u32::try_from(crtc_bounds.height.saturating_sub(crtc_y).max(0)).unwrap_or(0);
+            let w = u64::from(avail_w.min(max_w));
+            let h = u64::from(avail_h.min(max_h));
+            PrimaryPlaneGeometry {
+                crtc_x: crtc_x as u64,
+                crtc_y: crtc_y as u64,
+                crtc_width: w,
+                crtc_height: h,
+                src_x: if w == 0 { 0 } else { u64::from(clip_left) << 16 },
+                src_y: if h == 0 { 0 } else { u64::from(clip_top) << 16 },
+                src_width: w << 16,
+                src_height: h << 16,
+            }
         }
-        PlaneType::Cursor | PlaneType::Primary => cursor_plane_commit_dimensions(fixed_cursor_size),
-    };
-    PrimaryPlaneGeometry {
-        crtc_x: cursor_x as u64,
-        crtc_y: cursor_y as u64,
-        crtc_width,
-        crtc_height,
-        src_x: 0,
-        src_y: 0,
-        src_width,
-        src_height,
+        PlaneType::Cursor | PlaneType::Primary => {
+            let (crtc_width, crtc_height, src_width, src_height) =
+                cursor_plane_commit_dimensions(fixed_cursor_size);
+            PrimaryPlaneGeometry {
+                crtc_x: cursor_x as u64,
+                crtc_y: cursor_y as u64,
+                crtc_width,
+                crtc_height,
+                src_x: 0,
+                src_y: 0,
+                src_width,
+                src_height,
+            }
+        }
     }
 }
 
@@ -28391,6 +28408,103 @@ mod crtc_assignment_tests {
             100,
             200,
             (31, 64),
+            crtc_bounds,
+        ));
+    }
+
+    #[test]
+    fn cursor_plane_commit_geometry_clips_negative_left_and_top_on_overlay_only() {
+        let crtc_bounds = crate::region::RectI::new(0, 0, 1920, 1080).unwrap();
+
+        let partial = super::cursor_plane_commit_geometry(
+            PlaneType::Overlay,
+            -12,
+            -20,
+            (64, 64),
+            crtc_bounds,
+        );
+        assert_eq!(
+            partial,
+            super::PrimaryPlaneGeometry {
+                crtc_x: 0,
+                crtc_y: 0,
+                crtc_width: 52,
+                crtc_height: 44,
+                src_x: 12 << 16,
+                src_y: 20 << 16,
+                src_width: 52 << 16,
+                src_height: 44 << 16,
+            }
+        );
+
+        let offscreen = super::cursor_plane_commit_geometry(
+            PlaneType::Overlay,
+            -70,
+            -70,
+            (64, 64),
+            crtc_bounds,
+        );
+        assert_eq!(
+            offscreen,
+            super::PrimaryPlaneGeometry {
+                crtc_x: 0,
+                crtc_y: 0,
+                crtc_width: 0,
+                crtc_height: 0,
+                src_x: 0,
+                src_y: 0,
+                src_width: 0,
+                src_height: 0,
+            }
+        );
+
+        let dedicated =
+            super::cursor_plane_commit_geometry(PlaneType::Cursor, -12, -20, (64, 64), crtc_bounds);
+        assert_eq!(
+            dedicated,
+            super::PrimaryPlaneGeometry {
+                crtc_x: (-12i32) as u64,
+                crtc_y: (-20i32) as u64,
+                crtc_width: 64,
+                crtc_height: 64,
+                src_x: 0,
+                src_y: 0,
+                src_width: 64 << 16,
+                src_height: 64 << 16,
+            }
+        );
+    }
+
+    #[test]
+    fn borrowed_overlay_cursor_meets_min_size_rejects_deep_left_top_negative_clip_on_apple() {
+        let crtc_bounds = crate::region::RectI::new(0, 0, 1920, 1080).unwrap();
+
+        assert!(super::borrowed_overlay_cursor_meets_min_size(
+            "apple",
+            -10,
+            -10,
+            (64, 64),
+            crtc_bounds,
+        ));
+        assert!(!super::borrowed_overlay_cursor_meets_min_size(
+            "apple",
+            -33,
+            0,
+            (64, 64),
+            crtc_bounds,
+        ));
+        assert!(!super::borrowed_overlay_cursor_meets_min_size(
+            "apple",
+            0,
+            -40,
+            (64, 64),
+            crtc_bounds,
+        ));
+        assert!(super::borrowed_overlay_cursor_meets_min_size(
+            "amdgpu",
+            -40,
+            -40,
+            (64, 64),
             crtc_bounds,
         ));
     }
