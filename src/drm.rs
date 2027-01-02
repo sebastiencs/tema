@@ -1003,6 +1003,8 @@ pub struct DrmOutput {
     /// Last `pixel blend mode` enum value committed to KMS on the primary plane (`None` when
     /// unknown/reset or unsupported by the plane).
     pub(super) committed_primary_blend_mode: Option<u64>,
+    /// Last `(fourcc, modifier)` committed to KMS on the primary plane (`None` when unknown/reset).
+    pub(super) committed_primary_format_modifier: Option<(DrmFourcc, u64)>,
     /// Last `pixel blend mode` enum value committed to KMS per overlay plane.
     pub(super) committed_overlay_blend_modes: BTreeMap<PlaneId, u64>,
     /// `None` until a commit records it. `Some(Hidden)` is a committed cursor plane.
@@ -1746,6 +1748,7 @@ struct DirectScanoutCandidate {
     color_range: Option<u64>,
     pixel_blend_mode: Option<u64>,
     fourcc: DrmFourcc,
+    modifier: u64,
 }
 
 /// Cursor scanout buffer. Drop deletes the GPU target, then the DRM framebuffer,
@@ -1917,6 +1920,13 @@ fn borrowed_overlay_cursor_meets_min_size(
         crtc_bounds,
     );
     geom.crtc_width >= 32 && geom.crtc_height >= 32
+}
+
+fn cursor_fits_plane(pixel_width: i32, pixel_height: i32, fb_size: (u32, u32)) -> bool {
+    pixel_width > 0
+        && pixel_height > 0
+        && pixel_width as u32 <= fb_size.0
+        && pixel_height as u32 <= fb_size.1
 }
 
 fn parse_plane_size_hints(blob: &[u8]) -> Vec<(u32, u32)> {
@@ -5629,6 +5639,7 @@ impl Drm {
             output.programmed_hdr = None;
             output.committed_primary_is_yuv = false;
             output.committed_primary_blend_mode = None;
+            output.committed_primary_format_modifier = None;
             output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
             output.committed_underlay_test_key = None;
@@ -5697,6 +5708,7 @@ impl Drm {
             output.committed_primary_color_pipeline = false;
             output.committed_primary_is_yuv = false;
             output.committed_primary_blend_mode = None;
+            output.committed_primary_format_modifier = None;
             output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
             output.committed_underlay_test_key = None;
@@ -5769,6 +5781,7 @@ impl Drm {
             output.committed_primary_color_pipeline = false;
             output.committed_primary_is_yuv = false;
             output.committed_primary_blend_mode = None;
+            output.committed_primary_format_modifier = None;
             output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
             output.committed_underlay_test_key = None;
@@ -6382,6 +6395,7 @@ impl Drm {
             output.configured_mode = retired.configured_mode;
             output.committed_primary_geometry = retired.geometry;
             output.committed_primary_blend_mode = None;
+            output.committed_primary_format_modifier = None;
             output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
             output.committed_underlay_test_key = None;
@@ -6515,6 +6529,7 @@ impl Drm {
             output.committed_primary_color_pipeline = false;
             output.committed_primary_is_yuv = false;
             output.committed_primary_blend_mode = None;
+            output.committed_primary_format_modifier = None;
             output.committed_overlay_blend_modes.clear();
             output.committed_direct_scanout_surface = None;
             output.committed_underlay_test_key = None;
@@ -6932,11 +6947,7 @@ impl Drm {
         request: &CursorPlaneRequest,
     ) -> Option<CursorPlaneCandidate> {
         let (fb_width, fb_height) = self.cursor_plane_size_for_crtc(drm_crtc_id);
-        if request.pixel_width <= 0
-            || request.pixel_height <= 0
-            || request.pixel_width as u32 > fb_width
-            || request.pixel_height as u32 > fb_height
-        {
+        if !cursor_fits_plane(request.pixel_width, request.pixel_height, (fb_width, fb_height)) {
             return None;
         }
         let x = request.plane_x;
@@ -7871,6 +7882,7 @@ impl Drm {
             committed_primary_color_pipeline: false,
             committed_primary_is_yuv: false,
             committed_primary_blend_mode: None,
+            committed_primary_format_modifier: None,
             committed_overlay_blend_modes: BTreeMap::new(),
             committed_cursor: None,
             committed_vrr_enabled: None,
@@ -12306,6 +12318,7 @@ impl DrmOutputModel {
                                     color_range,
                                     pixel_blend_mode: resolved.pixel_blend_mode,
                                     fourcc: resolved.fourcc,
+                                    modifier: dmabuf.modifier.0,
                                 };
                                 let submitted_cursor = cursor_plane.is_some();
                                 let cursor_release_tokens = software_cursor_items
@@ -12327,6 +12340,7 @@ impl DrmOutputModel {
                                     candidate.color_pipeline.is_some(),
                                     candidate.color_encoding.is_some(),
                                     scanout_blend_mode,
+                                    Some((candidate.fourcc, candidate.modifier)),
                                     Instant::now(),
                                 );
                                 match kms_submit::submit_direct_scanout(
@@ -12912,6 +12926,7 @@ impl DrmOutputModel {
                             color_range,
                             pixel_blend_mode: resolved.pixel_blend_mode,
                             fourcc: resolved.fourcc,
+                            modifier: dmabuf_modifier.0,
                         })
                     } else {
                         None
@@ -13400,6 +13415,12 @@ impl DrmOutputModel {
                     .0
                     .pixel_blend_mode
                     .premultiplied_value();
+                let render_format_modifier = drm.output(drm_crtc_id).and_then(|o| {
+                    o.render_buffer()
+                        .bo
+                        .dmabuf()
+                        .map(|d| (d.format.drm, d.modifier.0))
+                });
                 let render_block = drm.async_flip_block(
                     drm_crtc_id,
                     render_geometry,
@@ -13408,6 +13429,7 @@ impl DrmOutputModel {
                     false,
                     false,
                     render_blend_mode,
+                    render_format_modifier,
                     Instant::now(),
                 );
                 let release_tokens = items
@@ -13553,6 +13575,12 @@ impl DrmOutputModel {
                                 .0
                                 .pixel_blend_mode
                                 .premultiplied_value();
+                            let fallback_format_modifier = drm.output(drm_crtc_id).and_then(|o| {
+                                o.render_buffer()
+                                    .bo
+                                    .dmabuf()
+                                    .map(|d| (d.format.drm, d.modifier.0))
+                            });
                             let fallback_block = drm.async_flip_block(
                                 drm_crtc_id,
                                 fallback_geometry,
@@ -13561,6 +13589,7 @@ impl DrmOutputModel {
                                 false,
                                 false,
                                 fallback_blend_mode,
+                                fallback_format_modifier,
                                 Instant::now(),
                             );
                             let fallback_release_tokens = fallback_plan
@@ -23601,11 +23630,11 @@ mod presentation_timing_tests {
             commit_cursor_slot_results, content_type_property_update, content_type_write_plan,
             cursor_allocation_result_accepted, cursor_buffer_allocations,
             cursor_buffer_modifier_accepted, cursor_buffer_row, cursor_dmabuf_retained,
-            cursor_fences_for_attempts, cursor_in_fence_value, cursor_plane_commit_dimensions,
-            cursor_plane_presentation, cursor_plane_recipe, cursor_plane_supports_requested_cursor,
-            cursor_render_sync_mode, cursor_target_damage, cursor_target_size_retained,
-            cursor_theme_pixels, cursor_upload_reuses_cached, direct_scanout_blocked,
-            dropped_in_fence_wait, einval_counts_as_content_type_rejection,
+            cursor_fences_for_attempts, cursor_fits_plane, cursor_in_fence_value,
+            cursor_plane_commit_dimensions, cursor_plane_presentation, cursor_plane_recipe,
+            cursor_plane_supports_requested_cursor, cursor_render_sync_mode, cursor_target_damage,
+            cursor_target_size_retained, cursor_theme_pixels, cursor_upload_reuses_cached,
+            direct_scanout_blocked, dropped_in_fence_wait, einval_counts_as_content_type_rejection,
             find_cursor_slot_index_for_key, flip_watchdog_duration, hdr_property_update,
             import_cursor_render_target, is_transient_modeset_commit_error,
             is_transient_scanout_error, log_async_flip_rejection, mode_blob_replaced,
@@ -24169,6 +24198,8 @@ mod presentation_timing_tests {
             primary_yuv_active_or_changing: false,
             committed_primary_blend_mode: None,
             primary_blend_mode: None,
+            committed_primary_format_modifier: None,
+            primary_format_modifier: None,
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
             overlays_active_or_detaching: false,
@@ -25523,6 +25554,123 @@ mod presentation_timing_tests {
         assert_eq!(items[0].opaque_region.rects(), &[RectI::new(2, 2, 3, 3).unwrap()]);
         assert!(!items[1].opaque);
         assert!(items[1].opaque_region.is_empty());
+    }
+
+    #[test]
+    fn fractional_scale_parent_and_nested_subsurfaces_keep_shared_edges_at_1_25_1_5_1_6_1_75() {
+        let make_item = |bounds: RectI| SceneItem {
+            state: SceneItemState {
+                key: SceneItemKey::Cursor,
+                surface_key: None,
+                content_key: SceneItemContentKey::NamedCursor(CursorImageContentKey {
+                    width: 1,
+                    height: 1,
+                    fingerprint: 1,
+                }),
+                bounds,
+                tex_transform: transform::Mat3::identity(),
+                alpha: u8::MAX,
+                alpha_multiplier: u32::MAX,
+                mask: SceneItemMask::None,
+                color_description_id: 0,
+                render_intent: crate::color::RenderIntent::Perceptual,
+                representation: crate::color::ColorRepresentation::default(),
+                anr_dim: false,
+            },
+            mask: SceneItemMask::None,
+            texture: crate::render::inert_texture(),
+            damage: DamageRegion::from_rect(bounds),
+            buffer_damage: None,
+            sample_damage_padding: 0,
+            state_has_alpha: false,
+            alpha: u8::MAX,
+            alpha_multiplier: u32::MAX,
+            opaque_region: DamageRegion::from_rect(bounds),
+            opaque: true,
+            sync: crate::sync::SurfaceSyncState::default(),
+            scanout_buffer: None,
+            overlay_buffer: None,
+            color: None,
+            scanout_candidate: false,
+            underlay_candidate: false,
+            underlay_buffer: None,
+            fully_opaque_buffer: false,
+            content_revision: 0,
+            presentation_feedbacks: Vec::new(),
+            release_token: None,
+        };
+
+        for v120 in [150, 180, 192, 210] {
+            let parent_logical = RectI::new(13, 17, 101, 63).unwrap();
+            let child_a_logical = RectI::new(parent_logical.x2(), 17, 47, 63).unwrap();
+            let child_b_logical = RectI::new(13, parent_logical.y2(), 101, 39).unwrap();
+            let grandchild_logical = RectI::new(child_a_logical.x2(), 17, 31, 63).unwrap();
+
+            let mut items = vec![
+                make_item(parent_logical),
+                make_item(child_a_logical),
+                make_item(child_b_logical),
+                make_item(grandchild_logical),
+            ];
+            scale_scene_items(&mut items, FractionalScale::from_v120(v120));
+
+            let parent = items[0].state.bounds;
+            let child_a = items[1].state.bounds;
+            let child_b = items[2].state.bounds;
+            let grandchild = items[3].state.bounds;
+
+            assert_eq!(child_a.x, parent.x2(), "v120={v120} right child gap/overlap");
+            assert_eq!(child_a.y, parent.y, "v120={v120} right child top mismatch");
+            assert_eq!(child_a.y2(), parent.y2(), "v120={v120} right child bottom mismatch");
+            assert!(child_a.intersection(parent).is_none());
+
+            assert_eq!(child_b.y, parent.y2(), "v120={v120} bottom child gap/overlap");
+            assert_eq!(child_b.x, parent.x, "v120={v120} bottom child left mismatch");
+            assert_eq!(child_b.x2(), parent.x2(), "v120={v120} bottom child right mismatch");
+            assert!(child_b.intersection(parent).is_none());
+
+            assert_eq!(grandchild.x, child_a.x2(), "v120={v120} grandchild gap/overlap");
+            assert_eq!(grandchild.y, child_a.y, "v120={v120} grandchild top mismatch");
+            assert_eq!(grandchild.y2(), child_a.y2(), "v120={v120} grandchild bottom mismatch");
+            assert!(grandchild.intersection(child_a).is_none());
+        }
+    }
+
+    #[test]
+    fn cursor_plane_hotspot_only_change_and_oversized_cursor_fallback() {
+        use super::kms_submit::{CursorOnlyDecision, CursorOnlyGate};
+
+        let committed = CommittedCursor { slot: 0, x: 100, y: 200, hotspot_x: 4, hotspot_y: 4 };
+        let hotspot_changed =
+            CommittedCursor { slot: 0, x: 100, y: 200, hotspot_x: 12, hotspot_y: 8 };
+        let cursor_changed =
+            Some(RecordedCursor::Shown(committed)) != Some(RecordedCursor::Shown(hotspot_changed));
+        assert!(cursor_changed);
+
+        let gate = CursorOnlyGate {
+            history_damage_empty: true,
+            has_committed_primary: true,
+            pending_modeset: false,
+            force_full_redraw: false,
+            color_dirty: false,
+            hdr_update_pending: false,
+            content_type_update_pending: false,
+            vrr_changed: false,
+            capture_or_mirror_active: false,
+            presentation_feedbacks_empty: true,
+            live_workspace_transition: false,
+            protected_matches: true,
+            cursor_changed,
+            has_cursor_plane: true,
+            drr_switch_pending: false,
+            underlay_collapse_pending: false,
+        };
+        assert_eq!(gate.decide(), CursorOnlyDecision::CursorOnly);
+
+        assert!(!cursor_fits_plane(256, 256, (64, 64)));
+        assert!(!cursor_fits_plane(0, 64, (64, 64)));
+        assert!(cursor_fits_plane(64, 64, (64, 64)));
+        assert!(cursor_fits_plane(256, 256, (256, 256)));
     }
 
     #[test]

@@ -214,6 +214,7 @@ pub(super) struct UnderlayPrimarySubmit {
     pub(super) color_range: Option<u64>,
     pub(super) pixel_blend_mode: Option<u64>,
     pub(super) fourcc: DrmFourcc,
+    pub(super) modifier: u64,
 }
 
 fn format_fourcc(fourcc: DrmFourcc) -> String {
@@ -367,6 +368,8 @@ pub(super) struct AsyncFlipGate {
     pub(super) primary_yuv_active_or_changing: bool,
     pub(super) committed_primary_blend_mode: Option<u64>,
     pub(super) primary_blend_mode: Option<u64>,
+    pub(super) committed_primary_format_modifier: Option<(DrmFourcc, u64)>,
+    pub(super) primary_format_modifier: Option<(DrmFourcc, u64)>,
     pub(super) committed_vrr_enabled: Option<bool>,
     pub(super) vrr_enabled: bool,
     pub(super) overlays_active_or_detaching: bool,
@@ -409,6 +412,8 @@ pub(super) fn async_flip_block_reason(gate: &AsyncFlipGate) -> Option<AsyncFlipB
         || gate.primary_yuv_active_or_changing
         || (gate.primary_blend_mode.is_some()
             && gate.committed_primary_blend_mode != gate.primary_blend_mode)
+        || (gate.primary_format_modifier.is_some()
+            && gate.committed_primary_format_modifier != gate.primary_format_modifier)
     {
         return Some(AsyncFlipBlock::Color);
     }
@@ -771,6 +776,7 @@ pub(super) fn direct_scanout_can_send_damage_clips(
     plane_has_prop: bool,
     async_flip: bool,
     color_pipeline_or_hdr_changing: bool,
+    format_or_modifier_changing: bool,
     committed_fb_kind: Option<CommittedFramebufferKind>,
     committed_surface: Option<SurfaceKey>,
     committed_geometry: Option<PrimaryPlaneGeometry>,
@@ -783,6 +789,7 @@ pub(super) fn direct_scanout_can_send_damage_clips(
         && plane_has_prop
         && !async_flip
         && !color_pipeline_or_hdr_changing
+        && !format_or_modifier_changing
         && committed_fb_kind == Some(CommittedFramebufferKind::DirectScanout)
         && committed_surface == Some(surface_key)
         && committed_geometry == Some(geometry)
@@ -816,6 +823,7 @@ pub(super) fn underlay_can_send_damage_clips(
     allow_fb_damage_clips: bool,
     plane_has_prop: bool,
     color_pipeline_or_hdr_changing: bool,
+    format_or_modifier_changing: bool,
     committed_fb_kind: Option<CommittedFramebufferKind>,
     committed_surface: Option<SurfaceKey>,
     committed_geometry: Option<PrimaryPlaneGeometry>,
@@ -827,6 +835,7 @@ pub(super) fn underlay_can_send_damage_clips(
         && allow_fb_damage_clips
         && plane_has_prop
         && !color_pipeline_or_hdr_changing
+        && !format_or_modifier_changing
         && committed_fb_kind == Some(CommittedFramebufferKind::Underlay)
         && committed_surface == Some(surface_key)
         && committed_geometry == Some(geometry)
@@ -1108,6 +1117,7 @@ impl Drm {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn async_flip_gate(
         &self,
         drm_crtc_id: u32,
@@ -1117,6 +1127,7 @@ impl Drm {
         has_primary_color_pipeline: bool,
         primary_is_yuv: bool,
         primary_blend_mode: Option<u64>,
+        primary_format_modifier: Option<(DrmFourcc, u64)>,
         now: Instant,
     ) -> Option<AsyncFlipGate> {
         let output = self.output(drm_crtc_id)?;
@@ -1139,6 +1150,8 @@ impl Drm {
             primary_yuv_active_or_changing: primary_is_yuv || output.committed_primary_is_yuv,
             committed_primary_blend_mode: output.committed_primary_blend_mode,
             primary_blend_mode,
+            committed_primary_format_modifier: output.committed_primary_format_modifier,
+            primary_format_modifier,
             committed_vrr_enabled: output.committed_vrr_enabled,
             vrr_enabled: output.in_use.crtc.vrr_enabled,
             overlays_active_or_detaching: has_overlays
@@ -1147,6 +1160,7 @@ impl Drm {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn async_flip_block(
         &self,
         drm_crtc_id: u32,
@@ -1156,6 +1170,7 @@ impl Drm {
         has_primary_color_pipeline: bool,
         primary_is_yuv: bool,
         primary_blend_mode: Option<u64>,
+        primary_format_modifier: Option<(DrmFourcc, u64)>,
         now: Instant,
     ) -> Option<AsyncFlipBlock> {
         let Some(gate) = self.async_flip_gate(
@@ -1166,6 +1181,7 @@ impl Drm {
             has_primary_color_pipeline,
             primary_is_yuv,
             primary_blend_mode,
+            primary_format_modifier,
             now,
         ) else {
             return Some(AsyncFlipBlock::Capability);
@@ -1173,6 +1189,7 @@ impl Drm {
         async_flip_block_reason(&gate)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn async_flip_allowed(
         &self,
         drm_crtc_id: u32,
@@ -1182,6 +1199,7 @@ impl Drm {
         has_primary_color_pipeline: bool,
         primary_is_yuv: bool,
         primary_blend_mode: Option<u64>,
+        primary_format_modifier: Option<(DrmFourcc, u64)>,
         now: Instant,
     ) -> bool {
         self.async_flip_block(
@@ -1192,6 +1210,7 @@ impl Drm {
             has_primary_color_pipeline,
             primary_is_yuv,
             primary_blend_mode,
+            primary_format_modifier,
             now,
         )
         .is_none()
@@ -1445,6 +1464,7 @@ impl Drm {
             detached_overlay_planes,
             committed_primary_blend_mode,
             committed_overlay_blend_modes,
+            primary_format_modifier,
         ) = {
             let output = self.output(drm_crtc_id).unwrap();
             let pending_modeset = output.pending_modeset;
@@ -1517,6 +1537,11 @@ impl Drm {
                 detached_overlay_planes,
                 output.committed_primary_blend_mode,
                 output.committed_overlay_blend_modes.clone(),
+                output
+                    .render_buffer()
+                    .bo
+                    .dmabuf()
+                    .map(|d| (d.format.drm, d.modifier.0)),
             )
         };
         let desired_blend = primary_plane.pixel_blend_mode_premultiplied;
@@ -1533,6 +1558,7 @@ impl Drm {
                 false,
                 false,
                 desired_blend,
+                primary_format_modifier,
                 now,
             ) {
                 let use_damage_rects = ENABLE_DAMAGE
@@ -1571,8 +1597,13 @@ impl Drm {
                             output.committed_underlay_primary_fourcc = None;
                             output.committed_overlay_states.clear();
                             output.committed_primary_blend_mode = desired_blend;
-                            let primary_fourcc =
-                                output.render_buffer().bo.dmabuf().map(|d| d.format.drm);
+                            let primary_format_modifier = output
+                                .render_buffer()
+                                .bo
+                                .dmabuf()
+                                .map(|d| (d.format.drm, d.modifier.0));
+                            output.committed_primary_format_modifier = primary_format_modifier;
+                            let primary_fourcc = primary_format_modifier.map(|(f, _)| f);
                             set_active_planes(
                                 output,
                                 primary_fourcc.map(|f| (primary_plane.handle.raw(), f)),
@@ -2040,8 +2071,13 @@ impl Drm {
                         output.committed_primary_color_pipeline = false;
                         output.committed_primary_is_yuv = false;
                         output.committed_primary_blend_mode = desired_blend;
-                        let primary_fourcc =
-                            output.render_buffer().bo.dmabuf().map(|d| d.format.drm);
+                        let primary_format_modifier = output
+                            .render_buffer()
+                            .bo
+                            .dmabuf()
+                            .map(|d| (d.format.drm, d.modifier.0));
+                        output.committed_primary_format_modifier = primary_format_modifier;
+                        let primary_fourcc = primary_format_modifier.map(|(f, _)| f);
                         set_active_planes(
                             output,
                             primary_fourcc.map(|f| (primary_plane.handle.raw(), f)),
@@ -2179,6 +2215,7 @@ impl Drm {
                 candidate.color_pipeline.is_some(),
                 candidate.color_encoding.is_some(),
                 desired_blend,
+                Some((candidate.fourcc, candidate.modifier)),
                 now,
             )
         {
@@ -2213,6 +2250,8 @@ impl Drm {
                         output.committed_underlay_primary_fourcc = None;
                         output.committed_overlay_states.clear();
                         output.committed_primary_blend_mode = desired_blend;
+                        output.committed_primary_format_modifier =
+                            Some((candidate.fourcc, candidate.modifier));
                         set_active_planes(
                             output,
                             Some((primary_plane.handle.raw(), candidate.fourcc)),
@@ -2286,6 +2325,8 @@ impl Drm {
                 primary_plane.fb_damage_clips.is_some(),
                 false,
                 color_pipeline_or_hdr_changing,
+                output.committed_primary_format_modifier
+                    != Some((candidate.fourcc, candidate.modifier)),
                 output.committed_fb_kind,
                 output.committed_direct_scanout_surface,
                 output.committed_primary_geometry,
@@ -2452,6 +2493,7 @@ impl Drm {
             output.committed_primary_color_pipeline = has_primary_color_pipeline;
             output.committed_primary_is_yuv = candidate.color_encoding.is_some();
             output.committed_primary_blend_mode = desired_blend;
+            output.committed_primary_format_modifier = Some((candidate.fourcc, candidate.modifier));
             set_active_planes(
                 output,
                 Some((primary_plane.handle.raw(), candidate.fourcc)),
@@ -2646,6 +2688,7 @@ impl Drm {
         let committed_primary_is_yuv = output.committed_primary_is_yuv;
         let committed_underlay_test_key = output.committed_underlay_test_key;
         let committed_primary_blend_mode = output.committed_primary_blend_mode;
+        let committed_primary_format_modifier = output.committed_primary_format_modifier;
         let committed_overlay_blend_modes = output.committed_overlay_blend_modes.clone();
         let writes_content_type = output.content_type_update(now).is_some();
         let pending_hdr_update = output.hdr_update();
@@ -2698,6 +2741,7 @@ impl Drm {
                     allow_fb_damage_clips,
                     primary_plane.fb_damage_clips.is_some(),
                     primary_color_or_hdr_changing,
+                    committed_primary_format_modifier != Some((p.fourcc, p.modifier)),
                     committed_fb_kind,
                     committed_direct_scanout_surface,
                     committed_primary_geometry,
@@ -3059,6 +3103,8 @@ impl Drm {
                         (p.color_pipeline.is_some(), p.color_encoding.is_some(), p.pixel_blend_mode)
                     });
                     let primary_fourcc_update = primary.as_ref().map(|p| p.fourcc);
+                    let primary_format_modifier_update =
+                        primary.as_ref().map(|p| (p.fourcc, p.modifier));
                     {
                         let output = self.output_mut(drm_crtc_id).unwrap();
                         output.committed_overlay_planes = vec![overlay_plane_id];
@@ -3078,6 +3124,9 @@ impl Drm {
                         output.committed_underlay_test_key = Some(test_key);
                         if let Some(fourcc) = primary_fourcc_update {
                             output.committed_underlay_primary_fourcc = Some(fourcc);
+                        }
+                        if let Some(fm) = primary_format_modifier_update {
+                            output.committed_primary_format_modifier = Some(fm);
                         }
                         let primary_fourcc =
                             primary_fourcc_update.or(output.committed_underlay_primary_fourcc);
@@ -3948,6 +3997,8 @@ mod tests {
             primary_yuv_active_or_changing: false,
             committed_primary_blend_mode: Some(1),
             primary_blend_mode: Some(1),
+            committed_primary_format_modifier: None,
+            primary_format_modifier: None,
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
             overlays_active_or_detaching: false,
@@ -3998,6 +4049,8 @@ mod tests {
             primary_yuv_active_or_changing: false,
             committed_primary_blend_mode: None,
             primary_blend_mode: None,
+            committed_primary_format_modifier: None,
+            primary_format_modifier: None,
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
             overlays_active_or_detaching: false,
@@ -4038,6 +4091,8 @@ mod tests {
             primary_yuv_active_or_changing: false,
             committed_primary_blend_mode: Some(1),
             primary_blend_mode: Some(1),
+            committed_primary_format_modifier: None,
+            primary_format_modifier: None,
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
             overlays_active_or_detaching: false,
@@ -4160,6 +4215,8 @@ mod tests {
             primary_yuv_active_or_changing: false,
             committed_primary_blend_mode: None,
             primary_blend_mode: None,
+            committed_primary_format_modifier: None,
+            primary_format_modifier: None,
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
             overlays_active_or_detaching: false,
@@ -4319,6 +4376,7 @@ mod tests {
             true,
             false,
             false,
+            false,
             Some(CommittedFramebufferKind::DirectScanout),
             Some(surf_a),
             Some(geom_a),
@@ -4332,17 +4390,6 @@ mod tests {
             true,
             false,
             false,
-            Some(CommittedFramebufferKind::DirectScanout),
-            Some(surf_a),
-            Some(geom_a),
-            surf_a,
-            geom_a,
-            true,
-        ));
-        assert!(!direct_scanout_can_send_damage_clips(
-            true,
-            false,
-            false,
             false,
             Some(CommittedFramebufferKind::DirectScanout),
             Some(surf_a),
@@ -4353,8 +4400,9 @@ mod tests {
         ));
         assert!(!direct_scanout_can_send_damage_clips(
             true,
-            true,
-            true,
+            false,
+            false,
+            false,
             false,
             Some(CommittedFramebufferKind::DirectScanout),
             Some(surf_a),
@@ -4366,8 +4414,9 @@ mod tests {
         assert!(!direct_scanout_can_send_damage_clips(
             true,
             true,
-            false,
             true,
+            false,
+            false,
             Some(CommittedFramebufferKind::DirectScanout),
             Some(surf_a),
             Some(geom_a),
@@ -4378,6 +4427,20 @@ mod tests {
         assert!(!direct_scanout_can_send_damage_clips(
             true,
             true,
+            false,
+            true,
+            false,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf_a),
+            Some(geom_a),
+            surf_a,
+            geom_a,
+            true,
+        ));
+        assert!(!direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            false,
             false,
             false,
             Some(CommittedFramebufferKind::RenderBuffer),
@@ -4392,6 +4455,7 @@ mod tests {
             true,
             false,
             false,
+            false,
             Some(CommittedFramebufferKind::DirectScanout),
             Some(surf_b),
             Some(geom_a),
@@ -4404,6 +4468,7 @@ mod tests {
             true,
             false,
             false,
+            false,
             Some(CommittedFramebufferKind::DirectScanout),
             Some(surf_a),
             Some(geom_b),
@@ -4414,6 +4479,7 @@ mod tests {
         assert!(!direct_scanout_can_send_damage_clips(
             true,
             true,
+            false,
             false,
             false,
             Some(CommittedFramebufferKind::DirectScanout),
@@ -4590,6 +4656,8 @@ mod tests {
             primary_yuv_active_or_changing: false,
             committed_primary_blend_mode: None,
             primary_blend_mode: None,
+            committed_primary_format_modifier: None,
+            primary_format_modifier: None,
             committed_vrr_enabled: Some(false),
             vrr_enabled: false,
             overlays_active_or_detaching: false,
@@ -4816,6 +4884,7 @@ mod tests {
             true,
             false,
             false,
+            false,
             Some(CommittedFramebufferKind::Underlay),
             Some(surf),
             Some(geom),
@@ -4856,6 +4925,7 @@ mod tests {
             true,
             true,
             false,
+            false,
             Some(CommittedFramebufferKind::Underlay),
             Some(surf_a),
             Some(geom_a),
@@ -4874,6 +4944,7 @@ mod tests {
                 true,
                 true,
                 false,
+                false,
                 kind,
                 Some(surf_a),
                 Some(geom_a),
@@ -4888,6 +4959,7 @@ mod tests {
             false,
             true,
             false,
+            false,
             Some(CommittedFramebufferKind::Underlay),
             Some(surf_a),
             Some(geom_a),
@@ -4899,6 +4971,7 @@ mod tests {
             true,
             false,
             false,
+            false,
             Some(CommittedFramebufferKind::Underlay),
             Some(surf_a),
             Some(geom_a),
@@ -4910,6 +4983,7 @@ mod tests {
             true,
             true,
             true,
+            false,
             Some(CommittedFramebufferKind::Underlay),
             Some(surf_a),
             Some(geom_a),
@@ -4920,6 +4994,7 @@ mod tests {
         assert!(!underlay_can_send_damage_clips(
             true,
             true,
+            false,
             false,
             Some(CommittedFramebufferKind::Underlay),
             Some(surf_b),
@@ -4932,6 +5007,7 @@ mod tests {
             true,
             true,
             false,
+            false,
             Some(CommittedFramebufferKind::Underlay),
             Some(surf_a),
             Some(geom_b),
@@ -4942,6 +5018,7 @@ mod tests {
         assert!(!underlay_can_send_damage_clips(
             true,
             true,
+            false,
             false,
             Some(CommittedFramebufferKind::Underlay),
             Some(surf_a),
@@ -5075,6 +5152,122 @@ mod tests {
             Some(1),
             Some(1),
             Some(color_b),
+        ));
+    }
+
+    #[test]
+    fn async_flip_gate_blocks_on_primary_format_or_modifier_change() {
+        let geometry = primary_plane_geometry(1920, 1080);
+        let cursor = RecordedCursor::Shown(CommittedCursor {
+            slot: 0,
+            x: 10,
+            y: 20,
+            hotspot_x: 0,
+            hotspot_y: 0,
+        });
+        let mut gate = AsyncFlipGate {
+            supports_async_flip: true,
+            pending_modeset: false,
+            committed_geometry: Some(geometry),
+            geometry,
+            committed_cursor: Some(cursor),
+            cursor,
+            cursor_newly_uploaded: false,
+            gamma_dirty: false,
+            degamma_dirty: false,
+            ctm_dirty: false,
+            hdr_dirty: false,
+            content_type_dirty: false,
+            plane_color_pipeline_active_or_changing: false,
+            primary_yuv_active_or_changing: false,
+            committed_primary_blend_mode: None,
+            primary_blend_mode: None,
+            committed_primary_format_modifier: Some((DrmFourcc::Xrgb8888, 0)),
+            primary_format_modifier: Some((DrmFourcc::Xrgb8888, 0)),
+            committed_vrr_enabled: Some(false),
+            vrr_enabled: false,
+            overlays_active_or_detaching: false,
+            drr_switch_pending: false,
+        };
+        assert_eq!(async_flip_block_reason(&gate), None);
+        assert!(async_flip_is_allowed(&gate));
+
+        gate.primary_format_modifier = Some((DrmFourcc::Xrgb2101010, 0));
+        assert_eq!(async_flip_block_reason(&gate), Some(AsyncFlipBlock::Color));
+        assert!(!async_flip_is_allowed(&gate));
+
+        gate.primary_format_modifier = Some((DrmFourcc::Xrgb8888, 1));
+        assert_eq!(async_flip_block_reason(&gate), Some(AsyncFlipBlock::Color));
+        assert!(!async_flip_is_allowed(&gate));
+
+        gate.committed_primary_format_modifier = None;
+        gate.primary_format_modifier = Some((DrmFourcc::Xrgb8888, 0));
+        assert_eq!(async_flip_block_reason(&gate), Some(AsyncFlipBlock::Color));
+        assert!(!async_flip_is_allowed(&gate));
+    }
+
+    #[test]
+    fn direct_scanout_and_underlay_damage_clips_block_on_format_or_modifier_change() {
+        use crate::{
+            clients::{ClientId, Resolved},
+            protocol_generated::WlSurfaceId,
+            state::ObjectId,
+        };
+
+        let surf =
+            Resolved::new(ClientId::from_raw(1), WlSurfaceId::from(1), ObjectId::from(1usize));
+        let geom = primary_plane_geometry(1920, 1080);
+
+        assert!(direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            false,
+            false,
+            false,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf),
+            Some(geom),
+            surf,
+            geom,
+            true,
+        ));
+        assert!(!direct_scanout_can_send_damage_clips(
+            true,
+            true,
+            false,
+            false,
+            true,
+            Some(CommittedFramebufferKind::DirectScanout),
+            Some(surf),
+            Some(geom),
+            surf,
+            geom,
+            true,
+        ));
+
+        assert!(underlay_can_send_damage_clips(
+            true,
+            true,
+            false,
+            false,
+            Some(CommittedFramebufferKind::Underlay),
+            Some(surf),
+            Some(geom),
+            surf,
+            geom,
+            true,
+        ));
+        assert!(!underlay_can_send_damage_clips(
+            true,
+            true,
+            false,
+            true,
+            Some(CommittedFramebufferKind::Underlay),
+            Some(surf),
+            Some(geom),
+            surf,
+            geom,
+            true,
         ));
     }
 }
