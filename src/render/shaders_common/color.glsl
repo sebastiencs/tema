@@ -63,7 +63,12 @@ float color_log10(float value) {
 }
 
 vec3 color_signed_pow(vec3 value, float exponent) {
-    return sign(value) * pow(abs(value), vec3(exponent));
+    vec3 magnitude = abs(value);
+    return sign(value) * vec3(
+        magnitude.r > 0.0 ? pow(magnitude.r, exponent) : 0.0,
+        magnitude.g > 0.0 ? pow(magnitude.g, exponent) : 0.0,
+        magnitude.b > 0.0 ? pow(magnitude.b, exponent) : 0.0
+    );
 }
 
 float color_channel_below(float value, float threshold, float below, float above) {
@@ -196,14 +201,21 @@ float decode_pq_channel(float value) {
     if (value <= 0.0) {
         return 0.0;
     }
-    float p = pow(value, 1.0 / 78.84375);
+    float clamped = min(value, 1.0);
+    float p = pow(clamped, 1.0 / 78.84375);
     float numerator = max(p - 0.8359375, 0.0);
+    if (numerator <= 0.0) {
+        return 0.0;
+    }
     float denominator = max(18.8515625 - 18.6875 * p, 1e-6);
     return pow(numerator / denominator, 1.0 / 0.1593017578125);
 }
 
 float encode_pq_channel(float value) {
-    float y = pow(max(value, 0.0), 0.1593017578125);
+    if (value <= 0.0) {
+        return 0.0;
+    }
+    float y = pow(value, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
 }
 
@@ -358,6 +370,10 @@ vec4 apply_color(
     int tonemap
 ) {
     if (needs_color_path == 1) {
+        if (src_has_alpha == 1 && color.a <= 0.0) {
+            color.rgb = vec3(0.0);
+            return color;
+        }
         vec3 rgb = color.rgb;
         if (src_has_alpha == 1 && alpha_mode == ALPHA_PREMUL_ELECTRICAL) {
             rgb /= max(color.a, COLOR_ALPHA_EPS);
@@ -396,7 +412,11 @@ vec2 yuv_chroma_coord(vec2 uv, vec2 luma_size, vec2 site) {
 // including range expansion. `vec4(y, cb, cr, 1)`.
 vec3 yuv_to_rgb(float y, float cb, float cr, vec4 row0, vec4 row1, vec4 row2) {
     vec4 yuv_sample = vec4(y, cb, cr, 1.0);
-    return vec3(dot(row0, yuv_sample), dot(row1, yuv_sample), dot(row2, yuv_sample));
+    return clamp(
+        vec3(dot(row0, yuv_sample), dot(row1, yuv_sample), dot(row2, yuv_sample)),
+        0.0,
+        1.0
+    );
 }
 
 #endif

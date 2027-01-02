@@ -2733,3 +2733,442 @@ fn zero_radius_clamps_to_one_and_large_radius_blur_matches_on_gles_and_vulkan() 
     let vk_r32 = render_blur(&mut *pair.vulkan, 32, 2);
     assert_close(&gl_r32, &vk_r32, 4);
 }
+
+#[test]
+fn yuv_bt2020_and_full_range_nv12_and_p010_match_on_gles_and_vulkan() {
+    use crate::color::{
+        yuv::{apply_rows, CoefficientKind, VideoRange},
+        Coefficients, ColorRepresentation,
+    };
+
+    let Some(mut pair) = pair() else {
+        eprintln!("skipping bt2020/full-range yuv comparison: no matching DRM node");
+        return;
+    };
+
+    let cases = [
+        (
+            DrmFourcc::Nv12,
+            false,
+            CoefficientKind::Bt2020,
+            VideoRange::Limited,
+            128u16,
+            96u16,
+            160u16,
+        ),
+        (DrmFourcc::Nv12, false, CoefficientKind::Bt709, VideoRange::Full, 128, 96, 160),
+        (DrmFourcc::P010, true, CoefficientKind::Bt2020, VideoRange::Full, 512, 384, 640),
+    ];
+
+    for (fourcc, ten_bit, kind, range, y, cb, cr) in cases {
+        let conversion = ColorRepresentation {
+            coefficients: Some(Coefficients { kind, range }),
+            ..ColorRepresentation::default()
+        }
+        .yuv_conversion(ten_bit);
+        let Some(dmabuf) = dumb_yuv(&pair.gbm, fourcc, 4, 4, ten_bit, |plane, x, _row| {
+            if plane == 0 {
+                y
+            } else if x % 2 == 0 {
+                cb
+            } else {
+                cr
+            }
+        }) else {
+            yuv_note(&format!("skip {fourcc:?} {kind:?} {range:?}: no dumb buffer"));
+            continue;
+        };
+        let Some((gl_texture, vk_texture)) = import_yuv_textures(&mut pair, dmabuf, fourcc) else {
+            yuv_note(&format!("skip {fourcc:?} {kind:?} {range:?}: neither renderer imported it"));
+            continue;
+        };
+        let paint_one = |texture| {
+            let mut painted = element(texture, 0, 0, 4, 4, u8::MAX, TextureMask::None);
+            if let FrameElement::Texture { element, .. } = &mut painted {
+                element.yuv = Some(conversion);
+            }
+            painted
+        };
+        let gles = gl_texture.map(|texture| paint(&mut *pair.gl, paint_one(texture), 4, 4));
+        let vulkan = vk_texture.map(|texture| paint(&mut *pair.vulkan, paint_one(texture), 4, 4));
+        if let (Some(gl), Some(vk)) = (&gles, &vulkan) {
+            assert_close(gl, vk, 2);
+        }
+        let sample = if ten_bit {
+            let norm = |code: u16| ((u32::from(code) << 6) as f32) / 65535.0;
+            apply_rows(conversion.rows, norm(y), norm(cb), norm(cr))
+        } else {
+            apply_rows(conversion.rows, y as f32 / 255.0, cb as f32 / 255.0, cr as f32 / 255.0)
+        };
+        let expected = bgra_of(sample);
+        for y_px in 0..4 {
+            for x in 0..4 {
+                if let Some(gl) = &gles {
+                    assert_bgra_close(
+                        &format!("{fourcc:?} {kind:?} {range:?} gles {x},{y_px}"),
+                        pixel(gl, 4, x, y_px),
+                        &expected,
+                    );
+                }
+                if let Some(vk) = &vulkan {
+                    assert_bgra_close(
+                        &format!("{fourcc:?} {kind:?} {range:?} vulkan {x},{y_px}"),
+                        pixel(vk, 4, x, y_px),
+                        &expected,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn yuv_chroma_siting_types_one_through_five_match_on_gles_and_vulkan() {
+    use crate::color::{ChromaSite, ColorRepresentation};
+
+    let Some(mut pair) = pair() else {
+        eprintln!("skipping chroma siting comparison: no matching DRM node");
+        return;
+    };
+
+    let chroma = |x: usize, chroma_row: usize| match (x / 2, chroma_row) {
+        (0, 0) => (64u16, 128u16),
+        (1, 0) => (192, 128),
+        (0, 1) => (128, 64),
+        _ => (128, 192),
+    };
+    let Some(dmabuf) = dumb_yuv(&pair.gbm, DrmFourcc::Nv12, 4, 4, false, |plane, x, row| {
+        if plane == 0 {
+            126
+        } else {
+            let (cb, cr) = chroma(x, row);
+            if x % 2 == 0 {
+                cb
+            } else {
+                cr
+            }
+        }
+    }) else {
+        yuv_note("skip chroma siting: no dumb buffer");
+        return;
+    };
+    let Some((gl_texture, vk_texture)) = import_yuv_textures(&mut pair, dmabuf, DrmFourcc::Nv12)
+    else {
+        yuv_note("skip chroma siting: neither renderer imported it");
+        return;
+    };
+
+    for site in [
+        ChromaSite::Type1,
+        ChromaSite::Type2,
+        ChromaSite::Type3,
+        ChromaSite::Type4,
+        ChromaSite::Type5,
+    ] {
+        let conversion =
+            ColorRepresentation { chroma: Some(site), ..ColorRepresentation::default() }
+                .yuv_conversion(false);
+        let paint_site = |texture| {
+            let mut painted = element(texture, 0, 0, 4, 4, u8::MAX, TextureMask::None);
+            if let FrameElement::Texture { element, .. } = &mut painted {
+                element.yuv = Some(conversion);
+            }
+            painted
+        };
+        let gl = gl_texture
+            .as_ref()
+            .map(|texture| paint(&mut *pair.gl, paint_site(Rc::clone(texture)), 4, 4));
+        let vk = vk_texture
+            .as_ref()
+            .map(|texture| paint(&mut *pair.vulkan, paint_site(Rc::clone(texture)), 4, 4));
+        if let (Some(gl), Some(vk)) = (&gl, &vk) {
+            assert_close(gl, vk, 2);
+        }
+    }
+}
+
+#[test]
+fn yuv_footroom_headroom_and_premul_zero_alpha_pq_stay_finite_without_nan() {
+    use crate::{color::ColorRepresentation, render::color_pipeline::ALPHA_PREMUL_ELECTRICAL};
+
+    let Some(mut pair) = pair() else {
+        eprintln!("skipping PQ safety comparison: no matching DRM node");
+        return;
+    };
+
+    let manager = ColorManager::new();
+    let srgb = manager.srgb_gamma22();
+    let mut pq_params = ImageDescriptionParams::srgb_gamma22();
+    pq_params.tf = TransferFunction::St2084Pq;
+    pq_params.luminances = Luminances::ST2084_PQ;
+    let pq = manager.intern(pq_params);
+    let pq_to_srgb = ColorTransform::between(&pq, &srgb, RenderIntent::Perceptual)
+        .transform()
+        .expect("pq to srgb");
+
+    // Sub-case A: NV12 limited-range footroom, achromatic headroom, and illegal chroma headroom.
+    let yuv_cases = [
+        (0u16, 128u16, 128u16, "footroom"),
+        (255, 128, 128, "achromatic_headroom"),
+        (255, 255, 255, "chroma_headroom"),
+    ];
+    let conversion = ColorRepresentation::default().yuv_conversion(false);
+    for (y, cb, cr, label) in yuv_cases {
+        let Some(dmabuf) = dumb_yuv(&pair.gbm, DrmFourcc::Nv12, 4, 4, false, |plane, x, _row| {
+            if plane == 0 {
+                y
+            } else if x % 2 == 0 {
+                cb
+            } else {
+                cr
+            }
+        }) else {
+            yuv_note(&format!("skip {label}: no dumb buffer"));
+            continue;
+        };
+        let Some((gl_texture, vk_texture)) =
+            import_yuv_textures(&mut pair, dmabuf, DrmFourcc::Nv12)
+        else {
+            yuv_note(&format!("skip {label}: neither renderer imported it"));
+            continue;
+        };
+        let paint_pq_yuv = |texture| {
+            let mut painted = element(texture, 0, 0, 4, 4, u8::MAX, TextureMask::None);
+            if let FrameElement::Texture { element, .. } = &mut painted {
+                element.yuv = Some(conversion);
+                element.color = Some(Rc::new(pq_to_srgb));
+            }
+            painted
+        };
+        let gl = gl_texture.map(|texture| paint(&mut *pair.gl, paint_pq_yuv(texture), 4, 4));
+        let vk = vk_texture.map(|texture| paint(&mut *pair.vulkan, paint_pq_yuv(texture), 4, 4));
+        if let (Some(gl), Some(vk)) = (&gl, &vk) {
+            assert_close(gl, vk, 2);
+        }
+        for (backend, bytes) in [("gles", &gl), ("vulkan", &vk)] {
+            let Some(bytes) = bytes else { continue };
+            let px = pixel(bytes, 4, 1, 1);
+            assert_eq!(px[3], 255, "{backend} {label} alpha, got {px:?}");
+            match label {
+                "footroom" => {
+                    assert!(
+                        px[0] <= 2 && px[1] <= 2 && px[2] <= 2,
+                        "{backend} footroom must stay black, got {px:?}"
+                    );
+                }
+                "achromatic_headroom" => {
+                    assert!(
+                        px[0] >= 250 && px[1] >= 250 && px[2] >= 250,
+                        "{backend} achromatic headroom must stay bright white, got {px:?}"
+                    );
+                }
+                "chroma_headroom" => {
+                    assert!(
+                        px[0] >= 250 && px[2] >= 250,
+                        "{backend} chroma headroom must stay finite without NaN wrap, got {px:?}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    // Sub-case B: premultiplied alpha == 0 with non-zero RGB under PQ -> sRGB.
+    let size = 16;
+    let bg_color = [40, 80, 120, 255];
+    let bg_bytes = solid(bg_color, size, size);
+    let fg_bytes = solid([0, 0, 255, 0], size, size);
+    let build_scene = |renderer: &mut dyn Renderer| {
+        let bg_tex = shm(renderer, &bg_bytes, size, size);
+        let fg_tex = shm(renderer, &fg_bytes, size, size);
+        let mut fg = element(fg_tex, 0, 0, size, size, u8::MAX, TextureMask::None);
+        if let FrameElement::Texture { element, .. } = &mut fg {
+            element.blend = true;
+            element.alpha_mode = ALPHA_PREMUL_ELECTRICAL;
+            element.color = Some(Rc::new(pq_to_srgb));
+        }
+        vec![element(bg_tex, 0, 0, size, size, u8::MAX, TextureMask::None), fg]
+    };
+    let gl_scene = build_scene(&mut *pair.gl);
+    let vk_scene = build_scene(&mut *pair.vulkan);
+    let gl = paint_elements(&mut *pair.gl, gl_scene, size, size);
+    let vk = paint_elements(&mut *pair.vulkan, vk_scene, size, size);
+    assert_close(&gl, &vk, 1);
+    assert_eq!(pixel(&gl, size, 8, 8), &bg_color);
+    assert_eq!(pixel(&vk, size, 8, 8), &bg_color);
+}
+
+#[test]
+fn p010_bt2020_pq_to_srgb_tonemap_and_out_of_gamut_clamp_match_on_gles_and_vulkan() {
+    use crate::color::{
+        yuv::{CoefficientKind, VideoRange},
+        Coefficients, ColorRepresentation,
+    };
+
+    let Some(mut pair) = pair() else {
+        eprintln!("skipping p010 bt2020 pq tonemap comparison: no matching DRM node");
+        return;
+    };
+
+    let manager = ColorManager::new();
+    let bt2100_to_srgb = ColorTransform::between(
+        &manager.windows_bt2100(),
+        &manager.srgb_gamma22(),
+        RenderIntent::Perceptual,
+    )
+    .transform()
+    .expect("bt2100 to srgb");
+    assert!(bt2100_to_srgb.tonemap.is_some(), "BT.2100 -> sRGB must enable tonemapping");
+
+    // Top half (rows 0..2): saturated out-of-gamut BT.2020 green (~203 nits PQ).
+    // Bottom half (rows 2..4): 203-nit achromatic white.
+    let Some(dmabuf) = dumb_yuv(&pair.gbm, DrmFourcc::P010, 4, 4, true, |plane, x, row| {
+        if plane == 0 {
+            if row < 2 {
+                408
+            } else {
+                572
+            }
+        } else if row == 0 {
+            if x % 2 == 0 {
+                325
+            } else {
+                273
+            }
+        } else {
+            512
+        }
+    }) else {
+        yuv_note("skip p010 bt2020 pq: no dumb buffer");
+        return;
+    };
+    let Some((gl_texture, vk_texture)) = import_yuv_textures(&mut pair, dmabuf, DrmFourcc::P010)
+    else {
+        yuv_note("skip p010 bt2020 pq: neither renderer imported it");
+        return;
+    };
+
+    let conversion = ColorRepresentation {
+        coefficients: Some(Coefficients {
+            kind: CoefficientKind::Bt2020,
+            range: VideoRange::Limited,
+        }),
+        ..ColorRepresentation::default()
+    }
+    .yuv_conversion(true);
+
+    let paint_bt2100 = |texture| {
+        let mut painted = element(texture, 0, 0, 4, 4, u8::MAX, TextureMask::None);
+        if let FrameElement::Texture { element, .. } = &mut painted {
+            element.yuv = Some(conversion);
+            element.color = Some(Rc::new(bt2100_to_srgb));
+        }
+        painted
+    };
+    let gl = gl_texture.map(|texture| paint(&mut *pair.gl, paint_bt2100(texture), 4, 4));
+    let vk = vk_texture.map(|texture| paint(&mut *pair.vulkan, paint_bt2100(texture), 4, 4));
+    if let (Some(gl), Some(vk)) = (&gl, &vk) {
+        assert_close(gl, vk, 3);
+    }
+
+    for (backend, bytes) in [("gles", &gl), ("vulkan", &vk)] {
+        let Some(bytes) = bytes else { continue };
+        let oog = pixel(bytes, 4, 0, 0);
+        assert_eq!(oog[3], 255, "{backend} out-of-gamut alpha, got {oog:?}");
+        assert!(
+            oog[1] >= 150 && oog[0] <= 10 && oog[2] <= 10,
+            "{backend} BT.2020 green must clamp cleanly to finite SDR green, got {oog:?}"
+        );
+        let white = pixel(bytes, 4, 0, 3);
+        assert_eq!(white[3], 255, "{backend} white alpha, got {white:?}");
+        assert!(
+            white[0] >= 180 && white[1] >= 180 && white[2] >= 180,
+            "{backend} 203-nit white must stay bright SDR white, got {white:?}"
+        );
+    }
+}
+
+#[test]
+fn mixed_sdr_hdr_translucent_and_blur_under_linear_blend_match_on_gles_and_vulkan() {
+    let Some(mut pair) = pair() else {
+        eprintln!("skipping mixed linear_blend comparison: no matching DRM node");
+        return;
+    };
+
+    let size = 32;
+    let manager = ColorManager::new();
+    let srgb = manager.srgb_gamma22();
+    let mut pq_params = ImageDescriptionParams::srgb_gamma22();
+    pq_params.tf = TransferFunction::St2084Pq;
+    pq_params.luminances = Luminances::ST2084_PQ;
+    let pq = manager.intern(pq_params);
+    let srgb_to_pq = Rc::new(
+        ColorTransform::between(&srgb, &pq, RenderIntent::Perceptual)
+            .transform()
+            .expect("srgb to pq"),
+    );
+
+    let sdr_bg_bytes = solid([30, 180, 220, 255], size, size);
+    let hdr_left_bytes = solid([80, 150, 180, 255], size / 2, size);
+    let sdr_top_bytes = solid([200, 80, 40, 255], 16, 24);
+    let blur_rect = RectI::new(8, 4, 16, 24).expect("blur rect");
+    let blur_region =
+        crate::render::BlurRegion { bounds: blur_rect, rects: Rc::from(vec![blur_rect]) };
+
+    let render_mixed = |renderer: &mut dyn Renderer| {
+        let sdr_bg_tex = shm(renderer, &sdr_bg_bytes, size, size);
+        let hdr_left_tex = shm(renderer, &hdr_left_bytes, size / 2, size);
+        let sdr_top_tex = shm(renderer, &sdr_top_bytes, 16, 24);
+
+        let mut sdr_bg = element(sdr_bg_tex, 0, 0, size, size, u8::MAX, TextureMask::None);
+        if let FrameElement::Texture { element, .. } = &mut sdr_bg {
+            element.color = Some(Rc::clone(&srgb_to_pq));
+        }
+        let hdr_left = element(hdr_left_tex, 0, 0, size / 2, size, u8::MAX, TextureMask::None);
+        let blur = FrameElement::Effect {
+            phase: FramePhase::UnderWindow,
+            element: EffectElement::SurfaceBlurBackdrop {
+                region: blur_region.clone(),
+                style: BlurVisualStyle { radius: 2, passes: 1 },
+                alpha: u8::MAX,
+            },
+        };
+        let mut sdr_top = element(sdr_top_tex, 8, 4, 16, 24, 128, TextureMask::None);
+        if let FrameElement::Texture { element, .. } = &mut sdr_top {
+            element.color = Some(Rc::clone(&srgb_to_pq));
+        }
+
+        let recipe = OutputFrameRecipe { elements: vec![sdr_bg, hdr_left, blur, sdr_top] };
+        let damage = DamageRegion::from_rect(RectI::new(0, 0, size, size).expect("damage"));
+        let mut target = renderer
+            .create_offscreen_target(size, size)
+            .expect("offscreen");
+        renderer
+            .render(
+                &mut *target,
+                RenderFrame {
+                    recipe: &recipe,
+                    damage: &damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    blur_reference: None,
+                    clear_color: None,
+                    linear_blend: Some(TransferFunction::St2084Pq),
+                    supersample: None,
+                    supersample_damage: None,
+                },
+            )
+            .expect("render");
+        let stride = size as usize * 4;
+        let mut bytes = vec![0_u8; stride * size as usize];
+        renderer
+            .readback(&*target, RectI::new(0, 0, size, size).expect("read"), stride, &mut bytes)
+            .expect("readback");
+        bytes
+    };
+
+    let gl = render_mixed(&mut *pair.gl);
+    let vk = render_mixed(&mut *pair.vulkan);
+    assert_close(&gl, &vk, 4);
+}
