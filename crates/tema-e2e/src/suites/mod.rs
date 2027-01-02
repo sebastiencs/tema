@@ -3,6 +3,7 @@ pub mod color;
 pub mod damage;
 pub mod occlusion;
 pub mod protocol;
+pub mod stress;
 
 use std::path::PathBuf;
 
@@ -23,5 +24,6 @@ pub fn all_tests<'a>() -> Vec<TestCase<SuiteContext<'a>>> {
     tests.extend(blur::tests());
     tests.extend(color::tests());
     tests.extend(protocol::tests());
+    tests.extend(stress::tests());
     tests
 }
