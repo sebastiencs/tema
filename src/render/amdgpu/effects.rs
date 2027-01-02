@@ -829,7 +829,10 @@ fn prepare_window_blur(
     let Some(bounds) = blur_snapshot_bounds(tw, th, frame.blur_reference, ring.outer, style) else {
         return Ok(None);
     };
-    let Some(scissors) = effect_scissors(tw, th, frame, bounds) else {
+    let Some(visible_outer) = ring.outer.outer_rect.intersection(bounds) else {
+        return Ok(None);
+    };
+    let Some(scissors) = effect_scissors(tw, th, frame, visible_outer) else {
         return Ok(None);
     };
 

@@ -220,31 +220,22 @@ pub(super) fn build_frame_plan_with_core(
     let (scene, in_frame_surfaces, presentation_feedbacks, surface_revisions) =
         super::collect_submission_metadata(&items, &software_cursor_items);
     let current_effects = collect_recorded_effects(&frame_elements);
-    let blurs: Vec<(RectI, RectI)> = frame_elements
-        .iter()
-        .filter_map(|element| match element {
-            super::RecordedFrameElement::Effect { element, .. } => {
-                blur_padded_bounds(element, output_bounds)
-            }
-            super::RecordedFrameElement::Texture { .. } => None,
-        })
-        .collect();
+    let blurs = collect_blur_bounds(&frame_elements, output_bounds);
 
     // Animation invalidation is snapshotted before buffer-age accumulation so a later
     // queue during this frame stays in the next generation.
     let pending_damage_snapshot = core.snapshot_pending_damage();
-    let mut history_damage = scene_change_damage(
+    let history_damage = compute_history_damage_with_blurs(
         output_bounds,
         &items,
         core.last_scene(),
+        &frame_elements,
         &current_effects,
         core.last_effects(),
+        &pending_damage_snapshot,
         core.force_full_redraw(),
+        live_workspace_transition,
     );
-    history_damage.add_region_capped(&pending_damage_snapshot, MAX_DAMAGE_RECTS);
-    damage_live_workspace_transition(&mut history_damage, live_workspace_transition, output_bounds);
-    history_damage.intersect_rect(output_bounds);
-    expand_damage_for_padding_and_blurs(&mut history_damage, &items, &blurs, output_bounds, false);
 
     let mut render_damage = if history_damage.is_empty()
         && cursor_plane.is_none()
@@ -264,12 +255,11 @@ pub(super) fn build_frame_plan_with_core(
         {
             render_damage.add_rect_capped(output_bounds, MAX_DAMAGE_RECTS);
         }
-        expand_damage_for_padding_and_blurs(
+        expand_render_damage_for_padding_and_blurs(
             &mut render_damage,
             &items,
             &blurs,
             output_bounds,
-            true,
         );
         render_damage.coalesce_extents(MAX_DAMAGE_RECTS);
         render_damage
@@ -283,12 +273,11 @@ pub(super) fn build_frame_plan_with_core(
                 (direct_scanout_bounds.width, direct_scanout_bounds.height),
             );
             render_damage = ss_plan.scene_damage.clone();
-            expand_damage_for_padding_and_blurs(
+            expand_render_damage_for_padding_and_blurs(
                 &mut render_damage,
                 &items,
                 &blurs,
                 output_bounds,
-                true,
             );
             Some(crate::render::SupersampleDamagePlan {
                 scene_damage: render_damage.clone(),
@@ -394,7 +383,6 @@ pub(super) fn build_frame_plan_with_core(
                     underlay_idx,
                     cutout_clip,
                     grow_under_border,
-                    &blurs,
                     &pending_damage_snapshot,
                     core,
                     extra_underlay_cursor,
@@ -839,6 +827,63 @@ fn blur_padded_bounds(
     Some((output_effect_rect, padded_rect))
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BlurBounds {
+    effect_rect: RectI,
+    padded_rect: RectI,
+}
+
+fn collect_blur_bounds(
+    frame_elements: &[super::RecordedFrameElement],
+    output_bounds: RectI,
+) -> Vec<BlurBounds> {
+    frame_elements
+        .iter()
+        .filter_map(|element| match element {
+            super::RecordedFrameElement::Effect { element, .. } => {
+                blur_padded_bounds(element, output_bounds)
+                    .map(|(effect_rect, padded_rect)| BlurBounds { effect_rect, padded_rect })
+            }
+            super::RecordedFrameElement::Texture { .. } => None,
+        })
+        .collect()
+}
+
+fn split_effect_change_damage(
+    current: &[super::RecordedEffectState],
+    previous: &[super::RecordedEffectState],
+) -> (DamageRegion, Vec<bool>) {
+    let mut removed_damage = DamageRegion::new();
+    let mut changed_current = vec![false; current.len()];
+    if current == previous {
+        return (removed_damage, changed_current);
+    }
+    let mut matched = vec![false; previous.len()];
+    for (cur_idx, current_effect) in current.iter().enumerate() {
+        if let Some(prev_idx) =
+            previous
+                .iter()
+                .enumerate()
+                .position(|(prev_idx, previous_effect)| {
+                    !matched[prev_idx] && previous_effect == current_effect
+                })
+        {
+            matched[prev_idx] = true;
+        } else {
+            changed_current[cur_idx] = true;
+        }
+    }
+    for (index, previous_effect) in previous.iter().enumerate() {
+        if !matched[index] {
+            if let Some(bounds) = effect_damage_bounds(&previous_effect.element) {
+                removed_damage.add_rect_capped(bounds, MAX_DAMAGE_RECTS);
+            }
+        }
+    }
+    (removed_damage, changed_current)
+}
+
+#[cfg(test)]
 fn effect_change_damage(
     current: &[super::RecordedEffectState],
     previous: &[super::RecordedEffectState],
@@ -894,17 +939,111 @@ fn expand_sample_padding_for(
     padded
 }
 
+fn compute_history_damage_with_blurs(
+    output_bounds: RectI,
+    items: &[super::SceneItem],
+    last_scene: &[super::SceneItemState],
+    frame_elements: &[super::RecordedFrameElement],
+    current_effects: &[super::RecordedEffectState],
+    last_effects: &[super::RecordedEffectState],
+    pending_damage: &DamageRegion,
+    force_full_redraw: bool,
+    live_workspace_transition: bool,
+) -> DamageRegion {
+    let current_order: Vec<_> = items.iter().map(|item| item.state.key).collect();
+    let previous_order = scene_order(last_scene);
+    if !crate::ENABLE_DAMAGE
+        || force_full_redraw
+        || live_workspace_transition
+        || current_order != previous_order
+        || items.len() != last_scene.len()
+    {
+        return DamageRegion::from_rect(output_bounds);
+    }
+
+    let mut item_damages = Vec::with_capacity(items.len());
+    for (current, previous) in items.iter().zip(last_scene.iter()) {
+        if current.state.key != previous.key {
+            return DamageRegion::from_rect(output_bounds);
+        }
+        if current.state.bounds != previous.bounds
+            || current.state.content_key != previous.content_key
+            || current.state.tex_transform != previous.tex_transform
+            || current.state.alpha != previous.alpha
+            || current.state.alpha_multiplier != previous.alpha_multiplier
+            || current.state.mask != previous.mask
+            || current.state.color_description_id != previous.color_description_id
+            || current.state.render_intent != previous.render_intent
+            || current.state.representation != previous.representation
+            || current.state.anr_dim != previous.anr_dim
+        {
+            let mut dmg = DamageRegion::new();
+            dmg.add_rect_capped(previous.bounds, MAX_DAMAGE_RECTS);
+            dmg.add_rect_capped(current.state.bounds, MAX_DAMAGE_RECTS);
+            item_damages.push(dmg);
+        } else {
+            item_damages.push(current.damage.clone());
+        }
+    }
+
+    let (removed_effect_damage, changed_current_effect) =
+        split_effect_change_damage(current_effects, last_effects);
+    let mut damage_below = DamageRegion::new();
+    damage_below.add_region_capped(pending_damage, MAX_DAMAGE_RECTS);
+    damage_below.add_region_capped(&removed_effect_damage, MAX_DAMAGE_RECTS);
+    damage_below.intersect_rect(output_bounds);
+
+    let mut eff_idx = 0usize;
+    for element in frame_elements {
+        match element {
+            super::RecordedFrameElement::Texture { item_index, .. } => {
+                if !item_damages[*item_index].is_empty() {
+                    damage_below.add_region_capped(&item_damages[*item_index], MAX_DAMAGE_RECTS);
+                }
+                let item = &items[*item_index];
+                if item.sample_damage_padding > 0 && !damage_below.is_empty() {
+                    let mut hit = damage_below.clone();
+                    hit.intersect_rect(item.state.bounds);
+                    if !hit.is_empty() {
+                        hit.expand(item.sample_damage_padding);
+                        hit.intersect_rect(item.state.bounds);
+                        hit.intersect_rect(output_bounds);
+                        damage_below.add_region_capped(&hit, MAX_DAMAGE_RECTS);
+                    }
+                }
+            }
+            super::RecordedFrameElement::Effect { element, .. } => {
+                let idx = eff_idx;
+                eff_idx += 1;
+                if let Some((effect_rect, padded_rect)) = blur_padded_bounds(element, output_bounds)
+                {
+                    if damage_below.intersects_rect(padded_rect) {
+                        damage_below.add_rect_capped(effect_rect, MAX_DAMAGE_RECTS);
+                    }
+                }
+                if changed_current_effect[idx] {
+                    if let Some(bounds) = effect_damage_bounds(element) {
+                        damage_below.add_rect_capped(bounds, MAX_DAMAGE_RECTS);
+                    }
+                }
+            }
+        }
+    }
+
+    damage_below.intersect_rect(output_bounds);
+    damage_below.coalesce_extents(MAX_DAMAGE_RECTS);
+    damage_below
+}
+
 /// Expands `region` once for `sample_damage_padding`, then iterates blur activation to a
 /// fixed point without ever re-padding already-padded regions (0 extra iterations when no
 /// blur is hit, and at most `blurs.len() + 1` iterations overall).
-/// `expand_to_padded = false` adds each hit blur's `output_effect_rect` (for `history_damage`);
-/// `expand_to_padded = true` adds each hit blur's `padded_rect` (for `render_damage`).
-fn expand_damage_for_padding_and_blurs(
+/// Each hit blur (intersecting `effect_rect`) adds its `padded_rect` to `region`.
+fn expand_render_damage_for_padding_and_blurs(
     region: &mut DamageRegion,
     items: &[super::SceneItem],
-    blurs: &[(RectI, RectI)],
+    blurs: &[BlurBounds],
     output_bounds: RectI,
-    expand_to_padded: bool,
 ) {
     if region.is_empty() {
         return;
@@ -918,15 +1057,12 @@ fn expand_damage_for_padding_and_blurs(
     let mut active = vec![false; blurs.len()];
     loop {
         let mut added = DamageRegion::new();
-        for (index, &(effect_rect, padded_rect)) in blurs.iter().enumerate() {
-            if active[index] || !region.intersects_rect(padded_rect) {
+        for (index, blur) in blurs.iter().enumerate() {
+            if active[index] || !region.intersects_rect(blur.effect_rect) {
                 continue;
             }
             active[index] = true;
-            added.add_rect_capped(
-                if expand_to_padded { padded_rect } else { effect_rect },
-                MAX_DAMAGE_RECTS,
-            );
+            added.add_rect_capped(blur.padded_rect, MAX_DAMAGE_RECTS);
         }
         if added.is_empty() {
             break;
@@ -939,6 +1075,7 @@ fn expand_damage_for_padding_and_blurs(
     region.coalesce_extents(MAX_DAMAGE_RECTS);
 }
 
+#[cfg(test)]
 pub(super) fn scene_change_damage(
     output_bounds: RectI,
     items: &[super::SceneItem],
@@ -986,6 +1123,7 @@ pub(super) fn scene_change_damage(
     base_damage
 }
 
+#[cfg(test)]
 pub(super) fn damage_live_workspace_transition(
     damage: &mut DamageRegion,
     live: bool,
@@ -1021,8 +1159,9 @@ fn compute_visible_item_damage(
                 }
             }
             super::RecordedFrameElement::Effect { element, .. } => {
-                if let Some((_, padded_rect)) = blur_padded_bounds(element, output_bounds) {
-                    if render_damage.intersects_rect(padded_rect) {
+                if let Some((effect_rect, padded_rect)) = blur_padded_bounds(element, output_bounds)
+                {
+                    if render_damage.intersects_rect(effect_rect) {
                         occluded.subtract_rect(padded_rect);
                     }
                 }
@@ -1239,7 +1378,6 @@ pub(super) fn split_scene_for_underlay(
     underlay_idx: usize,
     cutout_clip: crate::state::RootSurfaceClip,
     grow_under_border: bool,
-    blurs: &[(RectI, RectI)],
     pending_damage: &DamageRegion,
     core: &super::output_pipeline::OutputPipelineCore,
     extra_overlay_items: &[super::SceneItem],
@@ -1296,22 +1434,17 @@ pub(super) fn split_scene_for_underlay(
         .map(|item| item.state.clone())
         .collect();
     let overlay_effects = collect_recorded_effects(&overlay_frame_elements);
+    let overlay_blurs = collect_blur_bounds(&overlay_frame_elements, output_bounds);
 
-    let mut overlay_history_damage = scene_change_damage(
+    let overlay_history_damage = compute_history_damage_with_blurs(
         output_bounds,
         &overlay_items,
         core.overlay_last_scene(),
+        &overlay_frame_elements,
         &overlay_effects,
         core.overlay_last_effects(),
+        pending_damage,
         core.overlay_force_full_redraw(),
-    );
-    overlay_history_damage.add_region_capped(pending_damage, MAX_DAMAGE_RECTS);
-    overlay_history_damage.intersect_rect(output_bounds);
-    expand_damage_for_padding_and_blurs(
-        &mut overlay_history_damage,
-        &overlay_items,
-        blurs,
-        output_bounds,
         false,
     );
 
@@ -1326,12 +1459,11 @@ pub(super) fn split_scene_for_underlay(
     } else {
         let mut overlay_render_damage =
             core.overlay_accumulate_damage_from_age(&overlay_history_damage, output_bounds);
-        expand_damage_for_padding_and_blurs(
+        expand_render_damage_for_padding_and_blurs(
             &mut overlay_render_damage,
             &overlay_items,
-            blurs,
+            &overlay_blurs,
             output_bounds,
-            true,
         );
         overlay_render_damage.intersect_rect(output_bounds);
         overlay_render_damage.coalesce_extents(MAX_DAMAGE_RECTS);
@@ -2482,7 +2614,7 @@ mod tests {
         let occluder_rect = RectI::new(90, 90, 120, 30).unwrap();
         let small_rect = RectI::new(0, 0, 30, 30).unwrap();
 
-        let make_scene = |small_damage: Option<RectI>, occluder_damage: Option<RectI>| {
+        let make_scene = |small_damage: Option<RectI>, upper_damage: Option<RectI>| {
             let mut deep = item(1, bounds, u8::MAX, super::super::SceneItemMask::None, bounds);
             deep.damage = DamageRegion::new();
             deep.opaque = true;
@@ -2490,15 +2622,15 @@ mod tests {
 
             let mut upper =
                 item(2, upper_rect, u8::MAX, super::super::SceneItemMask::None, upper_rect);
-            upper.damage = DamageRegion::new();
+            upper.damage = upper_damage
+                .map(DamageRegion::from_rect)
+                .unwrap_or_default();
             upper.opaque = true;
             upper.opaque_region = DamageRegion::from_rect(upper_rect);
 
             let mut occluder =
                 item(3, occluder_rect, u8::MAX, super::super::SceneItemMask::None, occluder_rect);
-            occluder.damage = occluder_damage
-                .map(DamageRegion::from_rect)
-                .unwrap_or_default();
+            occluder.damage = DamageRegion::new();
             occluder.opaque = true;
             occluder.opaque_region = DamageRegion::from_rect(occluder_rect);
 
@@ -2648,9 +2780,10 @@ mod tests {
         assert!(!plan3.items[1].damage.intersects_rect(occluder_rect));
         submit_composited_and_flip(&mut core, plan3);
 
-        // Damage inside blur1's padding margin (outside blur1_rect) expands render_damage to
-        // padded_rect1 and cascades to padded_rect2, unculling upper backdrop (item 1) beneath
-        // the blurs while upper still occludes deep (item 0).
+        // Damage inside blur1's padding margin on upper (below blur1, outside blur1_rect) expands
+        // history_damage to blur1_rect and render_damage to padded_rect1, unculling upper backdrop
+        // beneath blur1 while NOT falsely cascading to blur2 (padded_rect1 92..148 does not
+        // intersect blur2_rect 150..190).
         let margin_hit = RectI::new(93, 93, 2, 2).unwrap();
         let (items4, elems4) = make_scene(None, Some(margin_hit));
         let plan4 = build_frame_plan_with_core(
@@ -2671,11 +2804,106 @@ mod tests {
         assert!(plan4.history_damage.covers_rect(blur1_rect));
         assert!(!plan4.history_damage.intersects_rect(blur2_rect));
         assert!(plan4.damage.covers_rect(padded_rect1));
-        assert!(plan4.damage.covers_rect(padded_rect2));
+        assert!(!plan4.damage.intersects_rect(blur2_rect));
         assert!(plan4.items[1].damage.covers_rect(padded_rect1));
-        assert!(plan4.items[1].damage.covers_rect(padded_rect2));
+        assert!(!plan4.items[1].damage.intersects_rect(blur2_rect));
         assert!(!plan4.items[0].damage.intersects_rect(padded_rect1));
         assert!(!plan4.items[0].damage.intersects_rect(padded_rect2));
+
+        // When a second blur's effect_rect DOES intersect padded_rect1, fixed-point cascade
+        // still activates and unculls both blurs on upper (while upper still occludes deep).
+        let mut cascade_core = super::super::output_pipeline::OutputPipelineCore::new();
+        let cascade_blur2_style = crate::render::BlurVisualStyle { radius: 1, passes: 1 };
+        let cascade_blur2_rect = RectI::new(145, 100, 40, 40).unwrap();
+        // padding = 1 * 1 * 4 = 4
+        let cascade_padded_rect2 = RectI::new(141, 96, 48, 48).unwrap();
+        let make_cascade_scene = |upper_damage: Option<RectI>| {
+            let (items, mut elems) = make_scene(None, upper_damage);
+            elems[3] = super::super::RecordedFrameElement::Effect {
+                phase: crate::render::FramePhase::UnderWindow,
+                element: crate::render::EffectElement::WindowBlurBackdrop {
+                    ring: crate::render::RoundedRing {
+                        outer: clip(
+                            cascade_blur2_rect.x,
+                            cascade_blur2_rect.y,
+                            cascade_blur2_rect.width,
+                            cascade_blur2_rect.height,
+                            0,
+                        ),
+                        inner: clip(
+                            cascade_blur2_rect.x,
+                            cascade_blur2_rect.y,
+                            cascade_blur2_rect.width,
+                            cascade_blur2_rect.height,
+                            0,
+                        ),
+                    },
+                    style: cascade_blur2_style,
+                    alpha: u8::MAX,
+                },
+            };
+            (items, elems)
+        };
+        let (c_items1, c_elems1) = make_cascade_scene(None);
+        let c_plan1 = build_frame_plan_with_core(
+            bounds,
+            bounds,
+            false,
+            &mut cascade_core,
+            c_items1,
+            Vec::new(),
+            c_elems1,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        submit_composited_and_flip(&mut cascade_core, c_plan1);
+        let (c_items2, c_elems2) = make_cascade_scene(None);
+        let c_plan2 = build_frame_plan_with_core(
+            bounds,
+            bounds,
+            false,
+            &mut cascade_core,
+            c_items2,
+            Vec::new(),
+            c_elems2,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        submit_composited_and_flip(&mut cascade_core, c_plan2);
+        let (c_items3, c_elems3) = make_cascade_scene(Some(margin_hit));
+        let c_plan3 = build_frame_plan_with_core(
+            bounds,
+            bounds,
+            false,
+            &mut cascade_core,
+            c_items3,
+            Vec::new(),
+            c_elems3,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(c_plan3.history_damage.covers_rect(blur1_rect));
+        assert!(!c_plan3.history_damage.intersects_rect(cascade_blur2_rect));
+        assert!(c_plan3.damage.covers_rect(padded_rect1));
+        assert!(c_plan3.damage.covers_rect(cascade_padded_rect2));
+        assert!(c_plan3.items[1].damage.covers_rect(padded_rect1));
+        assert!(c_plan3.items[1].damage.covers_rect(cascade_padded_rect2));
+        assert!(!c_plan3.items[0].damage.intersects_rect(padded_rect1));
+        assert!(!c_plan3.items[0]
+            .damage
+            .intersects_rect(cascade_padded_rect2));
     }
 
     #[test]
@@ -2761,17 +2989,17 @@ mod tests {
         let occluder_rect = RectI::new(92, 92, 56, 28).unwrap();
         let small_rect = RectI::new(0, 0, 30, 30).unwrap();
 
-        let make_scene = |small_damage: Option<RectI>, occluder_damage: Option<RectI>| {
+        let make_scene = |small_damage: Option<RectI>, backdrop_damage: Option<RectI>| {
             let mut backdrop = item(1, bounds, u8::MAX, super::super::SceneItemMask::None, bounds);
-            backdrop.damage = DamageRegion::new();
+            backdrop.damage = backdrop_damage
+                .map(DamageRegion::from_rect)
+                .unwrap_or_default();
             backdrop.opaque = true;
             backdrop.opaque_region = DamageRegion::from_rect(bounds);
 
             let mut occluder =
                 item(2, occluder_rect, u8::MAX, super::super::SceneItemMask::None, occluder_rect);
-            occluder.damage = occluder_damage
-                .map(DamageRegion::from_rect)
-                .unwrap_or_default();
+            occluder.damage = DamageRegion::new();
             occluder.opaque = true;
             occluder.opaque_region = DamageRegion::from_rect(occluder_rect);
 
@@ -2914,6 +3142,195 @@ mod tests {
         assert!(plan5.items[0].damage.covers_rect(bounds));
         assert!(plan5.items[1].damage.covers_rect(occluder_rect));
         assert!(plan5.items[2].damage.covers_rect(small_rect));
+    }
+
+    #[test]
+    fn damage_above_blur_outside_effect_rect_does_not_trigger_blur_or_cascade_to_neighbor_tile() {
+        let bounds = RectI::new(0, 0, 300, 200).unwrap();
+        // padding = 4 * 1 * 4 = 16
+        let blur_style = crate::render::BlurVisualStyle { radius: 4, passes: 1 };
+        let make_blur_elem = |rect: RectI| super::super::RecordedFrameElement::Effect {
+            phase: crate::render::FramePhase::UnderWindow,
+            element: crate::render::EffectElement::WindowBlurBackdrop {
+                ring: crate::render::RoundedRing {
+                    outer: clip(rect.x, rect.y, rect.width, rect.height, 0),
+                    inner: clip(rect.x, rect.y, rect.width, rect.height, 0),
+                },
+                style: blur_style,
+                alpha: u8::MAX,
+            },
+        };
+
+        // Case A: 6px gap, 16px padding, opaque-bordered Tile 1 (no WindowBlurBackdrop) + blurred Tile 2.
+        {
+            let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+            let tile1_rect = RectI::new(10, 20, 100, 100).unwrap();
+            let tile2_rect = RectI::new(116, 20, 100, 100).unwrap();
+            let padded_rect2 = RectI::new(100, 4, 132, 132).unwrap();
+            let make_case_a = |tile1_damage: Option<RectI>| {
+                let mut wallpaper =
+                    item(1, bounds, u8::MAX, super::super::SceneItemMask::None, bounds);
+                wallpaper.damage = DamageRegion::new();
+                wallpaper.opaque = true;
+                wallpaper.opaque_region = DamageRegion::from_rect(bounds);
+
+                let mut tile1 =
+                    item(2, tile1_rect, u8::MAX, super::super::SceneItemMask::None, tile1_rect);
+                tile1.damage = tile1_damage
+                    .map(DamageRegion::from_rect)
+                    .unwrap_or_default();
+
+                let mut tile2 =
+                    item(3, tile2_rect, u8::MAX, super::super::SceneItemMask::None, tile2_rect);
+                tile2.damage = DamageRegion::new();
+
+                let elements = vec![
+                    super::super::RecordedFrameElement::Texture {
+                        phase: crate::render::FramePhase::Content,
+                        item_index: 0,
+                    },
+                    make_blur_elem(tile2_rect),
+                    super::super::RecordedFrameElement::Texture {
+                        phase: crate::render::FramePhase::Content,
+                        item_index: 2,
+                    },
+                    super::super::RecordedFrameElement::Texture {
+                        phase: crate::render::FramePhase::Content,
+                        item_index: 1,
+                    },
+                ];
+                (vec![wallpaper, tile1, tile2], elements)
+            };
+
+            for _ in 0..2 {
+                let (items, elems) = make_case_a(None);
+                let plan = build_frame_plan_with_core(
+                    bounds,
+                    bounds,
+                    false,
+                    &mut core,
+                    items,
+                    Vec::new(),
+                    elems,
+                    None,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                );
+                submit_composited_and_flip(&mut core, plan);
+            }
+
+            // Damage on Tile 1 inside padded_rect2 (100..232) and outside tile2_rect (116..216).
+            let tile1_hit = RectI::new(102, 40, 6, 20).unwrap();
+            assert!(padded_rect2.intersection(tile1_hit).is_some());
+            assert!(tile2_rect.intersection(tile1_hit).is_none());
+            let (items3, elems3) = make_case_a(Some(tile1_hit));
+            let plan3 = build_frame_plan_with_core(
+                bounds,
+                bounds,
+                false,
+                &mut core,
+                items3,
+                Vec::new(),
+                elems3,
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+            );
+            assert!(!plan3.history_damage.intersects_rect(tile2_rect));
+            assert!(!plan3.damage.intersects_rect(tile2_rect));
+            assert!(plan3.history_damage.covers_rect(tile1_hit));
+            assert!(plan3.damage.covers_rect(tile1_hit));
+        }
+
+        // Case B: 20px gap, 16px padding on both tiles (margins overlap in 114..126, while
+        // padded_rect1 0..126 stays outside Tile 2's effect_rect 130..230).
+        {
+            let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+            let tile1_rect = RectI::new(10, 20, 100, 100).unwrap();
+            let tile2_rect = RectI::new(130, 20, 100, 100).unwrap();
+            let padded_rect1 = RectI::new(0, 4, 126, 132).unwrap();
+            let make_case_b = |tile1_damage: Option<RectI>| {
+                let mut wallpaper =
+                    item(1, bounds, u8::MAX, super::super::SceneItemMask::None, bounds);
+                wallpaper.damage = DamageRegion::new();
+                wallpaper.opaque = true;
+                wallpaper.opaque_region = DamageRegion::from_rect(bounds);
+
+                let mut tile1 =
+                    item(2, tile1_rect, u8::MAX, super::super::SceneItemMask::None, tile1_rect);
+                tile1.damage = tile1_damage
+                    .map(DamageRegion::from_rect)
+                    .unwrap_or_default();
+
+                let mut tile2 =
+                    item(3, tile2_rect, u8::MAX, super::super::SceneItemMask::None, tile2_rect);
+                tile2.damage = DamageRegion::new();
+
+                let elements = vec![
+                    super::super::RecordedFrameElement::Texture {
+                        phase: crate::render::FramePhase::Content,
+                        item_index: 0,
+                    },
+                    make_blur_elem(tile2_rect),
+                    super::super::RecordedFrameElement::Texture {
+                        phase: crate::render::FramePhase::Content,
+                        item_index: 2,
+                    },
+                    make_blur_elem(tile1_rect),
+                    super::super::RecordedFrameElement::Texture {
+                        phase: crate::render::FramePhase::Content,
+                        item_index: 1,
+                    },
+                ];
+                (vec![wallpaper, tile1, tile2], elements)
+            };
+
+            for _ in 0..2 {
+                let (items, elems) = make_case_b(None);
+                let plan = build_frame_plan_with_core(
+                    bounds,
+                    bounds,
+                    false,
+                    &mut core,
+                    items,
+                    Vec::new(),
+                    elems,
+                    None,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                );
+                submit_composited_and_flip(&mut core, plan);
+            }
+
+            let (items3, elems3) = make_case_b(Some(tile1_rect));
+            let plan3 = build_frame_plan_with_core(
+                bounds,
+                bounds,
+                false,
+                &mut core,
+                items3,
+                Vec::new(),
+                elems3,
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+            );
+            assert_eq!(plan3.history_damage.rects(), &[tile1_rect]);
+            assert!(plan3.damage.covers_rect(padded_rect1));
+            assert!(!plan3.damage.intersects_rect(tile2_rect));
+        }
     }
 
     #[test]
@@ -4238,7 +4655,6 @@ mod tests {
             1,
             cutout_clip,
             true,
-            &[],
             &pending_empty,
             &core,
             &[],
@@ -4297,7 +4713,6 @@ mod tests {
             1,
             cutout_clip,
             true,
-            &[],
             &pending_empty,
             &core,
             &[],
@@ -4321,7 +4736,6 @@ mod tests {
             1,
             cutout_clip,
             true,
-            &[],
             &pending_empty,
             &core,
             &[],
@@ -4343,7 +4757,6 @@ mod tests {
             1,
             cutout_clip,
             true,
-            &[],
             &pending_empty,
             &core,
             &[],
