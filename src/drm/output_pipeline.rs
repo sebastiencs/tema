@@ -3734,4 +3734,72 @@ mod tests {
             crate::clients::ClientAction::ReleaseBuffer { buffer } if *buffer == fb2_buf
         )));
     }
+
+    #[test]
+    fn direct_scanout_back_to_back_defers_buffer_release_token_until_next_flip_retires_old_fb() {
+        let queue = crate::sync::BufferReleaseQueue::default();
+        let make_token = |buffer_id: u32| {
+            let buffer = crate::clients::Resolved::new(
+                crate::clients::ClientId::from_raw(1),
+                crate::protocol_generated::WlBufferId::from(buffer_id),
+                crate::state::ObjectId::from(buffer_id as usize),
+            );
+            (
+                buffer,
+                crate::sync::BufferReleaseToken::new(
+                    buffer,
+                    crate::sync::ReleasePoint::None,
+                    Vec::new(),
+                    queue.clone(),
+                ),
+            )
+        };
+
+        let mut core = OutputPipelineCore::default();
+        let mut dispatcher = crate::runner::Dispatcher::default();
+
+        // Direct-scanout frame 1: pinned in flight, then displayed after flip 1 completes.
+        let (buffer1, token1) = make_token(30);
+        core.mark_frame_submitted(SubmittedFrame::DirectScanout {
+            submission: test_submission(1),
+            scanout: ExternalScanoutFb::test_dummy(Some(token1)),
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            cursor_release_tokens: Vec::new(),
+        });
+        assert!(queue.is_empty());
+        assert!(core.finish_page_flip(1).is_some());
+        assert!(queue.is_empty());
+
+        // Direct-scanout frame 2: frame 1 moves to retiring_external_fbs while frame 2 is in flight.
+        let (buffer2, token2) = make_token(31);
+        core.mark_frame_submitted(SubmittedFrame::DirectScanout {
+            submission: test_submission(2),
+            scanout: ExternalScanoutFb::test_dummy(Some(token2)),
+            damage_blobs: Vec::new(),
+            cursor_slot: None,
+            cursor_release_tokens: Vec::new(),
+        });
+        assert!(queue.is_empty());
+
+        // Completing flip 2 retires frame 1 (releasing only buffer1), while buffer2 stays displayed.
+        assert!(core.finish_page_flip(2).is_some());
+        assert!(!queue.is_empty());
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::clients::ClientAction::ReleaseBuffer { buffer }] if *buffer == buffer1
+        ));
+
+        // Teardown via clear_external_scanout_fbs releases the displayed buffer2 token.
+        core.clear_external_scanout_fbs();
+        assert!(!queue.is_empty());
+        queue.drain_into(&mut dispatcher);
+        let actions = dispatcher.test_take_queued_actions::<crate::clients::ClientAction>();
+        assert!(matches!(
+            actions.as_slice(),
+            [crate::clients::ClientAction::ReleaseBuffer { buffer }] if *buffer == buffer2
+        ));
+    }
 }
