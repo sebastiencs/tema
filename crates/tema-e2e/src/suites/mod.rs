@@ -1,4 +1,5 @@
 pub mod damage;
+pub mod occlusion;
 
 use std::path::PathBuf;
 
@@ -15,5 +16,6 @@ pub struct SuiteContext<'a> {
 pub fn all_tests<'a>() -> Vec<TestCase<SuiteContext<'a>>> {
     let mut tests = Vec::new();
     tests.extend(damage::tests());
+    tests.extend(occlusion::tests());
     tests
 }
