@@ -260,6 +260,22 @@ pub(crate) fn preferred_scanout_fourcc(
     DrmFourcc::Xrgb8888
 }
 
+/// Driver-aware 8-bit/10-bit scanout format preference.
+/// On `apple` (DCP firmware 27), combining an `XRGB8888` primary with any overlay plane
+/// fails `apple_crtc_overlays_xrgb8888()` with `EINVAL`; prefer `ARGB8888` (opaque,
+/// cleared to alpha=1.0) when available so borrowed overlay cursors and video overlays work.
+pub(crate) fn preferred_scanout_fourcc_for_driver(
+    driver_name: &str,
+    ten_bit: bool,
+    available: impl Fn(DrmFourcc) -> bool,
+) -> DrmFourcc {
+    let fourcc = preferred_scanout_fourcc(ten_bit, &available);
+    if fourcc == DrmFourcc::Xrgb8888 && driver_name == "apple" && available(DrmFourcc::Argb8888) {
+        return DrmFourcc::Argb8888;
+    }
+    fourcc
+}
+
 pub(crate) fn is_ten_bit_scanout_fourcc(fourcc: DrmFourcc) -> bool {
     output_format(fourcc).is_some_and(|format| format.kind == FormatKind::Rgb10)
 }
@@ -327,9 +343,9 @@ mod format_table_tests {
 
     use super::{
         client_format, is_ten_bit_scanout_fourcc, known_format, output_format,
-        preferred_scanout_fourcc, renderer_query_fourccs, scanout_attempts, shm_capture_formats,
-        FormatKind, ABGR8888, ARGB2101010, ARGB8888, CLIENT_FORMATS, OUTPUT_FORMATS, XBGR8888,
-        XRGB8888,
+        preferred_scanout_fourcc, preferred_scanout_fourcc_for_driver, renderer_query_fourccs,
+        scanout_attempts, shm_capture_formats, FormatKind, ABGR8888, ARGB2101010, ARGB8888,
+        CLIENT_FORMATS, OUTPUT_FORMATS, XBGR8888, XRGB8888,
     };
 
     #[test]
@@ -476,6 +492,61 @@ mod format_table_tests {
             scanout_attempts(DrmFourcc::Xrgb8888, false),
             vec![(DrmFourcc::Xrgb8888, false)]
         );
+        assert_eq!(
+            scanout_attempts(DrmFourcc::Argb8888, false),
+            vec![(DrmFourcc::Argb8888, false), (DrmFourcc::Xrgb8888, false)]
+        );
+    }
+
+    #[test]
+    fn preferred_scanout_fourcc_for_driver_prefers_argb8888_on_apple_8bit_and_falls_back_to_xrgb8888(
+    ) {
+        assert_eq!(
+            preferred_scanout_fourcc_for_driver("apple", false, |fourcc| {
+                matches!(fourcc, DrmFourcc::Argb8888 | DrmFourcc::Xrgb8888)
+            }),
+            DrmFourcc::Argb8888
+        );
+        assert_eq!(
+            preferred_scanout_fourcc_for_driver("apple", false, |fourcc| {
+                fourcc == DrmFourcc::Xrgb8888
+            }),
+            DrmFourcc::Xrgb8888
+        );
+        assert_eq!(
+            preferred_scanout_fourcc_for_driver("apple", false, |_| false),
+            DrmFourcc::Xrgb8888
+        );
+    }
+
+    #[test]
+    fn preferred_scanout_fourcc_for_driver_keeps_ten_bit_and_non_apple_xrgb8888() {
+        assert_eq!(
+            preferred_scanout_fourcc_for_driver("apple", true, |_| true),
+            DrmFourcc::Xrgb2101010
+        );
+        assert_eq!(
+            preferred_scanout_fourcc_for_driver("apple", true, |fourcc| {
+                matches!(fourcc, DrmFourcc::Xbgr2101010 | DrmFourcc::Argb8888)
+            }),
+            DrmFourcc::Xbgr2101010
+        );
+        assert_eq!(
+            preferred_scanout_fourcc_for_driver("apple", true, |fourcc| {
+                fourcc == DrmFourcc::Argb8888
+            }),
+            DrmFourcc::Argb8888
+        );
+        for driver in ["amdgpu", "i915", "xe", "nouveau", "virtio_gpu"] {
+            assert_eq!(
+                preferred_scanout_fourcc_for_driver(driver, false, |_| true),
+                DrmFourcc::Xrgb8888
+            );
+            assert_eq!(
+                preferred_scanout_fourcc_for_driver(driver, true, |_| true),
+                DrmFourcc::Xrgb2101010
+            );
+        }
     }
 
     #[test]
@@ -1809,6 +1880,26 @@ fn cursor_plane_commit_geometry(
         src_width,
         src_height,
     }
+}
+
+fn borrowed_overlay_cursor_meets_min_size(
+    driver_name: &str,
+    cursor_x: i32,
+    cursor_y: i32,
+    fixed_cursor_size: (u32, u32),
+    crtc_bounds: RectI,
+) -> bool {
+    if driver_name != "apple" {
+        return true;
+    }
+    let geom = cursor_plane_commit_geometry(
+        PlaneType::Overlay,
+        cursor_x,
+        cursor_y,
+        fixed_cursor_size,
+        crtc_bounds,
+    );
+    geom.crtc_width >= 32 && geom.crtc_height >= 32
 }
 
 fn parse_plane_size_hints(blob: &[u8]) -> Vec<(u32, u32)> {
@@ -5032,6 +5123,7 @@ impl Drm {
         let leases = lease::DrmLeaseManager::default();
         let outputs = Self::init_drm_outputs(
             &drm,
+            &driver.name,
             renderer.as_mut(),
             &gbm,
             &mut resources,
@@ -5442,6 +5534,7 @@ impl Drm {
         self.renderer.make_current();
         let added = Self::init_drm_outputs(
             &self.fd,
+            &self.driver.name,
             self.renderer.as_mut(),
             &self.gbm,
             &mut self.resources,
@@ -6838,6 +6931,20 @@ impl Drm {
         {
             return None;
         }
+        if self
+            .output(drm_crtc_id)?
+            .in_use
+            .cursor_plane_is_borrowed_overlay()
+            && !borrowed_overlay_cursor_meets_min_size(
+                &self.driver.name,
+                x,
+                y,
+                (fb_width, fb_height),
+                framebuffer,
+            )
+        {
+            return None;
+        }
         if self.output(drm_crtc_id)?.cursor_plane_supported
             && self
                 .output(drm_crtc_id)?
@@ -7046,8 +7153,9 @@ impl Drm {
     }
 
     fn min_cursor_plane_size(&self) -> u32 {
-        // virtio rejects AddFB2 framebuffers smaller than 32x32 even for cursor planes.
-        if self.driver.name == "virtio_gpu" {
+        // virtio rejects AddFB2 framebuffers smaller than 32x32 even for cursor planes;
+        // apple-drm rejects visible planes smaller than 32x32 in apple_plane_atomic_check().
+        if self.driver.name == "virtio_gpu" || self.driver.name == "apple" {
             32
         } else {
             1
@@ -7446,7 +7554,7 @@ fn intersect_scanout_modifiers(
 fn scanout_max_bpc(in_use: &ConnectorInUse, fourcc: DrmFourcc) -> Option<ScanoutMaxBpc> {
     let bits = match fourcc {
         DrmFourcc::Xrgb2101010 | DrmFourcc::Xbgr2101010 => 10,
-        DrmFourcc::Xrgb8888 => 8,
+        DrmFourcc::Xrgb8888 | DrmFourcc::Argb8888 => 8,
         _ => return None,
     };
     let range = in_use.connector.max_bpc?;
@@ -7458,8 +7566,10 @@ fn scanout_max_bpc(in_use: &ConnectorInUse, fourcc: DrmFourcc) -> Option<Scanout
 }
 
 impl Drm {
+    #[allow(clippy::too_many_arguments)]
     fn init_drm_outputs(
         drm: &DrmFd,
+        driver_name: &str,
         renderer: &mut dyn Renderer,
         gbm: &GbmDevice,
         drm_resources: &mut DrmResources,
@@ -7513,7 +7623,7 @@ impl Drm {
             let name = in_use.connector.interface_name.clone();
             let crtc_handle = in_use.crtc.handle;
             let inherited = in_use.inherits_live_crtc();
-            match Self::init_drm_output(drm, renderer, gbm, in_use, color_for) {
+            match Self::init_drm_output(drm, driver_name, renderer, gbm, in_use, color_for) {
                 Ok(output) => {
                     outputs.insert(drm_crtc_id, output);
                 }
@@ -7552,6 +7662,7 @@ impl Drm {
 
     fn init_drm_output(
         drm: &DrmFd,
+        driver_name: &str,
         renderer: &mut dyn Renderer,
         gbm: &GbmDevice,
         in_use: ConnectorInUse,
@@ -7607,7 +7718,7 @@ impl Drm {
                 .connector
                 .max_bpc
                 .is_none_or(|range| range.includes(10));
-        let fourcc = preferred_scanout_fourcc(ten_bit_allowed, |fourcc| {
+        let fourcc = preferred_scanout_fourcc_for_driver(driver_name, ten_bit_allowed, |fourcc| {
             renderer_render_modifiers(renderer, fourcc)
                 .zip(in_use.primary_plane_modifiers(fourcc))
                 .is_some_and(|(rm, pm)| !intersect_scanout_modifiers(rm, pm).is_empty())
@@ -26814,6 +26925,30 @@ mod crtc_assignment_tests {
     }
 
     #[test]
+    fn scanout_max_bpc_accepts_argb8888_as_8_bpc() {
+        let (_, plane) = test_primary_plane(140);
+        let (_, crtc) = test_crtc(40, 0, false, 140);
+        let (_, mut connector) = test_connector(7, ConnectorState::Connected, &[40], None);
+        connector.max_bpc = Some(ConnectorMaxBpc { handle: prop(960), min: 6, max: 12 });
+        let mut in_use = ConnectorInUse {
+            crtc,
+            connector,
+            planes: vec![plane],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+            overlay_plane_indices: Vec::new(),
+        };
+
+        assert_eq!(scanout_max_bpc(&in_use, DrmFourcc::Argb8888).map(|s| s.bits), Some(8));
+
+        in_use.connector.max_bpc = Some(ConnectorMaxBpc { handle: prop(960), min: 10, max: 12 });
+        assert!(scanout_max_bpc(&in_use, DrmFourcc::Argb8888).is_none());
+
+        in_use.connector.max_bpc = Some(ConnectorMaxBpc { handle: prop(960), min: 6, max: 8 });
+        assert_eq!(scanout_max_bpc(&in_use, DrmFourcc::Argb8888).map(|s| s.bits), Some(8));
+    }
+
+    #[test]
     fn output_disable_request_resets_vrr_max_bpc_hdr_and_crtc_color_props() {
         let (_, mut plane) = test_primary_plane(140);
         let (_, mut overlay) = test_primary_plane(141);
@@ -28086,6 +28221,66 @@ mod crtc_assignment_tests {
                 src_height: 64 << 16,
             }
         );
+    }
+
+    #[test]
+    fn borrowed_overlay_cursor_meets_min_size_enforces_32x32_on_apple_only() {
+        let crtc_bounds = crate::region::RectI::new(0, 0, 1920, 1080).unwrap();
+
+        // Non-apple drivers allow any size even at the bottom-right edge.
+        for driver in ["amdgpu", "i915", "virtio_gpu"] {
+            assert!(super::borrowed_overlay_cursor_meets_min_size(
+                driver,
+                1919,
+                1079,
+                (64, 64),
+                crtc_bounds,
+            ));
+        }
+
+        // Apple requires clamped CRTC width >= 32 and height >= 32.
+        assert!(super::borrowed_overlay_cursor_meets_min_size(
+            "apple",
+            1888,
+            1048,
+            (64, 64),
+            crtc_bounds,
+        ));
+        assert!(!super::borrowed_overlay_cursor_meets_min_size(
+            "apple",
+            1889,
+            1048,
+            (64, 64),
+            crtc_bounds,
+        ));
+        assert!(!super::borrowed_overlay_cursor_meets_min_size(
+            "apple",
+            1888,
+            1049,
+            (64, 64),
+            crtc_bounds,
+        ));
+        assert!(!super::borrowed_overlay_cursor_meets_min_size(
+            "apple",
+            1920,
+            1080,
+            (64, 64),
+            crtc_bounds,
+        ));
+        assert!(super::borrowed_overlay_cursor_meets_min_size(
+            "apple",
+            100,
+            200,
+            (32, 32),
+            crtc_bounds,
+        ));
+        assert!(!super::borrowed_overlay_cursor_meets_min_size(
+            "apple",
+            100,
+            200,
+            (31, 64),
+            crtc_bounds,
+        ));
     }
 
     #[test]
