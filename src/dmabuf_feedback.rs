@@ -1,7 +1,7 @@
 //! Format table shared by every `zwp_linux_dmabuf_feedback_v1` object.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{self, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -38,7 +38,12 @@ pub struct DmabufFeedbackTable {
     /// Index in this vec is the `u16` stored in a tranche.
     pub pairs: Vec<(u32, u64)>,
     /// Devices in the order they were given. The first one is the main device.
+    /// Carries the full sampling modifier set (used for per-surface feedback).
     pub devices: Vec<DeviceTranche>,
+    /// Per-device tranches for `get_default_feedback`: formats that have at least one
+    /// non-linear, non-`INVALID` (tiled) scanout modifier across every scanout-capable
+    /// enabled output on the same DRM device are narrowed to their scanout-capable modifiers.
+    pub default_devices: Vec<DeviceTranche>,
     /// Opaque primary-plane pairs for outputs that can scan a client buffer out.
     pub scanout: Vec<ScanoutTranche>,
 }
@@ -110,8 +115,13 @@ pub fn build(
     previous: Option<&DmabufFeedbackTable>,
 ) -> Result<Option<DmabufFeedbackTable>, DmabufFeedbackError> {
     let (pairs, tranches, scanout) = compile(devices, scanout)?;
+    let default_devices = build_default_devices(&pairs, &tranches, &scanout);
     if let Some(previous) = previous {
-        if previous.pairs == pairs && previous.devices == tranches && previous.scanout == scanout {
+        if previous.pairs == pairs
+            && previous.devices == tranches
+            && previous.default_devices == default_devices
+            && previous.scanout == scanout
+        {
             return Ok(None);
         }
     }
@@ -120,7 +130,15 @@ pub fn build(
         u32::try_from(bytes.len()).map_err(|_| DmabufFeedbackError::TooManyPairs(pairs.len()))?;
     let memfd = seal_memfd(&bytes).map_err(DmabufFeedbackError::Memfd)?;
     let id = previous.map(|table| table.id.wrapping_add(1)).unwrap_or(1);
-    Ok(Some(DmabufFeedbackTable { id, memfd, size, pairs, devices: tranches, scanout }))
+    Ok(Some(DmabufFeedbackTable {
+        id,
+        memfd,
+        size,
+        pairs,
+        devices: tranches,
+        default_devices,
+        scanout,
+    }))
 }
 
 /// Opaque format/modifier pairs the primary plane shares with this device's sample set.
@@ -197,6 +215,61 @@ fn compile(
         });
     }
     Ok((pairs, tranches, scanout_tranches))
+}
+
+/// Narrow each device's default-feedback tranche to scanout-capable modifiers
+/// for any FourCC where every scanout-capable output on that DRM device shares
+/// at least one non-linear, non-`INVALID` (tiled) scanout modifier.
+fn build_default_devices(
+    pairs: &[(u32, u64)],
+    tranches: &[DeviceTranche],
+    scanout_tranches: &[ScanoutTranche],
+) -> Vec<DeviceTranche> {
+    let linear = crate::drm::Modifier::LINEAR.0;
+    let invalid = crate::drm::Modifier::INVALID.0;
+    tranches
+        .iter()
+        .map(|device| {
+            let mut matching = scanout_tranches
+                .iter()
+                .filter(|tranche| tranche.drm_id == device.drm_id);
+            let Some(first) = matching.next() else {
+                return device.clone();
+            };
+            let device_set: HashSet<u16> = device.indices.iter().copied().collect();
+            let mut common_scanout: HashSet<u16> = first
+                .indices
+                .iter()
+                .copied()
+                .filter(|idx| device_set.contains(idx))
+                .collect();
+            for tranche in matching {
+                let tranche_set: HashSet<u16> = tranche.indices.iter().copied().collect();
+                common_scanout.retain(|idx| tranche_set.contains(idx));
+            }
+            let tiled_scanout_fourccs: HashSet<u32> = common_scanout
+                .iter()
+                .filter_map(|&idx| pairs.get(idx as usize).copied())
+                .filter_map(|(fourcc, modifier)| {
+                    (modifier != linear && modifier != invalid).then_some(fourcc)
+                })
+                .collect();
+            if tiled_scanout_fourccs.is_empty() {
+                return device.clone();
+            }
+            let indices = device
+                .indices
+                .iter()
+                .copied()
+                .filter(|idx| {
+                    pairs.get(*idx as usize).is_some_and(|&(fourcc, _)| {
+                        !tiled_scanout_fourccs.contains(&fourcc) || common_scanout.contains(idx)
+                    })
+                })
+                .collect();
+            DeviceTranche { drm_id: device.drm_id, dev: device.dev, indices }
+        })
+        .collect()
 }
 
 fn encode_pairs(pairs: &[(u32, u64)]) -> Vec<u8> {
@@ -390,5 +463,125 @@ mod tests {
 
         assert_eq!(advertised_dev_t(Some(render_dev), null.as_raw_fd(), Some(9)), Some(render_dev));
         assert_eq!(advertised_dev_t(None, null.as_raw_fd(), Some(9)), Some(null_rdev));
+    }
+
+    fn tranche_pairs(table: &DmabufFeedbackTable, tranche: &DeviceTranche) -> Vec<(u32, u64)> {
+        tranche
+            .indices
+            .iter()
+            .map(|&idx| table.pairs[idx as usize])
+            .collect()
+    }
+
+    #[test]
+    fn default_devices_narrows_formats_with_tiled_scanout_and_keeps_linear_only_formats() {
+        let ar24 = u32::from_le_bytes(*b"AR24");
+        let ab4h = u32::from_le_bytes(*b"AB4H");
+        let linear = Modifier::LINEAR.0;
+        let invalid = Modifier::INVALID.0;
+        let tiled_1 = 0x0c00_0000_0000_0001;
+        let tiled_2 = 0x0c00_0000_0000_0002;
+        let tiled_3 = 0x0c00_0000_0000_0003;
+
+        let sampling = device(
+            1,
+            10,
+            vec![
+                (ar24, linear),
+                (ar24, invalid),
+                (ar24, tiled_1),
+                (ar24, tiled_2),
+                (ar24, tiled_3),
+                (ab4h, linear),
+                (ab4h, invalid),
+                (ab4h, tiled_1),
+            ],
+        );
+        let scanout = ScanoutFormats {
+            output_id: OutputId::from(1usize),
+            drm_id: sampling.drm_id,
+            dev: 10,
+            formats: vec![(ar24, linear), (ar24, tiled_3), (ab4h, linear)],
+        };
+
+        let table = build(&[sampling], &[scanout], None).unwrap().unwrap();
+        assert_eq!(table.devices[0].indices.len(), 8);
+        assert_eq!(
+            tranche_pairs(&table, &table.default_devices[0]),
+            vec![(ar24, linear), (ar24, tiled_3), (ab4h, linear), (ab4h, invalid), (ab4h, tiled_1),]
+        );
+    }
+
+    #[test]
+    fn default_devices_intersects_across_outputs_and_leaves_render_only_gpu_untouched() {
+        let ar24 = u32::from_le_bytes(*b"AR24");
+        let linear = Modifier::LINEAR.0;
+        let tiled_a = 0x0c00_0000_0000_0001;
+        let tiled_b = 0x0c00_0000_0000_0002;
+
+        let gpu1 = device(1, 10, vec![(ar24, linear), (ar24, tiled_a), (ar24, tiled_b)]);
+        let gpu2 = device(2, 11, vec![(ar24, linear), (ar24, tiled_a), (ar24, tiled_b)]);
+
+        let disjoint_scanout = [
+            ScanoutFormats {
+                output_id: OutputId::from(1usize),
+                drm_id: gpu1.drm_id,
+                dev: 10,
+                formats: vec![(ar24, linear), (ar24, tiled_a)],
+            },
+            ScanoutFormats {
+                output_id: OutputId::from(2usize),
+                drm_id: gpu1.drm_id,
+                dev: 10,
+                formats: vec![(ar24, linear), (ar24, tiled_b)],
+            },
+        ];
+        let disjoint_table = build(&[gpu1.clone(), gpu2.clone()], &disjoint_scanout, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(disjoint_table.default_devices[0], disjoint_table.devices[0]);
+        assert_eq!(disjoint_table.default_devices[1], disjoint_table.devices[1]);
+
+        let shared_scanout = [
+            ScanoutFormats {
+                output_id: OutputId::from(1usize),
+                drm_id: gpu1.drm_id,
+                dev: 10,
+                formats: vec![(ar24, linear), (ar24, tiled_a), (ar24, tiled_b)],
+            },
+            ScanoutFormats {
+                output_id: OutputId::from(2usize),
+                drm_id: gpu1.drm_id,
+                dev: 10,
+                formats: vec![(ar24, linear), (ar24, tiled_a)],
+            },
+        ];
+        let shared_table = build(&[gpu1, gpu2], &shared_scanout, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tranche_pairs(&shared_table, &shared_table.default_devices[0]),
+            vec![(ar24, linear), (ar24, tiled_a)]
+        );
+        assert_eq!(shared_table.default_devices[1], shared_table.devices[1]);
+    }
+
+    #[test]
+    fn default_devices_ignores_invalid_only_scanout_modifier() {
+        let ar24 = u32::from_le_bytes(*b"AR24");
+        let linear = Modifier::LINEAR.0;
+        let invalid = Modifier::INVALID.0;
+        let tiled = 0x0c00_0000_0000_0001;
+
+        let sampling = device(1, 10, vec![(ar24, linear), (ar24, invalid), (ar24, tiled)]);
+        let scanout = ScanoutFormats {
+            output_id: OutputId::from(1usize),
+            drm_id: sampling.drm_id,
+            dev: 10,
+            formats: vec![(ar24, linear), (ar24, invalid)],
+        };
+
+        let table = build(&[sampling], &[scanout], None).unwrap().unwrap();
+        assert_eq!(table.default_devices[0], table.devices[0]);
     }
 }

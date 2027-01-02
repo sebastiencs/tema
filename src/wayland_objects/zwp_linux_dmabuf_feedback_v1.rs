@@ -143,11 +143,14 @@ pub fn send_feedback(
     scanout: &[ScanoutTranche],
     dispatcher: &mut ClientDispatcher,
 ) -> bool {
+    let source_devices = match feedback.target {
+        FeedbackTarget::Default => &table.default_devices,
+        FeedbackTarget::Surface(_) => &table.devices,
+    };
     let tranches: Vec<&DeviceTranche> = device_order
         .iter()
         .filter_map(|drm_id| {
-            table
-                .devices
+            source_devices
                 .iter()
                 .find(|device| device.drm_id == *drm_id && !device.indices.is_empty())
         })
@@ -830,5 +833,68 @@ mod tests {
                 matches!(action, crate::clients::ClientManagerAction::Close { .. })
             }
         ));
+    }
+
+    fn decode_tranche_pairs(table: &DmabufFeedbackTable, event: &Sent) -> Vec<(u32, u64)> {
+        assert_eq!(event.opcode, 5);
+        let byte_len = event.words[0] as usize;
+        let bytes: Vec<u8> = event.words[1..]
+            .iter()
+            .flat_map(|word| word.to_ne_bytes())
+            .collect();
+        bytes[..byte_len]
+            .chunks_exact(2)
+            .map(|chunk| {
+                let idx = u16::from_ne_bytes(chunk.try_into().unwrap());
+                table.pairs[idx as usize]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn default_feedback_prefers_tiled_scanout_modifiers_while_surface_feedback_keeps_all_sampling()
+    {
+        let mut client = Client::new_for_tests(ClientId::from_raw(1));
+        let mut state = state_for_tests();
+        let mut dispatcher = Dispatcher::default();
+        let (_, _) =
+            client.insert_object(&mut state, ZwpLinuxDmabufV1::new(ZwpLinuxDmabufV1Id::from(4), 5));
+        let (_surface, _) = client.insert_object(
+            &mut state,
+            WlSurface::new(crate::protocol_generated::WlSurfaceId::from(8), client.client_id(), 5),
+        );
+        let output_id = OutputId::from(3usize);
+        publish_feedback(
+            &mut state,
+            &mut dispatcher,
+            &[device(1, 10, vec![(1, 0), (1, 10), (1, 20)])],
+            &[ScanoutFormats {
+                output_id,
+                drm_id: DrmId::from(1usize),
+                dev: 10,
+                formats: vec![(1, 0), (1, 20)],
+            }],
+        );
+        let table = state.dmabuf_feedback.clone().unwrap();
+
+        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, 2, &[5]);
+        let default_events = sent(&dispatcher);
+        let after_default = default_events.len();
+        let default_formats = default_events
+            .iter()
+            .find(|event| event.opcode == 5)
+            .expect("default feedback sends tranche_formats");
+        assert_eq!(default_formats.words[0], 4);
+        assert_eq!(decode_tranche_pairs(&table, default_formats), vec![(1, 0), (1, 20)]);
+
+        dispatch_dmabuf(&mut client, &mut state, &mut dispatcher, 3, &[6, 8]);
+        let all_events = sent(&dispatcher);
+        let surface_events = &all_events[after_default..];
+        let surface_formats = surface_events
+            .iter()
+            .find(|event| event.opcode == 5)
+            .expect("surface feedback sends tranche_formats");
+        assert_eq!(surface_formats.words[0], 6);
+        assert_eq!(decode_tranche_pairs(&table, surface_formats), vec![(1, 0), (1, 10), (1, 20)]);
     }
 }
