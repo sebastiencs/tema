@@ -398,6 +398,9 @@ pub struct Output {
     pub active_supersample: Option<ActiveSupersample>,
     /// Monotonic generation bumped on every non-cursor scene change or redraw invalidation.
     pub(crate) scene_dirty_gen: Cell<u64>,
+    /// Last `(mode_w, mode_h, wanted, applied)` scale snap/fallback diagnostic logged for this
+    /// output, so per-flip backend refreshes do not spam the same warning every frame.
+    pub(crate) last_scale_diagnostic: Cell<Option<(i32, i32, FractionalScale, FractionalScale)>>,
 }
 
 /// Fields advertised to clients or used to place the output. Identity and
@@ -510,6 +513,7 @@ impl Output {
             mirror_of: None,
             active_supersample: None,
             scene_dirty_gen: Cell::new(1),
+            last_scale_diagnostic: Cell::new(None),
         };
         output.refresh_from_backend(drm);
         output
@@ -567,6 +571,7 @@ impl Output {
             mirror_of: None,
             active_supersample: None,
             scene_dirty_gen: Cell::new(1),
+            last_scale_diagnostic: Cell::new(None),
         }
     }
 
@@ -678,27 +683,37 @@ impl Output {
         let mode_h = self.current_mode.height;
         if let Some(applied) = snap_scale(mode_w, mode_h, wanted) {
             if applied != wanted {
-                log::warn!(
-                    "output {}: scale {:.4} does not divide {}x{}; using {:.4}",
-                    self.name,
-                    wanted.as_f64(),
-                    mode_w,
-                    mode_h,
-                    applied.as_f64(),
-                );
+                let diag = Some((mode_w, mode_h, wanted, applied));
+                if self.last_scale_diagnostic.get() != diag {
+                    self.last_scale_diagnostic.set(diag);
+                    log::warn!(
+                        "output {}: scale {:.4} does not divide {}x{}; using {:.4}",
+                        self.name,
+                        wanted.as_f64(),
+                        mode_w,
+                        mode_h,
+                        applied.as_f64(),
+                    );
+                }
+            } else {
+                self.last_scale_diagnostic.set(None);
             }
             return applied;
         }
         let fallback =
             if automatic { round_scale_to_integer(wanted) } else { FractionalScale::ONE };
-        log::error!(
-            "output {}: no clean scale near {:.4} for {}x{}; using {:.4}",
-            self.name,
-            wanted.as_f64(),
-            mode_w,
-            mode_h,
-            fallback.as_f64(),
-        );
+        let diag = Some((mode_w, mode_h, wanted, fallback));
+        if self.last_scale_diagnostic.get() != diag {
+            self.last_scale_diagnostic.set(diag);
+            log::error!(
+                "output {}: no clean scale near {:.4} for {}x{}; using {:.4}",
+                self.name,
+                wanted.as_f64(),
+                mode_w,
+                mode_h,
+                fallback.as_f64(),
+            );
+        }
         fallback
     }
 
@@ -7977,6 +7992,42 @@ mod tests {
     }
 
     #[test]
+    fn configured_scale_deduplicates_snap_diagnostic_until_scale_changes() {
+        let output = test_output(
+            crate::state::BackendOutputRef::new(crate::state::DrmId::from(0usize)),
+            1,
+            0,
+            0,
+            2880,
+            1864,
+            "eDP-1",
+        );
+        let non_dividing = crate::config::RuntimeConfig::parse_for_test(
+            "output \"eDP-1\" { scale 1.5; }\n",
+            &Xkb::new(),
+        )
+        .unwrap();
+        let exact = crate::config::RuntimeConfig::parse_for_test(
+            "output \"eDP-1\" { scale 1.6; }\n",
+            &Xkb::new(),
+        )
+        .unwrap();
+
+        let applied = output.configured_scale(&non_dividing);
+        assert_eq!(applied, FractionalScale::from_v120(192));
+        let expected_diag = Some((2880, 1864, FractionalScale::ONE_POINT_FIVE, applied));
+        assert_eq!(output.last_scale_diagnostic.get(), expected_diag);
+
+        // Calling again with the same mode and scale keeps the same diagnostic recorded (quiet).
+        assert_eq!(output.configured_scale(&non_dividing), applied);
+        assert_eq!(output.last_scale_diagnostic.get(), expected_diag);
+
+        // Switching to an exact dividing scale clears the diagnostic so a future mismatch logs again.
+        assert_eq!(output.configured_scale(&exact), FractionalScale::from_v120(192));
+        assert_eq!(output.last_scale_diagnostic.get(), None);
+    }
+
+    #[test]
     fn root_surface_clip_rounding_power_changes_corner_shape() {
         let circular = RootSurfaceClip::new(
             RectI::new(10, 20, 40, 40).unwrap(),
@@ -8751,6 +8802,7 @@ mod tests {
             mirror_of: None,
             active_supersample: None,
             scene_dirty_gen: Cell::new(1),
+            last_scale_diagnostic: Cell::new(None),
         });
         let right_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
@@ -8785,6 +8837,7 @@ mod tests {
             mirror_of: None,
             active_supersample: None,
             scene_dirty_gen: Cell::new(1),
+            last_scale_diagnostic: Cell::new(None),
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.extents(), RectI::from_extents(-100, 0, 120, 80));
@@ -8829,6 +8882,7 @@ mod tests {
             mirror_of: None,
             active_supersample: None,
             scene_dirty_gen: Cell::new(1),
+            last_scale_diagnostic: Cell::new(None),
         });
         let second_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
@@ -8863,6 +8917,7 @@ mod tests {
             mirror_of: None,
             active_supersample: None,
             scene_dirty_gen: Cell::new(1),
+            last_scale_diagnostic: Cell::new(None),
         });
         let layout = OutputLayout::from_outputs(&outputs);
         let even_split = RectI::new(50, 0, 100, 100).unwrap();
@@ -8907,6 +8962,7 @@ mod tests {
             mirror_of: None,
             active_supersample: None,
             scene_dirty_gen: Cell::new(1),
+            last_scale_diagnostic: Cell::new(None),
         });
         let right_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(2usize), crtc_id: 2 },
@@ -8941,6 +8997,7 @@ mod tests {
             mirror_of: None,
             active_supersample: None,
             scene_dirty_gen: Cell::new(1),
+            last_scale_diagnostic: Cell::new(None),
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.nearest_point(150, 10), Some((right_id, (200, 10))));
@@ -8999,6 +9056,7 @@ mod tests {
             mirror_of: None,
             active_supersample: None,
             scene_dirty_gen: Cell::new(1),
+            last_scale_diagnostic: Cell::new(None),
         });
         let real_id = outputs.insert(Output {
             backend: OutputBackend::Drm { drm_id: DrmId::from(1usize), crtc_id: 2 },
@@ -9033,6 +9091,7 @@ mod tests {
             mirror_of: None,
             active_supersample: None,
             scene_dirty_gen: Cell::new(1),
+            last_scale_diagnostic: Cell::new(None),
         });
         let layout = OutputLayout::from_outputs(&outputs);
         assert_eq!(layout.entries().len(), 1);

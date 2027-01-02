@@ -208,6 +208,7 @@ pub fn test_output(
         mirror_of: None,
         active_supersample: None,
         scene_dirty_gen: std::cell::Cell::new(1),
+        last_scale_diagnostic: std::cell::Cell::new(None),
     }
 }
 

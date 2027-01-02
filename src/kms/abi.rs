@@ -611,13 +611,12 @@ pub(crate) fn ioctl_result(res: nix::Result<libc::c_int>) -> std::io::Result<()>
         .map_err(|errno| std::io::Error::from_raw_os_error(errno as i32))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use core::mem::{align_of, offset_of, size_of};
 
     use super::*;
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn uapi_struct_sizes_and_alignments_match_linux_x86_64() {
         assert_eq!((size_of::<drm_version>(), align_of::<drm_version>()), (64, 8));
@@ -711,7 +710,6 @@ mod tests {
         assert_eq!((size_of::<drm_event_vblank>(), align_of::<drm_event_vblank>()), (32, 8));
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn uapi_padded_field_offsets_match_linux_x86_64() {
         assert_eq!(offset_of!(drm_version, name_len), 16);
@@ -722,7 +720,6 @@ mod tests {
         assert_eq!(offset_of!(drm_format_modifier, modifier), 16);
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn ioctl_request_codes_match_linux_x86_64() {
         assert_eq!(
