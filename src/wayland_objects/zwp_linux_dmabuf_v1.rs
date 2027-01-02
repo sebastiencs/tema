@@ -23,7 +23,16 @@ impl ZwpLinuxDmabufV1Global {
 
 impl Global for ZwpLinuxDmabufV1Global {
     fn interface(&self) -> (&'static str, u32) {
-        (ZwpLinuxDmabufV1::INTERFACE_NAME, 6)
+        // Cap at version 5 instead of 6: v6 deprecates and omits the `main_device` event in
+        // favor of `TrancheFlags::Sampling`, but Mesa's Wayland EGL backend
+        // (`platform_wayland.c`, `update_buffers_if_needed`, observed in Mesa 27.0-devel) still
+        // gates its surface-feedback tranche loop on `dri2_surf->dmabuf_feedback.main_device != 0`.
+        // When a client binds v6 and receives no `main_device`, Mesa silently skips every surface
+        // feedback tranche (including `SCANOUT` tranches needed for direct scanout and Underlay)
+        // and falls back to the global format list. Mutter and Hyprland also advertise v5; keep
+        // the v6 feedback code path in `zwp_linux_dmabuf_feedback_v1.rs` intact so v6 can be
+        // re-enabled once upstream Mesa fixes it.
+        (ZwpLinuxDmabufV1::INTERFACE_NAME, 5)
     }
 
     fn bind(
@@ -251,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn the_global_advertises_version_6_and_bind_clamps_to_it() {
+    fn the_global_advertises_version_5_and_bind_clamps_to_it() {
         let mut state = state_for_tests();
         let mut client = Client::new_for_tests(ClientId::from_raw(1));
         let mut dispatcher = Dispatcher::default();
@@ -259,7 +268,7 @@ mod tests {
         let mut get_registry = request(1, 1);
         get_registry.id(WlRegistryId::from(2));
         dispatch(&mut client, &mut state, &mut dispatcher, WlDisplayId::from(1u32), get_registry);
-        assert_eq!(advertised_version(&dispatcher), Some(6));
+        assert_eq!(advertised_version(&dispatcher), Some(5));
 
         let name = state
             .globals
@@ -275,7 +284,7 @@ mod tests {
         bind.id(9u32);
         dispatch(&mut client, &mut state, &mut dispatcher, WlRegistryId::from(2), bind);
         let bound = client.resolve(ZwpLinuxDmabufV1Id::from(9), &state).unwrap();
-        assert_eq!(bound.rref(&state).version(), 6);
+        assert_eq!(bound.rref(&state).version(), 5);
         assert_eq!(messages_for(&dispatcher, 9), 0);
 
         let mut bind = request(2, 0);
