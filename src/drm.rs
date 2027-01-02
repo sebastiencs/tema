@@ -15398,7 +15398,10 @@ fn named_cursor_scene_item(
         },
         mask: SceneItemMask::None,
         texture,
-        damage: DamageRegion::from_rect(bounds),
+        // Named cursor changes (appearance, movement, icon/animation frame) are tracked by
+        // `scene_change_damage` via `SceneItemState::{key, bounds, content_key}`. Keeping per-frame
+        // `damage` empty avoids forcing overlay/blur redraws while the software cursor is idle.
+        damage: DamageRegion::new(),
         buffer_damage: None,
         sample_damage_padding: 0,
         state_has_alpha: true,
@@ -22376,6 +22379,74 @@ mod render_recipe_tests {
         );
         assert!(item.color.is_some());
         assert_eq!(item.state.color_description_id, srgb_id);
+        assert!(item.damage.is_empty());
+    }
+
+    #[test]
+    fn named_cursor_scene_item_stationary_produces_zero_damage_and_moves_produce_damage() {
+        let output_bounds = RectI::new(0, 0, 1920, 1080).unwrap();
+        let bounds_a = RectI::new(100, 100, 32, 32).unwrap();
+        let bounds_b = RectI::new(140, 120, 32, 32).unwrap();
+        let key_a = crate::cursor::CursorImageContentKey { width: 32, height: 32, fingerprint: 1 };
+        let key_b = crate::cursor::CursorImageContentKey { width: 32, height: 32, fingerprint: 2 };
+
+        let item_a = super::named_cursor_scene_item(
+            crate::render::inert_texture(),
+            key_a,
+            bounds_a,
+            0,
+            None,
+        );
+        assert!(item_a.damage.is_empty());
+        let last_scene = vec![item_a.state.clone()];
+
+        // Stationary cursor with identical bounds and content_key must not damage the frame.
+        let stationary_damage = super::render_planner::scene_change_damage(
+            output_bounds,
+            std::slice::from_ref(&item_a),
+            &last_scene,
+            &[],
+            &[],
+            false,
+        );
+        assert!(stationary_damage.is_empty());
+
+        // Moving the cursor damages both old and new bounds.
+        let item_moved = super::named_cursor_scene_item(
+            crate::render::inert_texture(),
+            key_a,
+            bounds_b,
+            0,
+            None,
+        );
+        let move_damage = super::render_planner::scene_change_damage(
+            output_bounds,
+            std::slice::from_ref(&item_moved),
+            &last_scene,
+            &[],
+            &[],
+            false,
+        );
+        assert!(move_damage.intersects_rect(bounds_a));
+        assert!(move_damage.intersects_rect(bounds_b));
+
+        // Changing cursor icon/animation frame (content_key) damages bounds.
+        let item_icon = super::named_cursor_scene_item(
+            crate::render::inert_texture(),
+            key_b,
+            bounds_a,
+            0,
+            None,
+        );
+        let icon_damage = super::render_planner::scene_change_damage(
+            output_bounds,
+            std::slice::from_ref(&item_icon),
+            &last_scene,
+            &[],
+            &[],
+            false,
+        );
+        assert!(icon_damage.intersects_rect(bounds_a));
     }
 
     #[test]
