@@ -89,6 +89,7 @@ pub(super) struct OutputPipelineCore {
     overlay_last_scene: Vec<SceneItemState>,
     overlay_last_effects: Vec<RecordedEffectState>,
     overlay_last_underlay: Option<(SurfaceKey, RectI)>,
+    underlay_preempt_surface: Option<SurfaceKey>,
 }
 
 fn damage_region_pixels(damage: &DamageRegion) -> u64 {
@@ -441,6 +442,14 @@ impl OutputPipeline {
         self.underlay_overlay.take()
     }
 
+    pub(super) fn underlay_preempt_surface(&self) -> Option<SurfaceKey> {
+        self.core.underlay_preempt_surface()
+    }
+
+    pub(super) fn set_underlay_preempt_surface(&mut self, surface: Option<SurfaceKey>) {
+        self.core.set_underlay_preempt_surface(surface);
+    }
+
     pub(super) fn displayed_external_fb_id(&self) -> Option<FbId> {
         self.core.displayed_external_fb_id()
     }
@@ -501,6 +510,7 @@ impl OutputPipelineCore {
             overlay_last_scene: Vec::new(),
             overlay_last_effects: Vec::new(),
             overlay_last_underlay: None,
+            underlay_preempt_surface: None,
         }
     }
 
@@ -553,6 +563,14 @@ impl OutputPipelineCore {
         self.overlay_last_underlay
     }
 
+    pub(super) fn underlay_preempt_surface(&self) -> Option<SurfaceKey> {
+        self.underlay_preempt_surface
+    }
+
+    pub(super) fn set_underlay_preempt_surface(&mut self, surface: Option<SurfaceKey>) {
+        self.underlay_preempt_surface = surface;
+    }
+
     pub(super) fn overlay_accumulate_damage_from_age(
         &self,
         current_damage: &DamageRegion,
@@ -596,6 +614,7 @@ impl OutputPipelineCore {
         self.overlay_last_scene.clear();
         self.overlay_last_effects.clear();
         self.overlay_last_underlay = None;
+        self.underlay_preempt_surface = None;
     }
 
     pub(super) fn displayed_external_fb_id(&self) -> Option<FbId> {

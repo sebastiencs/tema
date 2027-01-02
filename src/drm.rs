@@ -918,6 +918,8 @@ pub struct DrmOutput {
     retired_mode: Option<RetiredOutputMode>,
     /// Previous mode's scanout buffers kept alive while a `NONBLOCK` modeset flip is in flight.
     retiring_mode_buffers: Option<[RenderBuffer; 2]>,
+    /// Previous mode's underlay overlay swapchain kept alive while a `NONBLOCK` modeset flip is in flight.
+    retiring_underlay_overlay: Option<UnderlayOverlaySwapchain>,
     /// Plane state the next composited commit still has to apply. Startup records
     /// geometry here after a TEST_ONLY check; the first rendered frame commits it.
     pending_modeset: Option<PendingModeset>,
@@ -990,6 +992,8 @@ struct UnderlayActivityPolicy {
     tracked_surface: Option<SurfaceKey>,
     recent_commits: std::collections::VecDeque<Instant>,
     collapse_pending: bool,
+    competing_surface: Option<SurfaceKey>,
+    competing_commits: std::collections::VecDeque<Instant>,
 }
 
 impl UnderlayActivityPolicy {
@@ -999,6 +1003,10 @@ impl UnderlayActivityPolicy {
         candidate_committed: bool,
         now: Instant,
     ) {
+        if self.competing_surface == Some(surface_key) {
+            self.competing_surface = None;
+            self.competing_commits.clear();
+        }
         if self.tracked_surface != Some(surface_key) {
             self.tracked_surface = Some(surface_key);
             self.recent_commits.clear();
@@ -1016,6 +1024,37 @@ impl UnderlayActivityPolicy {
             }
             self.recent_commits.push_back(now);
             self.collapse_pending = false;
+        }
+    }
+
+    fn record_competing_commit(&mut self, surface_key: SurfaceKey, now: Instant) {
+        if self.competing_surface != Some(surface_key) {
+            self.competing_surface = Some(surface_key);
+            self.competing_commits.clear();
+        }
+        while self
+            .competing_commits
+            .front()
+            .is_some_and(|&t| now.saturating_duration_since(t) > UNDERLAY_ENTRY_WINDOW)
+        {
+            self.competing_commits.pop_front();
+        }
+        if self.competing_commits.len() >= UNDERLAY_ENTRY_COMMITS {
+            self.competing_commits.pop_front();
+        }
+        self.competing_commits.push_back(now);
+    }
+
+    fn preempt_candidate(&self, now: Instant) -> Option<SurfaceKey> {
+        let count = self
+            .competing_commits
+            .iter()
+            .filter(|&&t| now.saturating_duration_since(t) <= UNDERLAY_ENTRY_WINDOW)
+            .count();
+        if count >= UNDERLAY_ENTRY_COMMITS {
+            self.competing_surface
+        } else {
+            None
         }
     }
 
@@ -1054,6 +1093,8 @@ impl UnderlayActivityPolicy {
         self.tracked_surface = None;
         self.recent_commits.clear();
         self.collapse_pending = false;
+        self.competing_surface = None;
+        self.competing_commits.clear();
     }
 }
 
@@ -2382,6 +2423,7 @@ struct FramePlan {
     effects: Vec<RecordedEffectState>,
     direct_scanout: Option<PendingDirectScanout>,
     underlay: Option<PendingUnderlay>,
+    competing_underlay_commit: Option<SurfaceKey>,
     underlay_fallback_reason: Option<&'static str>,
     scanout_candidate: Option<Resolved<WlSurfaceId>>,
     cursor_plane: Option<CursorPlaneCandidate>,
@@ -3602,6 +3644,8 @@ impl ConnectorInUse {
         self.overlay_planes().find(|plane| {
             plane.kind == PlaneType::Overlay
                 && plane.zpos.is_some_and(|overlay_z| overlay_z > primary_z)
+                && (plane.pixel_blend_mode.prop.is_none()
+                    || plane.pixel_blend_mode.premultiplied.is_some())
                 && plane.formats.get(&DrmFourcc::Argb8888).is_some_and(|fmt| {
                     !intersect_scanout_modifiers(renderer_argb_modifiers, &fmt.modifiers).is_empty()
                 })
@@ -5480,7 +5524,8 @@ impl Drm {
             .kms()
             .atomic_commit(&changes, AtomicCommitFlags::ALLOW_MODESET, 0)
             .map_err(|error| format!("{error:?}"))?;
-        let stale_underlay = if let Some(output) = self.output_mut(drm_crtc_id) {
+        let (stale_underlay, retiring_underlay) = if let Some(output) = self.output_mut(drm_crtc_id)
+        {
             output.crtc_powered = false;
             output.in_use.crtc.active = false;
             output.committed_primary_geometry = None;
@@ -5496,13 +5541,17 @@ impl Drm {
             output.pipeline.clear_external_scanout_fbs();
             output.underlay_policy.reset();
             output.drr = DrrOutputState::default();
-            output.pipeline.take_underlay_overlay_swapchain()
+            (
+                output.pipeline.take_underlay_overlay_swapchain(),
+                output.retiring_underlay_overlay.take(),
+            )
         } else {
-            None
+            (None, None)
         };
-        if stale_underlay.is_some() {
+        if stale_underlay.is_some() || retiring_underlay.is_some() {
             self.renderer.make_current();
             drop(stale_underlay);
+            drop(retiring_underlay);
         }
         Ok(())
     }
@@ -5540,7 +5589,7 @@ impl Drm {
         self.disable_output(drm_crtc_id)?;
         // `staged_mode` stays: `drm_mode` already names it, and the re-enable's
         // `test_crtc_restore` installs its buffers first.
-        let (crtc_handle, blobs, tested, retired, retiring, stale_underlay) = {
+        let (crtc_handle, blobs, tested, retired, retiring, retiring_underlay, stale_underlay) = {
             let output = self
                 .output_mut(drm_crtc_id)
                 .ok_or_else(|| "missing DRM output".to_string())?;
@@ -5573,8 +5622,17 @@ impl Drm {
             let tested = output.tested_mode.take();
             let retired = output.retired_mode.take();
             let retiring = output.retiring_mode_buffers.take();
+            let retiring_underlay = output.retiring_underlay_overlay.take();
             let stale_underlay = output.pipeline.take_underlay_overlay_swapchain();
-            (output.in_use.crtc.handle, [pending, owned], tested, retired, retiring, stale_underlay)
+            (
+                output.in_use.crtc.handle,
+                [pending, owned],
+                tested,
+                retired,
+                retiring,
+                retiring_underlay,
+                stale_underlay,
+            )
         };
         mark_crtcs_disabled_in_resources(
             &mut self.resources.crtcs,
@@ -5591,6 +5649,7 @@ impl Drm {
         self.renderer.make_current();
         drop(retired);
         drop(retiring);
+        drop(retiring_underlay);
         drop(stale_underlay);
         Ok(())
     }
@@ -6074,6 +6133,7 @@ impl Drm {
                 ..
             } = staged;
             let displayed_buffer_index = output.pipeline.displayed_buffer_index();
+            let underlay_live = output.pipeline.is_underlay_active_or_in_flight();
             let old = output.pipeline.replace_buffers(buffers);
             let previous_blob = output
                 .pending_modeset
@@ -6101,7 +6161,14 @@ impl Drm {
             output.underlay_policy.reset();
             output.drr = DrrOutputState::default();
             output.committed_underlay_test_key = None;
-            let stale_underlay = output.pipeline.take_underlay_overlay_swapchain();
+            let taken_underlay = output.pipeline.take_underlay_overlay_swapchain();
+            let stale_underlay = if underlay_live {
+                let prev = output.retiring_underlay_overlay.take();
+                output.retiring_underlay_overlay = taken_underlay;
+                prev
+            } else {
+                taken_underlay
+            };
             (to_drop, stale_underlay, previous_blob)
         };
         if to_drop.is_some() || stale_underlay.is_some() {
@@ -6245,7 +6312,7 @@ impl Drm {
             self.fd.destroy_blob_u64(mode_blob_id);
             return Err(OutputRestoreError::Refresh("retained mode is not usable".into()));
         };
-        let (replaced_blob, reset, stale_retired, stale_underlay) = {
+        let (replaced_blob, reset, stale_retired, retiring_underlay, stale_underlay) = {
             let Some(output) = self.output_mut(drm_crtc_id) else {
                 self.fd.destroy_blob_u64(mode_blob_id);
                 return Err(OutputRestoreError::Modeset("missing DRM output".into()));
@@ -6298,12 +6365,20 @@ impl Drm {
             output.pipeline.resume_commits();
             output.pipeline.queue_pending_damage(bounds);
             let stale_retired = output.retired_mode.take();
+            let retiring_underlay = output.retiring_underlay_overlay.take();
             let stale_underlay = output.pipeline.take_underlay_overlay_swapchain();
-            (mode_blob_replaced(previous_blob, mode_blob_id), reset, stale_retired, stale_underlay)
+            (
+                mode_blob_replaced(previous_blob, mode_blob_id),
+                reset,
+                stale_retired,
+                retiring_underlay,
+                stale_underlay,
+            )
         };
-        if stale_retired.is_some() || stale_underlay.is_some() {
+        if stale_retired.is_some() || retiring_underlay.is_some() || stale_underlay.is_some() {
             self.renderer.make_current();
             drop(stale_retired);
+            drop(retiring_underlay);
             drop(stale_underlay);
         }
         if let Some(blob) = replaced_blob {
@@ -7604,6 +7679,7 @@ impl Drm {
             gpu_supersample_size: None,
             retired_mode: None,
             retiring_mode_buffers: None,
+            retiring_underlay_overlay: None,
             pending_modeset: Some(PendingModeset {
                 geometry,
                 crtc: mode_blob_id.map(|mode_blob_id| PendingCrtc { mode_blob_id }),
@@ -11825,13 +11901,16 @@ impl DrmOutputModel {
                     }
                 }
             }
-            state
-                .drm
-                .get_mut(self.drm_id)
-                .output_mut(drm_crtc_id)
-                .unwrap()
-                .pipeline
-                .begin_scene_plan(current_scene_gen);
+            {
+                let output = state
+                    .drm
+                    .get_mut(self.drm_id)
+                    .output_mut(drm_crtc_id)
+                    .unwrap();
+                let preempt = output.underlay_policy.preempt_candidate(Instant::now());
+                output.pipeline.set_underlay_preempt_surface(preempt);
+                output.pipeline.begin_scene_plan(current_scene_gen);
+            }
             let scene = state.build_scene_model();
             let output_render_plan = render_planner::collect_output_render_plan(
                 state,
@@ -11864,6 +11943,7 @@ impl DrmOutputModel {
                 mut effects,
                 mut direct_scanout,
                 mut underlay,
+                mut competing_underlay_commit,
                 mut underlay_fallback_reason,
                 mut scanout_candidate,
                 mut cursor_plane,
@@ -11885,6 +11965,7 @@ impl DrmOutputModel {
                 underlay_fallback_reason = Some("capture");
                 direct_scanout = None;
                 underlay = None;
+                competing_underlay_commit = None;
                 scanout_candidate = None;
             }
             let drm_ids: Vec<_> = state.drm.iter().map(|(drm_id, _)| drm_id).collect();
@@ -12226,6 +12307,12 @@ impl DrmOutputModel {
             }
 
             let output_bounds = drm.output(drm_crtc_id).unwrap().output_bounds();
+            if let Some(competing) = competing_underlay_commit {
+                drm.output_mut(drm_crtc_id)
+                    .unwrap()
+                    .underlay_policy
+                    .record_competing_commit(competing, Instant::now());
+            }
             if let Some(pending) = underlay {
                 'underlay: {
                     drm.output_mut(drm_crtc_id)
@@ -13722,12 +13809,14 @@ impl DrmOutputModel {
         state.presentation = presentation;
         if !matches!(outcome, FrameCompletionOutcome::NoPresent) {
             let drm = state.drm.get_mut(self.drm_id);
-            let retiring = drm
+            let (retiring, retiring_underlay) = drm
                 .output_mut(drm_crtc_id)
-                .and_then(|o| o.retiring_mode_buffers.take());
-            if retiring.is_some() {
+                .map(|o| (o.retiring_mode_buffers.take(), o.retiring_underlay_overlay.take()))
+                .unwrap_or((None, None));
+            if retiring.is_some() || retiring_underlay.is_some() {
                 drm.renderer.make_current();
                 drop(retiring);
+                drop(retiring_underlay);
             }
         }
         if protected_presented {
@@ -27559,6 +27648,73 @@ mod crtc_assignment_tests {
         );
         assert!(selected[0].underlay_overlay_plane(&[0xdead_beef]).is_none());
     }
+
+    #[test]
+    fn underlay_overlay_plane_rejects_coverage_only_blend_mode() {
+        use ConnectorState::Connected;
+
+        let linear = Modifier::LINEAR.0;
+        let argb_format = PlaneFormat {
+            format: known_format(DrmFourcc::Argb8888).unwrap().clone(),
+            modifiers: BTreeSet::from([Modifier(linear)]),
+        };
+
+        let (_, mut primary) = test_primary_plane(100);
+        primary.zpos = Some(1);
+
+        let (_, mut ov_coverage_only) =
+            test_typed_plane(301, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        ov_coverage_only.zpos = Some(2);
+        ov_coverage_only
+            .formats
+            .insert(DrmFourcc::Argb8888, argb_format.clone());
+        ov_coverage_only.pixel_blend_mode = super::PixelBlendModeProps {
+            prop: Some(prop(970)),
+            premultiplied: None,
+            none: Some(0),
+        };
+
+        let (_, crtc) = test_crtc(40, 0, false, 100);
+        let (_, connector) = test_connector(7, Connected, &[40], None);
+
+        let in_use_rejected = ConnectorInUse {
+            crtc: crtc.clone(),
+            connector: connector.clone(),
+            planes: vec![primary.clone(), ov_coverage_only.clone()],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+            overlay_plane_indices: vec![1],
+        };
+        assert!(in_use_rejected.underlay_overlay_plane(&[linear]).is_none());
+
+        // When a second overlay plane supports "Pre-multiplied", it is selected instead.
+        let (_, mut ov_premultiplied) =
+            test_typed_plane(302, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        ov_premultiplied.zpos = Some(2);
+        ov_premultiplied
+            .formats
+            .insert(DrmFourcc::Argb8888, argb_format);
+        ov_premultiplied.pixel_blend_mode = super::PixelBlendModeProps {
+            prop: Some(prop(971)),
+            premultiplied: Some(1),
+            none: None,
+        };
+
+        let in_use_fallback = ConnectorInUse {
+            crtc,
+            connector,
+            planes: vec![primary, ov_coverage_only, ov_premultiplied.clone()],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+            overlay_plane_indices: vec![1, 2],
+        };
+        assert_eq!(
+            in_use_fallback
+                .underlay_overlay_plane(&[linear])
+                .map(|p| p.handle),
+            Some(ov_premultiplied.handle)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -30683,6 +30839,48 @@ mod tests {
         assert!(!policy.allows_underlay(true, true));
         policy.record_candidate(surf_a, true, t0 + Duration::from_millis(10));
         assert!(policy.allows_underlay(true, true));
+
+        // 7. Split-screen competing commit hysteresis: 1 Hz blink never preempts;
+        // 3 commits within 500 ms arms preempt_candidate; record_candidate(surf_b) clears it.
+        let mut policy = UnderlayActivityPolicy::default();
+        for i in 0..5u64 {
+            let now = t0 + Duration::from_millis(1000 * i);
+            policy.record_competing_commit(surf_b, now);
+            assert_eq!(policy.preempt_candidate(now), None);
+        }
+        let t_preempt = t0 + Duration::from_millis(5000);
+        policy.record_competing_commit(surf_b, t_preempt);
+        policy.record_competing_commit(surf_b, t_preempt + Duration::from_millis(100));
+        assert_eq!(policy.preempt_candidate(t_preempt + Duration::from_millis(100)), None);
+        policy.record_competing_commit(surf_b, t_preempt + Duration::from_millis(200));
+        assert_eq!(policy.preempt_candidate(t_preempt + Duration::from_millis(200)), Some(surf_b));
+        // Window expiry clears preemption eligibility.
+        assert_eq!(
+            policy.preempt_candidate(
+                t_preempt
+                    + Duration::from_millis(200)
+                    + UNDERLAY_ENTRY_WINDOW
+                    + Duration::from_millis(1)
+            ),
+            None
+        );
+        // Switching competing surface resets accumulated commits.
+        policy.record_competing_commit(surf_a, t_preempt + Duration::from_millis(250));
+        assert_eq!(policy.preempt_candidate(t_preempt + Duration::from_millis(250)), None);
+        // Re-arm surf_b, then promote via record_candidate(surf_b) -> clears competing state.
+        policy.record_competing_commit(surf_b, t_preempt + Duration::from_millis(300));
+        policy.record_competing_commit(surf_b, t_preempt + Duration::from_millis(350));
+        policy.record_competing_commit(surf_b, t_preempt + Duration::from_millis(400));
+        assert_eq!(policy.preempt_candidate(t_preempt + Duration::from_millis(400)), Some(surf_b));
+        policy.record_candidate(surf_b, true, t_preempt + Duration::from_millis(410));
+        assert_eq!(policy.preempt_candidate(t_preempt + Duration::from_millis(410)), None);
+        // Reset clears competing state as well.
+        policy.record_competing_commit(surf_a, t_preempt + Duration::from_millis(500));
+        policy.record_competing_commit(surf_a, t_preempt + Duration::from_millis(550));
+        policy.record_competing_commit(surf_a, t_preempt + Duration::from_millis(600));
+        assert_eq!(policy.preempt_candidate(t_preempt + Duration::from_millis(600)), Some(surf_a));
+        policy.reset();
+        assert_eq!(policy.preempt_candidate(t_preempt + Duration::from_millis(600)), None);
     }
 
     #[test]

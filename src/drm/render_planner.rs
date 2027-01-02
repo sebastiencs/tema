@@ -334,6 +334,7 @@ pub(super) fn build_frame_plan_with_core(
     // Select and split underlay BEFORE `compute_visible_item_damage`, which overwrites
     // unoccluded `item.damage` to full bounds whenever Primary swapchain is invalidated.
     let mut underlay = None;
+    let mut competing_underlay_commit = None;
     let mut underlay_fallback_reason =
         if direct_scanout.is_some() { Some("direct_scanout") } else { None };
     if underlay_allowed && !sole_fullscreen && direct_scanout.is_none() {
@@ -342,9 +343,18 @@ pub(super) fn build_frame_plan_with_core(
                 .and_then(|idx| items[idx].state.surface_key);
         scanout_candidate = scanout_candidate.or(underlay_feedback_candidate);
         if !core.is_waiting_for_flip() {
-            if let Some(underlay_idx) =
-                select_underlay_candidate_index(output_bounds, &items, &blurs, core, true)
-            {
+            let selected_underlay_idx =
+                select_underlay_candidate_index(output_bounds, &items, &blurs, core, true);
+            if core.is_underlay_active() {
+                competing_underlay_commit = select_competing_underlay_commit(
+                    output_bounds,
+                    &items,
+                    &blurs,
+                    core,
+                    selected_underlay_idx,
+                );
+            }
+            if let Some(underlay_idx) = selected_underlay_idx {
                 let surface_key = items[underlay_idx]
                     .state
                     .surface_key
@@ -426,6 +436,7 @@ pub(super) fn build_frame_plan_with_core(
         effects: current_effects,
         direct_scanout,
         underlay,
+        competing_underlay_commit,
         underlay_fallback_reason,
         scanout_candidate,
         cursor_plane,
@@ -1019,27 +1030,19 @@ pub(super) fn underlay_cutout_for_item(
     }
 }
 
-pub(super) fn select_underlay_candidate_index(
+fn eligible_underlay_candidates<'a>(
     output_bounds: RectI,
-    items: &[super::SceneItem],
-    blurs: &[(RectI, RectI)],
-    core: &super::output_pipeline::OutputPipelineCore,
+    items: &'a [super::SceneItem],
+    blurs: &'a [(RectI, RectI)],
+    core: &'a super::output_pipeline::OutputPipelineCore,
     require_buffer: bool,
-) -> Option<usize> {
+) -> impl Iterator<Item = (usize, super::SurfaceKey, i64, bool)> + 'a {
     let out_area = (output_bounds.width as i64).saturating_mul(output_bounds.height as i64);
-    if out_area <= 0 {
-        return None;
-    }
-    let active_underlay_key = if core.is_underlay_active() {
-        core.overlay_last_underlay().map(|(key, _)| key)
-    } else {
-        None
-    };
-
     items
         .iter()
         .enumerate()
-        .filter_map(|(idx, item)| {
+        .take_while(move |_| out_area > 0)
+        .filter_map(move |(idx, item)| {
             let surface_key = item.state.surface_key?;
             if !item.underlay_candidate || (require_buffer && item.underlay_buffer.is_none()) {
                 return None;
@@ -1061,11 +1064,62 @@ pub(super) fn select_underlay_candidate_index(
             }
             let actively_updating = !item.damage.is_empty()
                 || core.last_surface_revision(surface_key) != Some(item.content_revision);
-            let is_current_underlay = active_underlay_key == Some(surface_key);
-            Some((idx, (actively_updating, is_current_underlay, area, idx)))
+            Some((idx, surface_key, area, actively_updating))
         })
-        .max_by_key(|&(_, score)| score)
-        .map(|(idx, _)| idx)
+}
+
+pub(super) fn select_underlay_candidate_index(
+    output_bounds: RectI,
+    items: &[super::SceneItem],
+    blurs: &[(RectI, RectI)],
+    core: &super::output_pipeline::OutputPipelineCore,
+    require_buffer: bool,
+) -> Option<usize> {
+    let underlay_active = core.is_underlay_active();
+    let active_underlay_key = underlay_active
+        .then(|| core.overlay_last_underlay().map(|(key, _)| key))
+        .flatten();
+    let preempt_surface = core.underlay_preempt_surface();
+
+    eligible_underlay_candidates(output_bounds, items, blurs, core, require_buffer)
+        .max_by_key(|&(idx, surface_key, area, actively_updating)| {
+            let is_current_underlay = active_underlay_key == Some(surface_key);
+            if underlay_active {
+                (
+                    preempt_surface == Some(surface_key),
+                    is_current_underlay,
+                    actively_updating,
+                    area,
+                    idx,
+                )
+            } else if require_buffer {
+                (false, false, actively_updating, area, idx)
+            } else {
+                (false, false, false, area, idx)
+            }
+        })
+        .map(|(idx, ..)| idx)
+}
+
+fn select_competing_underlay_commit(
+    output_bounds: RectI,
+    items: &[super::SceneItem],
+    blurs: &[(RectI, RectI)],
+    core: &super::output_pipeline::OutputPipelineCore,
+    selected_underlay_idx: Option<usize>,
+) -> Option<super::SurfaceKey> {
+    if !core.is_underlay_active() {
+        return None;
+    }
+    let active_underlay_key = core.overlay_last_underlay().map(|(key, _)| key);
+    eligible_underlay_candidates(output_bounds, items, blurs, core, true)
+        .filter(|&(idx, surface_key, _, actively_updating)| {
+            actively_updating
+                && Some(surface_key) != active_underlay_key
+                && Some(idx) != selected_underlay_idx
+        })
+        .max_by_key(|&(idx, _, area, _)| (area, idx))
+        .map(|(_, surface_key, ..)| surface_key)
 }
 
 fn diagnose_underlay_rejection(
@@ -3655,6 +3709,7 @@ mod tests {
         idle_large.content_revision = 2;
 
         // Seed core so id 4 is already the active underlay with matching revision 2.
+        // Without preemption, a single active commit on id 3 does NOT steal from id 4.
         submit_underlay_and_flip(
             &mut core,
             (surface_key(4), idle_large.state.bounds),
@@ -3670,8 +3725,20 @@ mod tests {
                 &core,
                 true,
             ),
+            Some(0)
+        );
+        core.set_underlay_preempt_surface(Some(surface_key(3)));
+        assert_eq!(
+            select_underlay_candidate_index(
+                output_bounds,
+                &[idle_large.clone(), active_small.clone()],
+                &[],
+                &core,
+                true,
+            ),
             Some(1)
         );
+        core.set_underlay_preempt_surface(None);
 
         // Once both are idle (damage cleared, revisions match), current underlay (id 3, smaller
         // and lower Z-order at index 0) stays preferred over larger idle window (id 4 at index 1),
@@ -3694,6 +3761,143 @@ mod tests {
             ),
             Some(0)
         );
+    }
+
+    #[test]
+    fn select_underlay_candidate_keeps_current_underlay_on_single_blink_and_switches_on_preempt() {
+        let output_bounds = RectI::new(0, 0, 1000, 1000).unwrap();
+        let mut core = super::super::output_pipeline::OutputPipelineCore::new();
+
+        let mut win_a = item(
+            10,
+            RectI::new(0, 0, 600, 600).unwrap(),
+            u8::MAX,
+            super::super::SceneItemMask::None,
+            RectI::new(0, 0, 1, 1).unwrap(),
+        );
+        win_a.damage.clear();
+        win_a.underlay_candidate = true;
+        win_a.underlay_buffer = Some(make_dmabuf_buffer());
+        win_a.content_revision = 1;
+
+        let mut win_b = item(
+            11,
+            RectI::new(500, 0, 500, 500).unwrap(),
+            u8::MAX,
+            super::super::SceneItemMask::None,
+            RectI::new(10, 10, 20, 20).unwrap(),
+        );
+        win_b.underlay_candidate = true;
+        win_b.underlay_buffer = Some(make_dmabuf_buffer());
+        win_b.content_revision = 2;
+
+        // While idle, feedback selection (require_buffer = false) ignores single-frame
+        // `actively_updating`, so a 1 Hz cursor blink in smaller win_b does not flap feedback.
+        assert_eq!(
+            select_underlay_candidate_index(
+                output_bounds,
+                &[win_a.clone(), win_b.clone()],
+                &[],
+                &core,
+                false,
+            ),
+            Some(0)
+        );
+
+        // Once win_a is active underlay, a single blink in win_b does not steal underlay or
+        // feedback, and `build_frame_plan_with_core` reports win_b as `competing_underlay_commit`.
+        submit_underlay_and_flip(
+            &mut core,
+            (surface_key(10), win_a.state.bounds),
+            None,
+            0,
+            vec![(surface_key(10), 1)],
+        );
+        assert_eq!(
+            select_underlay_candidate_index(
+                output_bounds,
+                &[win_a.clone(), win_b.clone()],
+                &[],
+                &core,
+                true,
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            select_underlay_candidate_index(
+                output_bounds,
+                &[win_a.clone(), win_b.clone()],
+                &[],
+                &core,
+                false,
+            ),
+            Some(0)
+        );
+        let elements = vec![
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 0,
+            },
+            super::super::RecordedFrameElement::Texture {
+                phase: crate::render::FramePhase::Content,
+                item_index: 1,
+            },
+        ];
+        let plan_no_preempt = build_frame_plan_with_core(
+            output_bounds,
+            output_bounds,
+            false,
+            &mut core,
+            vec![win_a.clone(), win_b.clone()],
+            Vec::new(),
+            elements.clone(),
+            None,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(plan_no_preempt.underlay.as_ref().map(|u| u.surface_key), Some(surface_key(10)));
+        assert_eq!(plan_no_preempt.competing_underlay_commit, Some(surface_key(11)));
+
+        // Setting preempt surface to win_b switches both selection and feedback cleanly to win_b.
+        core.set_underlay_preempt_surface(Some(surface_key(11)));
+        assert_eq!(
+            select_underlay_candidate_index(
+                output_bounds,
+                &[win_a.clone(), win_b.clone()],
+                &[],
+                &core,
+                true,
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            select_underlay_candidate_index(
+                output_bounds,
+                &[win_a.clone(), win_b.clone()],
+                &[],
+                &core,
+                false,
+            ),
+            Some(1)
+        );
+        let plan_preempt = build_frame_plan_with_core(
+            output_bounds,
+            output_bounds,
+            false,
+            &mut core,
+            vec![win_a, win_b],
+            Vec::new(),
+            elements,
+            None,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(plan_preempt.underlay.as_ref().map(|u| u.surface_key), Some(surface_key(11)));
+        assert_eq!(plan_preempt.competing_underlay_commit, None);
     }
 
     #[test]
