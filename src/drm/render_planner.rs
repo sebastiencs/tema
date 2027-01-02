@@ -336,18 +336,24 @@ pub(super) fn build_frame_plan_with_core(
     let mut underlay_fallback_reason =
         if direct_scanout.is_some() { Some("direct_scanout") } else { None };
     if underlay_allowed && !sole_fullscreen && direct_scanout.is_none() {
+        let blur_above_items = compute_blur_above_items(output_bounds, &items, &frame_elements);
         let underlay_feedback_candidate =
-            select_underlay_candidate_index(output_bounds, &items, &blurs, core, false)
+            select_underlay_candidate_index(output_bounds, &items, &blur_above_items, core, false)
                 .and_then(|idx| items[idx].state.surface_key);
         scanout_candidate = scanout_candidate.or(underlay_feedback_candidate);
         if !core.is_waiting_for_flip() {
-            let selected_underlay_idx =
-                select_underlay_candidate_index(output_bounds, &items, &blurs, core, true);
+            let selected_underlay_idx = select_underlay_candidate_index(
+                output_bounds,
+                &items,
+                &blur_above_items,
+                core,
+                true,
+            );
             if core.is_underlay_active() {
                 competing_underlay_commit = select_competing_underlay_commit(
                     output_bounds,
                     &items,
-                    &blurs,
+                    &blur_above_items,
                     core,
                     selected_underlay_idx,
                 );
@@ -412,7 +418,7 @@ pub(super) fn build_frame_plan_with_core(
                 }
             } else {
                 underlay_fallback_reason =
-                    diagnose_underlay_rejection(output_bounds, &items, &blurs);
+                    diagnose_underlay_rejection(output_bounds, &items, &blur_above_items);
             }
         }
     }
@@ -1028,10 +1034,46 @@ pub(super) fn underlay_cutout_for_item(
     }
 }
 
+/// For each `item_index` in `0..items.len()`, returns whether any blur effect
+/// strictly *above* that item in `frame_elements` (`blur_elem_idx > item_elem_idx`)
+/// has a padded blur rect intersecting `items[item_index].state.bounds`.
+///
+/// Blur effects *behind* the candidate (such as the window's own `WindowBlurBackdrop`
+/// in `FramePhase::UnderWindow`) only sample the backdrop behind the window and render
+/// identically on the upper `ARGB8888` overlay plane before `TransparentCutout`.
+fn compute_blur_above_items(
+    output_bounds: RectI,
+    items: &[super::SceneItem],
+    frame_elements: &[super::RecordedFrameElement],
+) -> Vec<bool> {
+    let mut blocked = vec![false; items.len()];
+    let mut padded_blurs_above: Vec<RectI> = Vec::new();
+    for element in frame_elements.iter().rev() {
+        match element {
+            super::RecordedFrameElement::Effect { element, .. } => {
+                if let Some((_, padded)) = blur_padded_bounds(element, output_bounds) {
+                    padded_blurs_above.push(padded);
+                }
+            }
+            super::RecordedFrameElement::Texture { item_index, .. } => {
+                if let Some(item) = items.get(*item_index) {
+                    if padded_blurs_above
+                        .iter()
+                        .any(|padded| padded.intersects(item.state.bounds))
+                    {
+                        blocked[*item_index] = true;
+                    }
+                }
+            }
+        }
+    }
+    blocked
+}
+
 fn eligible_underlay_candidates<'a>(
     output_bounds: RectI,
     items: &'a [super::SceneItem],
-    blurs: &'a [(RectI, RectI)],
+    blur_above_items: &'a [bool],
     core: &'a super::output_pipeline::OutputPipelineCore,
     require_buffer: bool,
 ) -> impl Iterator<Item = (usize, super::SurfaceKey, i64, bool)> + 'a {
@@ -1054,10 +1096,7 @@ fn eligible_underlay_candidates<'a>(
                 return None;
             }
             underlay_cutout_for_item(item.state.bounds, &item.state.mask)?;
-            if blurs
-                .iter()
-                .any(|&(_, padded)| padded.intersects(item.state.bounds))
-            {
+            if blur_above_items.get(idx).copied().unwrap_or(false) {
                 return None;
             }
             let actively_updating = !item.damage.is_empty()
@@ -1069,7 +1108,7 @@ fn eligible_underlay_candidates<'a>(
 pub(super) fn select_underlay_candidate_index(
     output_bounds: RectI,
     items: &[super::SceneItem],
-    blurs: &[(RectI, RectI)],
+    blur_above_items: &[bool],
     core: &super::output_pipeline::OutputPipelineCore,
     require_buffer: bool,
 ) -> Option<usize> {
@@ -1079,7 +1118,7 @@ pub(super) fn select_underlay_candidate_index(
         .flatten();
     let preempt_surface = core.underlay_preempt_surface();
 
-    eligible_underlay_candidates(output_bounds, items, blurs, core, require_buffer)
+    eligible_underlay_candidates(output_bounds, items, blur_above_items, core, require_buffer)
         .max_by_key(|&(idx, surface_key, area, actively_updating)| {
             let is_current_underlay = active_underlay_key == Some(surface_key);
             if underlay_active {
@@ -1102,7 +1141,7 @@ pub(super) fn select_underlay_candidate_index(
 fn select_competing_underlay_commit(
     output_bounds: RectI,
     items: &[super::SceneItem],
-    blurs: &[(RectI, RectI)],
+    blur_above_items: &[bool],
     core: &super::output_pipeline::OutputPipelineCore,
     selected_underlay_idx: Option<usize>,
 ) -> Option<super::SurfaceKey> {
@@ -1110,7 +1149,7 @@ fn select_competing_underlay_commit(
         return None;
     }
     let active_underlay_key = core.overlay_last_underlay().map(|(key, _)| key);
-    eligible_underlay_candidates(output_bounds, items, blurs, core, true)
+    eligible_underlay_candidates(output_bounds, items, blur_above_items, core, true)
         .filter(|&(idx, surface_key, _, actively_updating)| {
             actively_updating
                 && Some(surface_key) != active_underlay_key
@@ -1123,16 +1162,17 @@ fn select_competing_underlay_commit(
 fn diagnose_underlay_rejection(
     output_bounds: RectI,
     items: &[super::SceneItem],
-    blurs: &[(RectI, RectI)],
+    blur_above_items: &[bool],
 ) -> Option<&'static str> {
     let out_area = (output_bounds.width as i64).saturating_mul(output_bounds.height as i64);
     if out_area <= 0 {
         return None;
     }
-    if let Some(item) = items
+    if let Some((idx, item)) = items
         .iter()
-        .filter(|item| item.underlay_candidate && item.state.surface_key.is_some())
-        .max_by_key(|item| {
+        .enumerate()
+        .filter(|(_, item)| item.underlay_candidate && item.state.surface_key.is_some())
+        .max_by_key(|(_, item)| {
             (item.state.bounds.width.max(0) as i64)
                 .saturating_mul(item.state.bounds.height.max(0) as i64)
         })
@@ -1147,10 +1187,7 @@ fn diagnose_underlay_rejection(
         if underlay_cutout_for_item(item.state.bounds, &item.state.mask).is_none() {
             return Some("cutout");
         }
-        if blurs
-            .iter()
-            .any(|&(_, padded)| padded.intersects(item.state.bounds))
-        {
+        if blur_above_items.get(idx).copied().unwrap_or(false) {
             return Some("blur");
         }
         if item.underlay_buffer.is_none() {
@@ -3682,13 +3719,11 @@ mod tests {
             ),
             None
         );
-        let blur_overlap =
-            [(RectI::new(450, 450, 100, 100).unwrap(), RectI::new(430, 430, 140, 140).unwrap())];
         assert_eq!(
             select_underlay_candidate_index(
                 output_bounds,
                 &[exact_quarter.clone()],
-                &blur_overlap,
+                &[true],
                 &core,
                 true,
             ),
@@ -3784,6 +3819,141 @@ mod tests {
             ),
             Some(0)
         );
+    }
+
+    #[test]
+    fn compute_blur_above_items_allows_window_blur_behind_and_blocks_blur_above() {
+        let output_bounds = RectI::new(0, 0, 1000, 1000).unwrap();
+        let core = super::super::output_pipeline::OutputPipelineCore::new();
+        let blur_style = crate::render::BlurVisualStyle { radius: 4, passes: 1 };
+
+        let win_a_bounds = RectI::new(0, 0, 500, 500).unwrap();
+        let mut win_a =
+            item(1, win_a_bounds, u8::MAX, super::super::SceneItemMask::None, win_a_bounds);
+        win_a.underlay_candidate = true;
+        win_a.underlay_buffer = Some(make_dmabuf_buffer());
+
+        let win_a_backdrop = super::super::RecordedFrameElement::Effect {
+            phase: crate::render::FramePhase::UnderWindow,
+            element: crate::render::EffectElement::WindowBlurBackdrop {
+                ring: crate::render::RoundedRing {
+                    outer: clip(0, 0, 500, 500, 0),
+                    inner: clip(0, 0, 500, 500, 0),
+                },
+                style: blur_style,
+                alpha: u8::MAX,
+            },
+        };
+        let win_a_texture = super::super::RecordedFrameElement::Texture {
+            phase: crate::render::FramePhase::Content,
+            item_index: 0,
+        };
+
+        // 1. WindowBlurBackdrop behind (UnderWindow) the candidate -> blocked[0] == false (Underlay allowed).
+        let blocked_behind = compute_blur_above_items(
+            output_bounds,
+            std::slice::from_ref(&win_a),
+            &[win_a_backdrop.clone(), win_a_texture.clone()],
+        );
+        assert_eq!(blocked_behind, vec![false]);
+        assert_eq!(
+            select_underlay_candidate_index(
+                output_bounds,
+                std::slice::from_ref(&win_a),
+                &blocked_behind,
+                &core,
+                true,
+            ),
+            Some(0)
+        );
+
+        // 2. SurfaceBlurBackdrop after (above) the candidate overlapping its bounds -> blocked[0] == true ("blur").
+        let overlap_rect = RectI::new(400, 400, 100, 100).unwrap();
+        let overlap_surface_blur = super::super::RecordedFrameElement::Effect {
+            phase: crate::render::FramePhase::Overlay,
+            element: crate::render::EffectElement::SurfaceBlurBackdrop {
+                region: crate::render::BlurRegion {
+                    bounds: overlap_rect,
+                    rects: std::rc::Rc::from([overlap_rect]),
+                },
+                style: blur_style,
+                alpha: u8::MAX,
+            },
+        };
+        let blocked_above = compute_blur_above_items(
+            output_bounds,
+            std::slice::from_ref(&win_a),
+            &[win_a_backdrop.clone(), win_a_texture.clone(), overlap_surface_blur],
+        );
+        assert_eq!(blocked_above, vec![true]);
+        assert_eq!(
+            select_underlay_candidate_index(
+                output_bounds,
+                std::slice::from_ref(&win_a),
+                &blocked_above,
+                &core,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            diagnose_underlay_rejection(
+                output_bounds,
+                std::slice::from_ref(&win_a),
+                &blocked_above,
+            ),
+            Some("blur")
+        );
+
+        // 3. SurfaceBlurBackdrop above whose padded rect is disjoint from the candidate -> blocked[0] == false.
+        let disjoint_rect = RectI::new(600, 600, 100, 100).unwrap();
+        let disjoint_surface_blur = super::super::RecordedFrameElement::Effect {
+            phase: crate::render::FramePhase::Overlay,
+            element: crate::render::EffectElement::SurfaceBlurBackdrop {
+                region: crate::render::BlurRegion {
+                    bounds: disjoint_rect,
+                    rects: std::rc::Rc::from([disjoint_rect]),
+                },
+                style: blur_style,
+                alpha: u8::MAX,
+            },
+        };
+        let blocked_disjoint = compute_blur_above_items(
+            output_bounds,
+            std::slice::from_ref(&win_a),
+            &[win_a_backdrop.clone(), win_a_texture.clone(), disjoint_surface_blur],
+        );
+        assert_eq!(blocked_disjoint, vec![false]);
+
+        // 4. Two windows: Window A below Window B, where Window B's WindowBlurBackdrop overlaps Window A
+        // -> blocked[A] == true and blocked[B] == false.
+        let win_b_bounds = RectI::new(400, 0, 500, 500).unwrap();
+        let mut win_b =
+            item(2, win_b_bounds, u8::MAX, super::super::SceneItemMask::None, win_b_bounds);
+        win_b.underlay_candidate = true;
+        win_b.underlay_buffer = Some(make_dmabuf_buffer());
+
+        let win_b_backdrop = super::super::RecordedFrameElement::Effect {
+            phase: crate::render::FramePhase::UnderWindow,
+            element: crate::render::EffectElement::WindowBlurBackdrop {
+                ring: crate::render::RoundedRing {
+                    outer: clip(400, 0, 500, 500, 0),
+                    inner: clip(400, 0, 500, 500, 0),
+                },
+                style: blur_style,
+                alpha: u8::MAX,
+            },
+        };
+        let win_b_texture = super::super::RecordedFrameElement::Texture {
+            phase: crate::render::FramePhase::Content,
+            item_index: 1,
+        };
+        let blocked_two = compute_blur_above_items(
+            output_bounds,
+            &[win_a, win_b],
+            &[win_a_backdrop, win_a_texture, win_b_backdrop, win_b_texture],
+        );
+        assert_eq!(blocked_two, vec![true, false]);
     }
 
     #[test]
