@@ -2383,3 +2383,353 @@ fn expected_bgra(transform: &ColorTransform, rgba: [u8; 4]) -> [u8; 4] {
     let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
     [channel(mapped[2]), channel(mapped[1]), channel(mapped[0]), rgba[3]]
 }
+
+#[test]
+fn blur_at_all_four_screen_edges_clamps_without_black_bleed() {
+    let Some(mut pair) = pair() else {
+        eprintln!("skipping edge blur comparison: no matching DRM node");
+        return;
+    };
+    let _ = pair.gbm;
+    let size = 32;
+    let color = [200, 120, 60, 255];
+    let bytes = solid(color, size, size);
+    let gl_tex = shm(&mut *pair.gl, &bytes, size, size);
+    let vk_tex = shm(&mut *pair.vulkan, &bytes, size, size);
+    let full = RectI::new(0, 0, size, size).expect("full");
+    let region = crate::render::BlurRegion { bounds: full, rects: Rc::from(vec![full]) };
+    let scene = |tex| {
+        vec![
+            element(tex, 0, 0, size, size, u8::MAX, TextureMask::None),
+            FrameElement::Effect {
+                phase: FramePhase::UnderWindow,
+                element: EffectElement::SurfaceBlurBackdrop {
+                    region: region.clone(),
+                    style: BlurVisualStyle { radius: 4, passes: 2 },
+                    alpha: u8::MAX,
+                },
+            },
+        ]
+    };
+    let gl = paint_elements(&mut *pair.gl, scene(gl_tex), size, size);
+    let vk = paint_elements(&mut *pair.vulkan, scene(vk_tex), size, size);
+    assert_close(&gl, &vk, 3);
+    for (x, y) in [(0, 0), (31, 0), (0, 31), (31, 31)] {
+        assert_close(pixel(&gl, size, x, y), &color, 4);
+        assert_close(pixel(&vk, size, x, y), &color, 4);
+    }
+}
+
+#[test]
+fn partial_damage_adjacent_to_blur_matches_full_frame_render() {
+    let Some(mut pair) = pair() else {
+        eprintln!("skipping partial blur comparison: no matching DRM node");
+        return;
+    };
+    let _ = pair.gbm;
+    let size = 64;
+    let full_rect = RectI::new(0, 0, size, size).expect("full");
+    let stripe_rect = RectI::new(0, 0, 32, 64).expect("stripe");
+    let blur_rect = RectI::new(24, 8, 32, 48).expect("blur");
+    let region = crate::render::BlurRegion { bounds: blur_rect, rects: Rc::from(vec![blur_rect]) };
+    let bg_bytes = solid([220, 40, 20, 255], size, size);
+    let stripe_a_bytes = solid([20, 40, 220, 255], 32, 64);
+    let stripe_b_bytes = solid([40, 220, 40, 255], 32, 64);
+
+    let mut partial_damage = DamageRegion::from_rect(stripe_rect);
+    partial_damage.add_rect(blur_rect);
+    let full_damage = DamageRegion::from_rect(full_rect);
+
+    let run_renderer = |renderer: &mut dyn Renderer| -> (Vec<u8>, Vec<u8>) {
+        let bg = shm(renderer, &bg_bytes, size, size);
+        let stripe_a = shm(renderer, &stripe_a_bytes, 32, 64);
+        let stripe_b = shm(renderer, &stripe_b_bytes, 32, 64);
+        let make_recipe = |stripe| OutputFrameRecipe {
+            elements: vec![
+                element(Rc::clone(&bg), 0, 0, size, size, u8::MAX, TextureMask::None),
+                element(stripe, 0, 0, 32, 64, u8::MAX, TextureMask::None),
+                FrameElement::Effect {
+                    phase: FramePhase::UnderWindow,
+                    element: EffectElement::SurfaceBlurBackdrop {
+                        region: region.clone(),
+                        style: BlurVisualStyle { radius: 2, passes: 1 },
+                        alpha: u8::MAX,
+                    },
+                },
+            ],
+        };
+
+        let mut target = renderer
+            .create_offscreen_target(size, size)
+            .expect("offscreen");
+        let recipe_1 = make_recipe(stripe_a);
+        renderer
+            .render(
+                &mut *target,
+                RenderFrame {
+                    recipe: &recipe_1,
+                    damage: &full_damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    blur_reference: None,
+                    clear_color: None,
+                    linear_blend: None,
+                    supersample: None,
+                    supersample_damage: None,
+                },
+            )
+            .expect("frame 1");
+
+        let recipe_2 = make_recipe(stripe_b);
+        renderer
+            .render(
+                &mut *target,
+                RenderFrame {
+                    recipe: &recipe_2,
+                    damage: &partial_damage,
+                    preserve_contents: true,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    blur_reference: None,
+                    clear_color: None,
+                    linear_blend: None,
+                    supersample: None,
+                    supersample_damage: None,
+                },
+            )
+            .expect("frame 2 partial");
+
+        let stride = size as usize * 4;
+        let mut partial_out = vec![0_u8; stride * size as usize];
+        renderer
+            .readback(&*target, full_rect, stride, &mut partial_out)
+            .expect("partial readback");
+
+        let mut fresh_target = renderer.create_offscreen_target(size, size).expect("fresh");
+        renderer
+            .render(
+                &mut *fresh_target,
+                RenderFrame {
+                    recipe: &recipe_2,
+                    damage: &full_damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    blur_reference: None,
+                    clear_color: None,
+                    linear_blend: None,
+                    supersample: None,
+                    supersample_damage: None,
+                },
+            )
+            .expect("frame 2 full");
+        let mut full_out = vec![0_u8; stride * size as usize];
+        renderer
+            .readback(&*fresh_target, full_rect, stride, &mut full_out)
+            .expect("full readback");
+
+        (partial_out, full_out)
+    };
+
+    let (gl_partial, gl_full) = run_renderer(&mut *pair.gl);
+    let (vk_partial, vk_full) = run_renderer(&mut *pair.vulkan);
+    assert_close(&gl_partial, &gl_full, 3);
+    assert_close(&vk_partial, &vk_full, 3);
+}
+
+#[test]
+fn degenerate_and_nested_rounded_clips_render_cleanly_on_gles_and_vulkan() {
+    let Some(mut pair) = pair() else {
+        eprintln!("skipping degenerate/nested clip comparison: no matching DRM node");
+        return;
+    };
+    let _ = pair.gbm;
+    let size = 32;
+    let green = solid([0, 255, 0, 255], 1, 1);
+    let blue = solid([255, 0, 0, 255], 24, 24);
+    let red = solid([0, 0, 255, 255], 16, 16);
+
+    let tiny_clip = RectI::new(0, 0, 1, 1).expect("1x1");
+    let outer_clip = RectI::new(0, 0, 24, 24).expect("24x24");
+    let inner_clip = RectI::new(0, 0, 16, 16).expect("16x16");
+
+    let build_scene = |renderer: &mut dyn Renderer| {
+        let tiny_tex = shm(renderer, &green, 1, 1);
+        let zero_tex = shm(renderer, &green, 1, 1);
+        let outer_tex = shm(renderer, &blue, 24, 24);
+        let inner_tex = shm(renderer, &red, 16, 16);
+
+        let tiny = element(
+            tiny_tex,
+            1,
+            1,
+            1,
+            1,
+            u8::MAX,
+            TextureMask::RoundedClip {
+                clip: RootSurfaceClip::new(tiny_clip, 8, RoundingPower::default()),
+            },
+        );
+        let zero = FrameElement::Texture {
+            phase: FramePhase::Content,
+            element: TextureElement {
+                source: TextureSource::Texture,
+                texture: zero_tex,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                tex_transform: Mat3::identity(),
+                damage: DamageRegion::new(),
+                blend: false,
+                alpha: u8::MAX,
+                alpha_multiplier: u32::MAX,
+                color: None,
+                alpha_mode: 0,
+                yuv: None,
+                mask: TextureMask::None,
+                explicit_sync: false,
+            },
+        };
+        let outer = element(
+            outer_tex,
+            4,
+            4,
+            24,
+            24,
+            u8::MAX,
+            TextureMask::RoundedClip {
+                clip: RootSurfaceClip::new(outer_clip, 8, RoundingPower::default()),
+            },
+        );
+        let inner = element(
+            inner_tex,
+            8,
+            8,
+            16,
+            16,
+            u8::MAX,
+            TextureMask::RoundedClip {
+                clip: RootSurfaceClip::new(inner_clip, 6, RoundingPower::default()),
+            },
+        );
+        vec![tiny, zero, outer, inner]
+    };
+
+    let gl_scene = build_scene(&mut *pair.gl);
+    let vk_scene = build_scene(&mut *pair.vulkan);
+    let gl = paint_elements(&mut *pair.gl, gl_scene, size, size);
+    let vk = paint_elements(&mut *pair.vulkan, vk_scene, size, size);
+    assert_close(&gl, &vk, 3);
+    assert_eq!(pixel(&gl, size, 0, 0), &[0, 0, 0, 0]);
+    assert_eq!(pixel(&gl, size, 31, 31), &[0, 0, 0, 0]);
+    assert_eq!(pixel(&gl, size, 4, 4), &[0, 0, 0, 0], "outer corner clipped");
+    assert_eq!(pixel(&gl, size, 6, 16), &[255, 0, 0, 255], "outer band");
+    assert_eq!(pixel(&gl, size, 16, 16), &[0, 0, 255, 255], "inner interior");
+}
+
+#[test]
+fn straight_alpha_transparent_argb_with_nonzero_rgb_and_alpha_multiplier_does_not_leak_color() {
+    let Some(mut pair) = pair() else {
+        eprintln!("skipping straight-alpha zero-alpha comparison: no matching DRM node");
+        return;
+    };
+    let _ = pair.gbm;
+    let size = 16;
+    let bg_color = [10, 10, 10, 255];
+    let bg_bytes = solid(bg_color, size, size);
+    let fg_bytes = solid([0, 0, 255, 0], size, size);
+    let rect = RectI::new(0, 0, size, size).expect("rect");
+
+    let build_scene = |renderer: &mut dyn Renderer| {
+        let bg_tex = shm(renderer, &bg_bytes, size, size);
+        let fg_tex = shm(renderer, &fg_bytes, size, size);
+        vec![
+            element(bg_tex, 0, 0, size, size, u8::MAX, TextureMask::None),
+            FrameElement::Texture {
+                phase: FramePhase::Content,
+                element: TextureElement {
+                    source: TextureSource::Texture,
+                    texture: fg_tex,
+                    x: 0,
+                    y: 0,
+                    width: size,
+                    height: size,
+                    tex_transform: Mat3::identity(),
+                    damage: DamageRegion::from_rect(rect),
+                    blend: true,
+                    alpha: u8::MAX,
+                    alpha_multiplier: u32::MAX / 2,
+                    color: None,
+                    alpha_mode: crate::render::color_pipeline::ALPHA_STRAIGHT,
+                    yuv: None,
+                    mask: TextureMask::None,
+                    explicit_sync: false,
+                },
+            },
+        ]
+    };
+
+    let gl_scene = build_scene(&mut *pair.gl);
+    let vk_scene = build_scene(&mut *pair.vulkan);
+    let gl = paint_elements(&mut *pair.gl, gl_scene, size, size);
+    let vk = paint_elements(&mut *pair.vulkan, vk_scene, size, size);
+    assert_close(&gl, &vk, 1);
+    assert_eq!(pixel(&gl, size, 8, 8), &bg_color);
+    assert_eq!(pixel(&vk, size, 8, 8), &bg_color);
+}
+
+#[test]
+fn zero_radius_clamps_to_one_and_large_radius_blur_matches_on_gles_and_vulkan() {
+    let Some(mut pair) = pair() else {
+        eprintln!("skipping zero/large radius blur comparison: no matching DRM node");
+        return;
+    };
+    let _ = pair.gbm;
+    let size = 32;
+    let mut split = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for _x in 0..size {
+            if y < 16 {
+                split.extend_from_slice(&[0, 255, 0, 255]);
+            } else {
+                split.extend_from_slice(&[0, 0, 255, 255]);
+            }
+        }
+    }
+    let full = RectI::new(0, 0, size, size).expect("full");
+    let region = crate::render::BlurRegion { bounds: full, rects: Rc::from(vec![full]) };
+    let render_blur = |renderer: &mut dyn Renderer, radius: i32, passes: u8| {
+        let tex = shm(renderer, &split, size, size);
+        paint_elements(
+            renderer,
+            vec![
+                element(tex, 0, 0, size, size, u8::MAX, TextureMask::None),
+                FrameElement::Effect {
+                    phase: FramePhase::UnderWindow,
+                    element: EffectElement::SurfaceBlurBackdrop {
+                        region: region.clone(),
+                        style: BlurVisualStyle { radius, passes },
+                        alpha: u8::MAX,
+                    },
+                },
+            ],
+            size,
+            size,
+        )
+    };
+
+    let gl_r0 = render_blur(&mut *pair.gl, 0, 1);
+    let gl_r1 = render_blur(&mut *pair.gl, 1, 1);
+    let vk_r0 = render_blur(&mut *pair.vulkan, 0, 1);
+    let vk_r1 = render_blur(&mut *pair.vulkan, 1, 1);
+    assert_close(&gl_r0, &gl_r1, 1);
+    assert_close(&vk_r0, &vk_r1, 1);
+    assert_close(&gl_r0, &vk_r0, 3);
+    assert_ne!(pixel(&gl_r0, size, 16, 15), &[0, 255, 0, 255]);
+
+    let gl_r32 = render_blur(&mut *pair.gl, 32, 2);
+    let vk_r32 = render_blur(&mut *pair.vulkan, 32, 2);
+    assert_close(&gl_r32, &vk_r32, 4);
+}

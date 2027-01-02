@@ -1528,3 +1528,211 @@ fn gles_blur_pool_reuses_scratch_targets_and_renders_identically() {
         0
     );
 }
+
+#[test]
+fn gles_three_buffer_swapchain_round_robin_partial_damage_matches_full_render() {
+    let Some(mut device) = device() else {
+        eprintln!("skipping GLES smoke: no DRM render node");
+        return;
+    };
+    let size = 64;
+    let full_rect = RectI::new(0, 0, size, size).unwrap();
+    let full_damage = DamageRegion::from_rect(full_rect);
+    let import_solid = |renderer: &mut GlesRenderer, color: [u8; 4], w: i32, h: i32| {
+        let bytes = solid(color, w, h);
+        renderer
+            .import_shm(ShmImage {
+                bytes: &bytes,
+                width: w,
+                height: h,
+                stride: w as usize * 4,
+                fourcc: DrmFourcc::Argb8888,
+            })
+            .expect("shm import")
+    };
+    let placed_element = |texture: Rc<dyn Texture>, rect: RectI| FrameElement::Texture {
+        phase: FramePhase::Content,
+        element: TextureElement {
+            source: TextureSource::Texture,
+            texture,
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            tex_transform: Mat3::identity(),
+            damage: DamageRegion::from_rect(rect),
+            blend: false,
+            alpha: u8::MAX,
+            alpha_multiplier: u32::MAX,
+            color: None,
+            alpha_mode: 0,
+            yuv: None,
+            mask: TextureMask::None,
+            explicit_sync: false,
+        },
+    };
+
+    let bg_tex = import_solid(&mut device.renderer, [32, 48, 64, 255], size, size);
+    let red_tex = import_solid(&mut device.renderer, [0, 0, 255, 255], 16, 16);
+    let green_tex = import_solid(&mut device.renderer, [0, 255, 0, 255], 16, 16);
+    let blue_tex = import_solid(&mut device.renderer, [255, 0, 0, 255], 16, 16);
+    let yellow_tex = import_solid(&mut device.renderer, [0, 255, 255, 255], 16, 16);
+
+    let red_rect = RectI::new(4, 4, 16, 16).unwrap();
+    let green_rect = RectI::new(28, 4, 16, 16).unwrap();
+    let blue_rect = RectI::new(4, 28, 16, 16).unwrap();
+    let yellow_rect = RectI::new(28, 28, 16, 16).unwrap();
+
+    let mut target_a = device
+        .renderer
+        .create_offscreen_target(size, size)
+        .expect("target A");
+    let mut target_b = device
+        .renderer
+        .create_offscreen_target(size, size)
+        .expect("target B");
+    let mut target_c = device
+        .renderer
+        .create_offscreen_target(size, size)
+        .expect("target C");
+
+    let warm_recipe = OutputFrameRecipe {
+        elements: vec![placed_element(Rc::clone(&bg_tex), full_rect)],
+    };
+    for target in [&mut *target_a, &mut *target_b, &mut *target_c] {
+        device
+            .renderer
+            .render(
+                target,
+                RenderFrame {
+                    recipe: &warm_recipe,
+                    damage: &full_damage,
+                    preserve_contents: false,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    blur_reference: None,
+                    clear_color: None,
+                    linear_blend: None,
+                    supersample: None,
+                    supersample_damage: None,
+                },
+            )
+            .expect("warm render");
+    }
+
+    let render_partial = |renderer: &mut GlesRenderer,
+                          target: &mut dyn crate::render::RenderTarget,
+                          elements: Vec<FrameElement>,
+                          damage: &DamageRegion| {
+        let recipe = OutputFrameRecipe { elements };
+        renderer
+            .render(
+                target,
+                RenderFrame {
+                    recipe: &recipe,
+                    damage,
+                    preserve_contents: true,
+                    presentation_transform: OutputPresentationTransform::FlipY,
+                    sync_mode: RenderSyncMode::BlockingFinishFallback,
+                    blur_reference: None,
+                    clear_color: None,
+                    linear_blend: None,
+                    supersample: None,
+                    supersample_damage: None,
+                },
+            )
+            .expect("partial render");
+    };
+
+    // Frame 1 (A): red rect with damage (4, 4, 16, 16).
+    let d1 = DamageRegion::from_rect(red_rect);
+    render_partial(
+        &mut device.renderer,
+        &mut *target_a,
+        vec![
+            placed_element(Rc::clone(&bg_tex), full_rect),
+            placed_element(Rc::clone(&red_tex), red_rect),
+        ],
+        &d1,
+    );
+
+    // Frame 2 (B): red + green with unioned age=2 damage (red U green).
+    let mut d2 = DamageRegion::from_rect(red_rect);
+    d2.add_rect(green_rect);
+    render_partial(
+        &mut device.renderer,
+        &mut *target_b,
+        vec![
+            placed_element(Rc::clone(&bg_tex), full_rect),
+            placed_element(Rc::clone(&red_tex), red_rect),
+            placed_element(Rc::clone(&green_tex), green_rect),
+        ],
+        &d2,
+    );
+
+    // Frame 3 (C): red + green + blue with unioned age=3 damage (red U green U blue).
+    let mut d3 = d2.clone();
+    d3.add_rect(blue_rect);
+    render_partial(
+        &mut device.renderer,
+        &mut *target_c,
+        vec![
+            placed_element(Rc::clone(&bg_tex), full_rect),
+            placed_element(Rc::clone(&red_tex), red_rect),
+            placed_element(Rc::clone(&green_tex), green_rect),
+            placed_element(Rc::clone(&blue_tex), blue_rect),
+        ],
+        &d3,
+    );
+
+    // Frame 4 (A): all 4 rects with age=3 damage (green U blue U yellow; red preserved in A).
+    let mut d4 = DamageRegion::from_rect(green_rect);
+    d4.add_rect(blue_rect);
+    d4.add_rect(yellow_rect);
+    let final_elements = vec![
+        placed_element(bg_tex, full_rect),
+        placed_element(red_tex, red_rect),
+        placed_element(green_tex, green_rect),
+        placed_element(blue_tex, blue_rect),
+        placed_element(yellow_tex, yellow_rect),
+    ];
+    render_partial(&mut device.renderer, &mut *target_a, final_elements.clone(), &d4);
+
+    let stride = size as usize * 4;
+    let mut actual = vec![0u8; stride * size as usize];
+    device
+        .renderer
+        .readback(&*target_a, full_rect, stride, &mut actual)
+        .expect("readback target A");
+
+    let mut target_full = device
+        .renderer
+        .create_offscreen_target(size, size)
+        .expect("target full");
+    let full_recipe = OutputFrameRecipe { elements: final_elements };
+    device
+        .renderer
+        .render(
+            &mut *target_full,
+            RenderFrame {
+                recipe: &full_recipe,
+                damage: &full_damage,
+                preserve_contents: false,
+                presentation_transform: OutputPresentationTransform::FlipY,
+                sync_mode: RenderSyncMode::BlockingFinishFallback,
+                blur_reference: None,
+                clear_color: None,
+                linear_blend: None,
+                supersample: None,
+                supersample_damage: None,
+            },
+        )
+        .expect("full render");
+    let mut expected = vec![0u8; stride * size as usize];
+    device
+        .renderer
+        .readback(&*target_full, full_rect, stride, &mut expected)
+        .expect("readback full target");
+
+    assert_eq!(actual, expected);
+}
