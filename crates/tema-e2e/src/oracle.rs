@@ -148,6 +148,17 @@ fn write_rgba_png(path: &Path, frame: &CapturedFrame) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn save_png(path: &Path, frame: &CapturedFrame) -> anyhow::Result<()> {
+    validate_frame(frame, "frame")?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create PNG directory {}", parent.display()))?;
+        }
+    }
+    write_rgba_png(path, frame)
+}
+
 fn sanitize_test_dir_name(test_name: &str) -> String {
     test_name
         .chars()
@@ -323,6 +334,23 @@ mod tests {
         let read_metrics: serde_json::Value =
             serde_json::from_slice(&std::fs::read(test_dir.join("metrics.json")).unwrap()).unwrap();
         assert_eq!(read_metrics, metrics);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_png_creates_parent_dir_and_writes_valid_png() {
+        let root =
+            std::env::temp_dir().join(format!("tema-e2e-save-png-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let frame = solid_frame(2, 2, [12, 34, 56, 255]);
+        let path = root.join("nested").join("frame.png");
+        save_png(&path, &frame).unwrap();
+
+        let (w, h, px) = decode_png(&path);
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(px, frame.rgba);
 
         let _ = std::fs::remove_dir_all(&root);
     }
