@@ -833,6 +833,15 @@ pub(super) fn underlay_can_send_damage_clips(
         && rects_non_empty
 }
 
+pub(super) fn underlay_consumes_cursor_plane(
+    in_use: &ConnectorInUse,
+    overlay_plane_id: PlaneId,
+) -> bool {
+    in_use
+        .effective_cursor_plane()
+        .is_some_and(|plane| plane.handle == overlay_plane_id)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn test_underlay_commit(
     drm: &Drm,
@@ -917,11 +926,15 @@ pub(super) fn test_underlay_commit(
         Err(_) => return false,
     }
 
-    for plane in output
+    let consumes_cursor = underlay_consumes_cursor_plane(&output.in_use, overlay_plane_id);
+    let borrowed_cursor_handle = output
         .in_use
-        .overlay_planes()
-        .filter(|plane| plane.handle != overlay_plane_id)
-    {
+        .borrowed_cursor_overlay_plane()
+        .map(|p| p.handle);
+
+    for plane in output.in_use.overlay_planes().filter(|plane| {
+        plane.handle != overlay_plane_id && Some(plane.handle) != borrowed_cursor_handle
+    }) {
         stage_plane_commit(
             &mut req,
             &PlaneCommit::Detach {
@@ -932,7 +945,9 @@ pub(super) fn test_underlay_commit(
         );
     }
 
-    drm.append_cursor_plane_changes_for_test(drm_crtc_id, &mut req, cursor);
+    if !consumes_cursor {
+        drm.append_cursor_plane_changes_for_test(drm_crtc_id, &mut req, cursor);
+    }
 
     let ok = drm
         .fd
@@ -2610,18 +2625,15 @@ impl Drm {
             None
         };
 
-        let detached_overlay_planes: Vec<(PlaneId, PropId, PropId)> = output
-            .committed_overlay_planes
-            .iter()
-            .filter(|handle| **handle != overlay_plane_id)
-            .filter_map(|handle| {
-                output
-                    .in_use
-                    .overlay_planes()
-                    .find(|plane| plane.handle == *handle)
-                    .map(|plane| (plane.handle, plane.fb_id, plane.crtc_id))
-            })
-            .collect();
+        let detached_overlay_planes = overlay_planes_to_detach_for_in_use(
+            &output.in_use,
+            &output.committed_overlay_planes,
+            &[overlay_plane_id],
+            output
+                .in_use
+                .borrowed_cursor_overlay_plane()
+                .map(|p| p.handle),
+        );
 
         let output_color_or_hdr_changing = output.hdr_update().is_some()
             || output.color_state.gamma_dirty
@@ -2655,6 +2667,12 @@ impl Drm {
             ScanoutAcquireFence::None
         };
         let mut cursor_plane = cursor_plane.take();
+        let consumes_cursor = self
+            .output(drm_crtc_id)
+            .is_some_and(|o| underlay_consumes_cursor_plane(&o.in_use, overlay_plane_id));
+        if consumes_cursor {
+            self.wait_cursor_render_from(cursor_plane.take());
+        }
 
         let (primary_geometry, primary_rects, want_primary_damage_clips) =
             if let Some(ref p) = primary {
@@ -2712,7 +2730,7 @@ impl Drm {
                 && c.completion.in_fence_fd.is_some()
                 && self
                     .output(drm_crtc_id)
-                    .and_then(|o| o.in_use.cursor_plane())
+                    .and_then(|o| o.in_use.effective_cursor_plane())
                     .is_some_and(|p| p.in_fence_fd.is_some())
         });
         let want_in_fence = allow_in_fence_fd
@@ -2914,12 +2932,14 @@ impl Drm {
             for &(handle, fb_id, crtc_id) in &detached_overlay_planes {
                 stage_plane_commit(&mut changes, &PlaneCommit::Detach { handle, fb_id, crtc_id });
             }
-            self.append_cursor_plane_changes_with_in_fence(
-                drm_crtc_id,
-                &mut changes,
-                cursor_plane.as_ref(),
-                attempt.in_fence,
-            );
+            if !consumes_cursor {
+                self.append_cursor_plane_changes_with_in_fence(
+                    drm_crtc_id,
+                    &mut changes,
+                    cursor_plane.as_ref(),
+                    attempt.in_fence,
+                );
+            }
 
             let color_blobs = match self.append_output_color_changes(
                 drm_crtc_id,
@@ -3417,10 +3437,11 @@ pub(super) fn submit_cursor_only(
     scene_build_duration: Duration,
     protected: bool,
 ) -> std::io::Result<SubmittedFrameRegistration> {
-    if !drm
-        .output(drm_crtc_id)
-        .is_some_and(|output| output.in_use.effective_cursor_plane().is_some())
-    {
+    if !drm.output(drm_crtc_id).is_some_and(|output| {
+        output.in_use.effective_cursor_plane().is_some()
+            && !(output.in_use.cursor_plane_is_borrowed_overlay()
+                && output.pipeline.is_underlay_active())
+    }) {
         return Err(std::io::ErrorKind::Unsupported.into());
     }
     let mut changes = AtomicReq::new();

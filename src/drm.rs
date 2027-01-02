@@ -3684,6 +3684,10 @@ impl ConnectorInUse {
             .or_else(|| self.borrowed_cursor_overlay_plane())
     }
 
+    pub(super) fn cursor_plane_is_borrowed_overlay(&self) -> bool {
+        self.cursor_plane_index.is_none() && self.borrowed_cursor_overlay_plane().is_some()
+    }
+
     pub(super) fn overlay_planes(&self) -> impl Iterator<Item = &Plane> {
         self.overlay_plane_indices
             .iter()
@@ -11839,7 +11843,9 @@ impl DrmOutputModel {
                         .pipeline
                         .last_presented_has_software_cursor(),
                     secondary_cursor_or_dnd_icon,
-                    cursor_plane_ready: output.cursor_plane_is_ready(),
+                    cursor_plane_ready: output.cursor_plane_is_ready()
+                        && !(output.in_use.cursor_plane_is_borrowed_overlay()
+                            && output.pipeline.is_underlay_active()),
                     cursor_needs_compositing: false,
                     cursor_changed: false,
                 }
@@ -12320,6 +12326,7 @@ impl DrmOutputModel {
                                                 protected,
                                                 live_workspace_transition,
                                                 false,
+                                                false,
                                             );
                                             if !fallback_plan
                                                 .culled_presentation_feedbacks
@@ -12414,8 +12421,15 @@ impl DrmOutputModel {
                         .is_some_and(|c| !c.completion.used_blocking_fallback);
                     let kms_state_changed = {
                         let output = drm.output(drm_crtc_id).unwrap();
-                        let cursor_changed =
-                            cursor_newly_uploaded || output.committed_cursor != Some(target_cursor);
+                        let underlay_consumes_cursor = output
+                            .pipeline
+                            .underlay_overlay_plane_id()
+                            .is_some_and(|id| {
+                                kms_submit::underlay_consumes_cursor_plane(&output.in_use, id)
+                            });
+                        let cursor_changed = !underlay_consumes_cursor
+                            && (cursor_newly_uploaded
+                                || output.committed_cursor != Some(target_cursor));
                         output.color_state.gamma_dirty
                             || output.color_state.degamma_dirty
                             || output.color_state.ctm_dirty
@@ -12572,6 +12586,10 @@ impl DrmOutputModel {
                             break 'underlay;
                         }
                     };
+                    let consumes_cursor = kms_submit::underlay_consumes_cursor_plane(
+                        &drm.output(drm_crtc_id).unwrap().in_use,
+                        overlay_plane_id,
+                    );
                     let crtc_bounds = drm.output(drm_crtc_id).unwrap().crtc_bounds();
                     let underlay_geometry = kms_submit::underlay_primary_geometry(
                         ul_bounds,
@@ -12588,7 +12606,7 @@ impl DrmOutputModel {
                         primary_color_encoding: color_encoding,
                         primary_color_range: color_range,
                         primary_color_pipeline_head: color_pipeline.as_ref().map(|p| p.head),
-                        cursor_active: cursor_plane.is_some(),
+                        cursor_active: cursor_plane.is_some() && !consumes_cursor,
                     };
                     let needs_test_only = kms_submit::underlay_needs_test_only(
                         was_underlay_active,
@@ -12735,7 +12753,7 @@ impl DrmOutputModel {
                     } else {
                         None
                     };
-                    let submitted_cursor = cursor_plane.is_some();
+                    let submitted_cursor = cursor_plane.is_some() && !consumes_cursor;
                     let primary_submit = if need_primary_flip {
                         Some(kms_submit::UnderlayPrimarySubmit {
                             surface_key: ul_surface_key,
@@ -12771,6 +12789,12 @@ impl DrmOutputModel {
                         .output(drm_crtc_id)
                         .unwrap()
                         .primary_supports_damage_clips();
+                    if consumes_cursor && !software_cursor_items.is_empty() {
+                        drm.output_mut(drm_crtc_id)
+                            .unwrap()
+                            .pipeline
+                            .set_planned_software_cursor(true);
+                    }
                     match kms_submit::submit_underlay(
                         drm,
                         drm_crtc_id,
@@ -12854,6 +12878,12 @@ impl DrmOutputModel {
                             return;
                         }
                         Err(kms_submit::UnderlaySubmitError::ExportFence(error)) => {
+                            drm.output_mut(drm_crtc_id)
+                                .unwrap()
+                                .pipeline
+                                .set_planned_software_cursor(
+                                    cursor_plane.is_none() && !software_cursor_items.is_empty(),
+                                );
                             underlay_fallback_reason = Some("backoff");
                             log::debug!(
                                 "underlay fence export failed on {:?}, falling back to compositing: {error:?}",
@@ -12885,6 +12915,7 @@ impl DrmOutputModel {
                                     None,
                                     protected,
                                     live_workspace_transition,
+                                    false,
                                     false,
                                 );
                                 if !fallback_plan.culled_presentation_feedbacks.is_empty() {
@@ -13008,7 +13039,9 @@ impl DrmOutputModel {
                     protected_matches: output.pipeline.last_presented_protected()
                         == Some(protected),
                     cursor_changed,
-                    has_cursor_plane: output.in_use.cursor_plane().is_some(),
+                    has_cursor_plane: output.in_use.effective_cursor_plane().is_some()
+                        && !(output.in_use.cursor_plane_is_borrowed_overlay()
+                            && output.pipeline.is_underlay_active()),
                     drr_switch_pending: output.drr.pending_step_down.is_some(),
                     underlay_collapse_pending: output.underlay_policy.collapse_pending,
                 }
@@ -13284,6 +13317,7 @@ impl DrmOutputModel {
                                 None,
                                 protected,
                                 live_workspace_transition,
+                                false,
                                 false,
                             );
                             if !fallback_plan.culled_presentation_feedbacks.is_empty() {
@@ -28093,6 +28127,57 @@ mod crtc_assignment_tests {
         );
         assert_eq!(detach, vec![(ov_normal.handle, ov_normal.fb_id, ov_normal.crtc_id)]);
     }
+
+    #[test]
+    fn underlay_consumes_cursor_plane_true_when_borrowed_overlay_matches_and_false_for_dedicated_cursor(
+    ) {
+        use ConnectorState::Connected;
+
+        let (_, mut primary) = test_primary_plane(100);
+        primary.zpos = Some(1);
+        let (_, mut ov_low) = test_typed_plane(301, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        ov_low.zpos = Some(2);
+        let (_, mut ov_borrowed) =
+            test_typed_plane(302, PlaneType::Overlay, DrmFourcc::Argb8888, None);
+        ov_borrowed.zpos = Some(3);
+        let (_, mut cursor) = test_typed_plane(200, PlaneType::Cursor, DrmFourcc::Argb8888, None);
+        cursor.zpos = Some(4);
+
+        let (_, crtc) = test_crtc(40, 0, false, 100);
+        let (_, connector) = test_connector(7, Connected, &[40], None);
+
+        let in_use_borrowed = ConnectorInUse {
+            crtc: crtc.clone(),
+            connector: connector.clone(),
+            planes: vec![primary.clone(), ov_low.clone(), ov_borrowed.clone()],
+            primary_plane_index: 0,
+            cursor_plane_index: None,
+            overlay_plane_indices: vec![1, 2],
+        };
+        assert!(in_use_borrowed.cursor_plane_is_borrowed_overlay());
+        assert!(super::kms_submit::underlay_consumes_cursor_plane(
+            &in_use_borrowed,
+            ov_borrowed.handle
+        ));
+        assert!(!super::kms_submit::underlay_consumes_cursor_plane(
+            &in_use_borrowed,
+            ov_low.handle
+        ));
+
+        let in_use_dedicated = ConnectorInUse {
+            crtc,
+            connector,
+            planes: vec![primary, cursor.clone(), ov_borrowed.clone()],
+            primary_plane_index: 0,
+            cursor_plane_index: Some(1),
+            overlay_plane_indices: vec![2],
+        };
+        assert!(!in_use_dedicated.cursor_plane_is_borrowed_overlay());
+        assert!(!super::kms_submit::underlay_consumes_cursor_plane(
+            &in_use_dedicated,
+            ov_borrowed.handle
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -29983,6 +30068,7 @@ mod tests {
             vec![sw_cursor_item],
             Vec::<RecordedFrameElement>::new(),
             None,
+            false,
             false,
             false,
             false,
