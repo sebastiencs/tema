@@ -1,0 +1,19 @@
+pub mod damage;
+
+use std::path::PathBuf;
+
+use crate::{ipc::IpcClient, runner::TestCase, wayland::WaylandTestClient};
+
+pub struct SuiteContext<'a> {
+    pub ipc: &'a mut IpcClient,
+    pub wl: &'a mut WaylandTestClient,
+    pub target_output: String,
+    pub config_path: Option<PathBuf>,
+    pub artifacts_dir: PathBuf,
+}
+
+pub fn all_tests<'a>() -> Vec<TestCase<SuiteContext<'a>>> {
+    let mut tests = Vec::new();
+    tests.extend(damage::tests());
+    tests
+}

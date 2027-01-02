@@ -2,6 +2,7 @@ mod cli;
 mod ipc;
 mod oracle;
 mod runner;
+mod suites;
 mod wayland;
 
 use std::process::ExitCode;
@@ -9,12 +10,10 @@ use std::process::ExitCode;
 use {
     cli::{CliArgs, CliParse, USAGE},
     ipc::{install_signal_handlers, is_interrupted, IpcClient, WorkspaceGuard},
-    runner::{compute_exit_code, format_table, run_tests, select_tests, TestCase},
+    runner::{compute_exit_code, format_table, run_tests, select_tests},
+    suites::SuiteContext,
+    wayland::WaylandTestClient,
 };
-
-fn registered_tests() -> Vec<TestCase<()>> {
-    Vec::new()
-}
 
 fn main() -> ExitCode {
     let args = match CliArgs::parse() {
@@ -29,10 +28,9 @@ fn main() -> ExitCode {
         }
     };
 
-    let all_tests = registered_tests();
-    let selected = select_tests(&all_tests, &args);
-
     if args.list {
+        let all_tests = suites::all_tests();
+        let selected = select_tests(&all_tests, &args);
         for t in &selected {
             println!("{}: {}", t.suite, t.name);
         }
@@ -68,9 +66,25 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let _target_output = workspace_guard.target_output();
+    let target_output = workspace_guard.target_output().to_string();
 
-    let mut ctx = ();
+    let mut wl = match WaylandTestClient::connect() {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("tema-e2e: {err:#}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let all_tests = suites::all_tests();
+    let selected = select_tests(&all_tests, &args);
+    let mut ctx = SuiteContext {
+        ipc: &mut ipc,
+        wl: &mut wl,
+        target_output,
+        config_path: args.config_path.clone(),
+        artifacts_dir: args.artifacts_dir.clone(),
+    };
     let results = run_tests(&selected, &mut ctx, is_interrupted);
 
     if args.json {
