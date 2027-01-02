@@ -10832,11 +10832,45 @@ fn read_output_capture_rect_with(
     (bytes, read_ok)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CaptureSourceBuffer {
+    Render,
+    Displayed,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_read_displayed_buffer_for_capture(
+    primary_fb_valid: bool,
+    displayed_external_fb_present: bool,
+    underlay_active: bool,
+    has_displayed_overlay_fbs: bool,
+    presented_scene_gen: Option<u64>,
+    current_scene_gen: u64,
+    has_pending_damage: bool,
+    last_scanned_out_protected: Option<bool>,
+    protected: bool,
+    session_lock_needs_full_damage: bool,
+    live_workspace_transition: bool,
+    last_presented_has_software_cursor: bool,
+) -> bool {
+    primary_fb_valid
+        && !displayed_external_fb_present
+        && !underlay_active
+        && !has_displayed_overlay_fbs
+        && presented_scene_gen == Some(current_scene_gen)
+        && !has_pending_damage
+        && last_scanned_out_protected == Some(protected)
+        && !session_lock_needs_full_damage
+        && !live_workspace_transition
+        && !last_presented_has_software_cursor
+}
+
 fn read_output_capture_copies(
     drm: &mut Drm,
     drm_crtc_id: u32,
     specs: Vec<crate::capture::OutputCopySpec>,
     cursor: Option<&crate::capture::CaptureCursorImage>,
+    source_buffer: CaptureSourceBuffer,
 ) -> Vec<crate::capture::RenderedOutputCopy> {
     let Drm { renderer, outputs, .. } = drm;
     let Some(output) = outputs.get(&drm_crtc_id) else {
@@ -10844,7 +10878,10 @@ fn read_output_capture_copies(
     };
     let crtc_bounds = output.crtc_bounds();
     let crtc_size = (crtc_bounds.width, crtc_bounds.height);
-    let render_buf = output.pipeline.render_buffer();
+    let render_buf = match source_buffer {
+        CaptureSourceBuffer::Render => output.pipeline.render_buffer(),
+        CaptureSourceBuffer::Displayed => output.pipeline.displayed_buffer(),
+    };
     let buf_size = (render_buf.width, render_buf.height);
     let target = render_buf.target();
     specs
@@ -10892,6 +10929,7 @@ fn copy_output_capture_dmabufs(
     output_fence: Option<&std::os::fd::OwnedFd>,
     jobs: Vec<crate::capture::DmabufCopyJob>,
     cursor: Option<&crate::capture::CaptureCursorImage>,
+    source_buffer: CaptureSourceBuffer,
 ) -> Vec<crate::capture::DmabufCopyResult> {
     let sync_mode = crate::capture_dmabuf::capture_sync_mode(&*drm.renderer);
     let Drm { renderer, outputs, capture_targets, .. } = drm;
@@ -10900,7 +10938,10 @@ fn copy_output_capture_dmabufs(
         Some(output) => {
             let crtc = output.crtc_bounds();
             let size = (crtc.width, crtc.height);
-            let buffer = output.pipeline.render_buffer_mut();
+            let buffer = match source_buffer {
+                CaptureSourceBuffer::Render => output.pipeline.render_buffer_mut(),
+                CaptureSourceBuffer::Displayed => output.pipeline.displayed_buffer_mut(),
+            };
             render_buffer_capture_source(&mut *renderer, buffer).map(|texture| (texture, size))
         }
         None => Err(crate::render::RendererError::RenderFailed),
@@ -11418,6 +11459,7 @@ fn service_drm_output_capture(
     physical_damage: Option<&DamageRegion>,
     render_fence: Option<&OwnedFd>,
     capture_cursor: Option<&crate::capture::CaptureCursorImage>,
+    source_buffer: CaptureSourceBuffer,
 ) {
     if !crate::capture::output_sample_pending(capture, output_id) {
         return;
@@ -11458,7 +11500,7 @@ fn service_drm_output_capture(
         })
         .collect();
     let specs = crate::capture::output_copy_specs(capture, objects, output_id);
-    let copies = read_output_capture_copies(drm, drm_crtc_id, specs, capture_cursor);
+    let copies = read_output_capture_copies(drm, drm_crtc_id, specs, capture_cursor, source_buffer);
     crate::capture::apply_rendered_output(
         capture,
         objects,
@@ -11475,7 +11517,14 @@ fn service_drm_output_capture(
     let results = if dmabuf_jobs.is_empty() {
         Vec::new()
     } else {
-        copy_output_capture_dmabufs(drm, drm_crtc_id, render_fence, dmabuf_jobs, capture_cursor)
+        copy_output_capture_dmabufs(
+            drm,
+            drm_crtc_id,
+            render_fence,
+            dmabuf_jobs,
+            capture_cursor,
+            source_buffer,
+        )
     };
     // Always run: a queued dma-buf job whose buffer is gone is skipped by output_dmabuf_jobs and must still be failed here.
     crate::capture::apply_dmabuf_output_copies(
@@ -11716,6 +11765,7 @@ impl DrmOutputModel {
             None,
             render_completion.in_fence_fd.as_ref(),
             None,
+            CaptureSourceBuffer::Render,
         );
 
         let submit_result = kms_submit::submit_render_buffer(
@@ -11936,6 +11986,58 @@ impl DrmOutputModel {
                 return;
             }
             let planner_started_at = Instant::now();
+            if crate::capture::output_capture_pending(state, self.output_id) {
+                let protected = state.session_lock.blank().is_some();
+                let current_scene_gen = state.outputs[self.output_id].scene_dirty_gen();
+                let lock_needs_full_damage = state.session_lock.needs_full_damage(self.output_id);
+                let live_workspace_transition =
+                    state.output_has_live_workspace_transition(self.output_id);
+                let can_read_displayed = state
+                    .drm
+                    .get(self.drm_id)
+                    .output(drm_crtc_id)
+                    .is_some_and(|output| {
+                        can_read_displayed_buffer_for_capture(
+                            output.pipeline.primary_fb_valid(),
+                            output.pipeline.displayed_external_fb_id().is_some(),
+                            output.pipeline.is_underlay_active(),
+                            output.pipeline.has_displayed_overlay_fbs(),
+                            output.pipeline.presented_scene_gen(),
+                            current_scene_gen,
+                            output.pipeline.has_pending_damage(),
+                            output.pipeline.last_scanned_out_protected(),
+                            protected,
+                            lock_needs_full_damage,
+                            live_workspace_transition,
+                            output.pipeline.last_presented_has_software_cursor(),
+                        )
+                    });
+                if can_read_displayed {
+                    let capture_cursor = if protected {
+                        None
+                    } else {
+                        capture_cursor_overlay(state, self.output_id)
+                    };
+                    let drm = state.drm.get_mut(self.drm_id);
+                    drm.renderer.make_current();
+                    service_drm_output_capture(
+                        &mut state.capture,
+                        &state.objects,
+                        &state.outputs,
+                        drm,
+                        drm_crtc_id,
+                        self.output_id,
+                        &DamageRegion::default(),
+                        None,
+                        None,
+                        capture_cursor.as_ref(),
+                        CaptureSourceBuffer::Displayed,
+                    );
+                    crate::capture::start_capture_fence_waiters(state, dispatcher);
+                    crate::capture::publish_screencopy(state, dispatcher);
+                    crate::capture::publish_ext_frames(state, dispatcher);
+                }
+            }
             if crate::capture::output_capture_pending(state, self.output_id) {
                 let drm = state.drm.get_mut(self.drm_id);
                 if let Some(output) = drm.output_mut(drm_crtc_id) {
@@ -13429,6 +13531,7 @@ impl DrmOutputModel {
                     physical_damage,
                     render_completion.in_fence_fd.as_ref(),
                     capture_cursor.as_ref(),
+                    CaptureSourceBuffer::Render,
                 );
                 let submit_had_cursor_plane = cursor_plane.is_some();
                 if submit_had_cursor_plane && crate::logger::ENABLE_NOISY_LOG {
@@ -32075,5 +32178,248 @@ mod tests {
             5.0,
         );
         assert_eq!(tracker.samples.len(), 60);
+    }
+
+    #[test]
+    fn can_read_displayed_buffer_for_capture_requires_clean_composited_displayed_buffer() {
+        let base = |primary_fb_valid,
+                    displayed_external_fb_present,
+                    underlay_active,
+                    has_displayed_overlay_fbs,
+                    presented_scene_gen,
+                    current_scene_gen,
+                    has_pending_damage,
+                    last_scanned_out_protected,
+                    protected,
+                    session_lock_needs_full_damage,
+                    live_workspace_transition,
+                    last_presented_has_software_cursor| {
+            super::can_read_displayed_buffer_for_capture(
+                primary_fb_valid,
+                displayed_external_fb_present,
+                underlay_active,
+                has_displayed_overlay_fbs,
+                presented_scene_gen,
+                current_scene_gen,
+                has_pending_damage,
+                last_scanned_out_protected,
+                protected,
+                session_lock_needs_full_damage,
+                live_workspace_transition,
+                last_presented_has_software_cursor,
+            )
+        };
+
+        assert!(base(
+            true,
+            false,
+            false,
+            false,
+            Some(7),
+            7,
+            false,
+            Some(false),
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(base(
+            true,
+            false,
+            false,
+            false,
+            Some(7),
+            7,
+            false,
+            Some(true),
+            true,
+            false,
+            false,
+            false
+        ));
+
+        assert!(!base(
+            false,
+            false,
+            false,
+            false,
+            Some(7),
+            7,
+            false,
+            Some(false),
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!base(
+            true,
+            true,
+            false,
+            false,
+            Some(7),
+            7,
+            false,
+            Some(false),
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!base(
+            true,
+            false,
+            true,
+            false,
+            Some(7),
+            7,
+            false,
+            Some(false),
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!base(
+            true,
+            false,
+            false,
+            true,
+            Some(7),
+            7,
+            false,
+            Some(false),
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!base(
+            true,
+            false,
+            false,
+            false,
+            None,
+            7,
+            false,
+            Some(false),
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!base(
+            true,
+            false,
+            false,
+            false,
+            Some(6),
+            7,
+            false,
+            Some(false),
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!base(
+            true,
+            false,
+            false,
+            false,
+            Some(7),
+            7,
+            true,
+            Some(false),
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!base(
+            true,
+            false,
+            false,
+            false,
+            Some(7),
+            7,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!base(
+            true,
+            false,
+            false,
+            false,
+            Some(7),
+            7,
+            false,
+            Some(true),
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!base(
+            true,
+            false,
+            false,
+            false,
+            Some(7),
+            7,
+            false,
+            Some(false),
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!base(
+            true,
+            false,
+            false,
+            false,
+            Some(7),
+            7,
+            false,
+            Some(false),
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(!base(
+            true,
+            false,
+            false,
+            false,
+            Some(7),
+            7,
+            false,
+            Some(false),
+            false,
+            false,
+            true,
+            false
+        ));
+        assert!(!base(
+            true,
+            false,
+            false,
+            false,
+            Some(7),
+            7,
+            false,
+            Some(false),
+            false,
+            false,
+            false,
+            true
+        ));
     }
 }

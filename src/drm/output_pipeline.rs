@@ -264,6 +264,10 @@ impl OutputPipeline {
         self.core.has_displayed_cursor_slot()
     }
 
+    pub(super) fn has_displayed_overlay_fbs(&self) -> bool {
+        self.core.has_displayed_overlay_fbs()
+    }
+
     pub(super) fn is_waiting_for_flip(&self) -> bool {
         self.core.is_waiting_for_flip()
     }
@@ -633,6 +637,10 @@ impl OutputPipelineCore {
 
     pub(super) fn has_displayed_cursor_slot(&self) -> bool {
         self.displayed_cursor_slot.is_some()
+    }
+
+    pub(super) fn has_displayed_overlay_fbs(&self) -> bool {
+        !self.displayed_overlay_fbs.is_empty()
     }
 
     pub(super) fn last_surface_revision(&self, surface: SurfaceKey) -> Option<u64> {
